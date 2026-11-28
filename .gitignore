@@ -1,0 +1,14 @@
+/target/
+**/*.rs.bk
+*.log
+.DS_Store
+
+# Local Easy-Ares data, if someone runs it from the repository root.
+/easy-ares.toml
+/state/
+/logs/
+/data/
+*.local.toml
+
+# Model files are never part of this repository.
+*.gguf

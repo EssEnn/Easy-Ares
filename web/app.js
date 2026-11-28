@@ -1,0 +1,1422 @@
+/* Easy-Ares dashboard. No build step, no external assets. */
+'use strict';
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const state = {
+  bootstrap: null,
+  status: null,
+  stats: null,
+  history: [],
+  configs: [],
+  options: [],
+  groups: [],
+  models: [],
+  settings: null,
+  page: '/',
+  token: localStorage.getItem('easy-ares-admin-token') || '',
+  theme: localStorage.getItem('easy-ares-theme') || 'system',
+  configDraft: null,
+  configIsNew: false,
+  selectedModel: '',
+  selectedConfig: '',
+  logs: [],
+  logsPaused: false,
+  abort: new AbortController(),
+  streamAbort: new AbortController(),
+};
+
+const SPECIAL_KEYS = new Set(['model', 'aliases', 'load-on-startup', 'idle-unload', 'exclusive_vram']);
+const SERVER_KEYS = new Set(['host', 'port', 'timeout', 'api-key', 'api-key-file', 'allowed-hosts', 'cors-origins', 'log-format', 'log-file', 'log-text', 'vram']);
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+function slug(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/\.gguf$/i, '')
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 70) || 'config';
+}
+
+function humanBytes(bytes) {
+  if (!bytes) return '—';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let value = Number(bytes);
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
+  return `${value.toFixed(value >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function humanDuration(seconds) {
+  if (seconds == null) return '—';
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${Math.round(seconds % 60)}s`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+function ago(at) {
+  if (!at) return 'never';
+  const delta = Math.max(0, Math.floor(Date.now() / 1000) - at);
+  return humanDuration(delta) + ' ago';
+}
+
+function toast(message, kind = 'info') {
+  let box = $('#toasts');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'toasts';
+    document.body.appendChild(box);
+  }
+  const item = document.createElement('div');
+  item.className = `toast ${kind}`;
+  item.textContent = message;
+  box.appendChild(item);
+  setTimeout(() => item.remove(), 5000);
+}
+
+async function api(path, options = {}) {
+  const opts = { ...options };
+  opts.headers = { ...(options.headers || {}) };
+  if (opts.body && typeof opts.body !== 'string') {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(opts.body);
+  }
+  if (opts.method && opts.method !== 'GET') {
+    opts.headers['X-Easy-Ares-Request'] = '1';
+  }
+  if (state.token) opts.headers.Authorization = `Bearer ${state.token}`;
+  const response = await fetch(path, opts);
+  if (response.status === 401) {
+    showTokenModal();
+    throw new Error('Admin token required');
+  }
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = { error: text }; }
+  if (!response.ok) {
+    const message = data?.error?.message || data?.error || data?.message || response.statusText;
+    throw new Error(message);
+  }
+  return data;
+}
+
+// ---------------------------------------------------------------------------
+// Theme
+
+function preferredTheme() {
+  if (state.theme !== 'system') return state.theme;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function applyTheme() {
+  document.documentElement.dataset.theme = preferredTheme();
+  document.documentElement.dataset.themePreference = state.theme;
+  localStorage.setItem('easy-ares-theme', state.theme);
+  const button = $('#theme-toggle');
+  if (button) {
+    button.textContent = state.theme === 'system' ? '◐' : state.theme === 'dark' ? '☾' : '☀';
+    button.title = `Theme: ${state.theme} (click to cycle)`;
+  }
+  drawAllCharts();
+}
+
+function cycleTheme() {
+  state.theme = state.theme === 'system' ? 'light' : state.theme === 'light' ? 'dark' : 'system';
+  applyTheme();
+}
+
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  if (state.theme === 'system') applyTheme();
+});
+
+// ---------------------------------------------------------------------------
+// Layout
+
+function shell() {
+  const app = $('#app');
+  app.innerHTML = `
+    <div class="shell">
+      <aside class="sidebar">
+        <a class="brand" href="/" data-link>
+          <span class="brand-mark">A</span>
+          <span><strong>Easy-Ares</strong><small>Ares control plane</small></span>
+        </a>
+        <nav>
+          <a href="/" data-link data-nav="/">Overview</a>
+          <a href="/configs" data-link data-nav="/configs">Configurations</a>
+          <a href="/settings" data-link data-nav="/settings">Settings</a>
+          <a href="/logs" data-link data-nav="/logs">Logs</a>
+        </nav>
+        <div class="sidebar-foot">
+          <div id="side-status" class="status-pill">Ares: unknown</div>
+          <div class="muted small" id="side-version"></div>
+          <button id="theme-toggle" class="icon-button" title="Theme">◐</button>
+        </div>
+      </aside>
+      <section class="main">
+        <header class="topbar">
+          <div>
+            <h1 id="page-title">Overview</h1>
+            <div class="muted" id="page-subtitle"></div>
+          </div>
+          <div class="top-actions">
+            <button id="refresh" class="ghost">Refresh</button>
+          </div>
+        </header>
+        <div id="setup-banner"></div>
+        <main id="view"></main>
+      </section>
+    </div>
+    <div id="modal-root"></div>
+    <div id="toasts"></div>
+  `;
+  $('#theme-toggle').addEventListener('click', cycleTheme);
+  $('#refresh').addEventListener('click', () => refreshAll());
+  document.addEventListener('click', (event) => {
+    const link = event.target.closest('[data-link]');
+    if (link) {
+      event.preventDefault();
+      navigate(link.getAttribute('href'));
+    }
+  });
+}
+
+function setActiveNav() {
+  $$('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === state.page));
+  const titles = {
+    '/': ['Overview', 'Live state of Ares, the active configuration and your GPUs'],
+    '/configs': ['Configurations', 'Every Ares model option, per configuration'],
+    '/settings': ['Settings', 'Easy-Ares and shared Ares server settings'],
+    '/logs': ['Logs', 'Ares and Easy-Ares process output'],
+    '/setup': ['Setup', 'Get Ares running'],
+  };
+  const [title, subtitle] = titles[state.page] || titles['/'];
+  $('#page-title').textContent = title;
+  $('#page-subtitle').textContent = subtitle;
+  document.title = `Easy-Ares · ${title}`;
+}
+
+function navigate(path, push = true) {
+  if (!['/', '/configs', '/settings', '/logs', '/setup'].includes(path)) path = '/';
+  if (push && location.pathname !== path) history.pushState({}, '', path);
+  state.page = path;
+  setActiveNav();
+  render();
+}
+
+async function refreshAll() {
+  try {
+    state.bootstrap = await fetch('/_easy/api/v1/bootstrap').then((r) => r.json());
+    state.status = await api('/_easy/api/v1/status');
+    updateSideStatus();
+    if (state.page === '/' && state.stats) render();
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+}
+
+function updateSideStatus() {
+  const process = state.stats?.process || state.status?.process;
+  const pill = $('#side-status');
+  if (pill && process) {
+    pill.textContent = `Ares: ${process.status}`;
+    pill.className = `status-pill ${process.status}`;
+  }
+  const version = $('#side-version');
+  if (version) version.textContent = `Easy-Ares ${state.bootstrap?.version || ''}`;
+  const banner = $('#setup-banner');
+  if (banner) {
+    if (state.bootstrap?.setup_required) {
+      banner.innerHTML = `<div class="banner">
+        <strong>Setup needed.</strong>
+        ${!state.bootstrap.binary_found ? 'Ares binary was not found. Check <a href="/settings" data-link>Settings → Ares binary</a>.' : ''}
+        ${!state.bootstrap.has_configs ? ' Create your first <a href="/configs" data-link>configuration</a>.' : ''}
+        ${!state.bootstrap.has_applied ? ' Then press <em>Apply &amp; restart</em>.' : ''}
+      </div>`;
+    } else {
+      banner.innerHTML = '';
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SSE
+
+async function startStream(path, onEvent, key = 'default') {
+  const controller = new AbortController();
+  state.streamAbort = controller;
+  while (!controller.signal.aborted) {
+    try {
+      const headers = state.token ? { Authorization: `Bearer ${state.token}` } : {};
+      const response = await fetch(path, { headers, signal: controller.signal });
+      if (!response.ok) throw new Error(`stream ${response.status}`);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let index;
+        while ((index = buffer.indexOf('\n\n')) >= 0) {
+          const frame = buffer.slice(0, index);
+          buffer = buffer.slice(index + 2);
+          const data = frame
+            .split('\n')
+            .filter((line) => line.startsWith('data:'))
+            .map((line) => line.slice(5).trim())
+            .join('\n');
+          if (!data) continue;
+          try { onEvent(JSON.parse(data), key); } catch { /* ignore malformed frames */ }
+        }
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+  }
+}
+
+function connectEvents() {
+  startStream('/_easy/api/v1/events', (event) => {
+    if (event.kind === 'stats') {
+      state.stats = event.data;
+      const point = {
+        at: event.data.at * 1000,
+        generated: event.data.models.reduce((sum, m) => sum + (m.generated_tokens_per_s || 0), 0),
+        prompt: event.data.models.reduce((sum, m) => sum + (m.prompt_tokens_per_s || 0), 0),
+        gpu: Math.max(0, ...event.data.gpus.map((g) => g.utilization || 0)),
+        vram: event.data.gpus.reduce((sum, g) => sum + (g.memory_used || 0), 0),
+      };
+      state.history.push(point);
+      while (state.history.length > 600) state.history.shift();
+      updateSideStatus();
+      if (state.page === '/') renderOverviewLive();
+      if (state.page === '/logs') updateStatusOnly();
+    } else if (event.kind === 'process') {
+      if (state.stats) state.stats.process = event.data;
+      if (state.status) state.status.process = event.data;
+      updateSideStatus();
+      if (state.page === '/') renderOverviewLive();
+    } else if (event.kind === 'configs') {
+      if (state.page === '/configs') loadConfigs().then(renderConfigs).catch(() => {});
+      refreshAll();
+    } else if (event.kind === 'operation') {
+      if (event.data.status === 'done') toast('Apply finished', 'success');
+      if (event.data.status === 'failed') toast(event.data.error || 'Apply failed', 'error');
+      if (state.page === '/configs') refreshConfigsSoon();
+    }
+  });
+}
+
+function connectLogs() {
+  startStream('/_easy/api/v1/logs/stream', (line) => {
+    if (state.logsPaused) return;
+    state.logs.push(line);
+    while (state.logs.length > 3000) state.logs.shift();
+    if (state.page === '/logs') appendLogLine(line);
+  }, 'logs');
+}
+
+// ---------------------------------------------------------------------------
+// Router render
+
+function render() {
+  updateSideStatus();
+  if (state.page === '/') renderOverview();
+  else if (state.page === '/configs') renderConfigsPage();
+  else if (state.page === '/settings') renderSettingsPage();
+  else if (state.page === '/logs') renderLogsPage();
+  else if (state.page === '/setup') renderSetupPage();
+}
+
+// ---------------------------------------------------------------------------
+// Overview
+
+function renderOverview() {
+  const view = $('#view');
+  if (!state.stats) {
+    view.innerHTML = `<div class="empty">Waiting for the first statistics sample…</div>`;
+    return;
+  }
+  view.innerHTML = overviewHtml();
+  bindOverview();
+  drawAllCharts();
+}
+
+function renderOverviewLive() {
+  if (state.page !== '/') return;
+  const view = $('#view');
+  if (!view) return;
+  // Only refresh the dynamic cards and charts; leave the rest of the DOM alone.
+  if (!$('#overview-root')) {
+    renderOverview();
+    return;
+  }
+  const scroll = window.scrollY;
+  view.innerHTML = overviewHtml();
+  bindOverview();
+  drawAllCharts();
+  window.scrollTo(0, scroll);
+}
+
+function overviewHtml() {
+  const stats = state.stats || {};
+  const process = stats.process || state.status?.process || {};
+  const models = stats.models || [];
+  const active = models.find((m) => m.id === stats.active_config);
+  const favorites = state.status?.favorites ?? 0;
+  const generated = models.reduce((sum, m) => sum + (m.generated_tokens_per_s || 0), 0);
+  const pending = stats.pending;
+  return `
+    <div id="overview-root">
+      ${pending ? `<div class="banner warn">There are configuration changes not applied to Ares. <button class="primary" id="apply-pending">Apply &amp; restart</button></div>` : ''}
+      <div class="grid cards">
+        <div class="card stat">
+          <div class="label">Ares process</div>
+          <div class="value"><span class="dot ${esc(process.status)}"></span>${esc(process.status || 'unknown')}</div>
+          <div class="muted small">${process.pid ? `pid ${process.pid}` : 'not running'} · ${process.version ? esc(process.version) : 'version unknown'}</div>
+        </div>
+        <div class="card stat">
+          <div class="label">Active configuration</div>
+          <div class="value">${esc(stats.active_config || 'none')}</div>
+          <div class="muted small">${active ? esc(active.status) : 'not preloaded'}</div>
+        </div>
+        <div class="card stat">
+          <div class="label">Generation throughput</div>
+          <div class="value">${generated.toFixed(1)} <small>tok/s</small></div>
+          <div class="muted small">prompt ${models.reduce((s, m) => s + (m.prompt_tokens_per_s || 0), 0).toFixed(0)} tok/s</div>
+        </div>
+        <div class="card stat">
+          <div class="label">Favorites</div>
+          <div class="value">${favorites}</div>
+          <div class="muted small">${state.status?.configs ?? 0} configurations total</div>
+        </div>
+      </div>
+
+      <div class="grid two">
+        <div class="card chart-card">
+          <div class="card-head"><h2>Tokens per second</h2><span class="muted small">last 5 minutes</span></div>
+          <canvas id="chart-tokens" height="160"></canvas>
+        </div>
+        <div class="card chart-card">
+          <div class="card-head"><h2>GPU utilization</h2><span class="muted small">last 5 minutes</span></div>
+          <canvas id="chart-gpu" height="160"></canvas>
+        </div>
+      </div>
+
+      <div class="grid two">
+        <div class="card chart-card">
+          <div class="card-head"><h2>VRAM</h2><span class="muted small">${humanBytes(stats.gpus?.reduce((s, g) => s + (g.memory_used || 0), 0))} used</span></div>
+          <canvas id="chart-vram" height="130"></canvas>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>GPUs</h2><span class="muted small">${stats.gpu_error ? esc(stats.gpu_error) : 'nvidia-smi'}</span></div>
+          ${(stats.gpus || []).map((gpu) => `
+            <div class="gpu-row">
+              <div><strong>${esc(gpu.name)}</strong><div class="muted small">GPU ${gpu.index}</div></div>
+              <div class="gpu-bar"><span style="width:${Math.min(100, gpu.utilization || 0)}%"></span></div>
+              <div class="right">${(gpu.utilization ?? 0).toFixed(0)}%</div>
+              <div class="muted small">${humanBytes(gpu.memory_used)} / ${humanBytes(gpu.memory_total)}</div>
+              <div class="muted small">${gpu.temperature != null ? `${gpu.temperature.toFixed(0)}°C` : ''} ${gpu.power_w != null ? `${gpu.power_w.toFixed(0)} W` : ''}</div>
+            </div>`).join('') || `<div class="empty small">No GPU data. Is nvidia-smi installed?</div>`}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Models</h2><span class="muted small">Ares status and live metrics</span></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Model</th><th>Status</th><th>Gen tok/s</th><th>Prompt tok/s</th><th>TTFT</th><th>Cache</th><th>Drafts</th><th>Sequences</th></tr></thead>
+            <tbody>
+              ${models.map((model) => `
+                <tr>
+                  <td><strong>${esc(model.id)}</strong>${model.error ? `<div class="error small">${esc(model.error)}</div>` : ''}</td>
+                  <td><span class="status ${esc(model.status)}">${esc(model.status)}</span>${model.reason ? `<div class="muted small">${esc(model.reason)}</div>` : ''}</td>
+                  <td>${(model.generated_tokens_per_s || 0).toFixed(1)}</td>
+                  <td>${(model.prompt_tokens_per_s || 0).toFixed(0)}</td>
+                  <td>${model.ttft_ms != null ? `${model.ttft_ms.toFixed(0)} ms` : '—'}</td>
+                  <td>${model.cache_hit_ratio != null ? `${(model.cache_hit_ratio * 100).toFixed(0)}%` : '—'}</td>
+                  <td>${model.draft_acceptance != null ? `${(model.draft_acceptance * 100).toFixed(0)}%` : '—'}</td>
+                  <td>${model.sequences ?? 0}</td>
+                </tr>`).join('') || `<tr><td colspan="8" class="empty">No models listed.</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid two">
+        <div class="card">
+          <div class="card-head"><h2>Host</h2><span class="muted small">${humanBytes(stats.host?.ram_used)} / ${humanBytes(stats.host?.ram_total)} RAM</span></div>
+          <div class="bar"><span style="width:${stats.host?.ram_total ? (100 * stats.host.ram_used / stats.host.ram_total).toFixed(1) : 0}%"></span></div>
+          <div class="muted small">CPU ${(stats.host?.cpu_usage ?? 0).toFixed(0)}% · load ${(stats.host?.load1 ?? 0).toFixed(2)}</div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Process controls</h2></div>
+          <div class="actions">
+            <button id="start-ares">Start</button>
+            <button id="stop-ares">Stop</button>
+            <button id="restart-ares">Restart Ares</button>
+            <button id="open-logs" class="ghost">View logs</button>
+          </div>
+          ${(stats.warnings || []).length ? `<div class="warnings">${stats.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
+        </div>
+      </div>
+    </div>`;
+}
+
+function bindOverview() {
+  const actions = {
+    'start-ares': () => api('/_easy/api/v1/ares/start', { method: 'POST', body: {} }).then(() => toast('Starting Ares')).catch((e) => toast(e.message, 'error')),
+    'stop-ares': () => api('/_easy/api/v1/ares/stop', { method: 'POST', body: {} }).then(() => toast('Stopping Ares')).catch((e) => toast(e.message, 'error')),
+    'restart-ares': () => api('/_easy/api/v1/ares/restart', { method: 'POST', body: {} }).then(() => toast('Restarting Ares')).catch((e) => toast(e.message, 'error')),
+    'open-logs': () => navigate('/logs'),
+    'apply-pending': () => api('/_easy/api/v1/apply', { method: 'POST', body: {} }).then((r) => toast(`Applying ${r.operation_id}`)).catch((e) => toast(e.message, 'error')),
+  };
+  for (const [id, fn] of Object.entries(actions)) {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('click', fn);
+  }
+}
+
+function drawAllCharts() {
+  if (state.page !== '/') return;
+  const history = state.history;
+  drawChart($('#chart-tokens'), [
+    { values: history.map((p) => p.generated), color: 'var(--accent)' },
+    { values: history.map((p) => p.prompt), color: 'var(--accent-2)', dashed: true },
+  ], { min: 0 });
+  drawChart($('#chart-gpu'), [
+    { values: history.map((p) => p.gpu), color: 'var(--accent-3)' },
+  ], { min: 0, max: 100, suffix: '%' });
+  drawChart($('#chart-vram'), [
+    { values: history.map((p) => p.vram), color: 'var(--accent-2)', fill: true },
+  ], { min: 0, format: humanBytes });
+}
+
+function drawChart(canvas, series, options = {}) {
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth || 500;
+  const height = canvas.clientHeight || 160;
+  canvas.width = Math.max(1, Math.floor(width * dpr));
+  canvas.height = Math.max(1, Math.floor(height * dpr));
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, width, height);
+  const style = getComputedStyle(document.documentElement);
+  const grid = style.getPropertyValue('--grid').trim() || '#333';
+  const muted = style.getPropertyValue('--muted').trim() || '#888';
+  const pad = { left: 48, right: 10, top: 10, bottom: 20 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+  const all = series.flatMap((s) => s.values).filter((v) => Number.isFinite(v));
+  let max = options.max ?? Math.max(1, ...all) * 1.15;
+  if (options.min != null) max = Math.max(max, options.min + 1);
+  ctx.strokeStyle = grid;
+  ctx.lineWidth = 1;
+  ctx.font = '11px system-ui, sans-serif';
+  ctx.fillStyle = muted;
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.top + (plotH * i) / 4;
+    ctx.beginPath();
+    ctx.moveTo(pad.left, y);
+    ctx.lineTo(width - pad.right, y);
+    ctx.stroke();
+    const value = max - (max * i) / 4;
+    const label = options.format ? options.format(value) : `${value.toFixed(value >= 100 ? 0 : 1)}${options.suffix || ''}`;
+    ctx.fillText(label, 4, y + 4);
+  }
+  const count = historyLength(series);
+  for (const s of series) {
+    if (s.values.length === 0) continue;
+    ctx.beginPath();
+    ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue(s.color.replace('var(', '').replace(')', '')).trim() || s.color;
+    ctx.lineWidth = 2;
+    if (s.dashed) ctx.setLineDash([4, 3]); else ctx.setLineDash([]);
+    s.values.forEach((value, index) => {
+      const x = pad.left + (count <= 1 ? 0 : (plotW * index) / (count - 1));
+      const y = pad.top + plotH - (Math.max(0, Math.min(max, value || 0)) / max) * plotH;
+      if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    if (s.fill) {
+      ctx.lineTo(width - pad.right, pad.top + plotH);
+      ctx.lineTo(pad.left, pad.top + plotH);
+      ctx.closePath();
+      ctx.globalAlpha = 0.12;
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+}
+
+function historyLength(series) {
+  return Math.max(0, ...series.map((s) => s.values.length));
+}
+
+// ---------------------------------------------------------------------------
+// Configurations
+
+async function loadConfigs() {
+  const [configs, options, models, settings] = await Promise.all([
+    api('/_easy/api/v1/configs'),
+    api('/_easy/api/v1/options'),
+    api('/_easy/api/v1/models/scan'),
+    api('/_easy/api/v1/settings'),
+  ]);
+  state.configs = configs.configs || [];
+  state.configPending = configs.pending;
+  state.options = options.options || [];
+  state.groups = options.groups || [];
+  state.models = models.models || [];
+  state.settings = settings;
+}
+
+let configsTimer = null;
+function refreshConfigsSoon() {
+  clearTimeout(configsTimer);
+  configsTimer = setTimeout(() => loadConfigs().then(renderConfigs).catch((e) => toast(e.message, 'error')), 800);
+}
+
+function renderConfigsPage() {
+  const view = $('#view');
+  if (!state.options.length) {
+    view.innerHTML = `<div class="empty">Loading configuration catalog…</div>`;
+    loadConfigs().then(renderConfigs).catch((e) => { view.innerHTML = `<div class="error">${esc(e.message)}</div>`; });
+    return;
+  }
+  renderConfigs();
+}
+
+function renderConfigs() {
+  const view = $('#view');
+  if (!view) return;
+  const models = state.models.filter((m) => m.kind === 'model');
+  const selectedModel = state.selectedModel || '';
+  const configs = state.configs;
+  const filtered = selectedModel ? configs.filter((c) => samePath(c.model, selectedModel)) : configs;
+  const selectedConfig = state.selectedConfig || filtered[0]?.id || '';
+  if (!state.configDraft && selectedConfig) {
+    const existing = configs.find((c) => c.id === selectedConfig);
+    if (existing) state.configDraft = clone(existing);
+  }
+  const config = state.configDraft;
+  view.innerHTML = `
+    <div class="card">
+      <div class="config-toolbar">
+        <label class="field inline"><span>Model</span>
+          <select id="model-select">
+            <option value="">All models</option>
+            ${models.map((m) => `<option value="${esc(m.path)}" ${samePath(m.path, selectedModel) ? 'selected' : ''}>${esc(m.name)} ${m.quant ? `· ${esc(m.quant)}` : ''}${m.context_length ? ` · ${m.context_length}` : ''}</option>`).join('')}
+          </select>
+        </label>
+        <label class="field inline"><span>Configuration</span>
+          <select id="config-select">
+            ${filtered.map((c) => `<option value="${esc(c.id)}" ${c.id === selectedConfig ? 'selected' : ''}>${esc(c.name)}${c.favorite ? ' ★' : ''}${c.pending ? ' · pending' : ''}</option>`).join('')}
+            ${filtered.length === 0 ? '<option value="">No configurations</option>' : ''}
+          </select>
+        </label>
+        <button id="new-config" class="primary">New configuration</button>
+        ${config ? `<button id="duplicate-config" class="ghost">Duplicate</button><button id="delete-config" class="danger">Delete</button>` : ''}
+      </div>
+      <div class="muted small">${state.configs.length} configurations · ${state.configs.filter((c) => c.favorite).length} favorites · ${state.configPending ? 'changes pending apply' : 'applied'}</div>
+    </div>
+    ${config ? configEditorHtml(config) : emptyConfigHtml()}
+  `;
+  bindConfigsPage();
+  if (config) fillConfigEditor(config);
+}
+
+function samePath(a, b) {
+  if (!a || !b) return false;
+  return a.replace(/\/+$/, '') === b.replace(/\/+$/, '');
+}
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function emptyConfigHtml() {
+  return `<div class="card empty">
+    <h2>No configuration selected</h2>
+    <p>Choose a model above and press <strong>New configuration</strong>.</p>
+  </div>`;
+}
+
+function configEditorHtml(config) {
+  return `
+    <div class="card editor-head">
+      <div class="editor-title">
+        <div>
+          <h2>${esc(config.name || config.id)} ${config.favorite ? '<span class="star">★</span>' : ''}</h2>
+          <div class="muted small">
+            <code>${esc(config.id)}</code> · ${esc(config.model)}
+            ${config.applied ? '<span class="status loaded">applied</span>' : '<span class="status failed">pending apply</span>'}
+            ${config.active ? '<span class="status running">active</span>' : ''}
+          </div>
+        </div>
+        <div class="actions">
+          <button id="save-config" class="primary">Save draft</button>
+          <button id="favorite-config" class="ghost">${config.favorite ? '★ Unfavorite' : '☆ Favorite'}</button>
+          <button id="activate-config" class="ghost">Activate</button>
+          <button id="apply-config" class="primary">Apply &amp; restart</button>
+        </div>
+      </div>
+      <div id="config-message"></div>
+    </div>
+    <div class="card">
+      <h2>Identity</h2>
+      <div class="form-grid">
+        ${field('Config id', `<input id="cfg-id" value="${esc(config.id)}" ${state.configIsNew ? '' : 'readonly'}>`, 'Stable id requests use; letters, digits, dot, dash and underscore.', 'model load')}
+        ${field('Display name', `<input id="cfg-name" value="${esc(config.name)}">`, 'A human name for the dashboard. Not sent to Ares.', 'immediate')}
+        ${field('Model file', `<input id="cfg-model" list="model-paths" value="${esc(config.model)}"><datalist id="model-paths">${state.models.map((m) => `<option value="${esc(m.path)}">${esc(m.name)}</option>`).join('')}</datalist>`, 'GGUF model file. Any part of a split model is accepted.', 'model load')}
+        ${field('Aliases', `<input id="cfg-aliases" value="${esc((config.aliases || []).join(', '))}">`, 'Comma-separated extra model ids. Requests may use any alias.', 'model load')}
+        ${field('Load on startup', `<select id="cfg-load-on-startup"><option value="false" ${!config.load_on_startup ? 'selected' : ''}>No</option><option value="true" ${config.load_on_startup ? 'selected' : ''}>Yes</option></select>`, 'Ask Ares to load this model when the server starts.', 'model load')}
+        ${field('Idle unload', `<input id="cfg-idle-unload" value="${esc(config.idle_unload || 'never')}">`, 'How long the model stays loaded without requests: never, 30m, 2h, or seconds.', 'model load')}
+        ${field('Exclusive VRAM cap', `<input id="cfg-exclusive-vram" value="${esc(config.exclusive_vram || '')}" placeholder="inherit server cap">`, 'Ares accepts VRAM caps only for the whole server. Setting this makes the config exclusive: activating it unloads other models and restarts Ares with this cap.', 'Ares restart')}
+        ${field('Favorite', `<label class="check"><input id="cfg-favorite" type="checkbox" ${config.favorite ? 'checked' : ''}> List in /v1/models</label>`, 'Favorites are the only configurations exposed by the public /v1/models endpoint.', 'immediate')}
+      </div>
+    </div>
+    <div id="options-root">${optionsHtml(config)}</div>
+    <div class="card">
+      <details>
+        <summary><strong>Shared server settings</strong> <span class="muted small">read-only here; edit in Settings</span></summary>
+        <div class="form-grid readonly-grid">
+          ${serverOptionsHtml()}
+        </div>
+      </details>
+    </div>
+    <div class="card">
+      <details>
+        <summary><strong>Effective preset and command line</strong></summary>
+        <pre id="effective-preview" class="preview">Press “Preview” to render the section.</pre>
+        <button id="preview-config" class="ghost">Preview</button>
+      </details>
+    </div>
+    <div class="savebar">
+      <span id="dirty-note" class="muted small">Changes are saved as a draft. Apply restarts Ares once.</span>
+      <button id="save-config-bottom" class="primary">Save draft</button>
+    </div>`;
+}
+
+function field(label, control, summary = '', restart = '') {
+  return `<div class="field">
+    <span class="field-label">${esc(label)}
+      <span class="help" title="${esc(summary)}${restart ? `\n\nEffect: ${esc(restart)}` : ''}" tabindex="0">?</span>
+    </span>
+    ${control}
+    ${summary ? `<span class="hint">${esc(summary)}</span>` : ''}
+  </div>`;
+}
+
+function optionsHtml(config) {
+  const grouped = new Map();
+  for (const spec of state.options) {
+    if (spec.scope === 'server') continue;
+    if (SPECIAL_KEYS.has(spec.key)) continue;
+    if (!grouped.has(spec.group)) grouped.set(spec.group, []);
+    grouped.get(spec.group).push(spec);
+  }
+  const order = state.groups.length ? state.groups : [...grouped.keys()];
+  const names = [...new Set([...order, ...grouped.keys()])];
+  return names.map((group) => {
+    const items = grouped.get(group) || [];
+    if (!items.length) return '';
+    return `<div class="card option-group">
+      <details open>
+        <summary><h2>${esc(group)}</h2><span class="muted small">${items.length} options</span></summary>
+        <div class="option-list">
+          ${items.map((spec) => optionRow(spec, config)).join('')}
+        </div>
+      </details>
+    </div>`;
+  }).join('');
+}
+
+function optionRow(spec, config) {
+  const value = config.options?.[spec.key];
+  const present = value !== undefined && value !== null && !(typeof value === 'string' && value === '');
+  const displayValue = present ? value : '';
+  const tip = `${spec.summary}${spec.help && spec.help !== spec.summary ? `\n\n${spec.help}` : ''}\n\nDefault: ${spec.default}\nScope: ${spec.scope}${spec.restart ? `\nEffect: ${spec.restart}` : ''}`;
+  let control = '';
+  if (spec.control === 'toggle') {
+    control = `<select data-option="${esc(spec.key)}" data-control="toggle">
+      <option value="" ${!present ? 'selected' : ''}>Ares default (${esc(spec.default)})</option>
+      <option value="true" ${present && value === true ? 'selected' : ''}>On</option>
+      <option value="false" ${present && value === false ? 'selected' : ''}>Off</option>
+    </select>`;
+  } else if (spec.control === 'select') {
+    control = `<select data-option="${esc(spec.key)}" data-control="select">
+      <option value="" ${!present ? 'selected' : ''}>Ares default (${esc(spec.default)})</option>
+      ${spec.choices.filter(Boolean).map((choice) => `<option value="${esc(choice)}" ${String(displayValue) === choice ? 'selected' : ''}>${esc(choice)}</option>`).join('')}
+    </select>`;
+  } else if (spec.control === 'number' || spec.control === 'float') {
+    control = `<input type="number" step="${spec.control === 'float' ? 'any' : '1'}" data-option="${esc(spec.key)}" data-control="${spec.control}" value="${esc(displayValue)}" placeholder="${esc(spec.default)}">`;
+  } else if (spec.control === 'chat-var') {
+    const text = Array.isArray(displayValue) ? displayValue.join('\n') : (displayValue || '');
+    control = `<textarea rows="3" data-option="${esc(spec.key)}" data-control="chat-var" placeholder="NAME=VALUE one per line">${esc(text)}</textarea>`;
+  } else if (spec.control === 'json') {
+    control = `<textarea rows="3" data-option="${esc(spec.key)}" data-control="json" placeholder="${esc(spec.default)}">${esc(displayValue)}</textarea>`;
+  } else if (spec.control === 'list') {
+    const text = Array.isArray(displayValue) ? displayValue.join(', ') : (displayValue || '');
+    control = `<input data-option="${esc(spec.key)}" data-control="list" value="${esc(text)}" placeholder="${esc(spec.default)}">`;
+  } else {
+    control = `<input data-option="${esc(spec.key)}" data-control="text" value="${esc(displayValue)}" placeholder="${esc(spec.default)}">`;
+  }
+  return `<div class="option-row" data-key="${esc(spec.key)}">
+    <div class="option-label">
+      <span><strong>${esc(spec.label || spec.key)}</strong> <code>${esc(spec.key)}</code>
+        <span class="help" title="${esc(tip)}" tabindex="0">?</span>
+      </span>
+      <span class="muted small">${esc(spec.default)}</span>
+    </div>
+    <div class="option-control">
+      ${control}
+      <button type="button" class="reset-option ghost small" data-reset="${esc(spec.key)}">Reset</button>
+    </div>
+    ${spec.advanced ? '<span class="tag">advanced</span>' : ''}
+    ${spec.restart === 'Ares restart' ? '<span class="tag warn">restart</span>' : ''}
+  </div>`;
+}
+
+function serverOptionsHtml() {
+  const settings = state.settings || {};
+  const ares = settings.ares || {};
+  const server = ares.server || {};
+  const values = {
+    host: 'managed by Easy-Ares',
+    port: 'managed by Easy-Ares',
+    timeout: server.timeout ?? '',
+    'api-key': settings.server?.api_key_set ? 'configured' : 'not set',
+    'api-key-file': 'managed by Easy-Ares',
+    'allowed-hosts': server.allowed_hosts || '',
+    'cors-origins': server.cors_origins || '',
+    'log-format': ares.log?.format || '',
+    'log-file': ares.log?.file || '',
+    'log-text': ares.log?.text ? 'on' : 'off',
+    vram: server.vram || '',
+  };
+  return state.options
+    .filter((spec) => spec.scope === 'server')
+    .map((spec) => `<div class="readonly-field">
+      <span>${esc(spec.label)} <span class="help" title="${esc(spec.summary)}\n\nDefault: ${esc(spec.default)}" tabindex="0">?</span></span>
+      <code>${esc(values[spec.key] ?? '')}</code>
+    </div>`).join('');
+}
+
+function bindConfigsPage() {
+  $('#model-select')?.addEventListener('change', (e) => {
+    state.selectedModel = e.target.value;
+    state.selectedConfig = '';
+    state.configDraft = null;
+    renderConfigs();
+  });
+  $('#config-select')?.addEventListener('change', (e) => {
+    state.selectedConfig = e.target.value;
+    state.configDraft = clone(state.configs.find((c) => c.id === e.target.value));
+    state.configIsNew = false;
+    renderConfigs();
+  });
+  $('#new-config')?.addEventListener('click', () => {
+    const model = state.models.find((m) => samePath(m.path, state.selectedModel))
+      || state.models.find((m) => m.kind === 'model')
+      || state.models[0];
+    if (!model) {
+      toast('No GGUF models found. Add a model directory in Settings.', 'error');
+      return;
+    }
+    const base = slug(model.name || model.path);
+    let id = base;
+    let n = 2;
+    while (state.configs.some((c) => c.id === id)) id = `${base}-${n++}`;
+    state.configDraft = {
+      id,
+      name: model.name || id,
+      model: model.path,
+      favorite: false,
+      aliases: [],
+      load_on_startup: false,
+      idle_unload: 'never',
+      exclusive_vram: '',
+      options: {},
+    };
+    state.configIsNew = true;
+    renderConfigs();
+  });
+  $('#duplicate-config')?.addEventListener('click', duplicateConfig);
+  $('#delete-config')?.addEventListener('click', deleteConfig);
+  $('#save-config')?.addEventListener('click', () => saveConfig());
+  $('#save-config-bottom')?.addEventListener('click', () => saveConfig());
+  $('#favorite-config')?.addEventListener('click', favoriteConfig);
+  $('#activate-config')?.addEventListener('click', activateConfig);
+  $('#apply-config')?.addEventListener('click', () => saveConfig(true));
+  $('#preview-config')?.addEventListener('click', previewConfig);
+  $$('.reset-option').forEach((button) => {
+    button.addEventListener('click', () => {
+      const key = button.dataset.reset;
+      const row = button.closest('.option-row');
+      const input = row?.querySelector('[data-option]');
+      if (input) {
+        if (input.tagName === 'SELECT') input.value = '';
+        else input.value = '';
+        input.classList.add('changed');
+      }
+    });
+  });
+}
+
+function fillConfigEditor(config) {
+  // Inputs are already populated by the template. Keep this hook for future
+  // live validation and dirty-state tracking.
+  $$('#options-root input, #options-root select, #options-root textarea').forEach((input) => {
+    input.addEventListener('input', () => {
+      input.classList.add('changed');
+      const note = $('#dirty-note');
+      if (note) note.textContent = 'Unsaved draft changes. Save before applying.';
+    });
+  });
+}
+
+function collectOptions() {
+  const options = {};
+  for (const input of $$('#options-root [data-option]')) {
+    const key = input.dataset.option;
+    const control = input.dataset.control;
+    let value;
+    if (control === 'toggle') value = input.value === '' ? undefined : input.value === 'true';
+    else if (control === 'select') value = input.value === '' ? undefined : input.value;
+    else if (control === 'number') {
+      if (input.value.trim() === '') value = undefined;
+      else value = Number.parseInt(input.value, 10);
+    } else if (control === 'float') {
+      if (input.value.trim() === '') value = undefined;
+      else value = Number.parseFloat(input.value);
+    } else if (control === 'chat-var') {
+      const lines = input.value.split('\n').map((s) => s.trim()).filter(Boolean);
+      value = lines.length ? lines : undefined;
+    } else if (control === 'list') {
+      const items = input.value.split(',').map((s) => s.trim()).filter(Boolean);
+      value = items.length ? items : undefined;
+    } else {
+      value = input.value === '' ? undefined : input.value;
+    }
+    if (value !== undefined) options[key] = value;
+  }
+  return options;
+}
+
+function collectConfig() {
+  const existing = state.configDraft || {};
+  return {
+    id: $('#cfg-id')?.value.trim() || existing.id,
+    name: $('#cfg-name')?.value.trim() || existing.name,
+    model: $('#cfg-model')?.value.trim() || existing.model,
+    favorite: $('#cfg-favorite')?.checked ?? false,
+    aliases: ($('#cfg-aliases')?.value || '').split(',').map((s) => s.trim()).filter(Boolean),
+    load_on_startup: $('#cfg-load-on-startup')?.value === 'true',
+    idle_unload: $('#cfg-idle-unload')?.value.trim() || 'never',
+    exclusive_vram: $('#cfg-exclusive-vram')?.value.trim() || '',
+    options: collectOptions(),
+  };
+}
+
+async function saveConfig(apply = false) {
+  const config = collectConfig();
+  const isNew = state.configIsNew;
+  try {
+    const saved = isNew
+      ? await api('/_easy/api/v1/configs', { method: 'POST', body: config })
+      : await api(`/_easy/api/v1/configs/${encodeURIComponent(config.id)}`, { method: 'PUT', body: config });
+    state.configIsNew = false;
+    state.selectedConfig = saved.id;
+    state.configDraft = clone(saved);
+    await loadConfigs();
+    renderConfigs();
+    toast('Draft saved');
+    if (apply) await applyConfig(saved.id);
+  } catch (error) {
+    const message = $('#config-message');
+    if (message) message.innerHTML = `<div class="error">${esc(error.message)}</div>`;
+    toast(error.message, 'error');
+  }
+}
+
+async function favoriteConfig() {
+  const config = state.configDraft;
+  if (!config?.id) return;
+  try {
+    const updated = await api(`/_easy/api/v1/configs/${encodeURIComponent(config.id)}/favorite`, {
+      method: 'PUT',
+      body: { favorite: !config.favorite },
+    });
+    state.configDraft = clone(updated);
+    await loadConfigs();
+    renderConfigs();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function activateConfig() {
+  const config = state.configDraft;
+  if (!config?.id) return;
+  try {
+    const result = await api(`/_easy/api/v1/configs/${encodeURIComponent(config.id)}/activate`, {
+      method: 'POST',
+      body: { unload_others: false },
+    });
+    toast(result.restarted ? 'Ares restarted with the exclusive profile' : 'Model loading');
+    await refreshAll();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function applyConfig(id) {
+  try {
+    const result = await api('/_easy/api/v1/apply', { method: 'POST', body: { config_id: id } });
+    toast(`Apply started (${result.operation_id})`);
+    pollOperation(result.operation_id);
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function pollOperation(id) {
+  for (let i = 0; i < 180; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    try {
+      const operation = await api(`/_easy/api/v1/operations/${encodeURIComponent(id)}`);
+      if (operation.status === 'done') {
+        toast('Configuration applied', 'success');
+        await loadConfigs();
+        renderConfigs();
+        return;
+      }
+      if (operation.status === 'failed') {
+        toast(operation.error || 'Apply failed', 'error');
+        return;
+      }
+    } catch (error) { toast(error.message, 'error'); return; }
+  }
+}
+
+async function duplicateConfig() {
+  const config = state.configDraft;
+  if (!config?.id) return;
+  const base = `${config.id}-copy`;
+  let id = base;
+  let n = 2;
+  while (state.configs.some((c) => c.id === id)) id = `${base}-${n++}`;
+  try {
+    const copy = await api(`/_easy/api/v1/configs/${encodeURIComponent(config.id)}/duplicate`, {
+      method: 'POST',
+      body: { id, name: `${config.name} copy` },
+    });
+    state.selectedConfig = copy.id;
+    state.configDraft = clone(copy);
+    state.configIsNew = false;
+    await loadConfigs();
+    renderConfigs();
+    toast('Configuration duplicated');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function deleteConfig() {
+  const config = state.configDraft;
+  if (!config?.id) return;
+  if (!confirm(`Delete configuration “${config.name}”? The running preset keeps it until the next apply.`)) return;
+  try {
+    await api(`/_easy/api/v1/configs/${encodeURIComponent(config.id)}`, { method: 'DELETE' });
+    state.configDraft = null;
+    state.selectedConfig = '';
+    await loadConfigs();
+    renderConfigs();
+    toast('Configuration deleted');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function previewConfig() {
+  const pre = $('#effective-preview');
+  if (!pre) return;
+  const config = collectConfig();
+  if (!config.id) return;
+  try {
+    const effective = await api(`/_easy/api/v1/configs/${encodeURIComponent(config.id)}/effective`);
+    pre.textContent = effective.section + (effective.warnings?.length ? `\n# warnings\n${effective.warnings.map((w) => `# ${w}`).join('\n')}` : '');
+  } catch (error) {
+    pre.textContent = error.message;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+
+async function renderSettingsPage() {
+  const view = $('#view');
+  try {
+    if (!state.settings) state.settings = await api('/_easy/api/v1/settings');
+  } catch (error) {
+    view.innerHTML = `<div class="error">${esc(error.message)}</div>`;
+    return;
+  }
+  const settings = state.settings;
+  const server = settings.server || {};
+  const ares = settings.ares || {};
+  const log = ares.log || {};
+  const aresServer = ares.server || {};
+  const ui = settings.ui || {};
+  const models = settings.models || {};
+  view.innerHTML = `
+    <form id="settings-form">
+      <div class="card">
+        <h2>Ares binary</h2>
+        <div class="form-grid">
+          ${field('Binary path', `<div class="input-row"><input id="set-binary" value="${esc(ares.binary || '')}" placeholder="ares or /path/to/ares"><button type="button" id="detect-binary" class="ghost">Detect</button><button type="button" id="validate-binary" class="ghost">Validate</button></div>`, 'Path or PATH name of the Ares executable. Easy-Ares launches this process.', 'Ares restart')}
+          ${field('Working directory', `<input id="set-working-dir" value="${esc(ares.working_dir || '')}">`, 'Directory Ares runs in. Model paths are rendered absolute, so this is mainly for extra args and environment.', 'Ares restart')}
+        </div>
+        <div id="binary-result" class="muted small"></div>
+      </div>
+
+      <div class="card">
+        <h2>Ares runtime</h2>
+        <div class="form-grid">
+          ${field('Internal listen address', `<input id="set-internal" value="${esc(ares.internal_listen || '')}">`, 'Loopback address Easy-Ares uses to reach Ares. Keep it on localhost.', 'Ares restart')}
+          ${field('Server RAM limit', `<input id="set-ram-limit" value="${esc(aresServer.ram_limit || '')}" placeholder="all machine RAM">`, 'Total RAM for all models together. Per-model shares live in each configuration.', 'Ares restart')}
+          ${field('Server VRAM cap', `<input id="set-vram" value="${esc(aresServer.vram || '')}" placeholder="no cap">`, 'Global VRAM cap. A configuration can set an exclusive cap instead.', 'Ares restart')}
+          ${field('Client timeout', `<input id="set-timeout" type="number" value="${esc(aresServer.timeout ?? 600)}">`, 'Seconds a client may take to send a request.', 'Ares restart')}
+          ${field('Allowed hosts', `<input id="set-allowed-hosts" value="${esc(aresServer.allowed_hosts || '')}">`, 'Host header names Ares answers to besides local names.', 'Ares restart')}
+          ${field('CORS origins', `<input id="set-cors-origins" value="${esc(aresServer.cors_origins || '')}">`, 'Origins whose web pages may call the public API.', 'Ares restart')}
+          ${field('Log level', `<input id="set-log-level" value="${esc(log.level || 'info')}">`, 'RUST_LOG for the Ares process.', 'Ares restart')}
+          ${field('Log format', `<select id="set-log-format"><option value="json" ${log.format !== 'text' ? 'selected' : ''}>json</option><option value="text" ${log.format === 'text' ? 'selected' : ''}>text</option></select>`, 'Ares log format.', 'Ares restart')}
+          ${field('Log file', `<input id="set-log-file" value="${esc(log.file || '')}">`, 'Optional file Ares appends logs to.', 'Ares restart')}
+          ${field('Log prompt text', `<label class="check"><input id="set-log-text" type="checkbox" ${log.text ? 'checked' : ''}> Include prompts and replies</label>`, 'Privacy risk: off by default.', 'Ares restart')}
+          ${field('Extra Ares args', `<textarea id="set-extra-args" rows="3" placeholder="--foo bar">${esc((ares.extra_args || []).join('\n'))}</textarea>`, 'One argument per line. Managed flags are refused.', 'Ares restart')}
+          ${field('Environment', `<textarea id="set-env" rows="3" placeholder="NAME=value">${esc(Object.entries(ares.env || {}).map(([k, v]) => `${k}=${v}`).join('\n'))}</textarea>`, 'Extra environment variables for Ares, one NAME=value per line.', 'Ares restart')}
+          ${field('Startup timeout', `<input id="set-startup-timeout" type="number" value="${esc(ares.startup_timeout_seconds ?? 30)}">`, 'Seconds to wait for /health after spawning Ares.', 'Easy-Ares')}
+          ${field('Graceful stop timeout', `<input id="set-graceful-stop" type="number" value="${esc(ares.graceful_stop_seconds ?? 60)}">`, 'Seconds to let in-flight requests finish before asking again and killing.', 'Easy-Ares')}
+          ${field('Auto restart', `<select id="set-auto-restart"><option value="true" ${ares.auto_restart !== false ? 'selected' : ''}>Yes</option><option value="false" ${ares.auto_restart === false ? 'selected' : ''}>No</option></select>`, 'Restart Ares after an unexpected exit.', 'Easy-Ares')}
+          ${field('Max restarts', `<input id="set-max-restarts" type="number" value="${esc(ares.max_restarts ?? 10)}">`, 'Stop automatic restarts after this many attempts.', 'Easy-Ares')}
+          ${field('Preload active config', `<select id="set-preload"><option value="true" ${ares.preload_active !== false ? 'selected' : ''}>Yes</option><option value="false" ${ares.preload_active === false ? 'selected' : ''}>No</option></select>`, 'Ask Ares to load the active config after a restart.', 'Easy-Ares')}
+          ${field('Start Ares on launch', `<select id="set-start-on-launch"><option value="true" ${ares.start_on_launch !== false ? 'selected' : ''}>Yes</option><option value="false" ${ares.start_on_launch === false ? 'selected' : ''}>No</option></select>`, 'Spawn Ares when Easy-Ares starts.', 'Easy-Ares')}
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Easy-Ares network and access</h2>
+        <div class="form-grid">
+          ${field('Public listen address', `<input id="set-listen" value="${esc(server.listen || '')}">`, 'Where the dashboard and OpenAI-compatible gateway listen. Changing this needs an Easy-Ares restart.', 'Easy-Ares restart')}
+          ${field('Admin auth', `<select id="set-admin-auth"><option value="localhost" ${server.admin_auth === 'localhost' ? 'selected' : ''}>Tokenless on localhost</option><option value="token" ${server.admin_auth === 'token' ? 'selected' : ''}>Token required everywhere</option></select>`, 'Localhost requests are trusted when set to tokenless. Remote requests always need the token.', 'Easy-Ares')}
+          ${field('Admin token', `<div class="input-row"><input id="set-admin-token" type="password" placeholder="${server.admin_token_set ? 'stored — leave blank to keep' : 'not set'}"><button type="button" id="rotate-token" class="ghost">Rotate</button></div>`, 'Bearer token for remote admin API access.', 'Easy-Ares')}
+          ${field('Client API key', `<input id="set-api-key" type="password" placeholder="${server.api_key_set ? 'stored — leave blank to keep' : 'not set'}">`, 'Optional key required on /v1. Easy-Ares injects it upstream to Ares.', 'Ares restart')}
+          ${field('Filesystem browsing', `<label class="check"><input id="set-fs-browse" type="checkbox" ${server.allow_fs_browse !== false ? 'checked' : ''}> Allow the admin API to browse directories</label>`, 'Read-only directory listing for settings and model pickers.', 'Easy-Ares')}
+          ${field('Default theme', `<select id="set-default-theme"><option value="system" ${server.default_theme === 'system' ? 'selected' : ''}>System</option><option value="light" ${server.default_theme === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${server.default_theme === 'dark' ? 'selected' : ''}>Dark</option></select>`, 'Default for first-time browsers. Your own choice is stored in this browser.', 'Easy-Ares')}
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Model discovery</h2>
+        <div class="form-grid">
+          ${field('Model directories', `<textarea id="set-model-dirs" rows="4">${esc((models.directories || []).join('\n'))}</textarea>`, 'One directory per line. Scanned for .gguf files.', 'Easy-Ares')}
+          ${field('Scan depth', `<input id="set-scan-depth" type="number" value="${esc(models.scan_depth ?? 4)}">`, 'Maximum directory depth for model discovery.', 'Easy-Ares')}
+          ${field('Follow symlinks', `<label class="check"><input id="set-follow-links" type="checkbox" ${models.follow_symlinks ? 'checked' : ''}> Follow symlinks</label>`, 'May walk outside the configured directories.', 'Easy-Ares')}
+          ${field('Group split files', `<label class="check"><input id="set-group-splits" type="checkbox" ${models.group_split_files !== false ? 'checked' : ''}> Group split GGUF parts</label>`, 'Show a split model as one entry.', 'Easy-Ares')}
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Appearance</h2>
+        <div class="form-grid">
+          ${field('Theme', `<select id="set-theme"><option value="system" ${state.theme === 'system' ? 'selected' : ''}>System</option><option value="light" ${state.theme === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${state.theme === 'dark' ? 'selected' : ''}>Dark</option></select>`, 'This browser only.', 'immediate')}
+          ${field('Density', `<select id="set-density"><option value="comfortable" ${ui.density !== 'compact' ? 'selected' : ''}>Comfortable</option><option value="compact" ${ui.density === 'compact' ? 'selected' : ''}>Compact</option></select>`, 'Spacing in the dashboard.', 'Easy-Ares')}
+          ${field('Chart window', `<input id="set-chart-window" type="number" value="${esc(ui.chart_window_seconds ?? 300)}">`, 'Seconds of history shown in charts.', 'Easy-Ares')}
+          ${field('Reduce motion', `<label class="check"><input id="set-reduce-motion" type="checkbox" ${ui.reduce_motion ? 'checked' : ''}> Reduce motion</label>`, 'Turn off non-essential animation.', 'Easy-Ares')}
+        </div>
+      </div>
+
+      <div class="savebar">
+        <span id="settings-note" class="muted small">Settings are saved to disk. Ares options need a restart.</span>
+        <button type="submit" class="primary">Save settings</button>
+      </div>
+    </form>`;
+
+  $('#set-theme')?.addEventListener('change', (e) => { state.theme = e.target.value; applyTheme(); });
+  $('#detect-binary')?.addEventListener('click', detectBinary);
+  $('#validate-binary')?.addEventListener('click', validateBinary);
+  $('#rotate-token')?.addEventListener('click', rotateToken);
+  $('#settings-form')?.addEventListener('submit', saveSettings);
+}
+
+async function detectBinary() {
+  try {
+    const result = await api('/_easy/api/v1/ares/detect');
+    const list = result.candidates || [];
+    const box = $('#binary-result');
+    if (list.length) {
+      box.innerHTML = `Found:<br>${list.map((p) => `<code>${esc(p)}</code>`).join('<br>')}`;
+      if (list.length === 1) $('#set-binary').value = list[0];
+    } else {
+      box.textContent = 'No Ares binary found in PATH or common build locations.';
+    }
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function validateBinary() {
+  const binary = $('#set-binary')?.value.trim();
+  const working_dir = $('#set-working-dir')?.value.trim();
+  try {
+    const result = await api('/_easy/api/v1/ares/validate', { method: 'POST', body: { binary, working_dir } });
+    $('#binary-result').innerHTML = result.ok
+      ? `<span class="status loaded">valid</span> <code>${esc(result.version.raw)}</code><br><span class="muted">${esc(result.version.path)}</span>`
+      : `<span class="status failed">invalid</span> ${esc(result.error)}`;
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function rotateToken() {
+  if (!confirm('Rotate the admin token? Other browsers and agents must use the new token.')) return;
+  try {
+    const result = await api('/_easy/api/v1/settings/rotate-token', { method: 'POST', body: {} });
+    state.token = result.admin_token;
+    localStorage.setItem('easy-ares-admin-token', state.token);
+    toast('Admin token rotated and stored in this browser', 'success');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function saveSettings(event) {
+  event.preventDefault();
+  const current = state.settings;
+  const payload = {
+    server: {
+      listen: $('#set-listen').value.trim(),
+      admin_auth: $('#set-admin-auth').value,
+      admin_token: $('#set-admin-token').value || null,
+      api_key: $('#set-api-key').value || null,
+      allow_fs_browse: $('#set-fs-browse').checked,
+      default_theme: $('#set-default-theme').value,
+    },
+    ui: {
+      density: $('#set-density').value,
+      chart_window_seconds: Number($('#set-chart-window').value) || 300,
+      reduce_motion: $('#set-reduce-motion').checked,
+      time_format: current.ui?.time_format || '24h',
+    },
+    ares: {
+      binary: $('#set-binary').value.trim(),
+      working_dir: $('#set-working-dir').value.trim(),
+      internal_listen: $('#set-internal').value.trim(),
+      extra_args: $('#set-extra-args').value.split('\n').map((s) => s.trim()).filter(Boolean),
+      env: Object.fromEntries($('#set-env').value.split('\n').map((s) => s.trim()).filter(Boolean).map((line) => {
+        const index = line.indexOf('=');
+        return index > 0 ? [line.slice(0, index).trim(), line.slice(index + 1)] : [line, ''];
+      })),
+      log: {
+        level: $('#set-log-level').value.trim(),
+        format: $('#set-log-format').value,
+        file: $('#set-log-file').value.trim(),
+        text: $('#set-log-text').checked,
+      },
+      server: {
+        ram_limit: $('#set-ram-limit').value.trim(),
+        vram: $('#set-vram').value.trim(),
+        timeout: Number($('#set-timeout').value) || 600,
+        allowed_hosts: $('#set-allowed-hosts').value.trim(),
+        cors_origins: $('#set-cors-origins').value.trim(),
+      },
+      startup_timeout_seconds: Number($('#set-startup-timeout').value) || 30,
+      graceful_stop_seconds: Number($('#set-graceful-stop').value) || 60,
+      auto_restart: $('#set-auto-restart').value === 'true',
+      max_restarts: Number($('#set-max-restarts').value) || 10,
+      preload_active: $('#set-preload').value === 'true',
+      start_on_launch: $('#set-start-on-launch').value === 'true',
+    },
+    models: {
+      directories: $('#set-model-dirs').value.split('\n').map((s) => s.trim()).filter(Boolean),
+      scan_depth: Number($('#set-scan-depth').value) || 4,
+      follow_symlinks: $('#set-follow-links').checked,
+      group_split_files: $('#set-group-splits').checked,
+    },
+  };
+  try {
+    const result = await api('/_easy/api/v1/settings', { method: 'PUT', body: payload });
+    state.settings = await api('/_easy/api/v1/settings');
+    const notes = [];
+    if (result.ares_restart_required) notes.push('Ares must be restarted to apply the runtime changes.');
+    if (result.easy_ares_restart_required) notes.push('Restart Easy-Ares to bind the new listen address.');
+    $('#settings-note').textContent = notes.length ? notes.join(' ') : 'Settings saved.';
+    if (result.ares_restart_required && confirm('Restart Ares now to apply the saved settings?')) {
+      await api('/_easy/api/v1/ares/restart', { method: 'POST', body: {} });
+      toast('Ares restarting', 'success');
+    }
+    toast('Settings saved', 'success');
+    await refreshAll();
+  } catch (error) {
+    $('#settings-note').textContent = error.message;
+    toast(error.message, 'error');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Logs
+
+async function renderLogsPage() {
+  const view = $('#view');
+  view.innerHTML = `
+    <div class="card">
+      <div class="config-toolbar">
+        <label class="field inline"><span>Filter</span><input id="log-filter" placeholder="text or level"></label>
+        <label class="check"><input id="log-pause" type="checkbox"> Pause stream</label>
+        <button id="log-refresh" class="ghost">Refresh</button>
+        <button id="log-clear" class="ghost">Clear</button>
+        <span class="muted small">${state.logs.length} lines</span>
+      </div>
+      <div id="log-view" class="log-view"></div>
+    </div>`;
+  $('#log-filter').addEventListener('input', renderLogLines);
+  $('#log-pause').addEventListener('change', (e) => { state.logsPaused = e.target.checked; });
+  $('#log-refresh').addEventListener('click', loadLogs);
+  $('#log-clear').addEventListener('click', () => { state.logs = []; renderLogLines(); });
+  if (!state.logs.length) await loadLogs();
+  renderLogLines();
+}
+
+async function loadLogs() {
+  try {
+    const result = await api('/_easy/api/v1/logs?limit=1000');
+    state.logs = result.lines || [];
+    renderLogLines();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+function renderLogLines() {
+  const view = $('#log-view');
+  if (!view) return;
+  const filter = ($('#log-filter')?.value || '').toLowerCase();
+  const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
+  view.innerHTML = state.logs
+    .filter((line) => !filter || line.line.toLowerCase().includes(filter))
+    .map(logLineHtml)
+    .join('');
+  if (atBottom) view.scrollTop = view.scrollHeight;
+}
+
+function appendLogLine(line) {
+  const view = $('#log-view');
+  if (!view) return;
+  const filter = ($('#log-filter')?.value || '').toLowerCase();
+  if (filter && !line.line.toLowerCase().includes(filter)) return;
+  const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 80;
+  view.insertAdjacentHTML('beforeend', logLineHtml(line));
+  while (view.childElementCount > 2500) view.firstElementChild.remove();
+  if (atBottom) view.scrollTop = view.scrollHeight;
+}
+
+function logLineHtml(line) {
+  let level = line.stream || 'log';
+  let text = line.line;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed.level) level = parsed.level;
+    if (parsed.fields?.message) text = parsed.fields.message;
+    else if (parsed.message) text = parsed.message;
+    if (parsed.target) text = `${text}  (${parsed.target})`;
+  } catch { /* plain text */ }
+  const time = new Date((line.at || 0) * 1000).toLocaleTimeString();
+  return `<div class="log-line"><span class="log-time">${esc(time)}</span><span class="log-level ${esc(level.toLowerCase())}">${esc(level)}</span><span class="log-text">${esc(text)}</span></div>`;
+}
+
+function updateStatusOnly() {
+  // no-op hook kept for the live stream on the logs page
+}
+
+// ---------------------------------------------------------------------------
+// Setup
+
+function renderSetupPage() {
+  const view = $('#view');
+  view.innerHTML = `
+    <div class="card">
+      <h2>Getting started</h2>
+      <ol class="steps">
+        <li><a href="/settings" data-link>Set the Ares binary path</a> and validate it.</li>
+        <li>Build Ares from source if needed. Ares currently needs Linux, CUDA 13+ and a supported NVIDIA card.</li>
+        <li>Add model directories, then create a configuration under <a href="/configs" data-link>Configurations</a>.</li>
+        <li>Press <strong>Apply &amp; restart</strong>. Favorite configurations appear in <code>/v1/models</code>.</li>
+      </ol>
+      <p class="muted">Ares is experimental. Easy-Ares keeps the upstream integration in one small adapter and the option catalog in <code>src/options.rs</code>, so new Ares flags can be added without touching the gateway.</p>
+    </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Token modal
+
+function showTokenModal() {
+  if ($('#token-modal')) return;
+  const root = $('#modal-root');
+  root.innerHTML = `
+    <div class="modal-backdrop" id="token-modal">
+      <div class="modal">
+        <h2>Admin token required</h2>
+        <p class="muted">This Easy-Ares instance asks for its admin token from this address.</p>
+        <input id="token-input" type="password" placeholder="admin token" autofocus>
+        <div class="actions">
+          <button id="token-save" class="primary">Use token</button>
+          <button id="token-cancel" class="ghost">Cancel</button>
+        </div>
+      </div>
+    </div>`;
+  $('#token-save').addEventListener('click', () => {
+    state.token = $('#token-input').value.trim();
+    localStorage.setItem('easy-ares-admin-token', state.token);
+    root.innerHTML = '';
+    location.reload();
+  });
+  $('#token-cancel').addEventListener('click', () => { root.innerHTML = ''; });
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+
+async function boot() {
+  applyTheme();
+  shell();
+  try {
+    state.bootstrap = await fetch('/_easy/api/v1/bootstrap').then((r) => r.json());
+  } catch {
+    state.bootstrap = null;
+  }
+  state.page = ['/', '/configs', '/settings', '/logs', '/setup'].includes(location.pathname) ? location.pathname : '/';
+  setActiveNav();
+  try {
+    state.status = await api('/_easy/api/v1/status');
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+  updateSideStatus();
+  connectEvents();
+  connectLogs();
+  if (!state.options.length) {
+    try { await loadConfigs(); } catch (error) { toast(error.message, 'error'); }
+  }
+  window.addEventListener('resize', () => drawAllCharts());
+  navigationReady();
+  render();
+}
+
+let navigationBound = false;
+function navigationReady() {
+  if (navigationBound) return;
+  navigationBound = true;
+  window.addEventListener('popstate', () => {
+    state.page = location.pathname;
+    state.configDraft = null;
+    setActiveNav();
+    render();
+  });
+}
+
+boot();

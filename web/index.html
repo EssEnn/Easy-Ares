@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Easy-Ares</title>
+  <link rel="icon" href="/favicon.svg">
+  <link rel="stylesheet" href="/_easy/static/style.css">
+  <script>
+    (function () {
+      try {
+        var pref = localStorage.getItem('easy-ares-theme') || 'system';
+        var dark = pref === 'dark' || (pref === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+      } catch (_) {}
+    })();
+  </script>
+</head>
+<body>
+  <div id="app">Loading Easy-Ares…</div>
+  <script src="/_easy/static/app.js"></script>
+</body>
+</html>

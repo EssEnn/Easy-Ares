@@ -1,0 +1,601 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Context, Result};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::options;
+use crate::util::{atomic_write, expand_path, now_secs, random_token, valid_id};
+
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub home: PathBuf,
+    pub config_file: PathBuf,
+    pub state_dir: PathBuf,
+    pub preset: PathBuf,
+    pub preset_previous: PathBuf,
+    pub logs_dir: PathBuf,
+    pub lock_file: PathBuf,
+}
+
+impl Paths {
+    pub fn discover() -> Result<Self> {
+        Self::discover_from(None)
+    }
+
+    pub fn discover_from(explicit_home: Option<PathBuf>) -> Result<Self> {
+        let home = if let Some(home) = explicit_home {
+            home
+        } else if let Some(home) = std::env::var_os("EASY_ARES_HOME") {
+            PathBuf::from(home)
+        } else {
+            directories::ProjectDirs::from("", "", "easy-ares")
+                .map(|d| d.config_dir().to_path_buf())
+                .unwrap_or_else(|| crate::util::home_dir().join(".config/easy-ares"))
+        };
+        std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700));
+        }
+        let state_dir = home.join("state");
+        let logs_dir = home.join("logs");
+        std::fs::create_dir_all(&state_dir)?;
+        std::fs::create_dir_all(&logs_dir)?;
+        Ok(Self {
+            config_file: home.join("easy-ares.toml"),
+            preset: state_dir.join("preset.ini"),
+            preset_previous: state_dir.join("preset.previous.ini"),
+            state_dir,
+            logs_dir,
+            lock_file: home.join("easy-ares.lock"),
+            home,
+        })
+    }
+}
+
+pub fn default_cache_dir() -> String {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::util::home_dir().join(".cache"));
+    base.join("easy-ares/prompts")
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileData {
+    pub version: u32,
+    pub server: ServerSettings,
+    pub ui: UiSettings,
+    pub ares: AresSettings,
+    pub models: ModelSettings,
+    pub configs: Vec<Config>,
+    pub applied: Option<Applied>,
+    pub active: Option<String>,
+}
+
+impl Default for FileData {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            server: ServerSettings::default(),
+            ui: UiSettings::default(),
+            ares: AresSettings::default(),
+            models: ModelSettings::default(),
+            configs: Vec::new(),
+            applied: None,
+            active: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerSettings {
+    pub listen: String,
+    /// `localhost`: admin requests from loopback need no token.
+    /// `token`: every admin request needs the admin token.
+    pub admin_auth: String,
+    pub admin_token: String,
+    /// Optional key for the public OpenAI/Anthropic API.
+    pub api_key: String,
+    pub allow_fs_browse: bool,
+    pub default_theme: String,
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8080".into(),
+            admin_auth: "localhost".into(),
+            admin_token: random_token(),
+            api_key: String::new(),
+            allow_fs_browse: true,
+            default_theme: "system".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    pub density: String,
+    pub chart_window_seconds: u32,
+    pub reduce_motion: bool,
+    pub time_format: String,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            density: "comfortable".into(),
+            chart_window_seconds: 300,
+            reduce_motion: false,
+            time_format: "24h".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AresSettings {
+    pub binary: String,
+    pub working_dir: String,
+    pub internal_listen: String,
+    pub extra_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub log: AresLogSettings,
+    pub server: AresServerSettings,
+    pub startup_timeout_seconds: u64,
+    pub graceful_stop_seconds: u64,
+    pub auto_restart: bool,
+    pub max_restarts: u32,
+    pub preload_active: bool,
+    pub start_on_launch: bool,
+}
+
+impl Default for AresSettings {
+    fn default() -> Self {
+        Self {
+            binary: "ares".into(),
+            working_dir: String::new(),
+            internal_listen: "127.0.0.1:18000".into(),
+            extra_args: Vec::new(),
+            env: BTreeMap::new(),
+            log: AresLogSettings::default(),
+            server: AresServerSettings::default(),
+            startup_timeout_seconds: 30,
+            graceful_stop_seconds: 60,
+            auto_restart: true,
+            max_restarts: 10,
+            preload_active: true,
+            start_on_launch: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AresLogSettings {
+    pub level: String,
+    pub format: String,
+    pub file: String,
+    pub text: bool,
+}
+
+impl Default for AresLogSettings {
+    fn default() -> Self {
+        Self {
+            level: "info".into(),
+            format: "json".into(),
+            file: String::new(),
+            text: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AresServerSettings {
+    /// Total RAM for all models. Each config may set its own part.
+    pub ram_limit: String,
+    /// Global VRAM cap. A config may override it with an exclusive cap.
+    pub vram: String,
+    pub timeout: u64,
+    pub allowed_hosts: String,
+    pub cors_origins: String,
+}
+
+impl Default for AresServerSettings {
+    fn default() -> Self {
+        Self {
+            ram_limit: String::new(),
+            vram: String::new(),
+            timeout: 600,
+            allowed_hosts: String::new(),
+            cors_origins: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelSettings {
+    pub directories: Vec<String>,
+    pub scan_depth: usize,
+    pub follow_symlinks: bool,
+    pub group_split_files: bool,
+}
+
+impl Default for ModelSettings {
+    fn default() -> Self {
+        Self {
+            directories: vec!["~/models".into(), "/models".into()],
+            scan_depth: 4,
+            follow_symlinks: false,
+            group_split_files: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub favorite: bool,
+    pub aliases: Vec<String>,
+    pub load_on_startup: bool,
+    pub idle_unload: String,
+    /// Optional server-wide VRAM cap that requires an exclusive restart.
+    pub exclusive_vram: String,
+    pub options: BTreeMap<String, Value>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            model: String::new(),
+            favorite: false,
+            aliases: Vec::new(),
+            load_on_startup: false,
+            idle_unload: "never".into(),
+            exclusive_vram: String::new(),
+            options: BTreeMap::new(),
+            created_at: now_secs(),
+            updated_at: now_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Applied {
+    pub at: u64,
+    pub preset_hash: String,
+    pub configs: Vec<Config>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    pub paths: Paths,
+    inner: Arc<RwLock<FileData>>,
+    _lock: Arc<File>,
+}
+
+impl Store {
+    pub fn open(paths: Paths) -> Result<Self> {
+        std::fs::create_dir_all(&paths.state_dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&paths.lock_file)
+            .with_context(|| format!("opening {}", paths.lock_file.display()))?;
+        lock.try_lock_exclusive()
+            .context("another Easy-Ares instance is already running for this data directory")?;
+
+        let data = if paths.config_file.exists() {
+            let text = std::fs::read_to_string(&paths.config_file)?;
+            toml::from_str::<FileData>(&text)
+                .with_context(|| format!("reading {}", paths.config_file.display()))?
+        } else {
+            let data = FileData::default();
+            save_data(&paths.config_file, &data)?;
+            data
+        };
+        let data = normalize(data);
+        Ok(Self {
+            paths,
+            inner: Arc::new(RwLock::new(data)),
+            _lock: Arc::new(lock),
+        })
+    }
+
+    pub fn snapshot(&self) -> FileData {
+        self.inner.read().unwrap().clone()
+    }
+
+    pub fn update<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut FileData) -> Result<T>,
+    {
+        let mut guard = self.inner.write().unwrap();
+        let mut next = guard.clone();
+        let out = f(&mut next)?;
+        let next = normalize(next);
+        save_data(&self.paths.config_file, &next)?;
+        *guard = next;
+        Ok(out)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let guard = self.inner.read().unwrap();
+        save_data(&self.paths.config_file, &guard)
+    }
+
+    pub fn applied_preset_exists(&self) -> bool {
+        self.paths.preset.exists()
+    }
+
+    pub fn read_applied_preset(&self) -> Option<String> {
+        std::fs::read_to_string(&self.paths.preset).ok()
+    }
+
+    pub fn read_previous_preset(&self) -> Option<String> {
+        std::fs::read_to_string(&self.paths.preset_previous).ok()
+    }
+}
+
+fn normalize(mut data: FileData) -> FileData {
+    if data.version == 0 {
+        data.version = 1;
+    }
+    if data.server.admin_token.trim().is_empty() {
+        data.server.admin_token = random_token();
+    }
+    if data.server.admin_auth != "token" {
+        data.server.admin_auth = "localhost".into();
+    }
+    if data.server.listen.trim().is_empty() {
+        data.server.listen = "127.0.0.1:8080".into();
+    }
+    if data.ares.binary.trim().is_empty() {
+        data.ares.binary = "ares".into();
+    }
+    if data.ares.internal_listen.trim().is_empty() {
+        data.ares.internal_listen = "127.0.0.1:18000".into();
+    }
+    if data.ares.startup_timeout_seconds == 0 {
+        data.ares.startup_timeout_seconds = 30;
+    }
+    if data.ares.graceful_stop_seconds == 0 {
+        data.ares.graceful_stop_seconds = 60;
+    }
+    if data.models.scan_depth == 0 {
+        data.models.scan_depth = 4;
+    }
+    if data
+        .active
+        .as_deref()
+        .is_some_and(|id| !data.configs.iter().any(|c| c.id == id))
+    {
+        data.active = None;
+    }
+    data
+}
+
+fn save_data(path: &Path, data: &FileData) -> Result<()> {
+    let text = toml::to_string_pretty(data).context("serializing configuration")?;
+    atomic_write(path, text.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn parse_listen(value: &str) -> Result<std::net::SocketAddr> {
+    value
+        .parse::<std::net::SocketAddr>()
+        .with_context(|| format!("'{value}' is not a listen address such as 127.0.0.1:8080"))
+}
+
+impl Config {
+    pub fn validate(&self, data: &FileData, check_files: bool) -> Result<()> {
+        if !valid_id(&self.id) {
+            anyhow::bail!(
+                "config id must be 1-80 characters of letters, digits, '-', '_' or '.' \
+                 and must not begin with '.'"
+            );
+        }
+        if self.name.trim().is_empty() {
+            anyhow::bail!("config name is required");
+        }
+        if self.model.trim().is_empty() {
+            anyhow::bail!("model file is required");
+        }
+        let model = expand_path(&self.model, Some(Path::new(&data.ares.working_dir)));
+        if check_files && !model.is_file() {
+            anyhow::bail!("model file does not exist: {}", model.display());
+        }
+        for alias in &self.aliases {
+            let alias = alias.trim();
+            if alias.is_empty() {
+                anyhow::bail!("aliases must not be empty");
+            }
+            if alias.contains(',') || alias.contains(char::is_whitespace) {
+                anyhow::bail!("alias '{alias}' must not contain commas or spaces");
+            }
+            if alias == self.id {
+                anyhow::bail!("alias '{alias}' is the config id");
+            }
+            if data.configs.iter().any(|c| {
+                c.id != self.id && (c.id == alias || c.aliases.iter().any(|a| a.trim() == alias))
+            }) {
+                anyhow::bail!("alias '{alias}' is already used by another config");
+            }
+        }
+        let idle = self.idle_unload.trim();
+        if !idle.is_empty() && idle != "never" {
+            let number = idle.trim_end_matches(['s', 'm', 'h']);
+            if number.parse::<u64>().is_err() {
+                anyhow::bail!("idle-unload must be 'never', seconds, or a number with s, m or h");
+            }
+        }
+        if !self.exclusive_vram.trim().is_empty() && !options::valid_size(&self.exclusive_vram) {
+            anyhow::bail!("exclusive VRAM cap must be a size such as 10G or empty");
+        }
+        for (key, value) in &self.options {
+            if key == "model"
+                || matches!(
+                    key.as_str(),
+                    "aliases" | "load-on-startup" | "idle-unload" | "exclusive_vram"
+                )
+            {
+                anyhow::bail!("'{key}' is a field of the configuration, not an Ares model option");
+            }
+            if options::find(key).is_some_and(|spec| spec.scope == options::Scope::Server) {
+                anyhow::bail!(
+                    "'{key}' is a server option and belongs in Settings, not a model configuration"
+                );
+            }
+            options::validate_value(key, value)
+                .map_err(|e| anyhow::anyhow!("option '{key}': {e}"))?;
+        }
+        if let (Some(max), Some(limit)) = (
+            self.options.get("max-tokens").and_then(|v| v.as_u64()),
+            self.options
+                .get("max-tokens-limit")
+                .and_then(|v| v.as_u64()),
+        ) && max > limit
+        {
+            anyhow::bail!("max-tokens ({max}) is above max-tokens-limit ({limit})");
+        }
+        if check_files {
+            for key in ["mmproj", "draft-vocab", "chat-template-file"] {
+                if let Some(value) = self.options.get(key).and_then(|v| v.as_str())
+                    && !value.trim().is_empty()
+                {
+                    let path = expand_path(value, Some(Path::new(&data.ares.working_dir)));
+                    if !path.is_file() {
+                        anyhow::bail!("{key} file does not exist: {}", path.display());
+                    }
+                }
+            }
+            if let Some(value) = self.options.get("drafters") {
+                let text = match value {
+                    Value::String(s) => s.clone(),
+                    Value::Array(items) => items
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    _ => String::new(),
+                };
+                for drafter in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if matches!(drafter, "mtp" | "none") {
+                        continue;
+                    }
+                    let path = expand_path(drafter, Some(Path::new(&data.ares.working_dir)));
+                    if !path.is_file() {
+                        anyhow::bail!("drafter file does not exist: {}", path.display());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FileData {
+    pub fn config(&self, id: &str) -> Option<&Config> {
+        self.configs.iter().find(|c| c.id == id)
+    }
+
+    pub fn favorite_configs(&self) -> impl Iterator<Item = &Config> {
+        self.configs.iter().filter(|c| c.favorite)
+    }
+
+    pub fn applied_contains(&self, id: &str) -> bool {
+        self.applied
+            .as_ref()
+            .is_some_and(|a| a.configs.iter().any(|c| c.id == id))
+    }
+
+    pub fn pending(&self) -> bool {
+        match &self.applied {
+            None => !self.configs.is_empty(),
+            Some(applied) => {
+                self.configs.iter().any(|c| {
+                    !applied
+                        .configs
+                        .iter()
+                        .any(|a| a.id == c.id && a.updated_at == c.updated_at)
+                }) || applied
+                    .configs
+                    .iter()
+                    .any(|a| !self.configs.iter().any(|c| c.id == a.id))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_paths() -> Paths {
+        let dir = std::env::temp_dir().join(format!("easy-ares-test-{}", random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Paths {
+            home: dir.clone(),
+            config_file: dir.join("easy-ares.toml"),
+            state_dir: dir.join("state"),
+            preset: dir.join("state/preset.ini"),
+            preset_previous: dir.join("state/preset.previous.ini"),
+            logs_dir: dir.join("logs"),
+            lock_file: dir.join("easy-ares.lock"),
+        }
+    }
+
+    #[test]
+    fn store_round_trips() {
+        let paths = temp_paths();
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let store = Store::open(paths.clone()).unwrap();
+        let file = std::env::temp_dir().join("dummy.gguf");
+        std::fs::write(&file, b"GGUF").unwrap();
+        store
+            .update(|data| {
+                data.configs.push(Config {
+                    id: "test".into(),
+                    name: "Test".into(),
+                    model: file.to_string_lossy().into_owned(),
+                    favorite: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    ..Config::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let reopened = Store::open(paths).unwrap();
+        assert_eq!(reopened.snapshot().configs.len(), 1);
+        assert!(reopened.snapshot().configs[0].favorite);
+    }
+}

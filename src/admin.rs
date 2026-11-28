@@ -1,0 +1,1236 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::{Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio_stream::wrappers::BroadcastStream;
+
+use crate::ares::AresClient;
+use crate::gateway::{json_error, openai_error};
+use crate::options;
+use crate::preset;
+use crate::state::AppState;
+use crate::store::{AresSettings, Config, ModelSettings, ServerSettings, UiSettings, parse_listen};
+use crate::util::{atomic_write, expand_path, now_secs, random_token, valid_id, which};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/status", get(status))
+        .route("/stats", get(stats))
+        .route("/stats/history", get(stats_history))
+        .route("/events", get(events))
+        .route("/logs", get(logs))
+        .route("/logs/stream", get(logs_stream))
+        .route("/configs", get(list_configs).post(create_config))
+        .route(
+            "/configs/{id}",
+            get(get_config).put(update_config).delete(delete_config),
+        )
+        .route("/configs/{id}/favorite", put(favorite_config))
+        .route("/configs/{id}/duplicate", post(duplicate_config))
+        .route("/configs/{id}/activate", post(activate_config))
+        .route("/configs/{id}/load", post(load_config))
+        .route("/configs/{id}/unload", post(unload_config))
+        .route("/configs/{id}/effective", get(effective_config))
+        .route("/preset/preview", get(preset_preview))
+        .route("/preset/applied", get(preset_applied))
+        .route("/apply", post(apply))
+        .route("/operations", get(list_operations))
+        .route("/operations/{id}", get(get_operation))
+        .route("/settings", get(get_settings).put(put_settings))
+        .route("/settings/rotate-token", post(rotate_token))
+        .route("/options", get(get_options))
+        .route("/options/check", get(check_options))
+        .route("/models/scan", get(scan_models))
+        .route("/fs/browse", get(browse))
+        .route("/ares/detect", get(detect_ares))
+        .route("/ares/validate", post(validate_ares))
+        .route("/ares/start", post(start_ares))
+        .route("/ares/stop", post(stop_ares))
+        .route("/ares/restart", post(restart_ares))
+        .route("/doctor", get(doctor))
+        .route("/version", get(version))
+}
+
+// ---------------------------------------------------------------------------
+// Authentication
+
+pub async fn auth(
+    State(state): State<AppState>,
+    peer: ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let data = state.store.snapshot();
+    let loopback = peer.0.ip().is_loopback();
+    let token_required = data.server.admin_auth == "token" || !loopback;
+    let headers = request.headers();
+
+    // Host checking matters most when a local request is trusted without a
+    // token: it makes DNS rebinding against 127.0.0.1 ineffective.
+    if loopback
+        && !token_required
+        && let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+        && !host_allowed(host, &data.server.listen)
+    {
+        return json_error(StatusCode::FORBIDDEN, "host not allowed");
+    }
+
+    if token_required {
+        let bearer = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim);
+        let direct = headers
+            .get("x-easy-ares-admin")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim);
+        let expected = data.server.admin_token.trim();
+        if bearer != Some(expected) && direct != Some(expected) {
+            return json_error(StatusCode::UNAUTHORIZED, "admin token required");
+        }
+    }
+
+    if !matches!(
+        request.method(),
+        &Method::GET | &Method::HEAD | &Method::OPTIONS
+    ) {
+        if headers
+            .get("x-easy-ares-request")
+            .and_then(|v| v.to_str().ok())
+            != Some("1")
+        {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "missing X-Easy-Ares-Request: 1 (cross-site request protection)",
+            );
+        }
+        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if origin_host(origin) != Some(host.to_owned()) {
+                return json_error(StatusCode::FORBIDDEN, "origin not allowed");
+            }
+        }
+    }
+
+    next.run(request).await
+}
+
+fn host_allowed(host: &str, listen: &str) -> bool {
+    let hostname = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    if matches!(hostname, "localhost" | "127.0.0.1" | "::1") {
+        return true;
+    }
+    if let Ok(addr) = parse_listen(listen)
+        && !addr.ip().is_unspecified()
+        && hostname == addr.ip().to_string()
+    {
+        return true;
+    }
+    false
+}
+
+fn origin_host(origin: &str) -> Option<String> {
+    let rest = origin.split("://").nth(1)?;
+    Some(rest.split('/').next()?.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap and status
+
+pub async fn bootstrap(State(state): State<AppState>) -> Response {
+    let data = state.store.snapshot();
+    let binary = which(&data.ares.binary).is_some();
+    let setup = !binary || data.configs.is_empty() || data.applied.is_none();
+    Json(json!({
+        "name": "Easy-Ares",
+        "version": env!("CARGO_PKG_VERSION"),
+        "default_theme": data.server.default_theme,
+        "theme": data.server.default_theme,
+        "setup_required": setup,
+        "binary_found": binary,
+        "has_configs": !data.configs.is_empty(),
+        "has_applied": data.applied.is_some(),
+        "listen": data.server.listen,
+    }))
+    .into_response()
+}
+
+async fn version() -> Response {
+    Json(json!({
+        "name": "easy-ares",
+        "version": env!("CARGO_PKG_VERSION"),
+        "ares_test_commit": env!("CARGO_PKG_VERSION"),
+    }))
+    .into_response()
+}
+
+async fn status(State(state): State<AppState>) -> Response {
+    let data = state.store.snapshot();
+    let settings = settings_view(&data);
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_seconds": now_secs().saturating_sub(state.started_at),
+        "process": state.supervisor.state(),
+        "active": data.active,
+        "pending": data.pending(),
+        "configs": data.configs.len(),
+        "favorites": data.configs.iter().filter(|c| c.favorite).count(),
+        "applied_at": data.applied.as_ref().map(|a| a.at),
+        "applied_hash": data.applied.as_ref().map(|a| a.preset_hash.clone()),
+        "binary": {
+            "configured": data.ares.binary,
+            "resolved": which(&data.ares.binary).map(|p| p.to_string_lossy().into_owned()),
+            "found": which(&data.ares.binary).is_some(),
+        },
+        "active_requests": state.active_requests(),
+        "proxy_errors": state.proxy_errors.load(std::sync::atomic::Ordering::Relaxed),
+        "settings": settings,
+    }))
+    .into_response()
+}
+
+async fn stats(State(state): State<AppState>) -> Response {
+    match state.stats.latest() {
+        Some(snapshot) => Json(serde_json::to_value(snapshot).unwrap_or_default()).into_response(),
+        None => Json(json!({ "waiting": true })).into_response(),
+    }
+}
+
+async fn stats_history(
+    State(state): State<AppState>,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
+    let window = query.window.unwrap_or(300).min(900);
+    Json(json!({ "points": state.stats.history(window) })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    window: Option<usize>,
+}
+
+async fn events(State(state): State<AppState>) -> Response {
+    let rx = state.events.subscribe();
+    let mut shutdown = state.shutdown_receiver();
+    let stream = BroadcastStream::new(rx)
+        .filter_map(|item| async move {
+            match item {
+                Ok(event) => SseEvent::default()
+                    .json_data(event)
+                    .ok()
+                    .map(Ok::<_, std::convert::Infallible>),
+                Err(_) => None,
+            }
+        })
+        .take_until(async move {
+            while !*shutdown.borrow_and_update() {
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn logs(State(state): State<AppState>, Query(query): Query<LogQuery>) -> Response {
+    Json(json!({ "lines": state.supervisor.logs(query.limit.unwrap_or(300).min(5000)) }))
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct LogQuery {
+    limit: Option<usize>,
+}
+
+async fn logs_stream(State(state): State<AppState>) -> Response {
+    let rx = state.supervisor.subscribe_logs();
+    let mut shutdown = state.shutdown_receiver();
+    let stream = BroadcastStream::new(rx)
+        .filter_map(|item| async move {
+            match item {
+                Ok(line) => SseEvent::default()
+                    .json_data(line)
+                    .ok()
+                    .map(Ok::<_, std::convert::Infallible>),
+                Err(_) => None,
+            }
+        })
+        .take_until(async move {
+            while !*shutdown.borrow_and_update() {
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Configs
+
+async fn list_configs(State(state): State<AppState>) -> Response {
+    let data = state.store.snapshot();
+    let configs: Vec<Value> = data
+        .configs
+        .iter()
+        .map(|config| config_json(&data, config))
+        .collect();
+    Json(json!({
+        "configs": configs,
+        "pending": data.pending(),
+        "applied_at": data.applied.as_ref().map(|a| a.at),
+        "active": data.active,
+    }))
+    .into_response()
+}
+
+fn config_json(data: &crate::store::FileData, config: &Config) -> Value {
+    let model = expand_path(
+        &config.model,
+        Some(std::path::Path::new(&data.ares.working_dir)),
+    );
+    json!({
+        "id": config.id,
+        "name": config.name,
+        "model": config.model,
+        "model_exists": model.is_file(),
+        "favorite": config.favorite,
+        "aliases": config.aliases,
+        "load_on_startup": config.load_on_startup,
+        "idle_unload": config.idle_unload,
+        "exclusive_vram": config.exclusive_vram,
+        "options": config.options,
+        "created_at": config.created_at,
+        "updated_at": config.updated_at,
+        "applied": data.applied_contains(&config.id),
+        "active": data.active.as_deref() == Some(config.id.as_str()),
+        "pending": match &data.applied {
+            None => true,
+            Some(applied) => !applied
+                .configs
+                .iter()
+                .any(|a| a.id == config.id && a.updated_at == config.updated_at),
+        },
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfigInput {
+    id: String,
+    name: String,
+    model: String,
+    #[serde(default)]
+    favorite: bool,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    load_on_startup: bool,
+    #[serde(default = "default_idle")]
+    idle_unload: String,
+    #[serde(default)]
+    exclusive_vram: String,
+    #[serde(default)]
+    options: std::collections::BTreeMap<String, Value>,
+}
+
+fn default_idle() -> String {
+    "never".into()
+}
+
+impl ConfigInput {
+    fn into_config(self, created_at: Option<u64>) -> Config {
+        let now = now_secs();
+        Config {
+            id: self.id,
+            name: self.name,
+            model: self.model,
+            favorite: self.favorite,
+            aliases: self.aliases,
+            load_on_startup: self.load_on_startup,
+            idle_unload: self.idle_unload,
+            exclusive_vram: self.exclusive_vram,
+            options: self.options,
+            created_at: created_at.unwrap_or(now),
+            updated_at: now,
+        }
+    }
+}
+
+async fn create_config(State(state): State<AppState>, Json(input): Json<ConfigInput>) -> Response {
+    let config = input.into_config(None);
+    let data = state.store.snapshot();
+    if data.configs.iter().any(|c| c.id == config.id) {
+        return json_error(StatusCode::CONFLICT, "config id already exists");
+    }
+    if let Err(error) = config.validate(&data, true) {
+        return json_error(StatusCode::BAD_REQUEST, &error.to_string());
+    }
+    match state.store.update(|data| {
+        data.configs.push(config.clone());
+        data.configs.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(())
+    }) {
+        Ok(()) => {
+            state
+                .events
+                .send("configs", json!({ "changed": config.id }));
+            (
+                StatusCode::CREATED,
+                Json(config_json(&state.store.snapshot(), &config)),
+            )
+                .into_response()
+        }
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+async fn get_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let data = state.store.snapshot();
+    match data.config(&id) {
+        Some(config) => Json(config_json(&data, config)).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "config not found"),
+    }
+}
+
+async fn update_config(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<ConfigInput>,
+) -> Response {
+    if input.id != id {
+        return json_error(StatusCode::BAD_REQUEST, "config id cannot be changed");
+    }
+    let data = state.store.snapshot();
+    let Some(existing) = data.config(&id) else {
+        return json_error(StatusCode::NOT_FOUND, "config not found");
+    };
+    let config = input.into_config(Some(existing.created_at));
+    if let Err(error) = config.validate(&data, true) {
+        return json_error(StatusCode::BAD_REQUEST, &error.to_string());
+    }
+    match state.store.update(|data| {
+        if let Some(slot) = data.configs.iter_mut().find(|c| c.id == id) {
+            *slot = config.clone();
+        }
+        Ok(())
+    }) {
+        Ok(()) => {
+            state.events.send("configs", json!({ "changed": id }));
+            Json(config_json(&state.store.snapshot(), &config)).into_response()
+        }
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+async fn delete_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let data = state.store.snapshot();
+    if !data.configs.iter().any(|c| c.id == id) {
+        return json_error(StatusCode::NOT_FOUND, "config not found");
+    }
+    match state.store.update(|data| {
+        data.configs.retain(|c| c.id != id);
+        if data.active.as_deref() == Some(id.as_str()) {
+            data.active = None;
+        }
+        Ok(())
+    }) {
+        Ok(()) => {
+            state.events.send("configs", json!({ "deleted": id }));
+            Json(json!({ "success": true })).into_response()
+        }
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FavoriteRequest {
+    favorite: Option<bool>,
+}
+
+async fn favorite_config(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<FavoriteRequest>,
+) -> Response {
+    let data = state.store.snapshot();
+    let Some(config) = data.config(&id) else {
+        return json_error(StatusCode::NOT_FOUND, "config not found");
+    };
+    let favorite = request.favorite.unwrap_or(!config.favorite);
+    match state.store.update(|data| {
+        if let Some(config) = data.configs.iter_mut().find(|c| c.id == id) {
+            config.favorite = favorite;
+        }
+        Ok(())
+    }) {
+        Ok(()) => {
+            state.events.send("configs", json!({ "changed": id }));
+            let data = state.store.snapshot();
+            Json(config_json(&data, data.config(&id).unwrap())).into_response()
+        }
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DuplicateRequest {
+    id: String,
+    name: String,
+}
+
+async fn duplicate_config(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<DuplicateRequest>,
+) -> Response {
+    let data = state.store.snapshot();
+    let Some(source) = data.config(&id) else {
+        return json_error(StatusCode::NOT_FOUND, "config not found");
+    };
+    if !valid_id(&request.id) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid config id");
+    }
+    if data.configs.iter().any(|c| c.id == request.id) {
+        return json_error(StatusCode::CONFLICT, "config id already exists");
+    }
+    let mut config = source.clone();
+    config.id = request.id;
+    config.name = request.name;
+    config.favorite = false;
+    config.created_at = now_secs();
+    config.updated_at = now_secs();
+    if let Err(error) = config.validate(&data, true) {
+        return json_error(StatusCode::BAD_REQUEST, &error.to_string());
+    }
+    match state.store.update(|data| {
+        data.configs.push(config.clone());
+        data.configs.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(())
+    }) {
+        Ok(()) => {
+            state
+                .events
+                .send("configs", json!({ "changed": config.id }));
+            (
+                StatusCode::CREATED,
+                Json(config_json(&state.store.snapshot(), &config)),
+            )
+                .into_response()
+        }
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ActivateRequest {
+    #[serde(default)]
+    unload_others: bool,
+}
+
+async fn activate_config(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<ActivateRequest>,
+) -> Response {
+    let data = state.store.snapshot();
+    let Some(config) = data.config(&id) else {
+        return json_error(StatusCode::NOT_FOUND, "config not found");
+    };
+    if !data.applied_contains(&id) {
+        return json_error(
+            StatusCode::CONFLICT,
+            "this config is not in the running preset; press Apply & restart first",
+        );
+    }
+    let old_active = data.active.clone();
+    let exclusive = !config.exclusive_vram.trim().is_empty();
+    if let Err(error) = state.store.update(|data| {
+        data.active = Some(id.clone());
+        Ok(())
+    }) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+    if request.unload_others {
+        let client = AresClient::from_settings(&data);
+        for other in data.configs.iter().filter(|c| c.id != id) {
+            let _ = client.unload(&other.id).await;
+        }
+    }
+    if exclusive {
+        match state.supervisor.restart().await {
+            Ok(()) => Json(json!({ "success": true, "restarted": true })).into_response(),
+            Err(error) => {
+                let _ = state.store.update(|data| {
+                    data.active = old_active;
+                    Ok(())
+                });
+                json_error(StatusCode::BAD_GATEWAY, &error.to_string())
+            }
+        }
+    } else {
+        let client = AresClient::from_settings(&state.store.snapshot());
+        if state.supervisor.state().pid.is_none()
+            && let Err(error) = state.supervisor.start().await
+        {
+            let _ = state.store.update(|data| {
+                data.active = old_active;
+                Ok(())
+            });
+            return json_error(StatusCode::BAD_GATEWAY, &error.to_string());
+        }
+        match client.load(&id).await {
+            Ok(()) => Json(json!({ "success": true, "loading": true })).into_response(),
+            Err(error) => {
+                let _ = state.store.update(|data| {
+                    data.active = old_active;
+                    Ok(())
+                });
+                json_error(StatusCode::BAD_GATEWAY, &error.to_string())
+            }
+        }
+    }
+}
+
+async fn load_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let data = state.store.snapshot();
+    if !data.applied_contains(&id) {
+        return json_error(StatusCode::CONFLICT, "apply the configuration first");
+    }
+    if state.supervisor.state().pid.is_none()
+        && let Err(error) = state.supervisor.start().await
+    {
+        return json_error(StatusCode::BAD_GATEWAY, &error.to_string());
+    }
+    let client = AresClient::from_settings(&state.store.snapshot());
+    match client.load(&id).await {
+        Ok(()) => Json(json!({ "success": true })).into_response(),
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, &error.to_string()),
+    }
+}
+
+async fn unload_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let client = AresClient::from_settings(&state.store.snapshot());
+    match client.unload(&id).await {
+        Ok(()) => {
+            let _ = state.store.update(|data| {
+                if data.active.as_deref() == Some(id.as_str()) {
+                    data.active = None;
+                }
+                Ok(())
+            });
+            Json(json!({ "success": true })).into_response()
+        }
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, &error.to_string()),
+    }
+}
+
+async fn effective_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let data = state.store.snapshot();
+    let Some(config) = data.config(&id) else {
+        return json_error(StatusCode::NOT_FOUND, "config not found");
+    };
+    match preset::render_section(config, &data) {
+        Ok(section) => {
+            let mut warnings = Vec::new();
+            if let Err(error) = config.validate(&data, true) {
+                warnings.push(error.to_string());
+            }
+            Json(json!({
+                "section": section,
+                "warnings": warnings,
+                "exclusive_vram": config.exclusive_vram,
+                "server_options": {
+                    "vram": data.ares.server.vram,
+                    "ram_limit": data.ares.server.ram_limit,
+                    "timeout": data.ares.server.timeout,
+                }
+            }))
+            .into_response()
+        }
+        Err(error) => json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    }
+}
+
+async fn preset_preview(State(state): State<AppState>) -> Response {
+    let data = state.store.snapshot();
+    match preset::render_preset_for_ares(&data) {
+        Ok(text) => Json(json!({ "preset": text, "arguments": preset::build_args(&data, &state.store.paths.preset, preset::active_vram(&data)).unwrap_or_default() })).into_response(),
+        Err(error) => json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    }
+}
+
+async fn preset_applied(State(state): State<AppState>) -> Response {
+    match state.store.read_applied_preset() {
+        Some(text) => Json(json!({ "preset": text })).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "no applied preset"),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApplyRequest {
+    #[serde(default)]
+    config_id: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn apply(State(state): State<AppState>, Json(request): Json<ApplyRequest>) -> Response {
+    let operation = state.start_operation("apply", request.config_id.clone());
+    let state2 = state.clone();
+    let operation2 = operation.clone();
+    tokio::spawn(async move {
+        let result = do_apply(&state2, request).await;
+        match result {
+            Ok(message) => state2.update_operation(&operation2, "done", &message, None),
+            Err(error) => state2.update_operation(
+                &operation2,
+                "failed",
+                "apply failed",
+                Some(error.to_string()),
+            ),
+        }
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "operation_id": operation })),
+    )
+        .into_response()
+}
+
+async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<String> {
+    let mut data = state.store.snapshot();
+    if data.configs.is_empty() {
+        anyhow::bail!("no configurations saved");
+    }
+    for config in &data.configs {
+        config.validate(&data, true)?;
+    }
+    let old_active = data.active.clone();
+    if let Some(id) = &request.config_id {
+        if data.config(id).is_none() {
+            anyhow::bail!("config '{id}' does not exist");
+        }
+        state.store.update(|data| {
+            data.active = Some(id.clone());
+            Ok(())
+        })?;
+        data.active = Some(id.clone());
+    }
+    let preset_text = preset::render_preset_for_ares(&data)?;
+    let hash = preset::preset_hash(&preset_text);
+    let already = data.applied.as_ref().is_some_and(|a| a.preset_hash == hash);
+    if already && !request.force {
+        state.store.update(|data| {
+            data.applied = Some(crate::store::Applied {
+                at: now_secs(),
+                preset_hash: hash.clone(),
+                configs: data.configs.clone(),
+            });
+            Ok(())
+        })?;
+        if state.supervisor.state().pid.is_none() {
+            state.supervisor.start().await?;
+        }
+        if let Some(active) = data.active.clone() {
+            let client = AresClient::from_settings(&state.store.snapshot());
+            let _ = client.load(&active).await;
+        }
+        return Ok("preset unchanged; applied metadata refreshed".into());
+    }
+
+    let result = state.supervisor.apply(&preset_text).await;
+    match result {
+        Ok(()) => {
+            state.store.update(|data| {
+                data.applied = Some(crate::store::Applied {
+                    at: now_secs(),
+                    preset_hash: hash,
+                    configs: data.configs.clone(),
+                });
+                Ok(())
+            })?;
+            if let Some(active) = data.active.clone() {
+                let client = AresClient::from_settings(&state.store.snapshot());
+                let _ = client.load(&active).await;
+            }
+            Ok("configuration applied; Ares restarted".into())
+        }
+        Err(error) => {
+            let _ = state.store.update(|data| {
+                data.active = old_active;
+                Ok(())
+            });
+            Err(error)
+        }
+    }
+}
+
+async fn list_operations(State(state): State<AppState>) -> Response {
+    Json(json!({ "operations": state.operations() })).into_response()
+}
+
+async fn get_operation(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.operation(&id) {
+        Some(operation) => Json(operation).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "operation not found"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+
+#[derive(Debug, Deserialize)]
+struct SettingsPayload {
+    server: ServerPayload,
+    ui: UiSettings,
+    ares: AresSettings,
+    models: ModelSettings,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServerPayload {
+    listen: String,
+    admin_auth: String,
+    #[serde(default)]
+    admin_token: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    allow_fs_browse: bool,
+    default_theme: String,
+}
+
+async fn get_settings(State(state): State<AppState>) -> Response {
+    let data = state.store.snapshot();
+    Json(settings_view(&data)).into_response()
+}
+
+fn settings_view(data: &crate::store::FileData) -> Value {
+    json!({
+        "server": {
+            "listen": data.server.listen,
+            "admin_auth": data.server.admin_auth,
+            "admin_token": Value::Null,
+            "admin_token_set": !data.server.admin_token.trim().is_empty(),
+            "api_key": Value::Null,
+            "api_key_set": !data.server.api_key.trim().is_empty(),
+            "allow_fs_browse": data.server.allow_fs_browse,
+            "default_theme": data.server.default_theme,
+        },
+        "ui": data.ui,
+        "ares": data.ares,
+        "models": data.models,
+        "pending": data.pending(),
+        "applied_at": data.applied.as_ref().map(|a| a.at),
+    })
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    Json(payload): Json<SettingsPayload>,
+) -> Response {
+    if let Err(error) = parse_listen(&payload.server.listen) {
+        return json_error(StatusCode::BAD_REQUEST, &error.to_string());
+    }
+    if let Err(error) = parse_listen(&payload.ares.internal_listen) {
+        return json_error(StatusCode::BAD_REQUEST, &error.to_string());
+    }
+    if payload.server.admin_auth != "localhost" && payload.server.admin_auth != "token" {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "admin_auth must be localhost or token",
+        );
+    }
+    if !matches!(
+        payload.server.default_theme.as_str(),
+        "system" | "light" | "dark"
+    ) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "default_theme must be system, light or dark",
+        );
+    }
+    if !matches!(payload.ui.density.as_str(), "comfortable" | "compact") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "density must be comfortable or compact",
+        );
+    }
+    for arg in &payload.ares.extra_args {
+        let flag = arg.split('=').next().unwrap_or(arg).trim();
+        if preset::MANAGED_FLAGS.contains(&flag) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                &format!("extra_args may not contain managed flag '{flag}'"),
+            );
+        }
+    }
+    if !payload.ares.server.ram_limit.trim().is_empty()
+        && !options::valid_size(&payload.ares.server.ram_limit)
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "ram_limit must be a size such as 40G",
+        );
+    }
+    if !payload.ares.server.vram.trim().is_empty()
+        && !options::valid_size(&payload.ares.server.vram)
+    {
+        return json_error(StatusCode::BAD_REQUEST, "vram must be a size such as 10G");
+    }
+    if payload.ares.binary.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Ares binary is required");
+    }
+    let old = state.store.snapshot();
+    let new_admin_token = match payload.server.admin_token.as_deref() {
+        Some("") | Some("••••••••") | None => old.server.admin_token.clone(),
+        Some(value) => value.trim().to_owned(),
+    };
+    let new_key = match payload.server.api_key.as_deref() {
+        Some("••••••••") | None => old.server.api_key.clone(),
+        Some(value) => value.trim().to_owned(),
+    };
+    let server = ServerSettings {
+        listen: payload.server.listen.trim().to_owned(),
+        admin_auth: payload.server.admin_auth,
+        admin_token: new_admin_token.clone(),
+        api_key: new_key,
+        allow_fs_browse: payload.server.allow_fs_browse,
+        default_theme: payload.server.default_theme,
+    };
+    let ares_restart = old.ares.binary != payload.ares.binary
+        || old.ares.internal_listen != payload.ares.internal_listen
+        || old.ares.working_dir != payload.ares.working_dir
+        || old.ares.extra_args != payload.ares.extra_args
+        || old.ares.env != payload.ares.env
+        || old.ares.server.ram_limit != payload.ares.server.ram_limit
+        || old.ares.server.vram != payload.ares.server.vram
+        || old.ares.server.timeout != payload.ares.server.timeout
+        || old.server.api_key != server.api_key;
+    let listen_changed = old.server.listen != server.listen;
+    match state.store.update(|data| {
+        data.server = server.clone();
+        data.ui = payload.ui.clone();
+        data.ares = payload.ares.clone();
+        data.models = payload.models.clone();
+        Ok(())
+    }) {
+        Ok(()) => Json(json!({
+            "success": true,
+            "ares_restart_required": ares_restart,
+            "easy_ares_restart_required": listen_changed,
+            "admin_token": (new_admin_token != old.server.admin_token).then_some(new_admin_token),
+        }))
+        .into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+async fn rotate_token(State(state): State<AppState>) -> Response {
+    let token = random_token();
+    match state.store.update(|data| {
+        data.server.admin_token = token.clone();
+        Ok(())
+    }) {
+        Ok(()) => Json(json!({ "admin_token": token })).into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Options and models
+
+async fn get_options() -> Response {
+    Json(json!({
+        "options": options::OPTIONS,
+        "groups": options::group_order(),
+    }))
+    .into_response()
+}
+
+async fn check_options(State(state): State<AppState>) -> Response {
+    let data = state.store.snapshot();
+    let binary = data.ares.binary.clone();
+    let working = data.ares.working_dir.clone();
+    let result = tokio::task::spawn_blocking(move || check_options_blocking(&binary, &working))
+        .await
+        .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+    Json(result).into_response()
+}
+
+fn check_options_blocking(binary: &str, working_dir: &str) -> Value {
+    let Some(path) = which(binary) else {
+        return json!({ "error": format!("binary not found: {binary}") });
+    };
+    let mut command = std::process::Command::new(path);
+    command.arg("--help");
+    if !working_dir.trim().is_empty() {
+        command.current_dir(working_dir);
+    }
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(error) => return json!({ "error": error.to_string() }),
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut seen = std::collections::BTreeSet::new();
+    for token in text.split_whitespace() {
+        let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        if token.starts_with("--") && token.len() > 2 {
+            seen.insert(token.to_owned());
+        }
+    }
+    let catalog: std::collections::BTreeSet<String> =
+        options::OPTIONS.iter().map(|o| o.flag.to_owned()).collect();
+    let missing: Vec<_> = seen.difference(&catalog).cloned().collect();
+    let absent: Vec<_> = catalog.difference(&seen).cloned().collect();
+    json!({
+        "flags_seen": seen.len(),
+        "catalog": catalog.len(),
+        "missing_from_catalog": missing,
+        "not_in_this_build": absent,
+    })
+}
+
+async fn scan_models(State(state): State<AppState>) -> Response {
+    let settings = state.store.snapshot().models;
+    match tokio::task::spawn_blocking(move || crate::gguf::scan(&settings)).await {
+        Ok(models) => Json(json!({ "models": models })).into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowseQuery {
+    path: Option<String>,
+    hidden: Option<bool>,
+}
+
+async fn browse(State(state): State<AppState>, Query(query): Query<BrowseQuery>) -> Response {
+    let data = state.store.snapshot();
+    if !data.server.allow_fs_browse {
+        return json_error(StatusCode::FORBIDDEN, "filesystem browsing is disabled");
+    }
+    let path = query
+        .path
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| expand_path(&p, None))
+        .unwrap_or_else(crate::util::home_dir);
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    if !path.is_dir() {
+        return json_error(StatusCode::BAD_REQUEST, "not a directory");
+    }
+    let hidden = query.hidden.unwrap_or(false);
+    let mut entries = Vec::new();
+    let read = match std::fs::read_dir(&path) {
+        Ok(read) => read,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    for entry in read.filter_map(std::result::Result::ok).take(4000) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !hidden && name.starts_with('.') {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        entries.push(json!({
+            "name": name,
+            "path": entry.path().to_string_lossy(),
+            "is_dir": meta.as_ref().is_some_and(|m| m.is_dir()),
+            "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        }));
+    }
+    entries.sort_by(|a, b| {
+        let ad = a.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(false);
+        let bd = b.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(false);
+        bd.cmp(&ad).then_with(|| {
+            a.get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .cmp(
+                    &b.get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                )
+        })
+    });
+    Json(json!({
+        "path": path.to_string_lossy(),
+        "parent": path.parent().map(|p| p.to_string_lossy()),
+        "entries": entries,
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Ares lifecycle
+
+async fn detect_ares(State(state): State<AppState>) -> Response {
+    let data = state.store.snapshot();
+    Json(json!({ "candidates": crate::ares::detect_binaries(&data) })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ValidateRequest {
+    binary: String,
+    #[serde(default)]
+    working_dir: String,
+}
+
+async fn validate_ares(Json(request): Json<ValidateRequest>) -> Response {
+    match crate::ares::validate_binary(&request.binary, &request.working_dir).await {
+        Ok(info) => Json(json!({ "ok": true, "version": info })).into_response(),
+        Err(error) => Json(json!({ "ok": false, "error": error.to_string() })).into_response(),
+    }
+}
+
+async fn start_ares(State(state): State<AppState>) -> Response {
+    match state.supervisor.start().await {
+        Ok(()) => {
+            Json(json!({ "success": true, "process": state.supervisor.state() })).into_response()
+        }
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, &error.to_string()),
+    }
+}
+
+async fn stop_ares(State(state): State<AppState>) -> Response {
+    match state.supervisor.stop().await {
+        Ok(()) => {
+            Json(json!({ "success": true, "process": state.supervisor.state() })).into_response()
+        }
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, &error.to_string()),
+    }
+}
+
+async fn restart_ares(State(state): State<AppState>) -> Response {
+    match state.supervisor.restart().await {
+        Ok(()) => {
+            Json(json!({ "success": true, "process": state.supervisor.state() })).into_response()
+        }
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, &error.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Doctor
+
+async fn doctor(State(state): State<AppState>) -> Response {
+    let data = state.store.snapshot();
+    let mut checks = Vec::new();
+    let binary = which(&data.ares.binary);
+    checks.push(json!({
+        "name": "Ares binary",
+        "ok": binary.is_some(),
+        "detail": binary.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| format!("not found: {}", data.ares.binary)),
+    }));
+    if binary.is_some() {
+        match crate::ares::validate_binary(&data.ares.binary, &data.ares.working_dir).await {
+            Ok(info) => checks.push(json!({"name":"ares --version","ok":true,"detail":info.raw})),
+            Err(error) => {
+                checks.push(json!({"name":"ares --version","ok":false,"detail":error.to_string()}))
+            }
+        }
+    }
+    let gpu = tokio::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=index,name,memory.total",
+            "--format=csv,noheader",
+        ])
+        .output()
+        .await;
+    match gpu {
+        Ok(output) if output.status.success() => checks.push(json!({
+            "name": "NVIDIA GPUs",
+            "ok": true,
+            "detail": String::from_utf8_lossy(&output.stdout).trim(),
+        })),
+        Ok(output) => checks.push(json!({
+            "name": "NVIDIA GPUs",
+            "ok": false,
+            "detail": String::from_utf8_lossy(&output.stderr).trim(),
+        })),
+        Err(error) => {
+            checks.push(json!({"name":"NVIDIA GPUs","ok":false,"detail":error.to_string()}))
+        }
+    }
+    for dir in &data.models.directories {
+        let path = expand_path(dir, None);
+        checks.push(json!({
+            "name": format!("model directory {dir}"),
+            "ok": path.is_dir(),
+            "detail": if path.is_dir() { path.to_string_lossy().into_owned() } else { "missing".into() },
+        }));
+    }
+    let invalid: Vec<_> = data
+        .configs
+        .iter()
+        .filter_map(|c| {
+            c.validate(&data, true)
+                .err()
+                .map(|e| format!("{}: {e}", c.id))
+        })
+        .collect();
+    checks.push(json!({
+        "name": "configurations",
+        "ok": invalid.is_empty(),
+        "detail": if invalid.is_empty() { format!("{} valid", data.configs.len()) } else { invalid.join("; ") },
+    }));
+    checks.push(json!({
+        "name": "applied preset",
+        "ok": data.applied.is_some() && state.store.paths.preset.exists(),
+        "detail": if state.store.paths.preset.exists() { state.store.paths.preset.to_string_lossy().into_owned() } else { "not applied".into() },
+    }));
+    checks.push(json!({
+        "name": "internal address",
+        "ok": parse_listen(&data.ares.internal_listen).is_ok(),
+        "detail": data.ares.internal_listen,
+    }));
+    checks.push(json!({
+        "name": "Ares process",
+        "ok": state.supervisor.state().status == "running",
+        "detail": serde_json::to_value(state.supervisor.state()).unwrap_or_default(),
+    }));
+    Json(json!({ "checks": checks })).into_response()
+}
+
+// A small helper for handlers that need to return an OpenAI-shaped error on a
+// public route and a simple error elsewhere.
+#[allow(dead_code)]
+fn _unused(status: StatusCode, message: &str) -> Response {
+    openai_error(status, "error", message)
+}
+
+#[allow(dead_code)]
+fn _atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write(path, bytes)
+}
+
+#[allow(dead_code)]
+fn _path(_: PathBuf) {}
+
+#[allow(dead_code)]
+fn _duration(_: Duration) {}

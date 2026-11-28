@@ -1,0 +1,395 @@
+# Admin API
+
+Base path:
+
+```text
+/_easy/api/v1
+```
+
+The dashboard is a client of this API. Scripts and a future MCP server use the
+same surface.
+
+## Authentication
+
+Default policy:
+
+| Request source | Requirement |
+|---|---|
+| `127.0.0.1` / `::1`, `admin_auth = "localhost"` | no token |
+| any non-loopback address | `Authorization: Bearer <admin_token>` or `x-easy-ares-admin: <admin_token>` |
+| anywhere, `admin_auth = "token"` | token always |
+
+Tokenless local admin still has CSRF protection:
+
+- mutations require `X-Easy-Ares-Request: 1`
+- mutations require a JSON content type when they have a body
+- an `Origin` header, when present, must match `Host`
+- `Host` must be local for tokenless local requests
+
+Error responses use the shape:
+
+```json
+{ "error": "message" }
+```
+
+The public `/v1` API uses a separate client API key. See
+`docs/configuration.md`.
+
+## Bootstrap
+
+`GET /_easy/api/v1/bootstrap` is public and contains no secrets.
+
+```json
+{
+  "name": "Easy-Ares",
+  "version": "0.1.0",
+  "default_theme": "system",
+  "setup_required": true,
+  "binary_found": false,
+  "has_configs": false,
+  "has_applied": false,
+  "listen": "127.0.0.1:8080"
+}
+```
+
+## Status and statistics
+
+### `GET /status`
+
+Process, active configuration, counts, pending state, binary resolution,
+request counters and masked settings.
+
+### `GET /stats`
+
+The latest live snapshot. It may return `{ "waiting": true }` for the first
+second after startup.
+
+```json
+{
+  "at": 1795887633,
+  "ares": { "healthy": true, "base": "http://127.0.0.1:18000", "error": null },
+  "process": { "status": "running", "pid": 16786, "desired": true },
+  "active_config": "qwen27-fast",
+  "pending": false,
+  "models": [
+    {
+      "id": "qwen27-fast",
+      "status": "loaded",
+      "generated_tokens_per_s": 42.1,
+      "prompt_tokens_per_s": 850.0,
+      "ttft_ms": 210.0,
+      "ttft_p50_ms": 180.0,
+      "ttft_p90_ms": 400.0,
+      "cache_hit_ratio": 0.73,
+      "draft_acceptance": 0.81,
+      "sequences": 1,
+      "pages_used": 60,
+      "pages_total": 100
+    }
+  ],
+  "gpus": [
+    {
+      "index": 0,
+      "name": "NVIDIA GeForce RTX 4080",
+      "utilization": 97.0,
+      "memory_used": 15833497600,
+      "memory_total": 17171480576,
+      "temperature": 65.0,
+      "power_w": 280.0
+    }
+  ],
+  "host": { "ram_used": 6883336192, "ram_total": 67224457216, "cpu_usage": 3.4 },
+  "warnings": []
+}
+```
+
+TTFT percentiles are approximated from Ares' fixed histogram buckets. Counter
+rates become zero rather than negative when Ares resets counters at a load.
+
+### `GET /stats/history?window=300`
+
+Returns the in-memory history points (maximum 900):
+
+```json
+{
+  "points": [
+    { "at": 1795887633, "generated_tokens_per_s": 0, "prompt_tokens_per_s": 0,
+      "gpu_utilization": 27, "vram_used": 1048576000, "active_requests": 1 }
+  ]
+}
+```
+
+### `GET /events`
+
+Server-Sent Events. Each frame is:
+
+```text
+data: {"kind":"stats","data":{...}}
+
+```
+
+Kinds:
+
+- `stats` — a full snapshot, once per second
+- `process` — process state changed
+- `configs` — configurations changed
+- `operation` — apply/restart progress
+
+### `GET /logs?limit=300`
+
+```json
+{
+  "lines": [
+    { "at": 1795887633, "stream": "stderr", "line": "..." }
+  ]
+}
+```
+
+### `GET /logs/stream`
+
+Server-Sent Events, one log line per frame.
+
+## Configurations
+
+A configuration object:
+
+```json
+{
+  "id": "qwen27-fast",
+  "name": "Qwen 3.8 27B — Q4, 32k",
+  "model": "/models/Qwen3.8-27B-UD-Q4_K_S.gguf",
+  "favorite": true,
+  "aliases": ["default"],
+  "load_on_startup": false,
+  "idle_unload": "30m",
+  "exclusive_vram": "",
+  "options": {
+    "context": 32768,
+    "ram": "24G",
+    "cache-size": "64G",
+    "kv": "q5",
+    "parallel": 4,
+    "temperature": 0.6
+  }
+}
+```
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/configs` | list + pending/applied state |
+| `POST` | `/configs` | create |
+| `GET` | `/configs/{id}` | read |
+| `PUT` | `/configs/{id}` | update (id immutable) |
+| `DELETE` | `/configs/{id}` | delete |
+| `PUT` | `/configs/{id}/favorite` | `{"favorite": true}` or `{}` to toggle |
+| `POST` | `/configs/{id}/duplicate` | `{"id":"new-id","name":"New name"}` |
+| `POST` | `/configs/{id}/activate` | `{"unload_others": false}` |
+| `POST` | `/configs/{id}/load` | ask Ares to load it |
+| `POST` | `/configs/{id}/unload` | ask Ares to unload it |
+| `GET` | `/configs/{id}/effective` | rendered preset section + warnings |
+
+Activation requires that the configuration is in the running preset. For a
+non-exclusive configuration, activation preloads it with `/models/load`. For a
+configuration with `exclusive_vram`, activation restarts Ares with that cap and
+unloads other models.
+
+Example:
+
+```sh
+curl -X POST http://127.0.0.1:8080/_easy/api/v1/configs \
+  -H 'Content-Type: application/json' \
+  -H 'X-Easy-Ares-Request: 1' \
+  -d '{
+    "id": "qwen27-fast",
+    "name": "Qwen 27B fast",
+    "model": "/models/Qwen3.8-27B-UD-Q4_K_S.gguf",
+    "favorite": true,
+    "aliases": ["default"],
+    "options": { "context": 32768, "kv": "q5", "parallel": 4 }
+  }'
+```
+
+## Apply
+
+### `GET /preset/preview`
+
+Renders the draft preset and the effective Ares command line.
+
+### `GET /preset/applied`
+
+Returns the preset file currently on disk.
+
+### `POST /apply`
+
+```json
+{ "config_id": "qwen27-fast", "force": false }
+```
+
+Returns `202 Accepted`:
+
+```json
+{ "operation_id": "op-..." }
+```
+
+The operation runs asynchronously:
+
+1. validate every configuration
+2. set the active configuration if requested
+3. render and hash the preset
+4. no-op if the hash matches and `force` is false
+5. otherwise stop Ares, install the preset, start it and wait for health
+6. on failure, restore the previous preset and restart
+7. on success, record the applied snapshot
+
+### `GET /operations`
+
+### `GET /operations/{id}`
+
+```json
+{
+  "id": "op-...",
+  "kind": "apply",
+  "status": "running",
+  "message": "stopping Ares and writing the preset",
+  "started_at": 1795887629,
+  "ended_at": null,
+  "error": null,
+  "config_id": "qwen27-fast"
+}
+```
+
+`status`: `running`, `done`, `failed`.
+
+## Settings
+
+### `GET /settings`
+
+Returns `server`, `ui`, `ares` and `models` sections. Secrets are masked.
+
+### `PUT /settings`
+
+Accepts the full sections. `admin_token` and `api_key` may be `null` to keep the
+stored value. A new non-empty value replaces it. The response includes
+`ares_restart_required`, `easy_ares_restart_required` and, when changed,
+`admin_token`.
+
+Changing the public listen address requires restarting the Easy-Ares process;
+the running listener cannot rebind through this API yet.
+
+### `POST /settings/rotate-token`
+
+Returns the new token once:
+
+```json
+{ "admin_token": "..." }
+```
+
+Update your client and any remote agents immediately.
+
+## Options catalog
+
+### `GET /options`
+
+Returns every catalogued Ares option with:
+
+```json
+{
+  "key": "context",
+  "flag": "--context",
+  "label": "Context",
+  "group": "Sequence state",
+  "scope": "model",
+  "control": "number",
+  "default": "model or free VRAM",
+  "summary": "...",
+  "help": "...",
+  "choices": [],
+  "secret": false,
+  "advanced": false,
+  "restart": "model load"
+}
+```
+
+The dashboard renders this catalog without a second copy in JavaScript.
+
+### `GET /options/check`
+
+Compares the catalog with `ares --help` for the configured binary and reports
+flags that are missing from the catalog or absent from this Ares build.
+
+## Model discovery and files
+
+### `GET /models/scan`
+
+Scans the configured directories and returns GGUF models:
+
+```json
+{
+  "models": [
+    {
+      "key": "...",
+      "path": "/models/model.gguf",
+      "name": "Qwen3.8-27B",
+      "architecture": "qwen35",
+      "context_length": 262144,
+      "quant": "Q4_K_S",
+      "size_bytes": 16000000000,
+      "split_count": 1,
+      "kind": "model",
+      "modified": 1760000000
+    }
+  ]
+}
+```
+
+`kind`: `model`, `projector` or `drafter`.
+
+### `GET /fs/browse?path=/models&hidden=false`
+
+Read-only directory listing. Returns entries with `name`, `path`, `is_dir` and
+`size`, plus `parent`. Disabled when `allow_fs_browse = false`.
+
+## Ares lifecycle
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/ares/detect` | candidate binaries |
+| `POST` | `/ares/validate` | `{"binary":"...","working_dir":""}` |
+| `POST` | `/ares/start` | start the child |
+| `POST` | `/ares/stop` | graceful stop |
+| `POST` | `/ares/restart` | stop + start with current settings/preset |
+
+## Doctor and version
+
+### `GET /doctor`
+
+Runs checks for binary resolution, `ares --version`, NVIDIA GPUs, model
+directories, configuration validity, applied preset, internal address, and
+process state.
+
+### `GET /version`
+
+Easy-Ares version information.
+
+## HTTP and streaming notes
+
+- Request bodies are limited to 64 MiB, matching Ares.
+- Responses are streamed byte-for-byte.
+- Client disconnect drops the upstream request.
+- Ares' status code, body and headers are preserved except hop-by-hop headers.
+- `accept-encoding` is forced to `identity`; encoding headers are not forwarded.
+- `/health` is answered by Easy-Ares and reports the upstream state.
+
+## Future MCP
+
+The stable admin API is the intended transport for an MCP server. Planned tools:
+
+- status/stats/logs
+- list/get/create/update/duplicate/delete configurations
+- favorite/unfavorite
+- activate/load/unload
+- preview/apply
+- settings read/update (guarded)
+- restart Ares
+
+MCP is not part of the current release.

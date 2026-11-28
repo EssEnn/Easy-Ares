@@ -1,0 +1,45 @@
+[package]
+name = "easy-ares"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+default-run = "easy-ares"
+description = "A supervisor, configuration manager and live dashboard for the Ares inference server"
+repository = "https://github.com/EssEnn/Easy-Ares"
+
+[features]
+default = []
+# Builds the small fake-Ares server used by integration tests and demos.
+test-fixture = []
+
+[[bin]]
+name = "fake-ares"
+path = "src/bin/fake-ares.rs"
+required-features = ["test-fixture"]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["macros"] }
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+fs2 = "0.4"
+futures-util = "0.3"
+libc = "0.2"
+rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sysinfo = "0.40"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"

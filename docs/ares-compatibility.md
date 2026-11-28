@@ -1,0 +1,123 @@
+# Ares compatibility
+
+Easy-Ares treats Ares as an external, experimental service. This document
+records exactly what Easy-Ares depends on and what must be checked when Ares
+changes.
+
+## Tested surface
+
+Developed against Ares `main` at commit
+`0a8ffef5ddc7a62fef52bd97e0b83668f7b2d6bd` (2026-11-28).
+
+Ares has no release. Treat this as a snapshot, not a version guarantee.
+
+| Area | What Easy-Ares uses |
+|---|---|
+| Binary | `ares --version` output, exit behavior, PATH/absolute path resolution |
+| Startup | `--models-preset`, `--host`, `--port`, `--timeout`, `--ram`, `--vram`, `--api-key`, `--allowed-hosts`, `--cors-origins`, `--log-format`, `--log-file`, `--log-text` |
+| Preset | INI sections; `model`, `aliases`, `load-on-startup`, `idle-unload`; all model-scoped options |
+| Model state | `GET /v1/models`, `GET /models/sse`, `POST /models/load`, `POST /models/unload` |
+| Runtime | `GET /health`, `GET /props`, `GET /metrics?model=<id>` |
+| Proxy | `POST /v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`, `/v1/systemone`, token counting, `/tokenize`, `/detokenize` |
+| Metrics | `ares_model_loaded`, request/token/cache/draft counters, KV gauges, latency histograms, Flash-Next expert metrics |
+| Process control | SIGTERM for graceful stop, second SIGTERM to end requests, SIGKILL as last resort |
+
+## Assumptions Easy-Ares makes
+
+1. **The preset file is read at startup only.**
+   - Ares has no reload endpoint.
+   - Any preset-affecting edit requires stopping and starting Ares.
+   - This is why the UI has staged editing and Apply & restart.
+
+2. **Server scope versus model scope.**
+   - `vram`, `host`, `port`, `timeout`, credentials, CORS and logs are
+     server-wide.
+   - `ram`, `cache`, `cache-size`, `queue`, `generation-floor`, `watchdog`,
+     placement, sequence state, drafters, images, prompts, sampling and reply
+     limits are model-scoped.
+   - The catalog in `src/options.rs` mirrors those scopes.
+
+3. **Ares refuses a preset whose model file is missing.**
+   - Easy-Ares validates model and auxiliary paths before saving and before
+     applying.
+   - A bad option combination that only Ares knows is caught at apply and
+     triggers rollback.
+
+4. **Models are loaded on demand.**
+   - Switching between already-applied configurations does not need a restart.
+   - Ares unloads idle models or makes room for a requested model.
+   - `/v1/models` status is used as the source of truth for loaded/loading/
+     failed.
+
+5. **Ares counters reset when a model loads.**
+   - The statistics collector treats a counter decrease as a reset, not a
+     negative rate.
+
+6. **`--vram` cannot vary per model.**
+   - An exclusive VRAM cap per configuration is implemented as an exclusive
+     profile: unload others, restart Ares with that cap, preload.
+
+7. **Ares owns the OpenAI/Anthropic shapes and errors.**
+   - Easy-Ares proxies status codes, bodies and error shapes.
+   - It only synthesizes errors for wrapper-level failures (Ares unreachable,
+     admin auth, payload limit).
+
+8. **Ares is Linux/CUDA-only.**
+   - Easy-Ares itself builds on Linux without CUDA.
+   - Model execution requires a supported NVIDIA GPU.
+
+## Ares option catalog
+
+`src/options.rs` contains the catalog used by the dashboard and validation. It
+includes, for every option:
+
+- flag and config key
+- human label
+- group/heading
+- scope (`model`, `server`, `preset`, `easy`)
+- control type
+- default and help text
+- choices, secret flag, advanced flag
+- restart impact
+
+`GET /_easy/api/v1/options/check` runs `ares --help` and reports:
+
+- flags in Ares that are missing from the catalog
+- catalog flags absent from the installed build
+
+Unknown future options can still be added through the dashboard's advanced
+table; they are validated generically and passed through to Ares.
+
+## When Ares changes
+
+1. Read the Ares `docs/user/options.md` and `crates/server/src/options.rs`.
+2. Update `src/options.rs` scopes, defaults, controls and help.
+3. Update `src/ares.rs` only if an HTTP shape changed.
+4. Update `src/preset.rs` only if preset rendering changed.
+5. Update this document with the new tested commit.
+6. Run:
+   ```sh
+   cargo test --all-features
+   cargo clippy --all-targets --all-features -- -D warnings
+   ```
+7. Run a manual test against a real Ares build: health, model list, one chat,
+   one stream, load/unload, apply/rollback.
+
+## Known limitations
+
+- No live preset reload; apply restarts Ares.
+- No load percentage; only status plus elapsed time and logs.
+- Ares' per-model VRAM cap does not exist; use the exclusive profile.
+- Request-level live progress is limited to the normal Ares stream and
+  aggregate counters.
+- Ares' experimental API may add or rename fields. Easy-Ares reads unknown
+  model fields tolerantly, but a renamed core field needs an adapter update.
+- Ares currently runs only `qwen35` and `qwen4exp` architectures. The scanner
+  shows other GGUFs but Ares will refuse them at load.
+- Ares is not a stable dependency; pin a commit in your deployment notes.
+
+## Version checks
+
+Easy-Ares runs `ares --version` when starting and exposes it in `/status` and
+the process state. It does not block startup on a mismatch. Use `doctor` and
+`GET /options/check` after upgrading Ares.

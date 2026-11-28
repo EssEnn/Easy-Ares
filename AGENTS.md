@@ -1,0 +1,185 @@
+# Agent notes for Easy-Ares
+
+This file is the short instruction set for a human or coding agent picking up
+the repository. The longer rationale is in `docs/architecture.md`.
+
+## What this project is
+
+Easy-Ares is a Rust control plane for the experimental [Ares](https://github.com/prometheion/ares)
+inference server. It owns the public HTTP port, supervises Ares as a child
+process, renders Ares preset files from named configurations, proxies the
+OpenAI/Anthropic APIs, and serves a small embedded dashboard.
+
+## Non-negotiable boundaries
+
+1. **The product is Rust.** The backend, supervisor, gateway, config store,
+   statistics, admin API and tests are Rust.
+2. **The browser UI is the only JavaScript.** `web/app.js`, `web/style.css`
+   and `web/index.html` are embedded with `rust-embed`. Do not add a Node or
+   npm build step.
+3. **No Python.** Do not add `.py` files, Python test servers, Python build
+   scripts, Python documentation examples or Python CI steps. The fake Ares
+   used for tests is the Rust binary `src/bin/fake-ares.rs`, enabled by the
+   `test-fixture` feature.
+4. **Ares stays an external process.** Do not link Ares crates; that would
+   require CUDA to build Easy-Ares and couple the wrapper to Ares internals.
+5. **Configurations are self-contained.** Every model-scoped option belongs to
+   a configuration. Do not reintroduce hidden global model defaults. Global
+   Settings is for shared/server values only.
+6. **Favorites are the public model list.** `/v1/models` is generated from
+   favorited, applied configurations. Do not expose every draft configuration.
+7. **No prompt logging by default.** Keep Ares `--log-text` off unless the user
+   explicitly enables it.
+
+## Repository map
+
+| Path | Responsibility |
+|---|---|
+| `src/main.rs` | CLI (`serve`, `doctor`, `token`), listener, shutdown |
+| `src/lib.rs` | Axum router composition |
+| `src/state.rs` | `AppState`, operation records, shared counters |
+| `src/store.rs` | Settings + configuration schema, validation, atomic persistence |
+| `src/preset.rs` | Deterministic preset renderer and Ares CLI arguments |
+| `src/options.rs` | The complete Ares option catalog: group, scope, control, tooltip, default, restart behavior |
+| `src/ares.rs` | Small, tolerant HTTP client for Ares + binary detection/validation |
+| `src/supervisor.rs` | Child process lifecycle, health, logs, restart, apply/rollback |
+| `src/gateway.rs` | Public proxy, `/v1/models`, API-key enforcement |
+| `src/admin.rs` | Admin API, auth middleware, SSE, apply operations, filesystem browser |
+| `src/stats.rs` | Ares metrics parser, rates, GPU/host sampling, history |
+| `src/gguf.rs` | Minimal metadata reader and model scanner |
+| `src/web.rs` | Embedded dashboard assets |
+| `web/` | Dashboard HTML/CSS/JS |
+| `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
+| `docs/` | Architecture, configuration, API, compatibility, development |
+
+## Ares integration rules
+
+Ares is experimental. Keep its surface isolated.
+
+- All endpoints Easy-Ares calls are in `src/ares.rs`.
+- Preset rendering and Ares CLI flags are in `src/preset.rs`.
+- Ares option metadata is in `src/options.rs`.
+- Parsing of Ares responses is tolerant. Prefer `serde_json::Value` or
+  `#[serde(default)]` DTOs when Ares is likely to add fields.
+- Never assume the preset can be reloaded. Ares reads it at startup. Any
+  preset-affecting edit requires the staged apply/restart flow.
+- Ares `--vram` is server-wide; everything else memory-related is model-scoped
+  (`ram`, `cache`, `cache-size`, `queue`, `generation-floor`, `watchdog`).
+  Do not pretend per-config VRAM works without an exclusive restart.
+- Ares rejects unknown model files at preset parse time. Fail early and show
+  the error; the apply flow rolls back.
+
+### Adding a new Ares option
+
+1. Add or update the `OptionSpec` in `src/options.rs` (key, flag, group, scope,
+   control, default, summary, help, choices, restart behavior).
+2. If it has a non-trivial type, extend `options::validate_value`.
+3. Add preset rendering if it is special (paths, repeated `chat-var`, list
+   joining, JSON).
+4. The dashboard reads the catalog from `GET /_easy/api/v1/options`; no manual
+   UI wiring is normally needed.
+5. Add a unit test and, when the option affects startup, run the fake-Ares
+   end-to-end test.
+6. Update `docs/ares-compatibility.md` if the upstream contract changed.
+
+Never hard-code a second copy of an option in `web/app.js`.
+
+## Configuration rules
+
+- `Config` is the source of truth: id, name, model, aliases, favorite,
+  `load-on-startup`, `idle-unload`, exclusive VRAM, and an options map.
+- IDs are stable and URL-safe: letters, digits, `.`, `_`, `-`.
+- Aliases must be unique and must not collide with another config id.
+- Paths are stored as written but rendered absolute; `~` is expanded by
+  Easy-Ares.
+- Reject server-scoped options inside a configuration; they belong in Settings.
+- Validate model/projector/drafter paths before saving.
+- Keep preset rendering deterministic. Sort configurations and option keys.
+- A favorite toggle is metadata-only and must not restart Ares.
+- Name/metadata changes must not restart Ares.
+
+## Apply lifecycle
+
+The only safe order is:
+
+1. Validate all configurations.
+2. Render the preset and hash it.
+3. Stop Ares gracefully.
+4. Write the new preset, keeping the previous one.
+5. Start Ares and wait for `/health`.
+6. On failure, restore the previous preset, start it and report the captured
+   log tail.
+7. On success, persist the applied snapshot and preload the active config.
+
+Do not write a preset and leave a running Ares pointing at the old one.
+
+## Security invariants
+
+- Default bind is loopback.
+- Tokenless admin is allowed only from a loopback peer while
+  `admin_auth = "localhost"`.
+- Non-loopback admin requests always need the admin token.
+- Mutating admin requests require `X-Easy-Ares-Request: 1`.
+- Validate `Host` for tokenless local requests.
+- Admin routes must not enable permissive CORS.
+- `/v1` API keys are separate from the admin token.
+- Never log secrets, prompts or replies by default.
+- The filesystem browser is read-only and can be disabled.
+
+## Statistics
+
+- Ares metrics are Prometheus text; parse them in `src/stats.rs`.
+- Counters reset when a model loads. Rate calculations must handle resets.
+- Labels and histogram buckets are approximate but must remain honest.
+- GPU sampling uses `nvidia-smi`; failure is reported, not hidden.
+- Keep collection off the async worker (`spawn_blocking` for subprocesses).
+
+## Style
+
+- `cargo fmt` and `cargo clippy --all-targets --all-features -- -D warnings`
+  must pass.
+- Prefer small, named functions with a comment only where the reason is not
+  obvious.
+- Keep error messages actionable and include the option/file/field name.
+- Use `anyhow::Result` at boundaries and `StatusCode` + JSON in handlers.
+- Do not swallow errors silently unless the failure is genuinely optional
+  (for example a best-effort unload during activation).
+
+## Testing
+
+```sh
+cargo test --all-features
+cargo clippy --all-targets --all-features -- -D warnings
+cargo fmt --check
+```
+
+The end-to-end test starts the Rust fake Ares and exercises:
+- supervisor start/stop
+- `/v1/models` favorites
+- JSON and streaming proxy
+- tokenless local admin access and cross-site header enforcement
+- config creation
+
+When changing the supervisor, add a test for the failure path. When changing
+the preset renderer, add a golden-style assertion.
+
+## Documentation
+
+Update the relevant file when behavior changes:
+
+- `README.md` — user-facing quick start and capabilities
+- `docs/architecture.md` — component and data-flow changes
+- `docs/configuration.md` — settings/config fields
+- `docs/admin-api.md` — routes, auth, SSE shapes
+- `docs/ares-compatibility.md` — upstream assumptions and limitations
+- `docs/development.md` — build/test workflow
+
+If a change makes an older statement false, delete it rather than adding a
+contradictory note.
+
+## Commits
+
+- Keep commits scoped and descriptive.
+- Do not commit local data directories, generated presets, logs, tokens or
+  model files.
+- The remote is `https://github.com/EssEnn/Easy-Ares`.

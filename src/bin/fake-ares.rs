@@ -1,0 +1,303 @@
+//! A tiny Ares-compatible HTTP server for tests and local demos.
+//!
+//! It is not part of the normal build. Enable it with:
+//!
+//! ```sh
+//! cargo run --features test-fixture --bin fake-ares -- \
+//!   --models-preset ./state/preset.ini --port 18000
+//! ```
+//!
+//! It reads model sections from a preset file, serves `/health`,
+//! `/v1/models`, `/metrics`, `/props`, `/models/load`, `/models/unload` and a
+//! minimal chat completion endpoint. It is intentionally small and is never a
+//! substitute for Ares.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axum::extract::State;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use tokio::sync::RwLock;
+
+#[derive(Debug, Clone)]
+struct Model {
+    id: String,
+    aliases: Vec<String>,
+    context_length: u64,
+    options: BTreeMap<String, String>,
+    loaded: bool,
+}
+
+#[derive(Clone)]
+struct App {
+    models: Arc<RwLock<Vec<Model>>>,
+    requests: Arc<AtomicU64>,
+    prompt_tokens: Arc<AtomicU64>,
+    generated_tokens: Arc<AtomicU64>,
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("ares 0.0.1-fake (easy-ares test fixture, 2026-01-01)");
+        return;
+    }
+    let mut port = 18000u16;
+    let mut host = "127.0.0.1".to_owned();
+    let mut preset = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" if i + 1 < args.len() => {
+                port = args[i + 1].parse().unwrap_or(port);
+                i += 2;
+            }
+            "--host" if i + 1 < args.len() => {
+                host = args[i + 1].clone();
+                i += 2;
+            }
+            "--models-preset" if i + 1 < args.len() => {
+                preset = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let mut models = preset.as_deref().map(read_preset).unwrap_or_default();
+    if models.is_empty() {
+        models.push(Model {
+            id: "fake".into(),
+            aliases: Vec::new(),
+            context_length: 32768,
+            options: BTreeMap::new(),
+            loaded: true,
+        });
+    } else if let Some(first) = models.first_mut() {
+        first.loaded = true;
+    }
+    for model in &models {
+        eprintln!(
+            "fake-ares: model {} ({} tokens)",
+            model.id, model.context_length
+        );
+    }
+    let app = App {
+        models: Arc::new(RwLock::new(models)),
+        requests: Arc::new(AtomicU64::new(42)),
+        prompt_tokens: Arc::new(AtomicU64::new(12_345)),
+        generated_tokens: Arc::new(AtomicU64::new(6_789)),
+    };
+    let router = Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(list_models))
+        .route("/metrics", get(metrics))
+        .route("/props", get(props))
+        .route("/models/load", post(load))
+        .route("/models/unload", post(unload))
+        .route("/v1/chat/completions", post(chat))
+        .with_state(app);
+    let address: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .expect("valid listen address");
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .expect("bind fake-ares");
+    eprintln!("fake-ares listening on http://{address}");
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown())
+        .await
+        .expect("serve fake-ares");
+}
+
+async fn shutdown() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn read_preset(path: &str) -> Vec<Model> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    let mut current: Option<Model> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if let Some(model) = current.take() {
+                models.push(model);
+            }
+            current = Some(Model {
+                id: line[1..line.len() - 1].to_owned(),
+                aliases: Vec::new(),
+                context_length: 32768,
+                options: BTreeMap::new(),
+                loaded: false,
+            });
+        } else if let Some((key, value)) = line.split_once('=') {
+            let Some(model) = current.as_mut() else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            match key {
+                "aliases" => {
+                    model.aliases = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+                "context" => {
+                    model.context_length = value.parse().unwrap_or(32768);
+                    model.options.insert(key.to_owned(), value.to_owned());
+                }
+                "model" => {}
+                _ => {
+                    model.options.insert(key.to_owned(), value.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(model) = current {
+        models.push(model);
+    }
+    models
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn list_models(State(app): State<App>) -> Json<Value> {
+    let models = app.models.read().await;
+    let data: Vec<Value> = models
+        .iter()
+        .map(|model| {
+            json!({
+                "id": model.id,
+                "object": "model",
+                "owned_by": "ares",
+                "created": 1_760_000_000u64,
+                "context_length": model.context_length,
+                "aliases": model.aliases,
+                "status": { "value": if model.loaded { "loaded" } else { "unloaded" } },
+                "defaults": {
+                    "temperature": model.options.get("temperature").and_then(|v| v.parse::<f64>().ok()),
+                },
+            })
+        })
+        .collect();
+    Json(json!({ "object": "list", "data": data }))
+}
+
+async fn metrics(State(app): State<App>) -> Response {
+    let requests = app.requests.load(Ordering::Relaxed);
+    let prompt = app.prompt_tokens.load(Ordering::Relaxed);
+    let generated = app.generated_tokens.load(Ordering::Relaxed);
+    let text = format!(
+        "# HELP ares_model_loaded Whether the model is loaded\n\
+         # TYPE ares_model_loaded gauge\n\
+         ares_model_loaded 1\n\
+         ares_prompt_tokens_total {prompt}\n\
+         ares_generated_tokens_total {generated}\n\
+         ares_requests_finished_total {requests}\n\
+         ares_sequences 1\n\
+         ares_pages 100\n\
+         ares_pages_free 40\n\
+         ares_cached_cells_total 8000\n\
+         ares_drafts_proposed_total 1000\n\
+         ares_drafts_accepted_total 800\n\
+         ares_time_to_first_token_seconds_bucket{{le=\"0.1\"}} 2\n\
+         ares_time_to_first_token_seconds_bucket{{le=\"0.5\"}} 30\n\
+         ares_time_to_first_token_seconds_bucket{{le=\"+Inf\"}} 42\n\
+         ares_time_to_first_token_seconds_sum 7.2\n\
+         ares_time_to_first_token_seconds_count 42\n\
+         ares_time_per_output_token_seconds_sum 4.2\n\
+         ares_time_per_output_token_seconds_count 40\n\
+         ares_request_queue_seconds_sum 0.1\n\
+         ares_request_queue_seconds_count 42\n"
+    );
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response()
+}
+
+async fn props(State(app): State<App>) -> Json<Value> {
+    let models = app.models.read().await;
+    Json(json!({
+        "model": models.first().map(|m| m.id.clone()).unwrap_or_default(),
+        "build_info": "fake-ares",
+        "loaded": models.first().is_some_and(|m| m.loaded),
+    }))
+}
+
+async fn load(State(app): State<App>, Json(body): Json<Value>) -> Json<Value> {
+    let id = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let mut models = app.models.write().await;
+    for model in models.iter_mut() {
+        if model.id == id || model.aliases.iter().any(|a| a == id) {
+            model.loaded = true;
+        }
+    }
+    Json(json!({ "success": true }))
+}
+
+async fn unload(State(app): State<App>, Json(body): Json<Value>) -> Json<Value> {
+    let id = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let mut models = app.models.write().await;
+    for model in models.iter_mut() {
+        if model.id == id || model.aliases.iter().any(|a| a == id) {
+            model.loaded = false;
+        }
+    }
+    Json(json!({ "success": true }))
+}
+
+async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    app.requests.fetch_add(1, Ordering::Relaxed);
+    app.prompt_tokens.fetch_add(5, Ordering::Relaxed);
+    app.generated_tokens.fetch_add(4, Ordering::Relaxed);
+    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("fake");
+    if body.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+        let events = "data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"}}]}\n\n\
+                      data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"from fake ares\"}}]}\n\n\
+                      data: [DONE]\n\n";
+        return (
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            events,
+        )
+            .into_response();
+    }
+    Json(json!({
+        "id": "chatcmpl-fake",
+        "object": "chat.completion",
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": "hello from fake ares" },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+    }))
+    .into_response()
+}
+
+#[allow(dead_code)]
+fn _status(_: StatusCode) {}

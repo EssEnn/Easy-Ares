@@ -1,0 +1,182 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use easy_ares::state::AppState;
+use easy_ares::store::{Paths, Store, parse_listen};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "easy-ares",
+    version,
+    about = "Supervisor, configuration manager and dashboard for the Ares inference server"
+)]
+struct Cli {
+    /// Data directory (defaults to the XDG config directory).
+    #[arg(long, global = true, env = "EASY_ARES_HOME")]
+    home: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the web dashboard and OpenAI-compatible gateway (default).
+    Serve,
+    /// Print configuration and environment checks.
+    Doctor,
+    /// Print the admin token.
+    Token,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+
+    let paths = Paths::discover_from(cli.home.clone())?;
+    match cli.command.unwrap_or(Command::Serve) {
+        Command::Serve => serve(paths).await,
+        Command::Doctor => doctor(paths).await,
+        Command::Token => {
+            let store = Store::open(paths)?;
+            println!("{}", store.snapshot().server.admin_token);
+            Ok(())
+        }
+    }
+}
+
+async fn serve(paths: Paths) -> Result<()> {
+    let store = Arc::new(Store::open(paths)?);
+    let data = store.snapshot();
+    let listen = parse_listen(&data.server.listen)?;
+    let state = AppState::new(store.clone());
+    if data.ares.start_on_launch && data.applied.is_some() {
+        let supervisor = state.supervisor.clone();
+        tokio::spawn(async move {
+            if let Err(error) = supervisor.start().await {
+                tracing::error!("starting Ares: {error}");
+            }
+        });
+    }
+
+    let app = easy_ares::app(state.clone());
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding http://{listen}"))?;
+    let local = listener.local_addr().unwrap_or(listen);
+    tracing::info!("Easy-Ares listening on http://{local}");
+    if data.server.admin_auth == "localhost" {
+        tracing::info!(
+            "admin access is tokenless on loopback; remote access needs the admin token"
+        );
+    }
+    let mut shutdown = state.shutdown_receiver();
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        while !*shutdown.borrow_and_update() {
+            if shutdown.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => {
+            result.context("serving HTTP")?;
+        }
+        _ = shutdown_signal() => {
+            state.shutdown();
+            if tokio::time::timeout(std::time::Duration::from_secs(10), &mut server)
+                .await
+                .is_err()
+            {
+                tracing::warn!("HTTP server did not drain within 10 seconds");
+            }
+        }
+    }
+    state.supervisor.shutdown().await;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = async {
+                if let Some(term) = term.as_mut() {
+                    term.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    tracing::info!("shutting down");
+}
+
+async fn doctor(paths: Paths) -> Result<()> {
+    let store = Store::open(paths)?;
+    let data = store.snapshot();
+    println!("Easy-Ares {}", env!("CARGO_PKG_VERSION"));
+    println!("data directory: {}", store.paths.home.display());
+    println!("config file:    {}", store.paths.config_file.display());
+    println!("listen:         {}", data.server.listen);
+    println!("Ares internal:  {}", data.ares.internal_listen);
+    println!("Ares binary:    {}", data.ares.binary);
+    match easy_ares::util::which(&data.ares.binary) {
+        Some(path) => println!("resolved:       {}", path.display()),
+        None => println!("resolved:       NOT FOUND"),
+    }
+    match easy_ares::ares::validate_binary(&data.ares.binary, &data.ares.working_dir).await {
+        Ok(info) => println!("ares --version: {}", info.raw),
+        Err(error) => println!("ares --version: {error}"),
+    }
+    let output = tokio::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=index,name,memory.total",
+            "--format=csv,noheader",
+        ])
+        .output()
+        .await;
+    match output {
+        Ok(output) if output.status.success() => {
+            println!("GPUs:\n{}", String::from_utf8_lossy(&output.stdout).trim());
+        }
+        _ => println!("GPUs: nvidia-smi unavailable"),
+    }
+    for dir in &data.models.directories {
+        let path = easy_ares::util::expand_path(dir, None);
+        println!(
+            "models:         {} ({})",
+            path.display(),
+            if path.is_dir() { "present" } else { "missing" }
+        );
+    }
+    println!("configs:        {}", data.configs.len());
+    println!(
+        "favorites:      {}",
+        data.configs.iter().filter(|c| c.favorite).count()
+    );
+    println!("applied:        {}", data.applied.is_some());
+    Ok(())
+}

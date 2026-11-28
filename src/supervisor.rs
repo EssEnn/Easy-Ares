@@ -1,0 +1,462 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{Mutex, broadcast, mpsc};
+
+use crate::ares::AresClient;
+use crate::events::EventBus;
+use crate::store::Store;
+use crate::util::{now_secs, which};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessState {
+    pub status: String,
+    pub pid: Option<u32>,
+    pub started_at: Option<u64>,
+    pub restarts: u32,
+    pub last_error: Option<String>,
+    pub desired: bool,
+    pub version: Option<String>,
+    pub last_exit: Option<i32>,
+    pub updated_at: u64,
+}
+
+impl Default for ProcessState {
+    fn default() -> Self {
+        Self {
+            status: "stopped".into(),
+            pid: None,
+            started_at: None,
+            restarts: 0,
+            last_error: None,
+            desired: false,
+            version: None,
+            last_exit: None,
+            updated_at: now_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogLine {
+    pub at: u64,
+    pub stream: String,
+    pub line: String,
+}
+
+#[derive(Clone)]
+pub struct Supervisor {
+    inner: Arc<SupervisorInner>,
+}
+
+struct SupervisorInner {
+    store: Arc<Store>,
+    state: RwLock<ProcessState>,
+    op: Mutex<()>,
+    logs: RwLock<VecDeque<LogLine>>,
+    log_tx: broadcast::Sender<LogLine>,
+    events: EventBus,
+    restart_tx: mpsc::Sender<()>,
+}
+
+impl Supervisor {
+    pub fn new(store: Arc<Store>, events: EventBus) -> Self {
+        let (log_tx, _) = broadcast::channel(2048);
+        let (restart_tx, mut restart_rx) = mpsc::channel(8);
+        let supervisor = Self {
+            inner: Arc::new(SupervisorInner {
+                store,
+                state: RwLock::new(ProcessState::default()),
+                op: Mutex::new(()),
+                logs: RwLock::new(VecDeque::new()),
+                log_tx,
+                events,
+                restart_tx,
+            }),
+        };
+        let watchdog = supervisor.clone();
+        tokio::spawn(async move {
+            while restart_rx.recv().await.is_some() {
+                let _ = watchdog.start_if_desired().await;
+            }
+        });
+        supervisor
+    }
+
+    pub fn state(&self) -> ProcessState {
+        self.inner.state.read().unwrap().clone()
+    }
+
+    pub fn logs(&self, limit: usize) -> Vec<LogLine> {
+        let logs = self.inner.logs.read().unwrap();
+        logs.iter().rev().take(limit).rev().cloned().collect()
+    }
+
+    pub fn subscribe_logs(&self) -> broadcast::Receiver<LogLine> {
+        self.inner.log_tx.subscribe()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state().pid.is_some()
+    }
+
+    fn set_state<F>(&self, f: F)
+    where
+        F: FnOnce(&mut ProcessState),
+    {
+        let mut state = self.inner.state.write().unwrap();
+        f(&mut state);
+        state.updated_at = now_secs();
+        let value = serde_json::to_value(&*state).unwrap_or_default();
+        drop(state);
+        self.inner.events.send("process", value);
+    }
+
+    fn append_log(&self, stream: &str, line: String) {
+        let entry = LogLine {
+            at: now_secs(),
+            stream: stream.to_owned(),
+            line,
+        };
+        {
+            let mut logs = self.inner.logs.write().unwrap();
+            logs.push_back(entry.clone());
+            while logs.len() > 5000 {
+                logs.pop_front();
+            }
+        }
+        let _ = self.inner.log_tx.send(entry);
+    }
+
+    pub async fn start(&self) -> Result<()> {
+        let _guard = self.inner.op.lock().await;
+        self.start_locked().await
+    }
+
+    pub async fn stop(&self) -> Result<()> {
+        let _guard = self.inner.op.lock().await;
+        self.stop_locked().await
+    }
+
+    pub async fn restart(&self) -> Result<()> {
+        let _guard = self.inner.op.lock().await;
+        self.stop_locked().await?;
+        self.start_locked().await
+    }
+
+    /// Write a new preset and restart Ares. If the new image does not come up,
+    /// restore the previous preset and start it again.
+    pub async fn apply(&self, new_preset: &str) -> Result<()> {
+        let _guard = self.inner.op.lock().await;
+        let old = std::fs::read_to_string(&self.inner.store.paths.preset).ok();
+        crate::util::atomic_write(&self.inner.store.paths.preset, new_preset.as_bytes())?;
+        if let Some(old) = &old {
+            let _ =
+                crate::util::atomic_write(&self.inner.store.paths.preset_previous, old.as_bytes());
+        }
+        if let Err(error) = self.stop_locked().await {
+            if let Some(old) = old {
+                let _ = crate::util::atomic_write(&self.inner.store.paths.preset, old.as_bytes());
+            }
+            return Err(error);
+        }
+        match self.start_locked().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.append_log("easy-ares", format!("apply failed: {error}"));
+                if let Some(old) = old {
+                    let _ =
+                        crate::util::atomic_write(&self.inner.store.paths.preset, old.as_bytes());
+                    match self.start_locked().await {
+                        Ok(()) => anyhow::bail!(
+                            "{error}; the previous preset was restored and Ares restarted"
+                        ),
+                        Err(again) => anyhow::bail!(
+                            "{error}; restoring the previous preset also failed: {again}"
+                        ),
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn start_locked(&self) -> Result<()> {
+        if self.state().pid.is_some() {
+            return Ok(());
+        }
+        let data = self.inner.store.snapshot();
+        if !self.inner.store.paths.preset.exists() {
+            anyhow::bail!("no applied configuration: press Apply & restart first");
+        }
+        let preset = self.inner.store.paths.preset.clone();
+        let binary = which(&data.ares.binary).with_context(|| {
+            format!(
+                "Ares binary not found or not executable: {}",
+                data.ares.binary
+            )
+        })?;
+
+        let version =
+            match crate::ares::validate_binary(&data.ares.binary, &data.ares.working_dir).await {
+                Ok(v) => Some(v.raw),
+                Err(error) => {
+                    self.append_log("easy-ares", format!("ares --version failed: {error}"));
+                    None
+                }
+            };
+
+        self.set_state(|state| {
+            state.status = "starting".into();
+            state.last_error = None;
+            state.last_exit = None;
+            state.desired = true;
+            state.version = version.clone();
+        });
+
+        let args = crate::preset::build_args(&data, &preset, crate::preset::active_vram(&data))?;
+        self.append_log(
+            "easy-ares",
+            format!("starting {} {}", binary.display(), args.join(" ")),
+        );
+
+        let mut command = tokio::process::Command::new(&binary);
+        command
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command.env_remove("ARES_LISTEN_FD");
+        command.env_remove("ARES_CONFIG");
+        command.env_remove("ARES_MODELS_PRESET");
+        if !data.ares.log.level.trim().is_empty() {
+            command.env("RUST_LOG", data.ares.log.level.trim());
+        }
+        for (key, value) in &data.ares.env {
+            command.env(key, value);
+        }
+        if !data.ares.working_dir.trim().is_empty() {
+            command.current_dir(&data.ares.working_dir);
+        }
+        #[cfg(unix)]
+        unsafe {
+            command.pre_exec(|| {
+                // A new session makes the whole Ares tree one process group,
+                // and the parent-death signal keeps it from surviving a
+                // crashed Easy-Ares.
+                libc::setsid();
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+
+        let mut child = command.spawn().context("spawning Ares")?;
+        let pid = child.id();
+        self.set_state(|state| {
+            state.pid = pid;
+            state.started_at = Some(now_secs());
+            state.status = "starting".into();
+        });
+
+        if let Some(stdout) = child.stdout.take() {
+            let sup = self.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    sup.append_log("stdout", line);
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let sup = self.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    sup.append_log("stderr", line);
+                }
+            });
+        }
+
+        {
+            let sup = self.clone();
+            tokio::spawn(async move {
+                let exit = child.wait().await;
+                let code = exit.as_ref().ok().and_then(|s| s.code());
+                let success = exit.as_ref().map(|s| s.success()).unwrap_or(false);
+                let (desired, stopping, restarts, auto_restart, max_restarts) = {
+                    let state = sup.inner.state.read().unwrap();
+                    (
+                        state.desired,
+                        state.status == "stopping",
+                        state.restarts,
+                        sup.inner.store.snapshot().ares.auto_restart,
+                        sup.inner.store.snapshot().ares.max_restarts,
+                    )
+                };
+                let error = if success {
+                    None
+                } else {
+                    Some(format!(
+                        "Ares exited with {}{}",
+                        code.map(|c| c.to_string())
+                            .unwrap_or_else(|| "a signal".into()),
+                        if stopping { " (stop requested)" } else { "" }
+                    ))
+                };
+                sup.set_state(|state| {
+                    state.pid = None;
+                    state.last_exit = code;
+                    state.status = if stopping { "stopped" } else { "failed" }.into();
+                    state.last_error = error.clone();
+                    if !stopping && desired {
+                        state.restarts = state.restarts.saturating_add(1);
+                    }
+                });
+                sup.append_log(
+                    "easy-ares",
+                    error.clone().unwrap_or_else(|| "Ares stopped".into()),
+                );
+                if desired && !stopping && auto_restart && restarts < max_restarts {
+                    let delay = Duration::from_secs(1u64 << restarts.min(5));
+                    tokio::time::sleep(delay).await;
+                    // Auto-restart is driven by the supervisor's watchdog task,
+                    // not by this monitor: the monitor has already moved the
+                    // child and must stay Send.
+                    let _ = sup.inner.restart_tx.send(()).await;
+                }
+            });
+        }
+
+        let client = AresClient::from_settings(&data);
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(data.ares.startup_timeout_seconds.max(5));
+        loop {
+            if self.state().pid.is_none() {
+                let error = self
+                    .state()
+                    .last_error
+                    .unwrap_or_else(|| "Ares exited".into());
+                self.set_state(|state| {
+                    state.desired = false;
+                    state.status = "failed".into();
+                    state.last_error = Some(error.clone());
+                });
+                anyhow::bail!("{error}");
+            }
+            if client.health().await {
+                self.set_state(|state| {
+                    state.status = "running".into();
+                    state.last_error = None;
+                });
+                self.append_log("easy-ares", "Ares is healthy".into());
+                if data.ares.preload_active
+                    && let Some(active) = data.active.clone()
+                {
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        let _ = client.load(&active).await;
+                    });
+                }
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                if let Some(pid) = pid {
+                    let _ = signal(pid, libc::SIGTERM);
+                }
+                self.set_state(|state| {
+                    state.desired = false;
+                    state.status = "failed".into();
+                    state.last_error =
+                        Some("Ares did not become healthy before the startup timeout".into());
+                });
+                anyhow::bail!("Ares did not answer /health before the startup timeout");
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
+    async fn start_if_desired(&self) -> Result<()> {
+        let _guard = self.inner.op.lock().await;
+        let state = self.state();
+        if !state.desired || state.pid.is_some() {
+            return Ok(());
+        }
+        self.start_locked().await
+    }
+
+    async fn stop_locked(&self) -> Result<()> {
+        let pid = self.state().pid;
+        self.set_state(|state| {
+            state.desired = false;
+            state.status = if state.pid.is_some() {
+                "stopping"
+            } else {
+                "stopped"
+            }
+            .into();
+        });
+        let Some(pid) = pid else {
+            return Ok(());
+        };
+        let data = self.inner.store.snapshot();
+        let grace = Duration::from_secs(data.ares.graceful_stop_seconds.max(1));
+        let _ = signal(pid, libc::SIGTERM);
+        if wait_exit(self, grace).await {
+            self.set_state(|state| {
+                state.status = "stopped".into();
+            });
+            return Ok(());
+        }
+        self.append_log(
+            "easy-ares",
+            "Ares did not stop in time; asking again and then killing".into(),
+        );
+        let _ = signal(pid, libc::SIGTERM);
+        if wait_exit(self, Duration::from_secs(10)).await {
+            self.set_state(|state| {
+                state.status = "stopped".into();
+            });
+            return Ok(());
+        }
+        let _ = signal(pid, libc::SIGKILL);
+        if wait_exit(self, Duration::from_secs(10)).await {
+            self.set_state(|state| {
+                state.status = "stopped".into();
+            });
+            return Ok(());
+        }
+        anyhow::bail!("could not stop Ares (pid {pid})")
+    }
+
+    pub async fn shutdown(&self) {
+        let _ = self.stop().await;
+    }
+}
+
+async fn wait_exit(sup: &Supervisor, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if sup.state().pid.is_none() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    sup.state().pid.is_none()
+}
+
+fn signal(pid: u32, sig: i32) -> std::io::Result<()> {
+    let result = unsafe { libc::kill(-(pid as i32), sig) };
+    if result == 0 {
+        return Ok(());
+    }
+    let result = unsafe { libc::kill(pid as i32, sig) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}

@@ -1,0 +1,265 @@
+# Architecture
+
+Easy-Ares is a Rust control plane in front of the experimental
+[Ares](https://github.com/prometheion/ares) server. It does not link Ares; it
+runs it as a child process and talks to it over HTTP.
+
+```text
+                       ┌──────────────────────────────────────────┐
+                       │              Easy-Ares                    │
+ Browser / agent ─────▶│  axum public router                      │
+ OpenAI client  ──────▶│   ├─ /v1/models        generated           │
+                       │   ├─ /v1/*             streaming proxy     │
+                       │   ├─ /_easy/api/v1/*   admin API + SSE     │
+                       │   └─ /                 embedded dashboard  │
+                       │                                          │
+                       │  config store ──▶ preset renderer        │
+                       │  supervisor ────▶ child process          │
+                       │  stats collector ◀── /metrics, /models   │
+                       └───────────────┬──────────────────────────┘
+                                       │ HTTP + process control
+                                       ▼
+                       ┌──────────────────────────────────────────┐
+                       │  Ares :18000 (managed child)              │
+                       │  --models-preset <generated preset>       │
+                       │  on-demand load / unload                  │
+                       └──────────────────────────────────────────┘
+```
+
+## Trust boundaries
+
+| Boundary | Rule |
+|---|---|
+| Public `/v1` | Optional API key. Proxied to loopback Ares. |
+| Admin API | Tokenless from a loopback peer in `admin_auth = "localhost"`; token required from non-loopback peers or in `admin_auth = "token"`. |
+| Admin mutations | Require `X-Easy-Ares-Request: 1`, JSON content type, and a same-origin `Origin` when present. |
+| Ares | Bound to loopback by default; Ares may have its own API key. |
+| Filesystem browser | Read-only, admin-only, disableable. |
+| Logs | Prompts/replies off unless `log-text` is explicitly enabled. |
+
+The dashboard is a client of the same admin API. No UI-only authorization
+exists.
+
+## Components
+
+### `AppState` (`src/state.rs`)
+
+Shared handles:
+
+- `Arc<Store>` — settings, configurations and the applied snapshot
+- `Supervisor` — process lifecycle
+- `Stats` — latest snapshot and history
+- `EventBus` — broadcast SSE events of kind `stats`, `process`, `configs`,
+  `operation`
+- operation registry for apply/restart jobs
+- counters for active proxied requests and proxy failures
+
+### Store (`src/store.rs`)
+
+A single TOML file at `~/.config/easy-ares/easy-ares.toml` by default:
+
+- `server` — public listen, admin auth/token, client API key
+- `ui` — density, chart window, reduce motion, time format
+- `ares` — binary, internal listen, environment, log, timeouts, restart policy,
+  shared server options
+- `models` — model directories and scan behavior
+- `configs` — a list of self-contained model configurations
+- `applied` — the last configuration snapshot and preset hash Ares accepted
+- `active` — the dashboard's active configuration
+
+Writes are atomic (temp file + rename) with mode `0600`; a process lock prevents
+two Easy-Ares instances from writing the same store.
+
+`Config::validate` owns field validation. The global `pending()` check compares
+current configurations with the applied snapshot.
+
+### Preset renderer (`src/preset.rs`)
+
+Renders one Ares preset section per configuration:
+
+```ini
+[id]
+model = /absolute/path.gguf
+aliases = a,b
+load-on-startup = true
+idle-unload = 30m
+context = 32768
+ram = 24G
+...
+```
+
+Paths are expanded and made absolute. Values are validated for INI safety.
+`chat-var` arrays become repeated lines. The renderer also builds the Ares CLI
+arguments for server-scoped options and refuses `extra_args` that would collide
+with flags Easy-Ares manages.
+
+The output is deterministic so its SHA-256 can identify an applied snapshot.
+
+### Ares adapter (`src/ares.rs`)
+
+A small tolerant HTTP client:
+
+- `GET /health`
+- `GET /v1/models`
+- `GET /metrics?model=<id>`
+- `GET /props`
+- `POST /models/load` / `POST /models/unload`
+- `ares --version` validation and binary discovery
+
+Everything that assumes an Ares HTTP shape lives here. When Ares changes,
+this is the first file to inspect.
+
+### Supervisor (`src/supervisor.rs`)
+
+Lifecycle:
+
+```text
+stopped ──start──▶ starting ──health──▶ running
+   ▲                    │                  │
+   │                    └──failure─────────┤
+   └────────stop────────────────────────────┘
+```
+
+Details:
+
+- resolves the configured binary from PATH or an absolute path
+- starts Ares in its own session (`setsid`) and sets a parent-death signal
+- captures stdout/stderr into a bounded ring buffer and a broadcast stream
+- waits for `/health` until the startup timeout
+- marks unexpected exits failed and restarts with exponential backoff
+- stops with `SIGTERM`, waits for the graceful timeout, signals again, then
+  sends `SIGKILL`
+- auto-restart is driven by a dedicated watchdog task, not the child monitor
+
+### Apply and rollback
+
+`Supervisor::apply` receives the rendered preset:
+
+1. read and keep the current preset
+2. write the new preset
+3. stop Ares
+4. start it and wait for health
+5. on start failure, restore the previous preset and start it again
+6. return a useful error with the captured log tail
+
+The admin `apply` operation validates configurations first, renders and hashes
+the preset, then calls the supervisor. A successful apply records an applied
+snapshot. A no-op (same hash) only refreshes metadata and starts Ares if it was
+stopped.
+
+### Gateway (`src/gateway.rs`)
+
+- Owns `GET /v1/models` and `GET /v1/models/{id}`.
+- Proxies every other path, including `/v1/*`, `/props`, `/tokenize`,
+  `/detokenize`, `/models/*` and `/metrics`.
+- Buffers a request body up to 64 MiB (Ares' limit) so it can enforce auth and
+  instrument the request. Response bodies are streamed without buffering.
+- Strips hop-by-hop headers, credentials and `accept-encoding`; injects the
+  configured Ares key; forwards Ares' status and error bodies.
+- `/health` is answered by Easy-Ares so the wrapper is observable even when
+  Ares is down.
+
+`/v1/models` is generated from favorited configurations, with Ares status and
+defaults overlaid when Ares is reachable:
+
+```json
+{
+  "id": "qwen27-fast",
+  "object": "model",
+  "owned_by": "easy-ares",
+  "context_length": 32768,
+  "aliases": ["default"],
+  "status": { "value": "loaded" },
+  "easy_ares": {
+    "favorite": true,
+    "config_name": "...",
+    "applied": true,
+    "active": true
+  }
+}
+```
+
+### Admin API (`src/admin.rs`)
+
+Routes are versioned under `/_easy/api/v1`. See `docs/admin-api.md`.
+
+Authentication middleware:
+
+1. peer address comes from `ConnectInfo` (never from `X-Forwarded-For`)
+2. token required when `admin_auth = "token"` or the peer is not loopback
+3. tokenless loopback requests validate `Host`
+4. mutations require `X-Easy-Ares-Request: 1`
+5. an `Origin`, when present, must match `Host`
+
+The admin API is the integration surface for scripts, the dashboard and the
+future MCP server.
+
+### Statistics (`src/stats.rs`)
+
+Sampling loop, once per second:
+
+- `GET /v1/models` for model state
+- `GET /metrics?model=<id>` for each loaded model
+- `nvidia-smi` for GPU utilization, VRAM, temperature, power, fan, clock
+- `sysinfo` for host RAM/swap/CPU/load
+
+Derived values:
+
+- generated and prompt tokens/s from counter deltas
+- requests/min
+- TTFT mean and approximate p50/p90 from histogram buckets
+- prompt, queue and inter-token times
+- prefix-cache hit ratio
+- draft acceptance
+- KV pages in use
+- Flash-Next expert hits/misses and wait time
+
+Counter resets (Ares counters restart when a model loads) produce a zero rate
+for that sample rather than a negative or huge value. A 15-minute history is
+kept in memory for the charts.
+
+### Web (`src/web.rs`, `web/`)
+
+Static HTML/CSS/JS embedded with `rust-embed`. No Node/npm build. The app uses
+`fetch` and a small SSE parser so it can send the admin token when needed.
+
+The dashboard has four pages:
+
+- Overview: live charts, GPUs, models, process controls
+- Configurations: model/config dropdowns and every option with tooltips
+- Settings: binary discovery/validation, shared Ares settings, UI settings
+- Logs: live Ares and Easy-Ares output
+
+### GGUF scanner (`src/gguf.rs`)
+
+Reads a bounded prefix of a GGUF file to extract architecture, name, context
+length and block count. Groups split files, detects projectors/drafters and
+falls back to filename quantization detection. It is intentionally not a full
+GGUF implementation.
+
+## Extensibility
+
+Ares is experimental. The repository is arranged so upstream changes are local:
+
+| Change | Touch |
+|---|---|
+| New Ares flag | `src/options.rs` (catalog + validation), maybe `src/preset.rs` for special rendering |
+| New Ares endpoint | `src/ares.rs` |
+| New preset semantic | `src/preset.rs` + tests |
+| New dashboard feature | `src/admin.rs` + `web/app.js` |
+| New stats metric | `src/stats.rs` |
+| New server behavior | `src/supervisor.rs` |
+| New client API | `src/gateway.rs` |
+
+The option catalog drives the dashboard, so adding a normal option does not
+require a second copy in JavaScript.
+
+## Known trade-offs
+
+- Applying a preset restarts Ares. Ares has no live preset reload.
+- Ares' server-wide `--vram` cannot vary per model without an exclusive restart.
+- Model load progress has no percentage in Ares; the UI shows elapsed time and
+  logs.
+- The dashboard is vanilla JS; this is deliberate to avoid a Node toolchain.
+- Easy-Ares currently supervises one Ares process. Multiple independent Ares
+  instances are out of scope.

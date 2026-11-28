@@ -1,0 +1,176 @@
+# Development
+
+## Prerequisites
+
+- Linux (Easy-Ares itself has no CUDA build dependency)
+- Rust stable; `rust-toolchain.toml` pins the channel
+- For real inference: an Ares build, CUDA 13+, a supported NVIDIA GPU
+
+```sh
+cargo build
+cargo test --all-features
+```
+
+The normal binary:
+
+```sh
+cargo run -- serve
+```
+
+It listens on `127.0.0.1:8080` and stores data under
+`~/.config/easy-ares/`. Use an isolated data directory while testing:
+
+```sh
+EASY_ARES_HOME=/tmp/easy-ares-dev cargo run -- serve
+```
+
+## Test layers
+
+### Unit tests
+
+```sh
+cargo test --lib
+```
+
+Cover:
+
+- option catalog uniqueness and validation
+- GGUF metadata parsing and split-file naming
+- Prometheus parsing, histogram percentiles, counter-reset rates
+- store round-trip
+- preset rendering implicitly through the e2e test
+
+### End-to-end test
+
+```sh
+cargo test --all-features
+```
+
+`tests/e2e.rs`:
+
+1. creates a temporary store and dummy model file
+2. builds a preset
+3. starts the Rust fake Ares (`src/bin/fake-ares.rs`)
+4. starts the real Easy-Ares router
+5. checks `/v1/models`, JSON chat, streaming chat, tokenless local admin
+   authentication and the cross-site protection header
+
+It does not need a GPU.
+
+### Fake Ares
+
+The fake Ares is a Rust binary gated behind the `test-fixture` feature. It is
+not built by default and is never installed with the normal binary.
+
+```sh
+cargo run --features test-fixture --bin fake-ares -- \
+  --models-preset /tmp/preset.ini \
+  --host 127.0.0.1 \
+  --port 18000
+```
+
+It serves:
+
+- `/health`
+- `/v1/models`
+- `/metrics`
+- `/props`
+- `/models/load`, `/models/unload`
+- `/v1/chat/completions` (JSON and a minimal SSE response)
+
+It reads model sections from the preset file. Metrics are static-ish counters
+that increase on chat requests.
+
+## Manual test against real Ares
+
+1. Build Ares according to its quickstart (CUDA 13+, `glslc`).
+2. Start Easy-Ares with an isolated home.
+3. Settings → Ares binary → Detect/Validate.
+4. Settings → Model directories.
+5. Configurations → new configuration → choose a GGUF.
+6. Apply & restart.
+7. Verify:
+   - process state becomes `running`
+   - `/v1/models` lists the favorite with status `loaded`
+   - a chat completion works
+   - a streamed completion arrives incrementally
+   - `/stats` shows GPU and token rates
+   - stopping Ares and pressing Start works
+   - a deliberately invalid option makes apply fail and roll back
+
+## Debugging
+
+- Easy-Ares logs use `tracing`; set `RUST_LOG=debug`.
+- Ares logs are captured in the dashboard and `GET /logs`.
+- Ares is started with `--log-format json` by default; set `text` for humans in
+  Settings.
+- The generated preset is `state/preset.ini` in the data directory.
+  `GET /preset/preview` shows the draft; `GET /preset/applied` shows the
+  running file.
+- If Ares does not come up, read `/logs` for the last lines and check
+  `ares --version`.
+- If apply succeeds but a model fails later, that is an Ares model-load
+  failure, not a preset failure; `/v1/models` carries the reason.
+
+## Adding an option
+
+1. Add an `OptionSpec` in `src/options.rs`.
+2. Extend `validate_value` if needed.
+3. Extend `src/preset.rs` for special values (paths, lists, repeated keys).
+4. Add or update a unit test.
+5. Run the e2e test.
+6. Update `docs/ares-compatibility.md` if upstream behavior is involved.
+
+The dashboard fetches the catalog from `GET /_easy/api/v1/options`; it should
+not need a new field-specific block.
+
+## Changing the supervisor
+
+The supervisor is deliberately separate from the gateway.
+
+- Process spawn/stop/signals: `src/supervisor.rs`
+- Ares HTTP calls: `src/ares.rs`
+- Apply orchestration: `src/admin.rs::do_apply` + `src/supervisor.rs::apply`
+- Preset rendering: `src/preset.rs`
+
+When changing lifecycle behavior, test:
+
+- clean start
+- crash restart
+- graceful stop with a long-running child
+- apply with a valid preset
+- apply with an invalid preset and rollback
+- exclusive VRAM restart
+
+## Style and CI
+
+```sh
+cargo fmt
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+```
+
+The CI workflow runs those on stable Rust. There is no Python step, no Node
+step and no separate asset build.
+
+## Repository
+
+Remote: <https://github.com/EssEnn/Easy-Ares>
+
+Do not commit:
+
+- `target/`
+- local `easy-ares.toml`
+- generated `preset.ini`
+- logs
+- tokens/API keys
+- model files
+
+## Known dev environment
+
+The current development machine used:
+
+- Rust 1.100
+- an RTX 4080 (Ada, supported by Ares)
+- no Ares binary installed at the time of the first UI tests; the Rust fake
+  Ares was used instead
