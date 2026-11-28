@@ -273,6 +273,14 @@ The next feature, specified in [auto-tune.md](auto-tune.md), adds:
 It does not tune sampling or chat behavior, and it never enables
 `expert-prune`. The current code does not yet contain these modules.
 
+## Planned: Ares builds and capabilities
+
+[ares-builds.md](ares-builds.md) proposes identifying each Ares binary by
+hash, parsing its `--help` into a capability record that filters the option
+catalog, checking configs against new builds, and keeping a copy of every build
+that has loaded a config so Ares can be switched back with rollback. None of
+this is implemented yet.
+
 ## Known trade-offs
 
 - Applying a preset restarts Ares. Ares has no live preset reload.

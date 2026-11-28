@@ -8,6 +8,7 @@
 | [Ares compatibility](ares-compatibility.md) | Exactly what Easy-Ares depends on and how to adapt it |
 | [Development](development.md) | Build, test, fake Ares, manual testing, debugging |
 | [Auto-tune and safe defaults](auto-tune.md) | Proposed hardware detection, autofill, undo and tuning design |
+| [Ares builds and compatibility](ares-builds.md) | Proposed build detection, per-build options, config compatibility and kept builds |
 | [Handoff](handoff.md) | Current implementation state, known issues, next feature |
 | [Agent notes](../AGENTS.md) | Rules and extension points for coding agents |
 

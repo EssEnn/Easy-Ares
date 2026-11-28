@@ -128,3 +128,6 @@ A real example from development: a configured Ares binary at commit `29c277e`
 rejected `--vram` with `error: unknown option '--vram'`, while `0a8ffef`
 accepted it. Any hardware-default or tuning feature must probe `ares --help`
 and only emit supported options.
+
+The proposed design for per-build capabilities, config compatibility and
+keeping proven builds is in [ares-builds.md](ares-builds.md).

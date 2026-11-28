@@ -226,11 +226,14 @@ See `AGENTS.md` and `docs/development.md`.
 - [Ares compatibility](docs/ares-compatibility.md)
 - [Development](docs/development.md)
 - [Auto-tune and safe defaults — proposed](docs/auto-tune.md)
+- [Ares builds and config compatibility — proposed](docs/ares-builds.md)
 - [Handoff](docs/handoff.md)
 - [Agent notes](AGENTS.md)
 
 ## Roadmap
 
+- Ares build detection: show only the options the installed build accepts,
+  flag configs that a new build breaks, and keep proven builds to switch back to
 - Hardware-aware safe defaults and autofill
 - Config revisions, trash and undo
 - Auto-tune jobs for context and throughput

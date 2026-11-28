@@ -1,0 +1,590 @@
+# Ares builds, capabilities and config compatibility
+
+> **Status: proposed, not implemented.** This document is the plan for making
+> Easy-Ares aware of *which* Ares build it runs. The current code does not
+> contain the modules, endpoints or UI described here. Statements about
+> existing behavior are marked as such; everything else is planned work.
+
+All admin routes in this document are under `/_easy/api/v1`.
+
+## 1. Problem
+
+Ares has no releases. It changes every few commits, and its options change
+with it: flags are added, renamed, removed, change defaults or change meaning.
+Easy-Ares today assumes one fixed option catalog (`src/options.rs`) and one
+mutable binary path (`settings.ares.binary`).
+
+That fails in three ways:
+
+1. **Wrong options shown.** The dashboard offers every catalog option, even
+   ones the installed build does not accept. Saving one makes the next apply
+   fail. (Real example: Ares `29c277e` rejected `--vram`; `0a8ffef` accepts
+   it.)
+2. **Configs rot silently.** A config that loaded yesterday can fail after
+   `cargo build` in the Ares checkout replaces the binary, and nothing says
+   why until a restart fails.
+3. **No way back.** `~/ares/target/release/ares` is overwritten in place by
+   every Ares build. Once it is replaced, the build a config was proven on is
+   gone, so "go back to the version that worked" is impossible.
+
+## 2. What this feature adds
+
+1. **Build identity.** Every Ares binary is identified by the SHA-256 of its
+   bytes, plus the version, commit and date it reports.
+2. **Capabilities per build.** Easy-Ares parses `ares --help` for each build
+   and stores what options it accepts. The dashboard shows only those; save
+   and apply refuse options the build lacks.
+3. **Config provenance.** Each config records which builds it has actually
+   loaded on, and is checked against a new build before switching to it.
+4. **Build store.** A copy of each build that has successfully loaded a
+   config is kept. The user can switch Ares between the original and the
+   updated build, with automatic rollback.
+
+## 3. Decisions
+
+From the owner:
+
+| Decision | Value |
+|---|---|
+| Easy-Ares detects the Ares version | Yes, per binary |
+| The dashboard shows only options the running build supports | Yes |
+| Configs can go stale when Ares changes | Detect and report it; never fail silently |
+| Keep a copy of an Ares build once a model has run on it | Yes |
+| The user can choose the original or the updated build | Yes |
+
+Proposed defaults, to confirm with the owner before implementation:
+
+| Question | Proposal |
+|---|---|
+| When is a build "proven"? | When a config reaches `loaded` status in Ares' `/v1/models` on that build |
+| Is a new build adopted automatically? | No. Easy-Ares reports it and shows a compatibility check; the user switches |
+| Fallback if the new build fails to start the preset | Automatic rollback to the previous build and preset (same as apply today) |
+| How many unused builds are kept | 5, plus every build that is active, previous, or a config's last known good |
+| Per-config build pinning | Later phase; first version has one server-wide active build |
+| Where builds are stored | `~/.local/share/easy-ares/builds/`, or `<EASY_ARES_HOME>/builds/` when set |
+| Migration of renamed/removed options | Proposed as a diff, applied only on user confirmation, undoable |
+
+## 4. Non-goals
+
+- Building Ares. Easy-Ares never compiles, downloads or updates Ares.
+- Linking Ares crates (`AGENTS.md` rule 4 still holds).
+- Running two Ares builds at once. One process, one build, one preset.
+- Guessing semantic changes. `--help` says that a flag exists and what its
+  default is; it cannot say that `--kv q5` now means something different. Such
+  changes are recorded by hand in the rename/notes table (section 7.4).
+
+## 5. Vocabulary
+
+| Term | Meaning |
+|---|---|
+| Source path | The binary path the user configures, usually `~/ares/target/release/ares`. Mutable; watched for new builds. |
+| Build | One exact binary, identified by its content hash. Immutable once stored. |
+| Build id | The first 12 hex digits of the SHA-256, e.g. `b3f1c2d4e5f6`. The full hash is stored too. |
+| Active build | The build Ares is started from. |
+| Capabilities | The parsed option set of one build (flags, value kinds, defaults, groups). |
+| Proven / last known good | A build on which a config has reached `loaded`. |
+| Compatibility status | A config's standing against a given build (section 8.2). |
+
+## 6. Build identity
+
+### 6.1 Fingerprint
+
+For a binary at a path:
+
+1. Hash the file (SHA-256, streaming, in `spawn_blocking`).
+2. Run `<binary> --version`. Ares prints
+   `ares <version> (<commit>, <date>)`, e.g. `ares 0.0.1 (0a8ffef, 2026-11-28)`.
+   Parse it tolerantly: keep the raw string; version, commit and date are
+   optional.
+3. Run `<binary> --help` and keep the raw text.
+
+The commit alone is not an identity: two builds of the same commit with local
+edits, or with different build flags, report the same commit but differ in
+bytes. The hash is the identity; the commit is for display.
+
+Hash results are cached by `(path, size, mtime, inode)` so the stats loop and
+the dashboard do not rehash 115 MB repeatedly.
+
+### 6.2 Self-contained binary
+
+Verified on the development machine: the Ares release binary links only
+`libc`, `libm` and `libgcc_s`; CUDA is reached through the driver at runtime.
+A copy of the file is therefore a complete, runnable build. If Ares ever
+starts shipping side files (kernels, shaders, a `lib/` directory), the store
+must copy those too; the capability probe should record the `ldd` result
+so a change is noticed.
+
+### 6.3 New-build detection
+
+Easy-Ares checks the source path:
+
+- at startup;
+- when Settings → Ares binary changes;
+- every 30 s while the dashboard is open (cheap `stat`; hash only when
+  size/mtime/inode changed);
+- on `POST /ares/builds/scan`.
+
+When the source path's hash differs from every stored build, it is a **new
+build**. Easy-Ares fingerprints it, computes capabilities and a compatibility
+report for every config, and emits an SSE `builds` event. It does not switch to
+it.
+
+## 7. Capabilities
+
+### 7.1 Parsing `ares --help`
+
+The current help format (Ares `0a8ffef`) is regular:
+
+```text
+    Who may use the server.
+        --api-key <KEYS>       Keys a request must carry one of, separated by
+                               commas, ... [default: none, no key is asked for]
+        --split <KIND>         single: one device holds the model
+                               tensor: every device holds a slice of every block
+                               layer: every device holds a range of blocks
+                               [default: single on one device. ...]
+```
+
+Parser rules:
+
+- **Group heading:** a line indented 4 spaces that does not start with `-`.
+  The sentence is the group label.
+- **Option line:** indented, matches `(-x, )?--name( <PLACEHOLDER>)?` followed
+  by two or more spaces and the start of the description.
+- **Continuation:** following lines indented to the description column belong
+  to the same option.
+- **Default:** after joining the description, a trailing
+  `[default: ...]` (possibly wrapped across lines) is the default text.
+- **Switch:** an option with no placeholder takes no value (preset value
+  `true`/`false`).
+- **Value kind:** from the placeholder (`<PATH>`, `<FILE>`, `<TOKENS>`,
+  `<SECONDS>`, `<LIST>`, `<KIND>`, `<KEYS>`, `<ADDR>`, `<PORT>`, ...). Unknown
+  placeholders become `text`.
+- **Choices hint:** for `<KIND>`-style options, description lines of the form
+  `word: explanation` at the start of a line are recorded as choice hints.
+  They are hints only; validation does not reject a value outside them.
+
+The parser must be tolerant. An unparseable line is kept in a
+`parse_warnings` list, never fatal. The raw help is stored with the build so a
+better parser can re-run over old builds.
+
+### 7.2 Capability record
+
+Illustrative shape (values abbreviated):
+
+```json
+{
+  "build_id": "b3f1c2d4e5f6",
+  "parser_version": 1,
+  "flags": {
+    "vram":    { "value": "size", "placeholder": "SIZE", "group": "...",
+                 "default": "...", "switch": false },
+    "split":   { "value": "kind", "placeholder": "KIND", "group": "Where the model goes",
+                 "default": "single on one device...", "choices_hint": ["single", "tensor", "layer"] },
+    "log-text":{ "switch": true, "group": "...", "default": null }
+  },
+  "parse_warnings": []
+}
+```
+
+A switch such as `--log-text` has no `[default: ...]` in the help; its default
+is off.
+
+Stored as `capabilities.json` next to the build (section 9.1).
+
+### 7.3 Merging with the catalog
+
+`src/options.rs` stays the source of labels, tooltips, scopes, controls and
+restart behavior — the things `--help` cannot express well. Capabilities
+decide **existence** and **default**:
+
+| Catalog | Build | Result |
+|---|---|---|
+| present | present | shown; default taken from the build, catalog default as fallback |
+| present | absent | hidden in new configs; if a config uses it, shown as **unsupported in this build** |
+| absent | present | shown in the advanced section as a generic option, using the build's help text and value kind |
+| core preset key (`model`, `aliases`, `load-on-startup`, `idle-unload`) | — | always present |
+
+`GET /options` gains a `build` parameter (default: active build) and returns
+each option with `available`, `build_default` and `source` (`catalog`,
+`build`, `both`). The dashboard keeps reading the catalog from this endpoint;
+`web/app.js` still has no second copy of any option.
+
+The existing `GET /options/check` (current behavior: runs `ares --help` and
+diffs flags against the catalog) becomes a view over the stored capability
+record, keeping its response fields for compatibility.
+
+### 7.4 Renames and notes
+
+`--help` cannot tell a rename from a removal plus an addition. A small,
+hand-maintained table in `src/options.rs` records known changes:
+
+```rust
+pub struct OptionChange {
+    pub key: &'static str,          // old key
+    pub since_commit: &'static str, // first Ares commit with the change
+    pub kind: ChangeKind,           // Renamed(new_key) | Removed | Meaning(note)
+    pub note: &'static str,
+}
+```
+
+It is used only to propose migrations (section 8.3). Updating it is part of
+the existing "When Ares changes" checklist in `docs/ares-compatibility.md`.
+
+### 7.5 Enforcement
+
+- **Save:** a config option the active build lacks is rejected with an error
+  naming the option and the build (`option 'kv-swap' is not accepted by Ares
+  0a8ffef (b3f1c2d4e5f6)`), unless the user explicitly saves it as a draft for
+  another build.
+- **Apply / start:** `build_args` and the preset renderer refuse to emit any
+  flag or key that the target build lacks. This replaces "find out when Ares
+  exits with code 2".
+- **Server settings:** the same check covers server-scoped settings
+  (`vram`, `timeout`, `log-text`, ...), which `build_args` emits today without
+  checking.
+- **Environment:** Ares reads `ARES_*` environment variables as options. A
+  key in `settings.ares.env` that maps to an unknown option is reported as a
+  warning. Ares also reads a few non-option variables (`RUST_LOG`,
+  `ARES_LIBCUDA` for the driver library); the help text's closing paragraph
+  lists them, and the parser records them so they are not flagged.
+
+### 7.6 Relationship to auto-tune
+
+`docs/auto-tune.md` section 7.4 requires a capability probe before
+recommending any flag. This feature provides it. Auto-tune and safe defaults
+consume the capability record; they do not run their own `--help` parsing.
+Auto-tune fingerprints and the measured profile cache should use the build id
+instead of the bare Ares commit.
+
+## 8. Config compatibility
+
+### 8.1 Provenance metadata
+
+Each config gains metadata that is never rendered into the preset:
+
+```toml
+[configs.ares]
+pin = ""                          # "" = follow the active build (pinning: phase D)
+last_good_build = "b3f1c2d4e5f6"
+last_good_at = 1795890934
+verified_builds = ["b3f1c2d4e5f6", "9a8b7c6d5e4f"]   # bounded, newest first
+```
+
+A config is marked good on a build when, with that build active, Ares reports
+the config `loaded` in `/v1/models`. The stats loop already polls
+`/v1/models`, so this needs no new Ares calls.
+
+### 8.2 Compatibility status
+
+For a config C and a build B:
+
+| Status | Meaning |
+|---|---|
+| `verified` | C has loaded on B |
+| `compatible` | Every option of C exists in B; not yet loaded on B |
+| `needs-migration` | C uses an option B lacks, and the rename table proposes a fix |
+| `incompatible` | C uses an option B lacks, with no known fix |
+| `failed` | C was applied on B and failed to load (error and log tail kept) |
+
+The dashboard shows the status against the active build on every config, and
+a full matrix (configs × builds) on the builds page.
+
+### 8.3 Migration
+
+For `needs-migration` and `incompatible` configs Easy-Ares proposes a diff.
+Hypothetical example (these option changes and commits are invented):
+
+```text
+qwen38-27b against b3f1c2d4e5f6
+  - old-option = "x"       removed in <commit> (no replacement)
+  ~ old-name → new-name    renamed in <commit>
+```
+
+The user accepts or rejects each line. An accepted migration is a normal
+config edit: it creates a revision (the revision/undo system from
+`docs/auto-tune.md` section 11) and can be undone. Migration never runs
+automatically, and never changes sampling or chat options except by an
+explicit rename.
+
+## 9. Build store
+
+### 9.1 Layout
+
+```text
+~/.local/share/easy-ares/builds/
+  b3f1c2d4e5f6/
+    ares                 copy of the binary (reflink where the filesystem allows)
+    build.toml           identity and bookkeeping
+    help.txt             raw `ares --help`
+    capabilities.json    parsed capabilities
+```
+
+`build.toml`:
+
+```toml
+id = "b3f1c2d4e5f6"
+sha256 = "b3f1c2d4e5f6..."
+size = 114866104
+version = "0.0.1"
+commit = "0a8ffef"
+date = "2026-11-28"
+raw_version = "ares 0.0.1 (0a8ffef, 2026-11-28)"
+source_path = "/home/mo/ares/target/release/ares"
+imported_at = 1795890934
+first_good_at = 1795890990
+label = ""        # user label, e.g. "before KV rework"
+notes = ""
+```
+
+Copies are written to a temporary file in the same directory, hashed again,
+made read-only (`0555`) and renamed into place. A copy whose hash does not
+match is discarded. Use `cp --reflink=auto` semantics (`FICLONE` ioctl, with
+a normal copy as fallback) so btrfs/xfs copies cost no space until the source
+changes.
+
+### 9.2 When a build is stored
+
+A build is copied into the store when it first becomes **proven**: a config
+reaches `loaded` on it. Builds that were only probed are fingerprinted and
+cached in memory, not copied. The user can also import a build explicitly.
+
+### 9.3 Running from the store
+
+Once a build is stored, the supervisor starts Ares from the stored copy, not
+from the source path. This makes "the running build" exact: a `cargo build`
+in the Ares checkout cannot change the binary under a running or restarting
+Easy-Ares. The source path becomes the place new builds are discovered.
+
+`settings.ares.binary` keeps its current meaning for users who never use the
+store: if no build is active yet, Easy-Ares runs the source path as today.
+
+### 9.4 Switching builds
+
+`POST /ares/builds/{id}/activate` is an operation like apply:
+
+1. Load the target build's capabilities.
+2. Check every config. If any is `incompatible` or `needs-migration`, refuse
+   unless the request lists them in `exclude` (they are left out of the preset
+   and reported) or they were migrated first.
+3. Render the preset for the target build.
+4. Stop Ares.
+5. Start the target build with that preset and wait for `/health`.
+6. On failure, restart the previous build with the previous preset (the
+   existing rollback, extended from "preset" to "build + preset").
+7. On success, record the active build and the applied snapshot, then preload
+   the active config.
+
+The applied snapshot (`applied` in the store) gains the build id, so undo of
+the last apply (`docs/auto-tune.md` section 11.4) also restores the build.
+
+### 9.5 Retention
+
+Never deleted automatically:
+
+- the active build and the previously active build;
+- any build that is some config's `last_good_build` or `pin`;
+- any build with a user label.
+
+Of the remaining builds, the newest 5 (setting `ares.keep_unreferenced_builds`)
+are kept; older ones are removed. The builds page shows disk usage per build
+and in total (~115 MB each without reflinks). Manual deletion asks for
+confirmation and is refused for protected builds.
+
+### 9.6 First run after upgrade
+
+On the first start with this feature:
+
+1. Fingerprint the current `settings.ares.binary`.
+2. If Ares is running and healthy with the applied preset, import that build,
+   make it active, and mark each config that is currently `loaded` as good on
+   it (`last_good_at` = now, provenance `assumed: pre-existing`).
+3. Otherwise import nothing and wait for the first proven load.
+
+## 10. Settings and data model
+
+```toml
+[ares]
+binary = "/home/mo/ares/target/release/ares"  # source path (existing field)
+active_build = "b3f1c2d4e5f6"                 # "" = run the source path directly
+builds_dir = ""                               # "" = default location
+keep_unreferenced_builds = 5
+auto_fallback = true                          # roll back to the previous build on start failure
+on_new_build = "notify"                       # notify | adopt
+```
+
+`adopt` means: on the next apply/restart, use the newest compatible build
+(still with rollback). The proposed default is `notify`.
+
+## 11. API additions
+
+```text
+GET    /ares/builds                       list stored + detected builds, disk usage
+POST   /ares/builds/scan                  re-check the source path now
+POST   /ares/builds/import                { "path": "/abs/ares" } store a build explicitly
+GET    /ares/builds/{id}                  build.toml + compatibility of every config
+GET    /ares/builds/{id}/capabilities     parsed capability record
+GET    /ares/builds/{id}/help             raw help text
+PUT    /ares/builds/{id}                  { "label", "notes" }
+POST   /ares/builds/{id}/activate         operation; { "exclude": [config ids] }
+DELETE /ares/builds/{id}                  refused for protected builds
+
+GET    /options?build={id}                catalog merged with that build
+GET    /configs/{id}/compat?build={id}    status + proposed migration
+POST   /configs/{id}/migrate              { "build", "accept": [change ids] }
+```
+
+SSE gains a `builds` event (new build detected, build stored, build
+activated, compatibility changed). All routes use the existing admin auth and
+the `X-Easy-Ares-Request: 1` rule for mutations.
+
+## 12. UI
+
+- **Settings → Ares builds:** table of builds (label, version, commit, date,
+  short id, size, imported, last used, number of configs proven on it,
+  active/previous/new marker). Actions: activate, label, delete, view help.
+- **New-build banner:** "A new Ares build was found at `<source path>`:
+  `0b1c2d3` (2026-12-02). 3 configs compatible, 1 needs migration." Buttons:
+  review, switch, dismiss.
+- **Compatibility review:** the configs × builds matrix and each migration
+  diff, with per-line accept.
+- **Configurations page:** options the active build lacks are hidden for new
+  configs; existing values that the build lacks are shown in red with
+  "not in this build" and the migration action. A badge shows
+  "verified on 0a8ffef" or "untested on the current build".
+
+No new framework; vanilla JS as today.
+
+## 13. Code structure
+
+Proposed modules:
+
+```text
+src/builds.rs        fingerprint, store layout, import/copy, retention
+src/capabilities.rs  --help parser, capability record, catalog merge
+```
+
+Existing modules to extend:
+
+- `src/ares.rs` — `--version` parsing gets commit/date fields (it stays the
+  only place that knows Ares output shapes)
+- `src/options.rs` — `OptionChange` table; catalog merge entry points
+- `src/store.rs` — `[ares]` build settings, `[configs.ares]` provenance,
+  build id on the applied snapshot
+- `src/preset.rs` — render and `build_args` against a capability record;
+  refuse unsupported keys
+- `src/supervisor.rs` — start a given build path; apply/rollback over
+  build + preset
+- `src/stats.rs` — mark configs good when they reach `loaded`
+- `src/admin.rs` — routes and the `activate_build` operation
+- `src/bin/fake-ares.rs` — a `--help` that mirrors the Ares format, with
+  variants (section 15)
+
+## 14. Upstream asks for Ares
+
+Parsing human help text is the weakest part of this design. Since Ares and
+Easy-Ares are developed together, two small Ares additions would make it
+robust. Easy-Ares uses them when the capability probe finds them, and falls
+back to `--help` parsing otherwise.
+
+1. **`ares --help-json`** — every option with name, value kind, default,
+   scope (server/model/both), choices and, ideally, the commit that
+   introduced it.
+2. **`ares --check-preset <FILE>`** — parse and validate a preset (including
+   model files) and exit, without loading anything. Easy-Ares could then
+   validate a preset against the target build **before** stopping the running
+   Ares, which removes most rollback restarts.
+
+## 15. Testing
+
+All in Rust; no Python.
+
+Unit:
+
+- help parser against captured real help texts, stored as fixtures
+  (`tests/fixtures/ares-help/0a8ffef.txt`, and the older `29c277e` without
+  `--vram`)
+- version-string parsing, including missing commit/date
+- catalog merge table (section 7.3), every row
+- compatibility status for each case in section 8.2
+- rename table produces the expected migration diff
+- retention never selects a protected build
+
+Integration (fake Ares):
+
+- Fake Ares prints a help text in the Ares format. Variants are produced by
+  copying the fake binary and appending a marker to the copy (an ELF file
+  tolerates trailing bytes); the fake reads the marker from its own executable
+  to choose its version and help text. Each copy therefore has its own hash,
+  like a real new build.
+- new build detected at the source path → SSE event, no switch
+- first proven load stores the build; Ares then runs from the stored copy
+- activating a build whose help lacks an option a config uses is refused
+- activating a build that fails to start rolls back to the previous build and
+  preset
+- `build_args` never emits a flag the target build lacks
+
+Manual:
+
+- rebuild Ares from a newer commit, confirm detection, review, switch, and
+  switch back to the original build
+
+## 16. Phases
+
+### Phase A — Build identity and capabilities
+
+Deliver: fingerprinting, `--help` parser, capability record, `/options?build`,
+enforcement at save/apply, rework of `/options/check`.
+
+Acceptance:
+
+- the dashboard hides options the installed build lacks
+- saving or applying an unsupported option fails with a named error, before
+  Ares is stopped
+- `build_args` refuses unsupported server flags (the `--vram` case)
+
+This phase should land **before auto-tune Phase 1**, which depends on it.
+
+### Phase B — Build store and switching
+
+Deliver: store layout, copy-on-first-proven-load, run from the stored copy,
+new-build detection, builds page, activate with rollback, retention,
+first-run import.
+
+Acceptance:
+
+- rebuilding Ares does not change the running binary
+- the user can switch between two stored builds, and a failed switch rolls
+  back to the previous build and preset
+- retention keeps protected builds
+
+### Phase C — Config compatibility and migration
+
+Deliver: provenance metadata, compatibility statuses and matrix, rename table,
+migration diffs.
+
+Acceptance:
+
+- a config using a removed option is flagged before any switch
+- an accepted migration is undoable
+
+Depends on the revision system from auto-tune Phase 2 for undo.
+
+### Phase D — Per-config pinning
+
+A config may pin a build. Activating a pinned config whose build is not
+active restarts Ares on that build with only the configs compatible with it,
+like today's exclusive-VRAM restart. `/v1/models` shows favorites on other
+builds with status `needs-restart`. Built only if the server-wide switch
+proves insufficient.
+
+## 17. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Help format changes | Tolerant parser, stored raw help, parser version, upstream `--help-json` |
+| A flag keeps its name but changes meaning | Hand-maintained `OptionChange` notes; proven-build provenance shows what last worked |
+| Disk usage | Reflink copies, retention, size shown in UI |
+| Stored binary corrupted | Hash verified on copy and before each start |
+| Old build cannot read a newer model file | Shown as `failed` with the Ares log tail; the user picks another build |
+| Users confused by source path vs active build | Builds page shows both; banner explains new builds |

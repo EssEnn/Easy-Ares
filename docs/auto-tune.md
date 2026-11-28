@@ -196,6 +196,11 @@ flag makes apply fail.
 
 Also run the existing catalog coverage check and report drift.
 
+The capability probe itself is specified in [ares-builds.md](ares-builds.md)
+section 7 and is shared with that feature; auto-tune consumes its capability
+record rather than parsing `--help` itself. Fingerprints and profile keys
+should use its build id instead of the bare Ares commit.
+
 ### 7.5 Hardware fingerprint
 
 Hash stable fields:

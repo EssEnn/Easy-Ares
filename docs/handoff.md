@@ -75,6 +75,8 @@ or documentation. It is local user data.
 - MCP server
 - auto-tune and hardware-safe defaults (this is the next feature; see
   `docs/auto-tune.md`)
+- Ares build detection, per-build options and kept builds (proposed in
+  `docs/ares-builds.md`)
 - config revisions/trash/undo
 - request-level detailed tracing
 - TUI
@@ -170,7 +172,12 @@ http://127.0.0.1:8080
 - measured profiles
 - tuned config creation
 
-Read it before touching the config UI or store. The plan contains locked
+Read it before touching the config UI or store.
+
+`docs/ares-builds.md` proposes Ares build detection, per-build option
+filtering, config compatibility checks and a store of proven builds. Its
+Phase A (capability probe) is a prerequisite of auto-tune Phase 1, so start
+there. Confirm the proposed defaults in its section 3 with the owner first. The plan contains locked
 decisions; do not re-litigate them without the owner.
 
 ## Documentation map
@@ -185,6 +192,7 @@ decisions; do not re-litigate them without the owner.
 | `docs/ares-compatibility.md` | Ares assumptions and drift handling |
 | `docs/development.md` | Build/test/debug workflow |
 | `docs/auto-tune.md` | Proposed next feature |
+| `docs/ares-builds.md` | Proposed Ares build and compatibility design |
 | `docs/handoff.md` | This file |
 
 ## Rules for the next agent

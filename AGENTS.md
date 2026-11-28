@@ -51,6 +51,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
 | `docs/auto-tune.md` | Proposed hardware-safe defaults, autofill, undo and auto-tune |
+| `docs/ares-builds.md` | Proposed Ares build identity, per-build capabilities, config compatibility, build store |
 | `docs/handoff.md` | Current state and known issues for the next agent |
 | `docs/` | Architecture, configuration, API, compatibility, development |
 
@@ -201,3 +202,11 @@ future tuning fixtures stay in Rust.
 - Do not commit local data directories, generated presets, logs, tokens or
   model files.
 - The remote is `https://github.com/EssEnn/Easy-Ares`.
+
+## Planned: Ares builds and capabilities
+
+`docs/ares-builds.md` is the proposed design for detecting which Ares build is
+installed, showing only the options it accepts, checking configs against a new
+build and keeping proven builds to switch back to. Its Phase A (capabilities)
+should land before auto-tune Phase 1, which needs the capability probe. Its
+defaults in section 3 are proposals to confirm with the owner.
