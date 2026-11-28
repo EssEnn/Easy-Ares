@@ -225,14 +225,21 @@ See `AGENTS.md` and `docs/development.md`.
 - [Admin API](docs/admin-api.md)
 - [Ares compatibility](docs/ares-compatibility.md)
 - [Development](docs/development.md)
+- [Auto-tune and safe defaults — proposed](docs/auto-tune.md)
+- [Handoff](docs/handoff.md)
 - [Agent notes](AGENTS.md)
 
 ## Roadmap
 
+- Hardware-aware safe defaults and autofill
+- Config revisions, trash and undo
+- Auto-tune jobs for context and throughput
 - MCP server over stdio for agent control
 - More detailed request/stream statistics
-- Optional side-by-side configuration comparison
 - Native packaging and a systemd unit
+
+The next feature is specified in [docs/auto-tune.md](docs/auto-tune.md).
+Current state and handoff notes are in [docs/handoff.md](docs/handoff.md).
 
 ## License
 

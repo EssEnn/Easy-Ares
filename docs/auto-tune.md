@@ -1,0 +1,926 @@
+# Auto-tune and hardware-safe defaults
+
+> **Status: proposed, not implemented.** This document is the implementation
+> plan and handoff specification for the next agent. The current code does not
+> contain the modules, endpoints or UI described here. All statements about
+> existing behavior are marked as such; everything else is planned work.
+
+All admin routes in this document are under `/_easy/api/v1`.
+
+## 1. Purpose
+
+Easy-Ares currently treats every configuration as hand-authored. Users must
+guess context size, KV format, parallelism, placement, cache limits and memory
+caps for each model and GPU. That is exactly where Ares configurations fail:
+the model loads on the author's card but not on a 12 GiB card, or a context
+that fit before a driver update now fails, or a per-model RAM budget is too
+large.
+
+This feature adds two things:
+
+1. **Hardware-safe defaults** — when a configuration is created, Easy-Ares
+   detects the machine and prefills a conservative, explainable plan.
+2. **Auto-tune** — an explicit maintenance job that loads the model with
+   candidate settings, measures real memory and speed, and produces a new
+   tuned configuration.
+
+Auto-tune never silently replaces a configuration and never changes model
+quality settings.
+
+## 2. Locked decisions
+
+These were agreed with the project owner and must be preserved.
+
+| Decision | Value |
+|---|---|
+| Default tuning objective | `balanced` |
+| Downtime during tuning | Allowed |
+| Tuning result | A **new** config; never overwrite the source |
+| Tuning base | Any known config, or hardware defaults |
+| Copy source | Any known config, or hardware defaults |
+| Tuning scope | Runtime, memory, placement, cache, performance |
+| Sampling / chat template | **Not tuned** |
+| `expert-prune` | **Never** enabled automatically; it changes model output |
+| New-config defaults | Autofilled, editable, clearly marked |
+| Reset | Per field and whole runtime section |
+| Undo | Drafts, saved revisions, deletes, last apply |
+| Autofill source of sampling | Ares defaults |
+| Copy behavior | Copies everything, including sampling/chat settings |
+| Tuning base behavior | Copies everything, but only tunes runtime fields |
+
+Assumption that must remain true unless the owner changes it:
+
+- **Autofill from scratch leaves sampling and chat settings at Ares
+  defaults. Copying from an existing config copies everything. Tuning only
+  changes runtime/memory/performance fields.**
+
+## 3. Goals
+
+- Prevent first-load failures caused by guessed memory settings.
+- Make the first configuration useful without requiring Ares expertise.
+- Find the largest safe context and a good speed/context balance for the
+  actual hardware.
+- Keep every change explainable and reversible.
+- Make tuning results reusable through a measured profile cache.
+- Keep Easy-Ares a Rust application with a small JS dashboard and **no
+  Python**.
+
+## 4. Non-goals
+
+- Model quality tuning (temperature, top-p, min-p, DRY, mirostat, etc.).
+- Prompt/chat-template tuning.
+- Enabling output-changing options such as `expert-prune`.
+- Comparing model quality across checkpoints.
+- Multi-model scheduling optimization.
+- Running a second Ares instance while the active one serves (the first
+  version uses downtime; a future version may use idle GPUs).
+- Automatically applying a tuned config. Creation is automatic; activation is
+  a user action.
+
+## 5. Vocabulary
+
+| Term | Meaning |
+|---|---|
+| Hardware profile | Detected GPUs, CPU, RAM, storage, driver, Ares capabilities |
+| Model profile | GGUF metadata and file facts |
+| Recommendation | A proposed set of runtime options with reasons and estimates |
+| Safe defaults | Conservative recommendation used when no measured profile exists |
+| Tuning job | A maintenance operation that loads candidates and measures them |
+| Tuning report | Candidates, measurements, ranking, logs and recommendations |
+| Measured profile | Cached calibration values for one hardware/model/Ares tuple |
+| Revision | Immutable saved snapshot of a config |
+| Trash | Soft-deleted configs that can be restored |
+| Applied snapshot | The config set and preset Ares last started with |
+
+## 6. New code structure
+
+Proposed modules:
+
+```text
+src/hardware.rs       detection + hardware fingerprint + capability probe
+src/recommend.rs      safe-default and recommendation engine
+src/tuning.rs         tuning job state machine, candidate search, benchmarks
+src/history.rs        config revisions, trash, applied snapshots
+src/profile.rs        measured profile cache
+src/bench.rs          fixed benchmark requests and statistics
+web/                  UI additions only; no new framework
+```
+
+Existing modules to extend:
+
+- `src/gguf.rs` — more metadata fields (heads, KV heads, experts, etc.)
+- `src/admin.rs` — new routes and operation kinds
+- `src/store.rs` — config tuning metadata, trash, revision references
+- `src/preset.rs` — no semantic change, but tuning writes temporary presets
+- `src/supervisor.rs` — support starting a temporary Ares with a different
+  preset/port and stopping it without touching the active state
+- `src/stats.rs` — expose hardware/profile details if useful
+- `src/web.rs` / `web/app.js` — hardware card, recommended badges, undo,
+  history, trash, tuning wizard
+
+`src/ares.rs` remains the only place that knows Ares HTTP shapes.
+`src/options.rs` remains the catalog source of truth.
+
+## 7. Hardware detection
+
+### 7.1 GPU information
+
+Use NVML where available, with `nvidia-smi` as a fallback. Detection must not
+require CUDA headers at build time.
+
+Collect:
+
+- index, name, UUID (if available)
+- total VRAM and currently free VRAM
+- compute capability
+- driver version
+- display active
+- temperature, power limit, current power
+- ECC state
+- PCIe generation and width
+- memory held by other processes
+- GPU topology and peer access between pairs
+
+On the current development machine this yields:
+
+```text
+GPU 0: NVIDIA GeForce RTX 4080, 16376 MiB, compute 8.9, display disabled
+Driver 620.73.04
+```
+
+Ares supports Ampere (8.6) and Ada (8.9), and refuses other classes until
+tested. Ares support status must be reported prominently.
+
+### 7.2 CPU and host
+
+- CPU model
+- physical/logical cores
+- `avx2`, `avx512f`, `avx_vnni` flags
+- total and available RAM
+- swap
+- current load
+
+`avx_vnni` matters for Flash-Next experts computed on the CPU.
+
+### 7.3 Storage
+
+- free space for model directory and prompt-cache directory
+- SSD vs rotational device
+- free-space floor policy
+
+The cache recommendation must never fill the disk. Keep at least 20 GiB free
+after the configured cache size, and never set a cache larger than 40% of
+current free space.
+
+### 7.4 Ares capabilities
+
+Call the configured binary:
+
+- `ares --version`
+- `ares --help`
+
+Build a capability set:
+
+```text
+supports_vram_cap
+supports_mmproj_weights
+supports_image_max_tokens
+supports_expert_prune
+...
+```
+
+Only recommend flags that the installed binary accepts. This is not optional:
+during development, an older Ares binary (`29c277e`) rejected `--vram` while a
+newer one (`0a8ffef`) accepted it. A hardware default that assumes an absent
+flag makes apply fail.
+
+Also run the existing catalog coverage check and report drift.
+
+### 7.5 Hardware fingerprint
+
+Hash stable fields:
+
+- GPU names, UUIDs, VRAM, compute capability
+- driver version
+- Ares commit
+- OS architecture (not hostname)
+
+Used for profile cache keys and config provenance. Do not include transient
+values such as current temperature or free VRAM.
+
+## 8. Model metadata
+
+Extend `src/gguf.rs` beyond the current architecture/name/context/block count.
+
+Needed:
+
+- `general.architecture`
+- `{arch}.context_length`
+- `{arch}.block_count`
+- `{arch}.embedding_length`
+- `{arch}.attention.head_count`
+- `{arch}.attention.head_count_kv`
+- `{arch}.expert_count`
+- `{arch}.expert_used_count`
+- `general.file_type`
+- split parts and total file size
+- matching `mmproj` candidate
+- drafter/MTP file candidates
+
+Keep the parser bounded and defensive. It is a convenience and estimator, not
+a replacement for Ares' loader.
+
+## 9. Safe defaults engine
+
+### 9.1 Inputs
+
+- hardware profile
+- model metadata
+- Ares capabilities
+- optional measured model profile
+- optional base config
+- user constraints
+
+### 9.2 Budget calculation
+
+Pseudo-code:
+
+```text
+vram_total = sum of usable GPU VRAM
+display_reserve = 1.5 GiB if a display is active, else 0.5 GiB
+other_process_reserve = memory held by other processes (at least 0.5 GiB)
+vram_budget = vram_total - display_reserve - other_process_reserve - safety
+vram_budget = min(vram_budget, user_vram_max)
+
+ram_available = host available RAM
+ram_reserve = max(8 GiB, 15% of total RAM)
+ram_budget = ram_available - ram_reserve
+```
+
+Do not set a global VRAM cap lower than what the model needs; instead reduce
+context/KV/parallel until it fits.
+
+### 9.3 Defaults
+
+| Setting | Default |
+|---|---|
+| `vram` | computed budget, unless user defined an exclusive cap |
+| `ram` | computed model share when multiple models; otherwise empty or 80% available |
+| `context` | estimated safe value, rounded down to 1024; 32k fallback without profile |
+| `kv` | `q8` |
+| `parallel` | 1 |
+| `split` | single on one GPU; tensor on two when it fits and peer access exists; layer for MoE without peer |
+| `shares` | empty; Ares measures bandwidth |
+| `drafters` | `mtp` if present and exact; else `none` |
+| `draft-vocab` | existing matching file if present, else empty |
+| `expert-prune` | off |
+| `mmproj` | matching file if present |
+| `mmproj-weights` | `ram` on ≤16 GiB; `vram` on ≥24 GiB |
+| `image-max-tokens` | 1024 on 16 GiB, 2048 on 24 GiB, 4096 on 32 GiB+ |
+| `cache` | shared cache directory |
+| `cache-size` | `min(48G, 40% free space)`, with 20 GiB free-space floor |
+| `queue` | max(32, 2 × parallel) |
+| `watchdog` | 600 |
+| `generation-floor` | 20 |
+| `max-tokens` | min(32768, 25% of context) |
+| `load-on-startup` | false |
+| `favorite` | false |
+
+Sampling and chat settings are not part of autofill. They remain at Ares
+defaults unless copied from a base config.
+
+### 9.4 Estimates and reasons
+
+Every recommended option must carry:
+
+- value
+- estimate used to choose it
+- short human explanation
+- confidence: `estimated` or `measured`
+- timestamp / profile key when measured
+
+Example:
+
+```text
+context = 90112
+  27B weights ~10.5 GiB + q8 KV ~34.3 MiB/1k tokens
+  + projector ~0.19 GiB + safety headroom, under a 14.8 GiB cap.
+
+parallel = 1
+  a second sequence needs another ~150 MiB recurrent state
+  and would reduce the viable context.
+```
+
+The UI must never present a recommendation as measured unless a measured
+profile exists.
+
+### 9.5 Unknown hardware or model
+
+- Unknown Ares-unsupported GPU: show a warning; do not offer a “safe” plan that
+  Ares will refuse.
+- Unknown architecture: generic conservative defaults and a warning that Ares
+  may reject the model.
+- Missing `ares --help` capability: omit the option and explain why.
+- No NVML and no `nvidia-smi`: recommend nothing hardware-specific; require
+  manual settings.
+
+## 10. Autofill, reset and provenance
+
+### 10.1 New config flow
+
+1. User chooses a model.
+2. Easy-Ares reads model metadata and hardware.
+3. The runtime/memory fields autofill.
+4. Each field displays:
+   - **Recommended** (untouched autofill)
+   - **Modified** (user changed)
+   - **Inherited from `<config>`**
+5. A “why” line can be expanded per field.
+6. `Reset` on a field restores the recommended value.
+7. `Reset runtime to recommended` restores all tuning-scoped fields.
+
+Autofill must be explicit and editable; no hidden defaults at apply time.
+
+### 10.2 Existing configs
+
+Opening an existing config never overwrites it. It gets:
+
+- **Use recommended defaults** — preview diff, apply to the draft
+- **History**
+- **Undo**
+- **Auto-tune**
+
+Applying recommendations creates an undoable revision.
+
+### 10.3 Copy from an existing config
+
+New config and tuning both support:
+
+- Recommended defaults
+- Copy of an existing config
+- Empty / Ares defaults
+
+Copy copies all fields, including sampling, chat variables, aliases, idle
+unload and model path. The copy is a new config with provenance metadata.
+
+## 11. Undo system
+
+Four levels are required.
+
+### 11.1 Draft undo/redo
+
+Client-side only, before save:
+
+- `Ctrl+Z` / `Cmd+Z`
+- `Ctrl+Shift+Z` / `Cmd+Shift+Z`
+- undo after field reset, bulk reset, model change, copy
+- visible undo/redo buttons
+- a bounded action stack per open config
+
+### 11.2 Saved revision history
+
+Server-side snapshots:
+
+- every successful save creates a revision
+- keep last 20 per config
+- action label: edit / reset / copy / tuning / restore / import
+- timestamp and hardware fingerprint when relevant
+- history panel with diff and restore
+- “Undo last save” toast
+
+Proposed storage:
+
+```text
+~/.config/easy-ares/state/config-history.jsonl
+```
+
+Each line:
+
+```json
+{"at":1795890934,"action":"edit","config_id":"qwen38-27b","revision":4,"config":{...}}
+```
+
+Cap and compact the file. The main `easy-ares.toml` stays clean.
+
+API:
+
+```text
+GET  /configs/{id}/history
+GET  /configs/{id}/history/{revision}
+POST /configs/{id}/undo
+POST /configs/{id}/revisions/{revision}/restore
+```
+
+### 11.3 Delete + trash
+
+`DELETE /configs/{id}` is a soft delete by default:
+
+- config disappears from drafts/favorites immediately
+- running preset still has it until the next apply
+- “Configuration deleted — Undo” toast
+- Trash page: restore or permanently delete
+- auto-purge after 30 days
+- permanent delete requires confirmation
+
+API:
+
+```text
+GET    /trash
+POST   /trash/{id}/restore
+DELETE /trash/{id}
+```
+
+### 11.4 Applied-config undo
+
+Before each apply, save:
+
+- previous applied config snapshot
+- previous preset text
+- previous active config
+
+After success, show **Undo last apply**. It uses the same safe apply flow,
+restarts Ares with the previous preset and restores the active config.
+
+Keep the last 5 applied snapshots:
+
+```text
+GET  /applied/history
+POST /applied/{id}/restore
+```
+
+## 12. Auto-tune job
+
+### 12.1 Modes
+
+- `recommend` — instant, no Ares load
+- `context` — max safe context/KV
+- `performance` — decode/prompt/concurrency search
+- `balanced` — default
+
+### 12.2 Inputs
+
+```json
+{
+  "base_config_id": "qwen38-27b",
+  "model": "/models/Qwen3.8-27B-UD-IQ3_XXS.gguf",
+  "objective": "balanced",
+  "max_context": 131072,
+  "allowed_kv": ["q8", "q6", "q5"],
+  "allow_drafters": true,
+  "allow_lower_kv": false,
+  "max_vram": "14.8G",
+  "max_ram": "40G",
+  "time_budget_seconds": 900,
+  "max_loads": 12,
+  "allow_downtime": true
+}
+```
+
+`allow_downtime` must be true for the first version; the UI warns and asks for
+confirmation.
+
+### 12.3 State machine
+
+```text
+queued
+  ↓
+snapshotting
+  ↓
+maintenance-entering
+  ↓
+probing-candidate
+  ↓
+benchmarking
+  ↓
+ranking
+  ↓
+restoring
+  ↓
+done | failed | cancelled
+```
+
+Every transition is persisted and broadcast as `tuning` SSE events.
+
+### 12.4 Workflow
+
+1. Snapshot current applied config/preset.
+2. Enter maintenance mode; gateway returns `503 tuning` with `Retry-After`.
+3. Stop active Ares.
+4. Write a temporary single-model preset and choose a free tuning port.
+5. For each candidate:
+   - start Ares with the temporary preset
+   - wait for model status `loaded` (not merely `/health`)
+   - parse load-plan lines from JSON logs
+   - record load time, VRAM/RAM
+   - run fixed benchmark requests
+   - stop Ares
+6. Rank candidates by objective.
+7. Save report and measured profile.
+8. Restore original preset and restart Ares.
+9. Create the tuned config only after the job finishes; never auto-favorite or
+   auto-apply.
+
+### 12.5 Candidate search
+
+Budget: max 10–12 loads, default 900 seconds.
+
+Order:
+
+1. safe baseline
+2. context candidates:
+   - native context capped by user
+   - estimated safe context
+   - 75%, 50%, 32k, 16k
+   - binary search the boundary
+3. KV: q8 first; q6/q5 only with permission and a max-context objective
+4. parallel: 1, then 2, then 4 when memory allows
+5. drafters: `mtp` vs `none`
+6. batch/ubatch/window: small grid after a safe candidate
+7. image tokens: only when headroom exists
+
+Each candidate must be independent and deterministic.
+
+### 12.6 Benchmarks
+
+Use Ares response timings:
+
+- `timings.predicted_per_second`
+- `timings.prompt_per_second`
+- `timings.prompt_ms`
+- `draft_n`, `draft_n_accepted`
+- usage token counts
+
+Rules:
+
+- `temperature: 0`
+- fixed prompt
+- `ignore_eos: true`
+- `cache_prompt: false`
+- unique prompt per run
+- 3 runs; discard first; median
+- short output (e.g. 128 tokens), not a stress test
+
+Concurrency benchmark:
+
+- send `parallel` requests at once
+- sum delivered tokens/s
+- record slowest first token and failures
+
+### 12.7 Ranking
+
+`balanced` uses a weighted score:
+
+```text
+score = 0.55 * normalized_decode_tps
+      + 0.20 * normalized_prompt_tps
+      + 0.15 * normalized_context
+      + 0.10 * stability
+```
+
+`max-context` ranks context first, then decode.
+`max-speed` ranks decode first, then prompt.
+`max-parallel` ranks concurrent throughput, then decode.
+
+Never rank a candidate that failed to load or that exceeded a safety limit.
+
+### 12.8 Safety
+
+- one job at a time
+- explicit downtime confirmation
+- thermal/power abort (default 85 °C)
+- leave display and OS headroom
+- never enable `expert-prune`
+- never change sampling/chat/template
+- restore the original preset on cancel/failure
+- clean temporary ports/presets
+- preserve the tuning log in the report
+- no prompt logging (`--log-text` off)
+
+## 13. Measured profile cache
+
+Location:
+
+```text
+~/.config/easy-ares/profiles/<fingerprint>.json
+```
+
+Key:
+
+- GPU names/UUIDs/compute capability/VRAM
+- driver version
+- Ares commit
+- model file hash, quantization, split count
+- mmproj/drafter presence
+
+Store:
+
+- measured weights GiB
+- measured KV GiB per 1000 tokens
+- fixed overhead
+- largest safe context per VRAM cap
+- best parallel/drafters
+- benchmark results
+- created/updated timestamps
+
+Invalidate when model, Ares commit, GPU or driver changes.
+
+Recommendations use a measured profile when available; otherwise they say
+`estimated`.
+
+## 14. Data model changes
+
+Config gets UI-only metadata that is never rendered into the Ares preset:
+
+```toml
+[configs.tuning]
+source = "recommended"        # recommended | copy | auto-tune
+source_config = "qwen38-27b"
+source_revision = 4
+objective = "balanced"
+hardware_fingerprint = "..."
+ares_commit = "0a8ffef"
+measured = false
+created_at = 1795890934
+notes = "RTX 4080, 14.8G cap, 90k context"
+```
+
+The actual values remain in `[configs.options]`, explicit and editable.
+
+## 15. API additions
+
+```text
+GET  /_easy/api/v1/hardware
+POST /_easy/api/v1/hardware/refresh
+
+POST /_easy/api/v1/configs/recommend
+POST /_easy/api/v1/configs
+     optional: base_config_id, use_recommended
+GET  /_easy/api/v1/configs/{id}/history
+GET  /_easy/api/v1/configs/{id}/history/{revision}
+POST /_easy/api/v1/configs/{id}/undo
+POST /_easy/api/v1/configs/{id}/revisions/{revision}/restore
+
+DELETE /_easy/api/v1/configs/{id}          # soft delete
+GET    /_easy/api/v1/trash
+POST   /_easy/api/v1/trash/{id}/restore
+DELETE /_easy/api/v1/trash/{id}
+
+GET  /_easy/api/v1/applied/history
+POST /_easy/api/v1/applied/{id}/restore
+
+POST /_easy/api/v1/tuning/jobs
+GET  /_easy/api/v1/tuning/jobs
+GET  /_easy/api/v1/tuning/jobs/{id}
+POST /_easy/api/v1/tuning/jobs/{id}/cancel
+GET  /_easy/api/v1/profiles
+```
+
+All are admin-authenticated and use the existing tokenless-localhost /
+token-remote rules.
+
+### `/hardware` response
+
+```json
+{
+  "gpus": [
+    {
+      "index": 0,
+      "name": "NVIDIA GeForce RTX 4080",
+      "vram_total": 17171480576,
+      "compute_capability": "8.9",
+      "driver": "620.73.04",
+      "display_active": false,
+      "peer_group": null
+    }
+  ],
+  "cpu": {"cores": 8, "avx2": true, "avx_vnni": false},
+  "ram": {"total": 67224457216, "available": 54760833024},
+  "storage": {"free": 143881404416, "rotational": false},
+  "ares": {
+    "binary": "/home/mo/ares/target/release/ares",
+    "version": "ares 0.0.1 (0a8ffef, 2026-11-28)",
+    "supported": true,
+    "capabilities": ["vram", "mmproj-weights", "expert-prune"]
+  }
+}
+```
+
+### `/configs/recommend` response
+
+```json
+{
+  "model": "/models/Qwen3.8-27B-UD-IQ3_XXS.gguf",
+  "objective": "balanced",
+  "options": {
+    "context": 90112,
+    "kv": "q8",
+    "parallel": 1,
+    "ram": "16G",
+    "cache-size": "48G"
+  },
+  "reasons": {
+    "context": "weights + q8 KV + projector fit under the VRAM cap",
+    "parallel": "a second sequence would reduce viable context"
+  },
+  "estimates": {
+    "vram_gib": 13.5,
+    "ram_gib": 16,
+    "context": 90112
+  },
+  "confidence": "estimated"
+}
+```
+
+## 16. UI
+
+### Configurations page
+
+- Hardware card: GPU cards, VRAM, RAM, Ares version/support, refresh button.
+- New config: model + “Start from” (Recommended / Copy / Empty).
+- Recommended/Modified/Inherited badges.
+- Per-field reason and reset.
+- “Reset runtime to recommended”.
+- History panel.
+- Undo/redo in the editor.
+- Auto-tune button.
+
+### Auto-tune wizard
+
+- base config selector
+- model selector
+- objective: balanced (default), max context, max speed, max parallel
+- max context, allowed KV, allow drafters, time budget
+- downtime warning
+- progress:
+  - stage
+  - candidate number
+  - load time
+  - VRAM/RAM
+  - decode tok/s
+  - prompt tok/s
+  - log tail
+- results table and diff against base
+- actions:
+  - Create tuned config
+  - Apply tuned config
+  - Compare with base
+  - Discard
+
+### Trash and applied history
+
+- Trash page with restore/permanent delete.
+- Applied history with restore and undo-last-apply.
+
+## 17. Phases and acceptance criteria
+
+### Phase 1 — Hardware + safe defaults
+
+Deliver:
+
+- `src/hardware.rs`, expanded GGUF metadata, `src/recommend.rs`
+- `/hardware`, `/hardware/refresh`, `/configs/recommend`
+- autofill in new config
+- recommended/modified markers and reasons
+- reset runtime to recommended
+- capability-aware defaults
+
+Acceptance:
+
+- synthetic 12/16/24 GiB hardware yields different, valid plans
+- unsupported GPU/model produces a clear warning, not a broken preset
+- missing Ares capability removes the option
+- no Ares restart during autofill
+- unit tests cover estimation and capability filtering
+
+### Phase 2 — Undo foundation
+
+Deliver:
+
+- config revisions and history
+- draft undo/redo
+- trash/delete restore
+- applied history and undo-last-apply
+
+Acceptance:
+
+- edit → undo restores previous saved config
+- reset → undo restores values
+- delete → undo restores config and favorites
+- apply → undo restarts Ares with previous preset
+- history is bounded and survives restart
+
+### Phase 3 — Tuning infrastructure
+
+Deliver:
+
+- `src/tuning.rs`, job state machine, maintenance mode
+- temporary preset/port, load probing, log-plan parsing
+- report storage, SSE progress, cancel
+- automatic restore/rollback
+
+Acceptance:
+
+- successful job restores original Ares
+- failed candidate does not abort the whole job
+- cancellation restores original Ares
+- crash during tuning leaves a recoverable state
+- fake-Ares e2e tests cover success, failure, cancel, rollback
+
+### Phase 4 — Performance search + profiles
+
+Deliver:
+
+- context search, KV/parallel/drafter grid
+- benchmark requests and median statistics
+- measured profile cache
+- tuned config creation, comparison and apply
+- CLI and MCP later
+
+Acceptance:
+
+- tuned config is created, not overwritten
+- sampling/chat fields are identical to base
+- report shows candidate metrics and why the winner won
+- measured profile improves a second recommendation
+- no `expert-prune` in any generated config
+
+## 18. Testing
+
+### Unit
+
+- hardware budget calculations
+- context estimate with/without profile
+- candidates for 12/16/24 GiB and dual-GPU
+- capability filtering
+- recommendation reasons
+- config revision restore
+- trash restore
+- applied snapshot restore
+- ranking functions
+
+### Integration (fake Ares)
+
+- tuning job success
+- load failure for an oversized candidate
+- cancellation
+- rollback after failed restore
+- base config copy preserves sampling/chat
+- autofill endpoint shape
+- undo endpoints
+- no `expert-prune` emitted
+
+### Manual (real hardware)
+
+- RTX 4080 with Qwen3.8 27B IQ3_XXS 90k config
+- Flash-Next MoE with RAM tier
+- image request with mmproj
+- temperature/VRAM abort
+- tuning downtime and automatic restore
+
+## 19. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Ares exposes no plan-only API | Real load probes + parse plan logs + measured profiles |
+| Estimates are wrong | Conservative start, verify by loading, rollback |
+| Tuning causes downtime | Explicit consent, maintenance banner, automatic restore |
+| OOM or driver instability | Margins, one job, load budget, thermal abort |
+| Ares flags change | `ares --help` capability probe; catalog drift check |
+| Benchmark noise | Fixed prompts, cache disabled, repeated runs, median |
+| Profile cache stale | Fingerprint includes GPU, driver, model hash, Ares commit |
+| User loses edits | Draft undo + revisions + trash + applied undo |
+| Quality accidentally changes | Never tune sampling/chat; never enable expert-prune |
+| Disk full | Cache free-space floor and size cap |
+
+## 20. Handoff checklist
+
+Before starting:
+
+- [ ] Read `AGENTS.md`
+- [ ] Read `docs/architecture.md`
+- [ ] Read `docs/ares-compatibility.md`
+- [ ] Confirm the current Ares binary supports the flags you plan to emit
+- [ ] Keep the fake-Ares tests green
+- [ ] Do not add Python or a Node build step
+
+Implementation order:
+
+1. hardware detection and `GET /hardware`
+2. expand GGUF metadata
+3. recommendation engine + `/configs/recommend`
+4. autofill/reset UI
+5. revisions/trash/undo
+6. tuning job + maintenance mode
+7. search/benchmark/profiles
+8. tuned config creation and comparison
+9. CLI/MCP
+
+Definition of done for this feature:
+
+- A new model can be configured from hardware defaults without manual
+  memory guessing.
+- A user can reset/undo every accidental change.
+- Auto-tune produces a new measured config and restores the previous
+  configuration.
+- Sampling and chat behavior are never changed by autofill or tuning.
+- All tests and clippy pass; documentation is updated.

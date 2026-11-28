@@ -211,3 +211,23 @@ validator.
   preset keeps it until the next apply.
 - The settings file can be exported/imported through the API. Treat it as a
   secret because it contains tokens and API keys.
+
+## Planned: tuning metadata (not implemented)
+
+The auto-tune design adds UI-only metadata to a config, never rendered into
+the Ares preset:
+
+```toml
+[configs.tuning]
+source = "recommended"        # recommended | copy | auto-tune
+source_config = "qwen38-27b"
+source_revision = 4
+objective = "balanced"
+hardware_fingerprint = "..."
+ares_commit = "0a8ffef"
+measured = false
+created_at = 1795890934
+```
+
+The actual Ares values stay in `[configs.options]` and remain editable. See
+[auto-tune.md](auto-tune.md) for the full design.

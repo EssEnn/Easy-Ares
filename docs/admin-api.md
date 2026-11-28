@@ -380,6 +380,35 @@ Easy-Ares version information.
 - `accept-encoding` is forced to `identity`; encoding headers are not forwarded.
 - `/health` is answered by Easy-Ares and reports the upstream state.
 
+## Planned: hardware, undo and tuning endpoints (not implemented)
+
+The next feature adds these routes. They are documented here so the handoff is
+complete, but they do not exist in the current binary.
+
+```text
+GET  /hardware
+POST /hardware/refresh
+POST /configs/recommend
+POST /configs                       # optional base_config_id / use_recommended
+GET  /configs/{id}/history
+POST /configs/{id}/undo
+POST /configs/{id}/revisions/{rev}/restore
+DELETE /configs/{id}                # soft delete
+GET  /trash
+POST /trash/{id}/restore
+DELETE /trash/{id}
+GET  /applied/history
+POST /applied/{id}/restore
+POST /tuning/jobs
+GET  /tuning/jobs
+GET  /tuning/jobs/{id}
+POST /tuning/jobs/{id}/cancel
+GET  /profiles
+```
+
+The full request/response shapes and the job state machine are in
+[auto-tune.md](auto-tune.md).
+
 ## Future MCP
 
 The stable admin API is the intended transport for an MCP server. Planned tools:

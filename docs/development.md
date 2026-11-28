@@ -98,6 +98,16 @@ that increase on chat requests.
    - stopping Ares and pressing Start works
    - a deliberately invalid option makes apply fail and roll back
 
+## Next feature
+
+Before starting the hardware/auto-tune work, read:
+
+- [auto-tune.md](auto-tune.md) — complete specification and phased plan
+- [handoff.md](handoff.md) — current state, known issues and file map
+
+The locked rules are also in `AGENTS.md`. Do not add Python probes or a Node
+build step.
+
 ## Debugging
 
 - Easy-Ares logs use `tracing`; set `RUST_LOG=debug`.

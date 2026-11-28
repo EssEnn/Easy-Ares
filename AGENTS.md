@@ -50,6 +50,8 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/web.rs` | Embedded dashboard assets |
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
+| `docs/auto-tune.md` | Proposed hardware-safe defaults, autofill, undo and auto-tune |
+| `docs/handoff.md` | Current state and known issues for the next agent |
 | `docs/` | Architecture, configuration, API, compatibility, development |
 
 ## Ares integration rules
@@ -176,6 +178,21 @@ Update the relevant file when behavior changes:
 
 If a change makes an older statement false, delete it rather than adding a
 contradictory note.
+
+## Next feature: auto-tune and safe defaults
+
+`docs/auto-tune.md` is the agreed specification. Locked decisions:
+
+- default objective `balanced`
+- tuning may stop Ares; downtime is accepted
+- tuning creates a new config, never overwrites the source
+- any known config can be a tuning base or a copy source
+- tune only runtime/memory/performance, never sampling/chat behavior
+- new configs autofill hardware-safe defaults
+- reset and undo are required at draft, saved-revision, delete and apply levels
+
+Do not add Python for probing, benchmarking or scripting. The fake Ares and
+future tuning fixtures stay in Rust.
 
 ## Commits
 

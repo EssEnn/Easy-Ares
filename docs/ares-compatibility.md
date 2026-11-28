@@ -91,16 +91,18 @@ table; they are validated generically and passed through to Ares.
 ## When Ares changes
 
 1. Read the Ares `docs/user/options.md` and `crates/server/src/options.rs`.
-2. Update `src/options.rs` scopes, defaults, controls and help.
-3. Update `src/ares.rs` only if an HTTP shape changed.
-4. Update `src/preset.rs` only if preset rendering changed.
-5. Update this document with the new tested commit.
-6. Run:
+2. Run `ares --help` and update the capability probe. Never emit a flag the
+   installed binary does not accept; a stale binary can reject a newer flag.
+3. Update `src/options.rs` scopes, defaults, controls and help.
+4. Update `src/ares.rs` only if an HTTP shape changed.
+5. Update `src/preset.rs` only if preset rendering changed.
+6. Update this document with the new tested commit.
+7. Run:
    ```sh
    cargo test --all-features
    cargo clippy --all-targets --all-features -- -D warnings
    ```
-7. Run a manual test against a real Ares build: health, model list, one chat,
+8. Run a manual test against a real Ares build: health, model list, one chat,
    one stream, load/unload, apply/rollback.
 
 ## Known limitations
@@ -121,3 +123,8 @@ table; they are validated generically and passed through to Ares.
 Easy-Ares runs `ares --version` when starting and exposes it in `/status` and
 the process state. It does not block startup on a mismatch. Use `doctor` and
 `GET /options/check` after upgrading Ares.
+
+A real example from development: a configured Ares binary at commit `29c277e`
+rejected `--vram` with `error: unknown option '--vram'`, while `0a8ffef`
+accepted it. Any hardware-default or tuning feature must probe `ares --help`
+and only emit supported options.

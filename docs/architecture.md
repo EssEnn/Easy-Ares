@@ -254,6 +254,21 @@ Ares is experimental. The repository is arranged so upstream changes are local:
 The option catalog drives the dashboard, so adding a normal option does not
 require a second copy in JavaScript.
 
+## Planned: hardware-aware defaults and auto-tune
+
+The next feature, specified in [auto-tune.md](auto-tune.md), adds:
+
+- a hardware detection module (GPUs, CPU, RAM, storage, Ares capabilities)
+- expanded GGUF metadata for memory estimation
+- a recommendation engine that autofills runtime/memory fields for new configs
+- config revisions, trash, and undo at draft/save/delete/apply levels
+- a tuning job that stops Ares, loads candidate settings, measures real
+  memory and speed, and creates a new tuned config
+- a measured profile cache keyed by hardware/model/Ares fingerprint
+
+It does not tune sampling or chat behavior, and it never enables
+`expert-prune`. The current code does not yet contain these modules.
+
 ## Known trade-offs
 
 - Applying a preset restarts Ares. Ares has no live preset reload.
