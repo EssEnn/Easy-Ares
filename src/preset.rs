@@ -323,3 +323,69 @@ pub fn warnings(data: &FileData) -> Vec<String> {
     }
     warnings
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Config;
+
+    fn data() -> FileData {
+        let mut data = FileData::default();
+        data.ares.binary = "/bin/true".into();
+        data.ares.internal_listen = "127.0.0.1:18000".into();
+        data.configs.push(Config {
+            id: "demo".into(),
+            name: "Demo".into(),
+            model: "/models/demo.gguf".into(),
+            favorite: true,
+            aliases: vec!["default".into()],
+            options: [
+                ("context".to_string(), serde_json::json!(32768)),
+                ("kv".to_string(), serde_json::json!("q5")),
+                ("chat-var".to_string(), serde_json::json!(["a=b", "c=d"])),
+            ]
+            .into_iter()
+            .collect(),
+            created_at: 1,
+            updated_at: 1,
+            ..Config::default()
+        });
+        data
+    }
+
+    #[test]
+    fn renders_a_deterministic_section() {
+        let data = data();
+        let preset = render_preset_for_ares(&data).unwrap();
+        assert!(preset.contains("[demo]"));
+        assert!(preset.contains("model = /models/demo.gguf"));
+        assert!(preset.contains("aliases = default"));
+        assert!(preset.contains("context = 32768"));
+        assert!(preset.contains("kv = q5"));
+        assert!(preset.contains("chat-var = a=b"));
+        assert!(preset.contains("chat-var = c=d"));
+        assert_eq!(preset, render_preset_for_ares(&data).unwrap());
+        assert_eq!(preset_hash(&preset).len(), 64);
+    }
+
+    #[test]
+    fn an_exclusive_vram_becomes_a_server_argument() {
+        let mut data = data();
+        data.configs[0].exclusive_vram = "10G".into();
+        data.active = Some("demo".into());
+        let args = build_args(
+            &data,
+            std::path::Path::new("/tmp/preset.ini"),
+            active_vram(&data),
+        )
+        .unwrap();
+        assert!(args.windows(2).any(|w| w == ["--vram", "10G"]));
+    }
+
+    #[test]
+    fn managed_extra_arguments_are_refused() {
+        let mut data = data();
+        data.ares.extra_args.push("--port".into());
+        assert!(build_args(&data, std::path::Path::new("/tmp/preset.ini"), None).is_err());
+    }
+}

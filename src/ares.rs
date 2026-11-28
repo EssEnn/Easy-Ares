@@ -5,6 +5,9 @@ use serde_json::Value;
 
 use crate::store::FileData;
 
+/// The Ares main commit this build was developed and tested against.
+pub const TESTED_ARES_COMMIT: &str = "0a8ffef5ddc7a62fef52bd97e0b83668f7b2d6bd";
+
 #[derive(Clone)]
 pub struct AresClient {
     pub http: reqwest::Client,

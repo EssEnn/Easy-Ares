@@ -268,7 +268,7 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
     let mut headers = HeaderMap::new();
     for (name, value) in response.headers().iter() {
         let name_text = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&name_text.as_str()) || name_text == "content-encoding" {
+        if HOP_BY_HOP.contains(&name_text.as_str()) {
             continue;
         }
         if let Ok(name) = HeaderName::from_bytes(name.as_str().as_bytes())
@@ -299,7 +299,14 @@ fn api_key_error(state: &AppState, headers: &HeaderMap) -> Option<Response> {
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
-    if bearer == Some(key) || x_api == Some(key) {
+    let valid = |candidate: Option<&str>| {
+        candidate.is_some_and(|candidate| {
+            key.split(',')
+                .map(str::trim)
+                .any(|allowed| !allowed.is_empty() && allowed == candidate)
+        })
+    };
+    if valid(bearer) || valid(x_api) {
         None
     } else {
         Some(openai_error(

@@ -177,7 +177,7 @@ async fn version() -> Response {
     Json(json!({
         "name": "easy-ares",
         "version": env!("CARGO_PKG_VERSION"),
-        "ares_test_commit": env!("CARGO_PKG_VERSION"),
+        "ares_test_commit": crate::ares::TESTED_ARES_COMMIT,
     }))
     .into_response()
 }

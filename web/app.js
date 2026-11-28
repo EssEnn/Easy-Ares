@@ -1245,6 +1245,10 @@ async function saveSettings(event) {
     const result = await api('/_easy/api/v1/settings', { method: 'PUT', body: payload });
     state.settings = await api('/_easy/api/v1/settings');
     const notes = [];
+    if (result.admin_token) {
+      state.token = result.admin_token;
+      localStorage.setItem('easy-ares-admin-token', state.token);
+    }
     if (result.ares_restart_required) notes.push('Ares must be restarted to apply the runtime changes.');
     if (result.easy_ares_restart_required) notes.push('Restart Easy-Ares to bind the new listen address.');
     $('#settings-note').textContent = notes.length ? notes.join(' ') : 'Settings saved.';
@@ -1386,6 +1390,10 @@ async function boot() {
   shell();
   try {
     state.bootstrap = await fetch('/_easy/api/v1/bootstrap').then((r) => r.json());
+    if (!localStorage.getItem('easy-ares-theme') && state.bootstrap?.default_theme) {
+      state.theme = state.bootstrap.default_theme;
+      applyTheme();
+    }
   } catch {
     state.bootstrap = null;
   }
