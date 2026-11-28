@@ -55,6 +55,9 @@ cargo test --all-features
 5. checks `/v1/models`, JSON chat, streaming chat, tokenless local admin
    authentication and the cross-site protection header
 
+The same file also tests the apply rollback paths: Ares rejecting the new
+preset, a startup timeout, and a failed first apply with nothing to restore.
+
 It does not need a GPU.
 
 ### Fake Ares
@@ -80,6 +83,10 @@ It serves:
 
 It reads model sections from the preset file. Metrics are static-ish counters
 that increase on chat requests.
+
+Like Ares, it exits with code 2 when a section names a model file that does
+not exist. A section with `fake-unhealthy = true` makes `/health` return 503,
+which exercises the startup timeout.
 
 ## Manual test against real Ares
 

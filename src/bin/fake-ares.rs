@@ -32,10 +32,12 @@ struct Model {
     context_length: u64,
     options: BTreeMap<String, String>,
     loaded: bool,
+    model_path: Option<String>,
 }
 
 #[derive(Clone)]
 struct App {
+    unhealthy: bool,
     models: Arc<RwLock<Vec<Model>>>,
     requests: Arc<AtomicU64>,
     prompt_tokens: Arc<AtomicU64>,
@@ -71,6 +73,21 @@ async fn main() {
         }
     }
     let mut models = preset.as_deref().map(read_preset).unwrap_or_default();
+    // Like Ares, refuse to start when a section names a model file that does
+    // not exist. Tests use this to exercise the apply rollback path.
+    for model in &models {
+        if let Some(path) = &model.model_path
+            && !std::path::Path::new(path).exists()
+        {
+            eprintln!("error: model file for [{}] not found: {path}", model.id);
+            std::process::exit(2);
+        }
+    }
+    // `fake-unhealthy = true` in any section keeps /health failing, which
+    // exercises the startup-timeout path.
+    let unhealthy = models
+        .iter()
+        .any(|m| m.options.get("fake-unhealthy").is_some_and(|v| v == "true"));
     if models.is_empty() {
         models.push(Model {
             id: "fake".into(),
@@ -78,6 +95,7 @@ async fn main() {
             context_length: 32768,
             options: BTreeMap::new(),
             loaded: true,
+            model_path: None,
         });
     } else if let Some(first) = models.first_mut() {
         first.loaded = true;
@@ -89,6 +107,7 @@ async fn main() {
         );
     }
     let app = App {
+        unhealthy,
         models: Arc::new(RwLock::new(models)),
         requests: Arc::new(AtomicU64::new(42)),
         prompt_tokens: Arc::new(AtomicU64::new(12_345)),
@@ -141,6 +160,7 @@ fn read_preset(path: &str) -> Vec<Model> {
                 context_length: 32768,
                 options: BTreeMap::new(),
                 loaded: false,
+                model_path: None,
             });
         } else if let Some((key, value)) = line.split_once('=') {
             let Some(model) = current.as_mut() else {
@@ -161,7 +181,7 @@ fn read_preset(path: &str) -> Vec<Model> {
                     model.context_length = value.parse().unwrap_or(32768);
                     model.options.insert(key.to_owned(), value.to_owned());
                 }
-                "model" => {}
+                "model" => model.model_path = Some(value.to_owned()),
                 _ => {
                     model.options.insert(key.to_owned(), value.to_owned());
                 }
@@ -174,8 +194,15 @@ fn read_preset(path: &str) -> Vec<Model> {
     models
 }
 
-async fn health() -> Json<Value> {
-    Json(json!({ "status": "ok" }))
+async fn health(State(app): State<App>) -> Response {
+    if app.unhealthy {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "loading" })),
+        )
+            .into_response();
+    }
+    Json(json!({ "status": "ok" })).into_response()
 }
 
 async fn list_models(State(app): State<App>) -> Json<Value> {
@@ -298,6 +325,3 @@ async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
     }))
     .into_response()
 }
-
-#[allow(dead_code)]
-fn _status(_: StatusCode) {}

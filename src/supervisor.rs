@@ -148,40 +148,73 @@ impl Supervisor {
         self.start_locked().await
     }
 
-    /// Write a new preset and restart Ares. If the new image does not come up,
-    /// restore the previous preset and start it again.
+    /// Stop Ares, install a new preset and start it again. The order matters:
+    /// a running Ares must never be left pointing at a preset file it did not
+    /// read. If the new preset does not come up, restore the previous one and
+    /// start it again.
     pub async fn apply(&self, new_preset: &str) -> Result<()> {
         let _guard = self.inner.op.lock().await;
-        let old = std::fs::read_to_string(&self.inner.store.paths.preset).ok();
-        crate::util::atomic_write(&self.inner.store.paths.preset, new_preset.as_bytes())?;
-        if let Some(old) = &old {
-            let _ =
-                crate::util::atomic_write(&self.inner.store.paths.preset_previous, old.as_bytes());
+        let paths = &self.inner.store.paths;
+        let old = std::fs::read_to_string(&paths.preset).ok();
+
+        // 1. Stop first. Nothing has been written yet, so a failed stop leaves
+        //    the running Ares and its preset untouched.
+        self.stop_locked().await?;
+
+        // 2. Keep the previous preset before replacing it, so a crash between
+        //    the two writes cannot lose the only good copy.
+        if let Some(old) = &old
+            && let Err(error) = crate::util::atomic_write(&paths.preset_previous, old.as_bytes())
+        {
+            let error = anyhow::Error::new(error).context("saving the previous preset");
+            return Err(self.restart_previous(error, true).await);
         }
-        if let Err(error) = self.stop_locked().await {
-            if let Some(old) = old {
-                let _ = crate::util::atomic_write(&self.inner.store.paths.preset, old.as_bytes());
-            }
-            return Err(error);
+        if let Err(error) = crate::util::atomic_write(&paths.preset, new_preset.as_bytes()) {
+            // The atomic write left the old preset in place; bring it back up.
+            let error = anyhow::Error::new(error).context("writing the new preset");
+            return Err(self.restart_previous(error, old.is_some()).await);
         }
+
+        // 3. Start the new preset; on failure roll back.
         match self.start_locked().await {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.append_log("easy-ares", format!("apply failed: {error}"));
-                if let Some(old) = old {
-                    let _ =
-                        crate::util::atomic_write(&self.inner.store.paths.preset, old.as_bytes());
-                    match self.start_locked().await {
-                        Ok(()) => anyhow::bail!(
-                            "{error}; the previous preset was restored and Ares restarted"
-                        ),
-                        Err(again) => anyhow::bail!(
-                            "{error}; restoring the previous preset also failed: {again}"
-                        ),
+                match &old {
+                    Some(old) => {
+                        if let Err(restore) =
+                            crate::util::atomic_write(&paths.preset, old.as_bytes())
+                        {
+                            anyhow::bail!(
+                                "{error:#}; restoring the previous preset failed: {restore}"
+                            );
+                        }
+                        Err(self.restart_previous(error, true).await)
+                    }
+                    None => {
+                        // First apply: there is nothing to roll back to. Remove
+                        // the rejected preset so a later start cannot pick it up.
+                        let _ = std::fs::remove_file(&paths.preset);
+                        Err(error.context("no previous preset to restore; Ares is stopped"))
                     }
                 }
-                Err(error)
             }
+        }
+    }
+
+    /// Start Ares on the preset currently on disk after a failed apply and
+    /// fold the outcome into the original error.
+    async fn restart_previous(&self, error: anyhow::Error, had_previous: bool) -> anyhow::Error {
+        if !had_previous {
+            return error;
+        }
+        match self.start_locked().await {
+            Ok(()) => {
+                anyhow::anyhow!("{error:#}; the previous preset was restored and Ares restarted")
+            }
+            Err(again) => anyhow::anyhow!(
+                "{error:#}; the previous preset was restored but Ares failed to start: {again:#}"
+            ),
         }
     }
 
@@ -364,8 +397,11 @@ impl Supervisor {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
-                if let Some(pid) = pid {
-                    let _ = signal(pid, libc::SIGTERM);
+                // Wait for the unhealthy child to exit. Returning while its
+                // pid is still recorded would make a following start (for
+                // example an apply rollback) believe Ares is already running.
+                if let Err(error) = self.stop_locked().await {
+                    self.append_log("easy-ares", format!("stopping unhealthy Ares: {error}"));
                 }
                 self.set_state(|state| {
                     state.desired = false;

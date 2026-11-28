@@ -1,6 +1,4 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{Method, StatusCode, header};
@@ -15,12 +13,12 @@ use serde_json::{Value, json};
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::ares::AresClient;
-use crate::gateway::{json_error, openai_error};
+use crate::gateway::json_error;
 use crate::options;
 use crate::preset;
 use crate::state::AppState;
 use crate::store::{AresSettings, Config, ModelSettings, ServerSettings, UiSettings, parse_listen};
-use crate::util::{atomic_write, expand_path, now_secs, random_token, valid_id, which};
+use crate::util::{expand_path, now_secs, random_token, valid_id, which};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -753,11 +751,10 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
         if state.supervisor.state().pid.is_none() {
             state.supervisor.start().await?;
         }
-        if let Some(active) = data.active.clone() {
-            let client = AresClient::from_settings(&state.store.snapshot());
-            let _ = client.load(&active).await;
-        }
-        return Ok("preset unchanged; applied metadata refreshed".into());
+        let note = preload_active(state, data.active.as_deref()).await;
+        return Ok(format!(
+            "preset unchanged; applied metadata refreshed{note}"
+        ));
     }
 
     let result = state.supervisor.apply(&preset_text).await;
@@ -771,11 +768,8 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
                 });
                 Ok(())
             })?;
-            if let Some(active) = data.active.clone() {
-                let client = AresClient::from_settings(&state.store.snapshot());
-                let _ = client.load(&active).await;
-            }
-            Ok("configuration applied; Ares restarted".into())
+            let note = preload_active(state, data.active.as_deref()).await;
+            Ok(format!("configuration applied; Ares restarted{note}"))
         }
         Err(error) => {
             let _ = state.store.update(|data| {
@@ -783,6 +777,26 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
                 Ok(())
             });
             Err(error)
+        }
+    }
+}
+
+/// Load the active configuration after an apply. The apply itself already
+/// succeeded, so a load failure does not fail the operation, but it is
+/// reported in the operation message instead of being dropped.
+async fn preload_active(state: &AppState, active: Option<&str>) -> String {
+    let Some(active) = active else {
+        return String::new();
+    };
+    let client = AresClient::from_settings(&state.store.snapshot());
+    match client.load(active).await {
+        Ok(()) => String::new(),
+        Err(error) => {
+            tracing::warn!(
+                config = active,
+                "preloading the active config failed: {error:#}"
+            );
+            format!("; preloading '{active}' failed: {error:#}")
         }
     }
 }
@@ -1216,21 +1230,3 @@ async fn doctor(State(state): State<AppState>) -> Response {
     }));
     Json(json!({ "checks": checks })).into_response()
 }
-
-// A small helper for handlers that need to return an OpenAI-shaped error on a
-// public route and a simple error elsewhere.
-#[allow(dead_code)]
-fn _unused(status: StatusCode, message: &str) -> Response {
-    openai_error(status, "error", message)
-}
-
-#[allow(dead_code)]
-fn _atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    atomic_write(path, bytes)
-}
-
-#[allow(dead_code)]
-fn _path(_: PathBuf) {}
-
-#[allow(dead_code)]
-fn _duration(_: Duration) {}

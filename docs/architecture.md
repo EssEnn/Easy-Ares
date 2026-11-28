@@ -135,17 +135,21 @@ Details:
 
 `Supervisor::apply` receives the rendered preset:
 
-1. read and keep the current preset
-2. write the new preset
-3. stop Ares
-4. start it and wait for health
-5. on start failure, restore the previous preset and start it again
+1. read the current preset
+2. stop Ares; a failed stop returns before anything is written
+3. save the current preset as `preset.previous.ini`, then write the new one
+4. start Ares and wait for health; a startup timeout waits for the unhealthy
+   child to exit before returning
+5. on start failure, restore the previous preset and start it again; on a
+   first apply with no previous preset, remove the rejected preset and leave
+   Ares stopped
 6. return a useful error with the captured log tail
 
 The admin `apply` operation validates configurations first, renders and hashes
 the preset, then calls the supervisor. A successful apply records an applied
 snapshot. A no-op (same hash) only refreshes metadata and starts Ares if it was
-stopped.
+stopped. After either, the active configuration is preloaded; a preload
+failure does not fail the operation but is appended to its message.
 
 ### Gateway (`src/gateway.rs`)
 

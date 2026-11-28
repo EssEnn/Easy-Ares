@@ -186,3 +186,147 @@ async fn gateway_and_supervisor_work_against_the_fake_ares() {
     state.supervisor.stop().await.expect("stop fake Ares");
     server.abort();
 }
+
+/// A store wired to the fake Ares with one valid configuration. When
+/// `write_initial` is true a good preset is already installed, as after a
+/// previous successful apply.
+fn fake_store(write_initial: bool) -> (Arc<Store>, std::path::PathBuf) {
+    let home = std::env::temp_dir().join(format!("easy-ares-e2e-{}", random_token()));
+    std::fs::create_dir_all(home.join("state")).unwrap();
+    let model = home.join("model.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    let store = Arc::new(Store::open(paths(&home)).unwrap());
+    let config = Config {
+        id: "test-model".into(),
+        name: "Test model".into(),
+        model: model.to_string_lossy().into_owned(),
+        favorite: true,
+        created_at: now_secs(),
+        updated_at: now_secs(),
+        ..Config::default()
+    };
+    let mut data = store.snapshot();
+    data.ares.binary = env!("CARGO_BIN_EXE_fake-ares").to_owned();
+    data.ares.internal_listen = format!("127.0.0.1:{}", free_port());
+    data.ares.startup_timeout_seconds = 5;
+    data.ares.graceful_stop_seconds = 2;
+    data.ares.start_on_launch = false;
+    data.ares.preload_active = false;
+    data.configs = vec![config];
+    if write_initial {
+        preset::write_preset(&store.paths.preset, &data).unwrap();
+    }
+    store
+        .update(|stored| {
+            *stored = data.clone();
+            Ok(())
+        })
+        .unwrap();
+    (store, home)
+}
+
+fn read(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_rolls_back_when_ares_rejects_the_new_preset() {
+    let (store, home) = fake_store(true);
+    let good = read(&store.paths.preset);
+    let state = AppState::new(store.clone());
+    state.supervisor.start().await.expect("start fake Ares");
+    let first_pid = state.supervisor.state().pid;
+
+    // Ares exits at preset parse time when a model file is missing.
+    let bad = "[test-model]\nmodel = /nonexistent/easy-ares/missing.gguf\n";
+    let error = state
+        .supervisor
+        .apply(bad)
+        .await
+        .expect_err("apply with a missing model must fail");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("previous preset was restored and Ares restarted"),
+        "unexpected error: {message}"
+    );
+
+    assert_eq!(read(&store.paths.preset), good, "preset was not restored");
+    assert_eq!(read(&store.paths.preset_previous), good);
+    let after = state.supervisor.state();
+    assert_eq!(after.status, "running");
+    assert!(
+        after.pid.is_some() && after.pid != first_pid,
+        "Ares was not restarted"
+    );
+
+    state.supervisor.stop().await.unwrap();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_rolls_back_after_a_startup_timeout() {
+    let (store, home) = fake_store(true);
+    let good = read(&store.paths.preset);
+    let state = AppState::new(store.clone());
+    state.supervisor.start().await.expect("start fake Ares");
+
+    // The fake starts but never reports healthy, so the startup timeout fires.
+    // The rollback must wait for that child to exit and really start the old
+    // preset, not mistake the dying child for a running Ares.
+    let model = home.join("model.gguf");
+    let hanging = format!(
+        "[test-model]\nmodel = {}\nfake-unhealthy = true\n",
+        model.display()
+    );
+    let error = state
+        .supervisor
+        .apply(&hanging)
+        .await
+        .expect_err("apply with an unhealthy Ares must fail");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("startup timeout"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains("previous preset was restored and Ares restarted"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(read(&store.paths.preset), good);
+    assert_eq!(state.supervisor.state().status, "running");
+
+    let health = reqwest::get(format!(
+        "http://{}/health",
+        store.snapshot().ares.internal_listen
+    ))
+    .await
+    .unwrap();
+    assert!(health.status().is_success(), "restored Ares is not healthy");
+
+    state.supervisor.stop().await.unwrap();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_first_apply_leaves_no_preset_behind() {
+    let (store, home) = fake_store(false);
+    let state = AppState::new(store.clone());
+
+    let bad = "[test-model]\nmodel = /nonexistent/easy-ares/missing.gguf\n";
+    let error = state
+        .supervisor
+        .apply(bad)
+        .await
+        .expect_err("apply with a missing model must fail");
+    assert!(
+        format!("{error:#}").contains("no previous preset to restore"),
+        "unexpected error: {error:#}"
+    );
+    assert!(
+        !store.paths.preset.exists(),
+        "rejected preset was left installed"
+    );
+    assert!(!state.supervisor.is_running());
+
+    let _ = std::fs::remove_dir_all(home);
+}

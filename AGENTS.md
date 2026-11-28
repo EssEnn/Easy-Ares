@@ -161,6 +161,7 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - JSON and streaming proxy
 - tokenless local admin access and cross-site header enforcement
 - config creation
+- apply rollback (rejected preset, startup timeout, failed first apply)
 
 When changing the supervisor, add a test for the failure path. When changing
 the preset renderer, add a golden-style assertion.
