@@ -205,7 +205,7 @@ function setActiveNav() {
   const titles = {
     '/': ['Overview', 'Live state of Ares, the active configuration and your GPUs'],
     '/configs': ['Configurations', 'Each configuration is one model with its own settings'],
-    '/settings': ['Settings', 'Easy-Ares and shared Ares server settings'],
+    '/settings': ['Settings', 'Shared by every configuration, and Easy-Ares itself'],
     '/logs': ['Logs', 'Ares and Easy-Ares process output'],
     '/setup': ['Setup', 'Get Ares running'],
   };
@@ -308,7 +308,8 @@ function connectEvents() {
         vram: event.data.gpus.reduce((sum, g) => sum + (g.memory_used || 0), 0),
       };
       state.history.push(point);
-      while (state.history.length > 600) state.history.shift();
+      // Enough points for the longest chart window (one a second).
+      while (state.history.length > 3600) state.history.shift();
       updateSideStatus();
       if (state.page === '/') renderOverviewLive();
       if (state.page === '/logs') updateStatusOnly();
@@ -415,11 +416,11 @@ function overviewHtml() {
 
       <div class="grid two">
         <div class="card chart-card">
-          <div class="card-head"><h2>Tokens per second</h2><span class="muted small">last 5 minutes</span></div>
+          <div class="card-head"><h2>Tokens per second</h2><span class="muted small">${chartWindowLabel()}</span></div>
           <canvas id="chart-tokens" height="160"></canvas>
         </div>
         <div class="card chart-card">
-          <div class="card-head"><h2>GPU utilization</h2><span class="muted small">last 5 minutes</span></div>
+          <div class="card-head"><h2>GPU utilization</h2><span class="muted small">${chartWindowLabel()}</span></div>
           <canvas id="chart-gpu" height="160"></canvas>
         </div>
       </div>
@@ -500,7 +501,8 @@ function bindOverview() {
 
 function drawAllCharts() {
   if (state.page !== '/') return;
-  const history = state.history;
+  const since = Date.now() - (state.chartWindow || 300) * 1000;
+  const history = state.history.filter((point) => point.at >= since);
   drawChart($('#chart-tokens'), [
     { values: history.map((p) => p.generated), color: 'var(--accent)' },
     { values: history.map((p) => p.prompt), color: 'var(--accent-2)', dashed: true },
@@ -593,6 +595,7 @@ async function loadConfigs() {
   state.groupNotes = options.group_notes || {};
   state.models = models.models || [];
   state.settings = settings;
+  applyUiSettings(settings.ui);
 }
 
 let configsTimer = null;
@@ -740,6 +743,26 @@ const TAKES_EFFECT = {
 
 function takesEffect(tag) {
   return TAKES_EFFECT[tag] ? `Takes effect ${TAKES_EFFECT[tag]}.` : '';
+}
+
+function withEffect(text, tag) {
+  return [text, takesEffect(tag)].filter(Boolean).join('\n\n');
+}
+
+// Appearance settings saved on the server apply to every page.
+function applyUiSettings(ui = {}) {
+  const root = document.documentElement;
+  root.dataset.density = ui.density === 'compact' ? 'compact' : 'comfortable';
+  root.dataset.reduceMotion = ui.reduce_motion ? 'true' : 'false';
+  const seconds = Number(ui.chart_window_seconds) || 300;
+  state.chartWindow = Math.min(3600, Math.max(30, seconds));
+}
+
+function chartWindowLabel() {
+  const seconds = state.chartWindow || 300;
+  if (seconds < 120) return `last ${seconds} seconds`;
+  const minutes = Math.round(seconds / 60);
+  return `last ${minutes} minutes`;
 }
 
 function plural(count, word) {
@@ -1187,75 +1210,101 @@ async function renderSettingsPage() {
   const aresServer = ares.server || {};
   const ui = settings.ui || {};
   const models = settings.models || {};
+  const yesNo = (id, on) => `<select id="${id}"><option value="true" ${on ? 'selected' : ''}>Yes</option><option value="false" ${on ? '' : 'selected'}>No</option></select>`;
   view.innerHTML = `
     <form id="settings-form">
       <div class="card">
-        <h2>Ares binary</h2>
+        <h2>Ares program</h2>
+        <p class="group-note muted small">Which Ares Easy-Ares runs, and how it is started.</p>
         <div class="form-grid">
-          ${field('Binary path', `<div class="input-row"><input id="set-binary" value="${esc(ares.binary || '')}" placeholder="ares or /path/to/ares"><button type="button" id="detect-binary" class="ghost">Detect</button><button type="button" id="validate-binary" class="ghost">Validate</button></div>`, 'Path or PATH name of the Ares executable. Easy-Ares launches this process.', 'Ares restart')}
-          ${field('Working directory', `<input id="set-working-dir" value="${esc(ares.working_dir || '')}">`, 'Directory Ares runs in. Model paths are rendered absolute, so this is mainly for extra args and environment.', 'Ares restart')}
+          ${field('Program', `<div class="input-row"><input id="set-binary" value="${esc(ares.binary || '')}" placeholder="ares or /path/to/ares"><button type="button" id="detect-binary" class="ghost">Detect</button><button type="button" id="validate-binary" class="ghost">Validate</button></div>`, 'The Ares program to run: a full path, or a name found on PATH.', withEffect('Detect looks on PATH and in the usual build folders. Validate runs it with --version to check it works.', 'Ares restart'))}
+          ${field('Working folder', `<input id="set-working-dir" value="${esc(ares.working_dir || '')}" placeholder="the folder Easy-Ares started in">`, 'The folder Ares runs in.', withEffect('Relative paths to models, caches and the log file are read from this folder.', 'Ares restart'))}
+          ${field('Extra arguments', `<textarea id="set-extra-args" rows="3" placeholder="--option value">${esc((ares.extra_args || []).join('\n'))}</textarea>`, 'More Ares command-line options, one per line.', withEffect('For options that have no field here. Options Easy-Ares sets itself, such as --models-preset and --port, are refused, and per-model options belong in a configuration.', 'Ares restart'))}
+          ${field('Environment', `<textarea id="set-env" rows="3" placeholder="NAME=value">${esc(Object.entries(ares.env || {}).map(([k, v]) => `${k}=${v}`).join('\n'))}</textarea>`, 'Environment variables for Ares, one NAME=value per line.', withEffect('For example ARES_LIBCUDA to load a particular CUDA driver library.', 'Ares restart'))}
         </div>
         <div id="binary-result" class="muted small"></div>
       </div>
 
       <div class="card">
-        <h2>Ares runtime</h2>
+        <h2>Memory limits</h2>
+        <p class="group-note muted small">Limits for Ares as a whole. Each configuration takes its share within them.</p>
         <div class="form-grid">
-          ${field('Internal listen address', `<input id="set-internal" value="${esc(ares.internal_listen || '')}">`, 'Loopback address Easy-Ares uses to reach Ares. Keep it on localhost.', 'Ares restart')}
-          ${field('Server RAM limit', `<input id="set-ram-limit" value="${esc(aresServer.ram_limit || '')}" placeholder="all machine RAM">`, 'Total RAM for all models together. Per-model shares live in each configuration.', 'Ares restart')}
-          ${field('Server VRAM cap', `<input id="set-vram" value="${esc(aresServer.vram || '')}" placeholder="no cap">`, 'Global VRAM cap. A configuration can set an exclusive cap instead.', 'Ares restart')}
-          ${field('Client timeout', `<input id="set-timeout" type="number" value="${esc(aresServer.timeout ?? 600)}">`, 'Seconds a client may take to send a request.', 'Ares restart')}
-          ${field('Allowed hosts', `<input id="set-allowed-hosts" value="${esc(aresServer.allowed_hosts || '')}">`, 'Host header names Ares answers to besides local names.', 'Ares restart')}
-          ${field('CORS origins', `<input id="set-cors-origins" value="${esc(aresServer.cors_origins || '')}">`, 'Origins whose web pages may call the public API.', 'Ares restart')}
-          ${field('Log level', `<input id="set-log-level" value="${esc(log.level || 'info')}">`, 'RUST_LOG for the Ares process.', 'Ares restart')}
-          ${field('Log format', `<select id="set-log-format"><option value="json" ${log.format !== 'text' ? 'selected' : ''}>json</option><option value="text" ${log.format === 'text' ? 'selected' : ''}>text</option></select>`, 'Ares log format.', 'Ares restart')}
-          ${field('Log file', `<input id="set-log-file" value="${esc(log.file || '')}">`, 'Optional file Ares appends logs to.', 'Ares restart')}
-          ${field('Log prompt text', `<label class="check"><input id="set-log-text" type="checkbox" ${log.text ? 'checked' : ''}> Include prompts and replies</label>`, 'Privacy risk: off by default.', 'Ares restart')}
-          ${field('Extra Ares args', `<textarea id="set-extra-args" rows="3" placeholder="--foo bar">${esc((ares.extra_args || []).join('\n'))}</textarea>`, 'One argument per line. Managed flags are refused.', 'Ares restart')}
-          ${field('Environment', `<textarea id="set-env" rows="3" placeholder="NAME=value">${esc(Object.entries(ares.env || {}).map(([k, v]) => `${k}=${v}`).join('\n'))}</textarea>`, 'Extra environment variables for Ares, one NAME=value per line.', 'Ares restart')}
-          ${field('Startup timeout', `<input id="set-startup-timeout" type="number" value="${esc(ares.startup_timeout_seconds ?? 30)}">`, 'Seconds to wait for /health after spawning Ares.', 'Easy-Ares')}
-          ${field('Graceful stop timeout', `<input id="set-graceful-stop" type="number" value="${esc(ares.graceful_stop_seconds ?? 60)}">`, 'Seconds to let in-flight requests finish before asking again and killing.', 'Easy-Ares')}
-          ${field('Auto restart', `<select id="set-auto-restart"><option value="true" ${ares.auto_restart !== false ? 'selected' : ''}>Yes</option><option value="false" ${ares.auto_restart === false ? 'selected' : ''}>No</option></select>`, 'Restart Ares after an unexpected exit.', 'Easy-Ares')}
-          ${field('Max restarts', `<input id="set-max-restarts" type="number" value="${esc(ares.max_restarts ?? 10)}">`, 'Stop automatic restarts after this many attempts.', 'Easy-Ares')}
-          ${field('Preload active config', `<select id="set-preload"><option value="true" ${ares.preload_active !== false ? 'selected' : ''}>Yes</option><option value="false" ${ares.preload_active === false ? 'selected' : ''}>No</option></select>`, 'Ask Ares to load the active config after a restart.', 'Easy-Ares')}
-          ${field('Start Ares on launch', `<select id="set-start-on-launch"><option value="true" ${ares.start_on_launch !== false ? 'selected' : ''}>Yes</option><option value="false" ${ares.start_on_launch === false ? 'selected' : ''}>No</option></select>`, 'Spawn Ares when Easy-Ares starts.', 'Easy-Ares')}
+          ${field('RAM limit', `<input id="set-ram-limit" value="${esc(aresServer.ram_limit || '')}" placeholder="all the machine has">`, 'The most RAM Ares may use, for all models together.', withEffect('A size such as 48G. A configuration\'s RAM budget is its share of this. Without a limit Ares uses what the machine has free and gives memory back when other programs need it.', 'Ares restart'))}
+          ${specField('vram', `<input id="set-vram" value="${esc(aresServer.vram || '')}" placeholder="no limit">`)}
         </div>
       </div>
 
       <div class="card">
-        <h2>Easy-Ares network and access</h2>
+        <h2>Ares network</h2>
+        <p class="group-note muted small">How Easy-Ares talks to Ares. Clients never connect to Ares directly; they use the public address below.</p>
         <div class="form-grid">
-          ${field('Public listen address', `<input id="set-listen" value="${esc(server.listen || '')}">`, 'Where the dashboard and OpenAI-compatible gateway listen. Changing this needs an Easy-Ares restart.', 'Easy-Ares restart')}
-          ${field('Admin auth', `<select id="set-admin-auth"><option value="localhost" ${server.admin_auth === 'localhost' ? 'selected' : ''}>Tokenless on localhost</option><option value="token" ${server.admin_auth === 'token' ? 'selected' : ''}>Token required everywhere</option></select>`, 'Localhost requests are trusted when set to tokenless. Remote requests always need the token.', 'Easy-Ares')}
-          ${field('Admin token', `<div class="input-row"><input id="set-admin-token" type="password" placeholder="${server.admin_token_set ? 'stored — leave blank to keep' : 'not set'}"><button type="button" id="rotate-token" class="ghost">Rotate</button></div>`, 'Bearer token for remote admin API access.', 'Easy-Ares')}
-          ${field('Client API key', `<input id="set-api-key" type="password" placeholder="${server.api_key_set ? 'stored — leave blank to keep' : 'not set'}">`, 'Optional key required on /v1. Easy-Ares injects it upstream to Ares.', 'Ares restart')}
-          ${field('Filesystem browsing', `<label class="check"><input id="set-fs-browse" type="checkbox" ${server.allow_fs_browse !== false ? 'checked' : ''}> Allow the admin API to browse directories</label>`, 'Read-only directory listing for settings and model pickers.', 'Easy-Ares')}
-          ${field('Default theme', `<select id="set-default-theme"><option value="system" ${server.default_theme === 'system' ? 'selected' : ''}>System</option><option value="light" ${server.default_theme === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${server.default_theme === 'dark' ? 'selected' : ''}>Dark</option></select>`, 'Default for first-time browsers. Your own choice is stored in this browser.', 'Easy-Ares')}
+          ${field('Internal address', `<input id="set-internal" value="${esc(ares.internal_listen || '')}">`, 'The private address Easy-Ares uses to reach Ares.', withEffect('Keep it on 127.0.0.1 with a free port, so only Easy-Ares can reach Ares.', 'Ares restart'))}
+          ${specField('timeout', `<input id="set-timeout" type="number" min="1" value="${esc(aresServer.timeout ?? 600)}">`)}
+          ${specField('cors-origins', `<input id="set-cors-origins" value="${esc(aresServer.cors_origins || '')}" placeholder="none">`)}
+          ${specField('allowed-hosts', `<input id="set-allowed-hosts" value="${esc(aresServer.allowed_hosts || '')}" placeholder="local names only">`)}
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Logging</h2>
+        <p class="group-note muted small">What Ares writes to its log. The Logs page shows it either way.</p>
+        <div class="form-grid">
+          ${field('Log level', `<input id="set-log-level" value="${esc(log.level || 'info')}" placeholder="info">`, 'How much detail Ares logs.', withEffect('error, warn, info, debug or trace, or a RUST_LOG filter such as info,ares=debug. info suits normal use.', 'Ares restart'))}
+          ${field('Log format', `<select id="set-log-format"><option value="json" ${log.format !== 'text' ? 'selected' : ''}>json</option><option value="text" ${log.format === 'text' ? 'selected' : ''}>text</option></select>`, 'The format of the Ares log.', withEffect('text is easier to read; json gives one JSON object per line, for log collectors.', 'Ares restart'))}
+          ${specField('log-file', `<input id="set-log-file" value="${esc(log.file || '')}" placeholder="none">`)}
+          ${specField('log-text', `<label class="check"><input id="set-log-text" type="checkbox" ${log.text ? 'checked' : ''}> Include prompts and replies</label>`)}
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Ares process</h2>
+        <p class="group-note muted small">How Easy-Ares starts, stops and restarts Ares.</p>
+        <div class="form-grid">
+          ${field('Start with Easy-Ares', yesNo('set-start-on-launch', ares.start_on_launch !== false), 'Start Ares when Easy-Ares starts.', withEffect('Only once a configuration has been applied.', 'Easy-Ares'))}
+          ${field('Load the active model', yesNo('set-preload', ares.preload_active !== false), 'Load the active configuration\'s model whenever Ares starts.', withEffect('Saves the first request from waiting for the model to load. Without it the model loads at its first request, unless its configuration loads it on startup.', 'Easy-Ares'))}
+          ${field('Startup timeout', `<input id="set-startup-timeout" type="number" min="1" value="${esc(ares.startup_timeout_seconds ?? 30)}">`, 'Seconds to wait for Ares to report healthy after it starts.', withEffect('If it takes longer, Easy-Ares stops it; during an apply it then restores the previous configuration. Raise it if starts time out.', 'Easy-Ares'))}
+          ${field('Stop timeout', `<input id="set-graceful-stop" type="number" min="1" value="${esc(ares.graceful_stop_seconds ?? 60)}">`, 'Seconds Ares gets to finish running requests when it is stopped.', withEffect('After that Easy-Ares asks once more, waits another 10 seconds, and then forces it to stop.', 'Easy-Ares'))}
+          ${field('Restart after a crash', yesNo('set-auto-restart', ares.auto_restart !== false), 'Start Ares again if it exits unexpectedly.', withEffect('Each attempt waits longer than the last, from 1 up to 32 seconds.', 'Easy-Ares'))}
+          ${field('Restart limit', `<input id="set-max-restarts" type="number" min="0" value="${esc(ares.max_restarts ?? 10)}">`, 'Stop restarting after this many unexpected exits.', withEffect('Counts every unexpected exit since Easy-Ares started; a successful start does not reset the count.', 'Easy-Ares'))}
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Easy-Ares address and access</h2>
+        <p class="group-note muted small">Where clients and this dashboard reach Easy-Ares, and who may use it.</p>
+        <div class="form-grid">
+          ${field('Public address', `<input id="set-listen" value="${esc(server.listen || '')}">`, 'Where clients and this dashboard reach Easy-Ares.', withEffect('127.0.0.1:8080 keeps it on this machine. 0.0.0.0:8080 opens it to your network, where the admin token is always required.', 'Easy-Ares restart'))}
+          ${field('Admin access', `<select id="set-admin-auth"><option value="localhost" ${server.admin_auth === 'localhost' ? 'selected' : ''}>No token needed on this machine</option><option value="token" ${server.admin_auth === 'token' ? 'selected' : ''}>Always require the token</option></select>`, 'Whether the dashboard and admin API need the admin token.', withEffect('From another machine the token is always required. On this machine it can be skipped, which is the default.', 'Easy-Ares'))}
+          ${field('Admin token', `<div class="input-row"><input id="set-admin-token" type="password" autocomplete="off" placeholder="${server.admin_token_set ? 'saved; leave blank to keep it' : 'not set'}"><button type="button" id="rotate-token" class="ghost">Rotate</button></div>`, 'The password for admin access from other machines, scripts and agents.', withEffect('Leave blank to keep the current token. Rotate makes a new random one; anything using the old one stops working until it is given the new one.', 'Easy-Ares'))}
+          ${field('API key', `<input id="set-api-key" type="password" autocomplete="off" placeholder="${server.api_key_set ? 'saved; leave blank to keep it' : 'not set'}">`, 'A key clients must send to use the public API (/v1).', 'Sent as Authorization: Bearer <key> or x-api-key: <key>. Leave blank to keep the current key, or to stay without one. Easy-Ares checks it as soon as you save; Ares receives it at its next restart.')}
+          ${field('Folder browser', `<label class="check"><input id="set-fs-browse" type="checkbox" ${server.allow_fs_browse !== false ? 'checked' : ''}> Allow listing folders</label>`, 'Let the dashboard list folders when you pick a model or a path.', withEffect('Read-only. Turn it off if people you do not trust can reach the admin API.', 'Easy-Ares'))}
         </div>
       </div>
 
       <div class="card">
         <h2>Model discovery</h2>
+        <p class="group-note muted small">Where the model lists on the Configurations page come from.</p>
         <div class="form-grid">
-          ${field('Model directories', `<textarea id="set-model-dirs" rows="4">${esc((models.directories || []).join('\n'))}</textarea>`, 'One directory per line. Scanned for .gguf files.', 'Easy-Ares')}
-          ${field('Scan depth', `<input id="set-scan-depth" type="number" value="${esc(models.scan_depth ?? 4)}">`, 'Maximum directory depth for model discovery.', 'Easy-Ares')}
-          ${field('Follow symlinks', `<label class="check"><input id="set-follow-links" type="checkbox" ${models.follow_symlinks ? 'checked' : ''}> Follow symlinks</label>`, 'May walk outside the configured directories.', 'Easy-Ares')}
-          ${field('Group split files', `<label class="check"><input id="set-group-splits" type="checkbox" ${models.group_split_files !== false ? 'checked' : ''}> Group split GGUF parts</label>`, 'Show a split model as one entry.', 'Easy-Ares')}
+          ${field('Model folders', `<textarea id="set-model-dirs" rows="4" placeholder="/path/to/models">${esc((models.directories || []).join('\n'))}</textarea>`, 'Folders searched for GGUF files, one per line.', 'Easy-Ares')}
+          ${field('Search depth', `<input id="set-scan-depth" type="number" min="1" value="${esc(models.scan_depth ?? 4)}">`, 'How many levels of subfolders to search.', 'Easy-Ares')}
+          ${field('Symbolic links', `<label class="check"><input id="set-follow-links" type="checkbox" ${models.follow_symlinks ? 'checked' : ''}> Follow symbolic links</label>`, 'Also search the folders that links point to.', withEffect('This can reach outside the folders listed above.', 'Easy-Ares'))}
+          ${field('Split models', `<label class="check"><input id="set-group-splits" type="checkbox" ${models.group_split_files !== false ? 'checked' : ''}> Show as one entry</label>`, 'List a model split into several files as a single model.', 'Easy-Ares')}
         </div>
       </div>
 
       <div class="card">
         <h2>Appearance</h2>
         <div class="form-grid">
-          ${field('Theme', `<select id="set-theme"><option value="system" ${state.theme === 'system' ? 'selected' : ''}>System</option><option value="light" ${state.theme === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${state.theme === 'dark' ? 'selected' : ''}>Dark</option></select>`, 'This browser only.', 'immediate')}
-          ${field('Density', `<select id="set-density"><option value="comfortable" ${ui.density !== 'compact' ? 'selected' : ''}>Comfortable</option><option value="compact" ${ui.density === 'compact' ? 'selected' : ''}>Compact</option></select>`, 'Spacing in the dashboard.', 'Easy-Ares')}
-          ${field('Chart window', `<input id="set-chart-window" type="number" value="${esc(ui.chart_window_seconds ?? 300)}">`, 'Seconds of history shown in charts.', 'Easy-Ares')}
-          ${field('Reduce motion', `<label class="check"><input id="set-reduce-motion" type="checkbox" ${ui.reduce_motion ? 'checked' : ''}> Reduce motion</label>`, 'Turn off non-essential animation.', 'Easy-Ares')}
+          ${field('Theme', `<select id="set-theme"><option value="system" ${state.theme === 'system' ? 'selected' : ''}>System</option><option value="light" ${state.theme === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${state.theme === 'dark' ? 'selected' : ''}>Dark</option></select>`, 'Light, dark, or follow your system. Saved in this browser only.', 'immediate')}
+          ${field('Default theme', `<select id="set-default-theme"><option value="system" ${server.default_theme === 'system' ? 'selected' : ''}>System</option><option value="light" ${server.default_theme === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${server.default_theme === 'dark' ? 'selected' : ''}>Dark</option></select>`, 'The theme for browsers that have not chosen one.', 'Easy-Ares')}
+          ${field('Density', `<select id="set-density"><option value="comfortable" ${ui.density !== 'compact' ? 'selected' : ''}>Comfortable</option><option value="compact" ${ui.density === 'compact' ? 'selected' : ''}>Compact</option></select>`, 'Spacing on every page. Compact fits more on screen.', 'Easy-Ares')}
+          ${field('Chart history', `<input id="set-chart-window" type="number" min="30" max="3600" value="${esc(ui.chart_window_seconds ?? 300)}">`, 'Seconds of history the Overview charts show.', withEffect('From 30 to 3600. The charts start empty each time the dashboard is opened.', 'Easy-Ares'))}
+          ${field('Motion', `<label class="check"><input id="set-reduce-motion" type="checkbox" ${ui.reduce_motion ? 'checked' : ''}> Turn off animations</label>`, 'Turn off transitions and animations in the dashboard.', withEffect('Your system\'s reduce-motion setting turns them off too.', 'Easy-Ares'))}
         </div>
       </div>
 
       <div class="savebar">
-        <span id="settings-note" class="muted small">Settings are saved to disk. Ares options need a restart.</span>
+        <span id="settings-note" class="muted small">Saving writes the settings to disk. If a change needs Ares to restart, you are asked first.</span>
         <button type="submit" class="primary">Save settings</button>
       </div>
     </form>`;
@@ -1276,7 +1325,7 @@ async function detectBinary() {
       box.innerHTML = `Found:<br>${list.map((p) => `<code>${esc(p)}</code>`).join('<br>')}`;
       if (list.length === 1) $('#set-binary').value = list[0];
     } else {
-      box.textContent = 'No Ares binary found in PATH or common build locations.';
+      box.textContent = 'No Ares program found on PATH or in the usual build folders.';
     }
   } catch (error) { toast(error.message, 'error'); }
 }
@@ -1293,7 +1342,7 @@ async function validateBinary() {
 }
 
 async function rotateToken() {
-  if (!confirm('Rotate the admin token? Other browsers and agents must use the new token.')) return;
+  if (!confirm('Make a new admin token? Anything that uses the current one (other browsers, scripts, agents) stops working until it is given the new one.')) return;
   try {
     const result = await api('/_easy/api/v1/settings/rotate-token', { method: 'POST', body: {} });
     state.token = result.admin_token;
@@ -1359,15 +1408,16 @@ async function saveSettings(event) {
   try {
     const result = await api('/_easy/api/v1/settings', { method: 'PUT', body: payload });
     state.settings = await api('/_easy/api/v1/settings');
+    applyUiSettings(state.settings.ui);
     const notes = [];
     if (result.admin_token) {
       state.token = result.admin_token;
       localStorage.setItem('easy-ares-admin-token', state.token);
     }
-    if (result.ares_restart_required) notes.push('Ares must be restarted to apply the runtime changes.');
-    if (result.easy_ares_restart_required) notes.push('Restart Easy-Ares to bind the new listen address.');
-    $('#settings-note').textContent = notes.length ? notes.join(' ') : 'Settings saved.';
-    if (result.ares_restart_required && confirm('Restart Ares now to apply the saved settings?')) {
+    if (result.ares_restart_required) notes.push('Some changes take effect when Ares restarts.');
+    if (result.easy_ares_restart_required) notes.push('The new public address takes effect after Easy-Ares restarts.');
+    $('#settings-note').textContent = ['Settings saved.', ...notes].join(' ');
+    if (result.ares_restart_required && confirm('Restart Ares now so the new settings take effect? Requests fail until it is back up.')) {
       await api('/_easy/api/v1/ares/restart', { method: 'POST', body: {} });
       toast('Ares restarting', 'success');
     }

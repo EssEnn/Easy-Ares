@@ -865,7 +865,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Text,
         "local names only",
         "Extra host names Ares answers to, besides its local ones.",
-        "Comma-separated, or * for any name. The check protects a local Ares from web pages that point their own domain at it."
+        "Comma-separated, or * for any name. Easy-Ares always reaches Ares under its local address, so this matters only for clients that connect to Ares' internal port directly."
     ),
     opt!(
         "cors-origins",
@@ -875,8 +875,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         Server,
         Text,
         "none",
-        "Websites whose pages may call Ares from a browser.",
-        "Comma-separated origins such as https://chat.example.org, or * for any."
+        "Websites whose pages may call the API from a browser.",
+        "Comma-separated origins such as https://chat.example.org, or * for any. This also applies to requests through Easy-Ares' public API. Pages on this machine are always allowed."
     ),
     select!(
         "log-format",

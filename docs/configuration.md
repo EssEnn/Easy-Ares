@@ -27,7 +27,7 @@ default_theme = "system"
 
 [ui]
 density = "comfortable"           # comfortable | compact
-chart_window_seconds = 300
+chart_window_seconds = 300        # Overview chart history, 30 to 3600
 reduce_motion = false
 time_format = "24h"
 
@@ -39,7 +39,7 @@ extra_args = []
 startup_timeout_seconds = 30
 graceful_stop_seconds = 60
 auto_restart = true
-max_restarts = 10
+max_restarts = 10                 # unexpected exits since Easy-Ares started; not reset
 preload_active = true
 start_on_launch = true
 
@@ -56,8 +56,8 @@ text = false                      # do not log prompts by default
 ram_limit = ""                    # total RAM for all models; empty = all
 vram = ""                         # global VRAM cap; empty = no cap
 timeout = 600
-allowed_hosts = ""
-cors_origins = ""
+allowed_hosts = ""                # only for clients that reach Ares directly
+cors_origins = ""                 # also applies through the public API
 
 [models]
 directories = ["~/models", "/models"]
