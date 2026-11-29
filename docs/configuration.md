@@ -204,6 +204,25 @@ a bounded GGUF metadata header for architecture, name, context length and block
 count, and tags projector/drafter files. It is a convenience, not a model
 validator.
 
+## Everyday and advanced settings
+
+Most Ares options are best left at their defaults. The catalog marks a short
+list as everyday settings; every other configuration option is advanced.
+
+Everyday settings: model file, context, parallel sequences, KV format, RAM
+budget, prompt cache directory, drafters, image projector, thinking on/off,
+temperature, top-k, top-p, min-p, presence penalty and max tokens. Config id,
+display name and favorite are always shown too.
+
+The configuration editor hides advanced settings unless **Show advanced
+settings** is on (remembered per browser). An advanced setting that the
+configuration sets is always shown, marked *advanced*, so nothing hidden
+changes what Ares does. A group with only advanced settings, none set, is
+hidden. Hiding is display only: saving keeps every value.
+
+An option added to the catalog is advanced unless it is wrapped in `basic!`.
+Server options are edited in Settings and are never hidden.
+
 ## Resetting
 
 - A field's **Reset** button removes the value, leaving Ares' own default.

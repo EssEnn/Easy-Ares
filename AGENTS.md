@@ -76,6 +76,8 @@ Ares is experimental. Keep its surface isolated.
 
 1. Add or update the `OptionSpec` in `src/options.rs` (key, flag, group, scope,
    control, default, summary, help, choices, restart behavior).
+   Configuration options are advanced (hidden by default) unless wrapped in
+   `basic!`; keep `basic!` for settings most users change.
 2. If it has a non-trivial type, extend `options::validate_value`.
 3. Add preset rendering if it is special (paths, repeated `chat-var`, list
    joining, JSON).

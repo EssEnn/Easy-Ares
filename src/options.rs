@@ -63,7 +63,7 @@ macro_rules! opt {
             help: $help,
             choices: &[],
             secret: false,
-            advanced: false,
+            advanced: advanced_by_default(Scope::$scope),
             restart: restart_for(Scope::$scope),
         }
     };
@@ -98,10 +98,19 @@ macro_rules! secret {
     };
 }
 
-macro_rules! advanced {
+/// Configuration options are advanced unless marked `basic!`: most are best
+/// left at the Ares default, and the dashboard hides them until asked. A new
+/// option added for a future Ares build therefore starts out hidden too.
+/// Server options live in Settings and are never hidden.
+const fn advanced_by_default(scope: Scope) -> bool {
+    !matches!(scope, Scope::Server)
+}
+
+/// An option most users set: shown in the configuration editor by default.
+macro_rules! basic {
     ($spec:expr) => {
         OptionSpec {
-            advanced: true,
+            advanced: false,
             ..$spec
         }
     };
@@ -109,7 +118,7 @@ macro_rules! advanced {
 
 pub static OPTIONS: &[OptionSpec] = &[
     // Identity and preset-only keys.
-    opt!(
+    basic!(opt!(
         "model",
         "--model",
         "Model file",
@@ -119,7 +128,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "required",
         "The GGUF model file to serve; any part of a split model.",
         "The GGUF model file served under this configuration. A split model may name any of its parts."
-    ),
+    )),
     opt!(
         "aliases",
         "aliases",
@@ -188,7 +197,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "For example 0.625,0.375. Refused for Qwen3.8 Flash-Next, whose split is measured at load."
     ),
     // Sequence state.
-    opt!(
+    basic!(opt!(
         "context",
         "--context",
         "Context",
@@ -198,8 +207,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         "model or free VRAM",
         "Tokens of sequence state for all sequences together.",
         "One request holds at most this or the model's own context. For a dense model the load fails if the devices cannot hold it."
-    ),
-    opt!(
+    )),
+    basic!(opt!(
         "parallel",
         "--parallel",
         "Parallel sequences",
@@ -209,8 +218,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         "4",
         "Sequences that run at once; further requests wait.",
         "Each sequence takes VRAM for its recurrent state. Flash-Next supports at most 8."
-    ),
-    select!(
+    )),
+    basic!(select!(
         "kv",
         "--kv",
         "K/V format",
@@ -220,9 +229,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Storage format of K and V.",
         "f16, q8, q7, q6, q5 or q4, or two names K,V such as q8,f16. Fewer bits leave room for more context.",
         ["", "f16", "q8", "q7", "q6", "q5", "q4"]
-    ),
+    )),
     // Memory.
-    opt!(
+    basic!(opt!(
         "ram",
         "--ram",
         "Model RAM budget",
@@ -232,8 +241,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         "all machine RAM",
         "This model's share of the server RAM limit.",
         "The engine's total RAM limit is a server setting; this value is the model's part of it. The prompt cache and experts without a VRAM slot live here."
-    ),
-    opt!(
+    )),
+    basic!(opt!(
         "cache",
         "--cache",
         "Prompt cache directory",
@@ -243,7 +252,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "none",
         "Directory where Ares keeps computed prompt state.",
         "K and V and recurrent checkpoints are written here so a prompt can resume after an unload or restart. The directory may be shared by models."
-    ),
+    )),
     opt!(
         "cache-size",
         "--cache-size",
@@ -255,7 +264,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "The most the prompt-cache directory may take.",
         "At least 1G. What was used least recently goes first."
     ),
-    advanced!(opt!(
+    opt!(
         "exclusive_vram",
         "exclusive-vram",
         "Exclusive VRAM cap",
@@ -265,9 +274,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "inherit",
         "Restart Ares with this VRAM cap when this config is active.",
         "Ares accepts --vram only for the whole server, not per model. Setting this makes the config an exclusive profile: activating it unloads other models and restarts Ares with the cap. Leave empty to inherit the server cap."
-    )),
+    ),
     // Drafts and steps.
-    opt!(
+    basic!(opt!(
         "drafters",
         "--drafters",
         "Drafters",
@@ -277,8 +286,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         "model dependent",
         "Speculative drafters, separated by commas.",
         "mtp (the model's MTP block), none, or a drafter file (MTP or DFlash2, told apart by architecture). The n-gram drafter joins them, never alone."
-    ),
-    advanced!(opt!(
+    )),
+    opt!(
         "draft-vocab",
         "--draft-vocab",
         "Draft vocabulary",
@@ -288,7 +297,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "all tokens",
         "Token ids the model drafters may propose.",
         "A file with one token id per line. A shorter list makes a draft cheaper. Only with a model drafter."
-    )),
+    ),
     opt!(
         "batch-size",
         "--batch-size",
@@ -322,7 +331,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Most rows of one sequence's window: newest token plus drafts.",
         "The rows take VRAM (about 5 MiB a row for the 27B, for every sequence). Flash-Next takes at most 8."
     ),
-    advanced!(opt!(
+    opt!(
         "expert-prune",
         "--expert-prune",
         "Expert pruning",
@@ -332,9 +341,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "off",
         "What to do with a Flash-Next expert that only the SSD holds.",
         "skip, router or similar:RANK, e.g. similar:8. Changes the output. Off by default."
-    )),
+    ),
     // Images.
-    opt!(
+    basic!(opt!(
         "mmproj",
         "--mmproj",
         "Image projector",
@@ -344,7 +353,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "none",
         "The mmproj GGUF projector the model reads images through.",
         "Without it images are refused. Images arrive as data URLs; remote URLs are not fetched."
-    ),
+    )),
     select!(
         "mmproj-weights",
         "--mmproj-weights",
@@ -379,7 +388,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Variables for the model's chat template.",
         "One NAME=VALUE per line, e.g. add_vision_id=true. May be given several times; the last value of a name wins."
     ),
-    advanced!(opt!(
+    opt!(
         "chat-template-file",
         "--chat-template-file",
         "Chat template file",
@@ -389,7 +398,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "model's template",
         "A Jinja chat template that replaces the model file's.",
         "Used for every conversation served by this model."
-    )),
+    ),
     // Scheduling.
     opt!(
         "queue",
@@ -425,7 +434,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "On a stuck step the model is taken down and its requests end with the reason. 0 disables the watchdog."
     ),
     // Thinking.
-    select!(
+    basic!(select!(
         "reasoning",
         "--reasoning",
         "Thinking",
@@ -435,7 +444,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Whether the model thinks before it answers.",
         "on, off, or auto to leave it to the chat template.",
         ["", "on", "off", "auto"]
-    ),
+    )),
     select!(
         "reasoning-format",
         "--reasoning-format",
@@ -470,7 +479,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Must stay on for a conversation to continue from the prompt cache."
     ),
     // Sampling defaults.
-    opt!(
+    basic!(opt!(
         "temperature",
         "--temperature",
         "Temperature",
@@ -480,8 +489,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         "0",
         "Sampling temperature; 0 picks the most probable token.",
         "A request's own temperature overrides this default."
-    ),
-    opt!(
+    )),
+    basic!(opt!(
         "top-k",
         "--top-k",
         "Top K",
@@ -491,8 +500,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         "0",
         "Keep the N most probable tokens; 0 means all.",
         "A request's own top_k overrides this default."
-    ),
-    opt!(
+    )),
+    basic!(opt!(
         "top-p",
         "--top-p",
         "Top P",
@@ -502,8 +511,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         "1",
         "Keep the most probable tokens that hold P of the probability.",
         "Above 0 and at most 1."
-    ),
-    opt!(
+    )),
+    basic!(opt!(
         "min-p",
         "--min-p",
         "Min P",
@@ -513,7 +522,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "0",
         "Drop tokens less than P times as probable as the best.",
         "From 0 to 1."
-    ),
+    )),
     opt!(
         "typical-p",
         "--typical-p",
@@ -591,7 +600,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Lowers logits of tokens in the recent window by this factor.",
         "Above 0; 1 is off."
     ),
-    opt!(
+    basic!(opt!(
         "presence-penalty",
         "--presence-penalty",
         "Presence penalty",
@@ -601,7 +610,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "0",
         "Subtracted once from logits of tokens already present.",
         "From -2 to 2."
-    ),
+    )),
     opt!(
         "frequency-penalty",
         "--frequency-penalty",
@@ -668,7 +677,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "How many recent tokens DRY looks back on.",
         "Up to 1024."
     ),
-    advanced!(opt!(
+    opt!(
         "dry-sequence-breakers",
         "--dry-sequence-breakers",
         "DRY breakers",
@@ -678,7 +687,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "[\"\\n\", \":\", \"\\\"\", \"*\"]",
         "Strings a DRY repeat does not reach across.",
         "A JSON array of strings."
-    )),
+    ),
     select!(
         "mirostat",
         "--mirostat",
@@ -712,7 +721,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Mirostat's rate.",
         "From 0."
     ),
-    advanced!(opt!(
+    opt!(
         "samplers",
         "--samplers",
         "Sampler order",
@@ -722,7 +731,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "penalties,dry,...",
         "The samplers that apply and their order.",
         "Names separated by commas. penalties and dry first and once each, at most 16 others."
-    )),
+    ),
     opt!(
         "seed",
         "--seed",
@@ -757,7 +766,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Only with reasoning-budget-tokens."
     ),
     // Reply length.
-    opt!(
+    basic!(opt!(
         "max-tokens",
         "--max-tokens",
         "Max reply tokens",
@@ -767,7 +776,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "none",
         "Default limit of tokens for a request that names none.",
         "At least 1. A request's own max_tokens overrides it."
-    ),
+    )),
     opt!(
         "max-tokens-limit",
         "--max-tokens-limit",
@@ -1182,6 +1191,38 @@ OPTIONS:
                 .iter()
                 .any(|f| f == "--context" || f == "--reasoning-preserve")
         );
+    }
+
+    #[test]
+    fn only_everyday_options_are_basic() {
+        let mut basic: Vec<_> = OPTIONS
+            .iter()
+            .filter(|o| o.scope != Scope::Server && !o.advanced)
+            .map(|o| o.key)
+            .collect();
+        basic.sort();
+        assert_eq!(
+            basic,
+            [
+                "cache",
+                "context",
+                "drafters",
+                "kv",
+                "max-tokens",
+                "min-p",
+                "mmproj",
+                "model",
+                "parallel",
+                "presence-penalty",
+                "ram",
+                "reasoning",
+                "temperature",
+                "top-k",
+                "top-p",
+            ]
+        );
+        // Server options are edited in Settings and never hidden.
+        assert!(server_options().all(|o| !o.advanced));
     }
 
     #[test]

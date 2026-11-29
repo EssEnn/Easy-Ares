@@ -230,7 +230,8 @@ Static HTML/CSS/JS embedded with `rust-embed`. No Node/npm build. The app uses
 The dashboard has four pages:
 
 - Overview: live charts, GPUs, models, process controls
-- Configurations: model/config dropdowns and every option with tooltips
+- Configurations: model/config dropdowns, everyday options with tooltips, and
+  advanced options behind a toggle (always shown when the config sets them)
 - Settings: binary discovery/validation, shared Ares settings, UI settings
 - Logs: live Ares and Easy-Ares output
 

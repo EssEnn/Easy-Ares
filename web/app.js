@@ -19,6 +19,7 @@ const state = {
   theme: localStorage.getItem('easy-ares-theme') || 'system',
   configDraft: null,
   configIsNew: false,
+  showAdvanced: readPref('easy-ares-show-advanced') === 'true',
   selectedModel: '',
   selectedConfig: '',
   logs: [],
@@ -26,6 +27,16 @@ const state = {
   abort: new AbortController(),
   streamAbort: new AbortController(),
 };
+
+// A per-browser preference. Storage can be blocked (private windows, cleared
+// site data); the dashboard then falls back to the default.
+function readPref(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+
+function writePref(key, value) {
+  try { localStorage.setItem(key, value); } catch { /* preference not kept */ }
+}
 
 const SPECIAL_KEYS = new Set(['model', 'aliases', 'load-on-startup', 'idle-unload', 'exclusive_vram']);
 const SERVER_KEYS = new Set(['host', 'port', 'timeout', 'api-key', 'api-key-file', 'allowed-hosts', 'cors-origins', 'log-format', 'log-file', 'log-text', 'vram']);
@@ -675,20 +686,26 @@ function configEditorHtml(config) {
       </div>
       <div id="config-message"></div>
     </div>
+    <div id="config-fields" class="${state.showAdvanced ? 'show-advanced' : ''}">
+    <div class="card advanced-bar">
+      <label class="check"><input id="show-advanced" type="checkbox" ${state.showAdvanced ? 'checked' : ''}> Show advanced settings</label>
+      <span class="muted small">${esc(advancedSummary(config))}</span>
+    </div>
     <div class="card">
       <h2>Identity</h2>
       <div class="form-grid">
         ${field('Config id', `<input id="cfg-id" value="${esc(config.id)}" ${state.configIsNew ? '' : 'readonly'}>`, 'Stable id requests use; letters, digits, dot, dash and underscore.', 'model load')}
         ${field('Display name', `<input id="cfg-name" value="${esc(config.name)}">`, 'A human name for the dashboard. Not sent to Ares.', 'immediate')}
         ${field('Model file', `<input id="cfg-model" list="model-paths" value="${esc(config.model)}"><datalist id="model-paths">${state.models.map((m) => `<option value="${esc(m.path)}">${esc(m.name)}</option>`).join('')}</datalist>`, 'GGUF model file. Any part of a split model is accepted.', 'model load')}
-        ${field('Aliases', `<input id="cfg-aliases" value="${esc((config.aliases || []).join(', '))}">`, 'Comma-separated extra model ids. Requests may use any alias.', 'model load')}
-        ${field('Load on startup', `<select id="cfg-load-on-startup"><option value="false" ${!config.load_on_startup ? 'selected' : ''}>No</option><option value="true" ${config.load_on_startup ? 'selected' : ''}>Yes</option></select>`, 'Ask Ares to load this model when the server starts.', 'model load')}
-        ${field('Idle unload', `<input id="cfg-idle-unload" value="${esc(config.idle_unload || 'never')}">`, 'How long the model stays loaded without requests: never, 30m, 2h, or seconds.', 'model load')}
-        ${field('Exclusive VRAM cap', `<input id="cfg-exclusive-vram" value="${esc(config.exclusive_vram || '')}" placeholder="inherit server cap">`, 'Ares accepts VRAM caps only for the whole server. Setting this makes the config exclusive: activating it unloads other models and restarts Ares with this cap.', 'Ares restart')}
         ${field('Favorite', `<label class="check"><input id="cfg-favorite" type="checkbox" ${config.favorite ? 'checked' : ''}> List in /v1/models</label>`, 'Favorites are the only configurations exposed by the public /v1/models endpoint.', 'immediate')}
+        ${field('Aliases', `<input id="cfg-aliases" value="${esc((config.aliases || []).join(', '))}">`, 'Comma-separated extra model ids. Requests may use any alias.', 'model load', identityClass('aliases', config))}
+        ${field('Load on startup', `<select id="cfg-load-on-startup"><option value="false" ${!config.load_on_startup ? 'selected' : ''}>No</option><option value="true" ${config.load_on_startup ? 'selected' : ''}>Yes</option></select>`, 'Ask Ares to load this model when the server starts.', 'model load', identityClass('load-on-startup', config))}
+        ${field('Idle unload', `<input id="cfg-idle-unload" value="${esc(config.idle_unload || 'never')}">`, 'How long the model stays loaded without requests: never, 30m, 2h, or seconds.', 'model load', identityClass('idle-unload', config))}
+        ${field('Exclusive VRAM cap', `<input id="cfg-exclusive-vram" value="${esc(config.exclusive_vram || '')}" placeholder="inherit server cap">`, 'Ares accepts VRAM caps only for the whole server. Setting this makes the config exclusive: activating it unloads other models and restarts Ares with this cap.', 'Ares restart', identityClass('exclusive_vram', config))}
       </div>
     </div>
     <div id="options-root">${optionsHtml(config)}</div>
+    </div>
     <div class="card">
       <details>
         <summary><strong>Shared server settings</strong> <span class="muted small">read-only here; edit in Settings</span></summary>
@@ -710,8 +727,8 @@ function configEditorHtml(config) {
     </div>`;
 }
 
-function field(label, control, summary = '', restart = '') {
-  return `<div class="field">
+function field(label, control, summary = '', restart = '', extraClass = '') {
+  return `<div class="field ${extraClass}">
     <span class="field-label">${esc(label)}
       <span class="help" title="${esc(summary)}${restart ? `\n\nEffect: ${esc(restart)}` : ''}" tabindex="0">?</span>
     </span>
@@ -720,11 +737,53 @@ function field(label, control, summary = '', restart = '') {
   </div>`;
 }
 
+// Advanced settings are hidden unless "Show advanced settings" is on. One that
+// this configuration sets is always shown, so nothing hidden changes what Ares
+// does. Hidden fields stay in the page, so saving keeps their values.
+function isAdvanced(key) {
+  return state.options.find((spec) => spec.key === key)?.advanced === true;
+}
+
+function optionIsSet(value) {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'string') return value !== '';
+  if (Array.isArray(value)) return value.length > 0;
+  return true;
+}
+
+function identityIsSet(key, config) {
+  switch (key) {
+    case 'aliases': return (config.aliases || []).length > 0;
+    case 'load-on-startup': return config.load_on_startup === true;
+    case 'idle-unload': return !!config.idle_unload && config.idle_unload !== 'never';
+    case 'exclusive_vram': return !!config.exclusive_vram;
+    default: return false;
+  }
+}
+
+function identityClass(key, config) {
+  if (!isAdvanced(key)) return '';
+  return `advanced${identityIsSet(key, config) ? ' set' : ''}`;
+}
+
+function configOptionSpecs() {
+  return state.options.filter((spec) => spec.scope !== 'server' && !SPECIAL_KEYS.has(spec.key));
+}
+
+function advancedSummary(config) {
+  const advanced = configOptionSpecs().filter((spec) => spec.advanced);
+  const changed = advanced.filter((spec) => optionIsSet(config.options?.[spec.key])).length
+    + ['aliases', 'load-on-startup', 'idle-unload', 'exclusive_vram']
+      .filter((key) => isAdvanced(key) && identityIsSet(key, config)).length;
+  const base = `${advanced.length} advanced settings`;
+  if (state.showAdvanced) return `${base} shown.`;
+  if (!changed) return `${base} hidden, all at Ares defaults.`;
+  return `${base} hidden at Ares defaults; ${changed} changed in this configuration ${changed === 1 ? 'is' : 'are'} shown.`;
+}
+
 function optionsHtml(config) {
   const grouped = new Map();
-  for (const spec of state.options) {
-    if (spec.scope === 'server') continue;
-    if (SPECIAL_KEYS.has(spec.key)) continue;
+  for (const spec of configOptionSpecs()) {
     if (!grouped.has(spec.group)) grouped.set(spec.group, []);
     grouped.get(spec.group).push(spec);
   }
@@ -733,9 +792,17 @@ function optionsHtml(config) {
   return names.map((group) => {
     const items = grouped.get(group) || [];
     if (!items.length) return '';
-    return `<div class="card option-group">
+    const basic = items.filter((spec) => !spec.advanced).length;
+    const advanced = items.length - basic;
+    const advancedSet = items.filter((spec) => spec.advanced && optionIsSet(config.options?.[spec.key])).length;
+    const onlyAdvanced = basic === 0 && advancedSet === 0;
+    const counts = [
+      basic ? `${basic} ${basic === 1 ? 'option' : 'options'}` : '',
+      advanced ? `${advanced} advanced` : '',
+    ].filter(Boolean).join(' · ');
+    return `<div class="card option-group ${onlyAdvanced ? 'only-advanced' : ''}">
       <details open>
-        <summary><h2>${esc(group)}</h2><span class="muted small">${items.length} options</span></summary>
+        <summary><h2>${esc(group)}</h2><span class="muted small">${esc(counts)}</span></summary>
         <div class="option-list">
           ${items.map((spec) => optionRow(spec, config)).join('')}
         </div>
@@ -746,7 +813,7 @@ function optionsHtml(config) {
 
 function optionRow(spec, config) {
   const value = config.options?.[spec.key];
-  const present = value !== undefined && value !== null && !(typeof value === 'string' && value === '');
+  const present = optionIsSet(value);
   const displayValue = present ? value : '';
   const tip = `${spec.summary}${spec.help && spec.help !== spec.summary ? `\n\n${spec.help}` : ''}\n\nDefault: ${spec.default}\nScope: ${spec.scope}${spec.restart ? `\nEffect: ${spec.restart}` : ''}`;
   let control = '';
@@ -774,7 +841,8 @@ function optionRow(spec, config) {
   } else {
     control = `<input data-option="${esc(spec.key)}" data-control="text" value="${esc(displayValue)}" placeholder="${esc(spec.default)}">`;
   }
-  return `<div class="option-row" data-key="${esc(spec.key)}">
+  const rowClass = spec.advanced ? `advanced${present ? ' set' : ''}` : '';
+  return `<div class="option-row ${rowClass}" data-key="${esc(spec.key)}">
     <div class="option-label">
       <span><strong>${esc(spec.label || spec.key)}</strong> <code>${esc(spec.key)}</code>
         <span class="help" title="${esc(tip)}" tabindex="0">?</span>
@@ -853,6 +921,14 @@ function bindConfigsPage() {
     };
     state.configIsNew = true;
     renderConfigs();
+  });
+  $('#show-advanced')?.addEventListener('change', (e) => {
+    // Toggle visibility in place: re-rendering would drop unsaved edits.
+    state.showAdvanced = e.target.checked;
+    writePref('easy-ares-show-advanced', String(state.showAdvanced));
+    $('#config-fields')?.classList.toggle('show-advanced', state.showAdvanced);
+    const summary = $('.advanced-bar .muted');
+    if (summary && state.configDraft) summary.textContent = advancedSummary(state.configDraft);
   });
   $('#duplicate-config')?.addEventListener('click', duplicateConfig);
   $('#delete-config')?.addEventListener('click', deleteConfig);

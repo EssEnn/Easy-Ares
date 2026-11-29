@@ -227,6 +227,10 @@ tr:last-child td { border-bottom: 0; }
 .tag { font-size: 10px; border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px; color: var(--muted); width: fit-content; }
 .tag.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
 .changed { border-color: var(--accent) !important; }
+/* Advanced settings: hidden unless shown, or unless this config sets them. */
+.advanced-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+#config-fields:not(.show-advanced) .advanced:not(.set),
+#config-fields:not(.show-advanced) .option-group.only-advanced { display: none; }
 .preview { background: var(--surface-2); border-radius: 10px; padding: 12px; overflow: auto; font-size: 12px; max-height: 380px; white-space: pre-wrap; }
 .savebar {
   position: sticky; bottom: 0; z-index: 4;

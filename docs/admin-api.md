@@ -310,6 +310,10 @@ Returns every catalogued Ares option with:
 }
 ```
 
+`advanced` is true for every configuration option not marked as an everyday
+setting; the dashboard hides those unless asked. Server options are never
+advanced.
+
 The dashboard renders this catalog without a second copy in JavaScript.
 
 ### `GET /options/check`
