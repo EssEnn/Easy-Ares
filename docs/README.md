@@ -13,6 +13,7 @@
 | [Development](development.md) | Build, test, fake Ares, manual testing, debugging |
 | [Auto-tune and safe defaults](auto-tune.md) | Proposed hardware detection, autofill, undo and tuning design |
 | [Ares builds and compatibility](ares-builds.md) | Proposed build detection, per-build options, config compatibility and kept builds |
+| [Request queue](queue.md) | Proposed gateway scheduler: FIFO and batch modes, keep-alives, async jobs and MCP queue tools |
 | [Handoff](handoff.md) | Current implementation state, known issues, next feature |
 | [Agent notes](../AGENTS.md) | Rules and extension points for coding agents |
 

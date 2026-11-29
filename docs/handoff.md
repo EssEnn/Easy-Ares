@@ -79,6 +79,7 @@ or documentation. It is local user data.
   `docs/auto-tune.md`)
 - Ares build detection, per-build options and kept builds (proposed in
   `docs/ares-builds.md`)
+- request queue and model scheduling (proposed in `docs/queue.md`)
 - config revisions/trash/undo
 - request-level detailed tracing
 - TUI
@@ -198,6 +199,13 @@ Phase A (capability probe) is a prerequisite of auto-tune Phase 1, so start
 there. Confirm the proposed defaults in its section 3 with the owner first. The plan contains locked
 decisions; do not re-litigate them without the owner.
 
+`docs/queue.md` proposes a request queue in the gateway: `fifo` and `batch`
+modes that order requests across models so Ares switches models less often,
+keep-alives for waiting clients, an async job API and MCP tools that tell an
+agent where its request is. Its section 23 lists the decisions to confirm
+with the owner before implementation, including where it goes in the phase
+order relative to `docs/ares-builds.md` Phase A and auto-tune Phase 1.
+
 ## Documentation map
 
 | File | Purpose |
@@ -212,6 +220,7 @@ decisions; do not re-litigate them without the owner.
 | `docs/development.md` | Build/test/debug workflow |
 | `docs/auto-tune.md` | Proposed next feature |
 | `docs/ares-builds.md` | Proposed Ares build and compatibility design |
+| `docs/queue.md` | Proposed request queue and model scheduling design |
 | `docs/handoff.md` | This file |
 
 ## Rules for the next agent
