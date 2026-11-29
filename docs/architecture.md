@@ -95,6 +95,14 @@ with flags Easy-Ares manages.
 
 The output is deterministic so its SHA-256 can identify an applied snapshot.
 
+### History (`src/history.rs`)
+
+Every configuration save adds a revision (the last 20 per configuration, in
+`state/config-history.jsonl`), a delete moves the configuration to
+`state/trash.json` (30 days), and every apply keeps the preset it replaces
+(the last 5, `state/applied-history.json`). Undoing an apply runs the kept
+preset through `Supervisor::apply`, so it has the same rollback.
+
 ### Hardware and recommendations (`src/hardware.rs`, `src/recommend.rs`)
 
 `hardware` reads the GPUs (`nvidia-smi`), CPU features and RAM (`/proc`), free

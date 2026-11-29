@@ -206,6 +206,9 @@ By default:
 ~/.config/easy-ares/easy-ares.toml   settings + configurations
 ~/.config/easy-ares/state/preset.ini generated preset currently used by Ares
 ~/.config/easy-ares/state/memory-profiles.json  what Ares measured when it loaded each model
+~/.config/easy-ares/state/config-history.jsonl    saved versions of each configuration (last 20)
+~/.config/easy-ares/state/trash.json              deleted configurations (30 days)
+~/.config/easy-ares/state/applied-history.json    presets of the last 5 applies
 ~/.config/easy-ares/logs/            reserved for on-disk logs
 ```
 

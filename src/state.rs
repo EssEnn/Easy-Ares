@@ -20,6 +20,8 @@ pub struct AppState {
     pub events: EventBus,
     /// What Ares measured when it loaded each model file.
     pub memory: Arc<crate::memory::Profiles>,
+    /// Revisions, trash and earlier applies, for undo.
+    pub history: Arc<crate::history::History>,
     pub operations: Arc<RwLock<HashMap<String, Operation>>>,
     pub started_at: u64,
     pub active_requests: Arc<AtomicU64>,
@@ -58,6 +60,7 @@ impl AppState {
             store.paths.state_dir.join("memory-profiles.json"),
         ));
         crate::memory::spawn_recorder(memory.clone(), supervisor.subscribe_logs());
+        let history = Arc::new(crate::history::History::open(&store.paths.state_dir));
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             store,
@@ -65,6 +68,7 @@ impl AppState {
             stats,
             events,
             memory,
+            history,
             operations: Arc::new(RwLock::new(HashMap::new())),
             started_at: now_secs(),
             active_requests: Arc::new(AtomicU64::new(0)),

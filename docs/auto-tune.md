@@ -822,6 +822,13 @@ Acceptance:
 
 ### Phase 2 — Undo foundation
 
+**Status: done (2026-11-29).** `src/history.rs` (revisions, trash, applied
+snapshots), the routes of section 11, MCP tools for them, and in the
+dashboard draft undo/redo, Undo after save and delete, a History panel,
+Trash and Earlier applies. Restoring an earlier apply restarts Ares with its
+preset and active configuration but leaves the saved configurations as they
+are.
+
 Deliver:
 
 - config revisions and history

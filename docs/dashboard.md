@@ -101,7 +101,7 @@ its size.
 | Button | Does | Restarts Ares |
 |---|---|---|
 | **Duplicate** | Copies the configuration under a new id | No |
-| **Delete** | Deletes it; Ares keeps serving it until the next apply | No |
+| **Delete** | Moves it to the trash (Undo in the message brings it back); Ares keeps serving it until the next apply | No |
 | **☆ Favorite** | Adds it to, or removes it from, `/v1/models` at once | No |
 | **Activate** | Makes it the active configuration and loads its model now | Only with an exclusive VRAM limit |
 | **Save draft** | Saves your changes; Ares keeps the applied version | No |
@@ -202,6 +202,23 @@ RAM the configuration needs and whether Ares can load it:
 The estimate is a forecast; Ares plans for itself when it loads the model,
 and its log has the final word. Every load is recorded and corrects the next
 estimate. How the numbers are worked out is in [memory.md](memory.md).
+
+### Undo
+
+- **Undo / Redo** (beside Save draft, or Ctrl+Z / Ctrl+Shift+Z outside a
+  text field) step back and forward through your unsaved changes,
+  including resets and recommended settings.
+- After **Save draft**, the message's **Undo** puts back the version saved
+  before.
+- **History** (below the settings) lists every saved version, newest
+  first, with what changed; **Restore** saves one again. The last 20 are
+  kept.
+- **Trash** lists deleted configurations for 30 days: **Restore**, or
+  **Delete for good**.
+- **Earlier applies** keeps the last 5 configurations Ares ran. **Undo last
+  apply** (also in the message after an apply) restarts Ares with the one
+  before, with the same rollback as an apply; your saved configurations
+  stay as they are.
 
 ### Saving and applying
 

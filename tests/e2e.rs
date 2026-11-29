@@ -678,6 +678,180 @@ async fn recommendations_read_only_and_are_kept_as_metadata() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn saves_deletes_and_applies_can_be_undone() {
+    let (store, home) = fake_store(true);
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    let api = |path: &str| format!("{base}/_easy/api/v1{path}");
+    let model = home.join("model.gguf").to_string_lossy().into_owned();
+    let send = |request: reqwest::RequestBuilder| request.header("X-Easy-Ares-Request", "1");
+    let put_context = |context: u64| {
+        send(client.put(api("/configs/test-model"))).json(&serde_json::json!({
+            "id": "test-model", "name": "Test model", "model": model, "favorite": true,
+            "options": { "context": context }
+        }))
+    };
+
+    // Edit twice; undo brings back the save before the latest.
+    assert!(
+        put_context(8192)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        put_context(16384)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let undone: serde_json::Value = send(client.post(api("/configs/test-model/undo")))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(undone["options"]["context"], 8192, "{undone}");
+    let history: serde_json::Value = client
+        .get(api("/configs/test-model/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let actions: Vec<&str> = history["revisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["undo", "edit", "edit", "saved"], "{history}");
+
+    // Delete goes to the trash; restore brings it back, favorite and all.
+    let deleted = send(client.delete(api("/configs/test-model")))
+        .send()
+        .await
+        .unwrap();
+    assert!(deleted.status().is_success());
+    assert!(store.snapshot().config("test-model").is_none());
+    let trash: serde_json::Value = client
+        .get(api("/trash"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trash["trash"][0]["config"]["id"], "test-model");
+    let restored = send(client.post(api("/trash/test-model/restore")))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(restored.status().is_success());
+    let config = store.snapshot().config("test-model").cloned().unwrap();
+    assert!(config.favorite);
+    assert_eq!(config.options["context"], 8192);
+
+    // The same through MCP.
+    let mcp_history = easy_ares::mcp::McpServer::new(easy_ares::mcp::Target {
+        base: base.clone(),
+        token: None,
+    });
+    let (error, listed) = mcp_tool(
+        &mcp_history,
+        "config_history",
+        serde_json::json!({ "id": "test-model" }),
+    )
+    .await;
+    // Restoring an unchanged configuration adds no revision.
+    assert!(
+        !error && listed["revisions"].as_array().unwrap().len() == 4,
+        "{listed}"
+    );
+    let (error, trash) = mcp_tool(&mcp_history, "list_trash", serde_json::json!({})).await;
+    assert!(
+        !error && trash["trash"].as_array().unwrap().is_empty(),
+        "{trash}"
+    );
+
+    // Apply twice; undoing the last apply runs the earlier preset again.
+    let mcp = easy_ares::mcp::McpServer::new(easy_ares::mcp::Target {
+        base: base.clone(),
+        token: None,
+    });
+    state.supervisor.start().await.expect("start fake Ares");
+    let first = read(&store.paths.preset);
+    assert!(
+        put_context(4096)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let (error, applied) = mcp_tool(&mcp, "apply", serde_json::json!({})).await;
+    assert!(!error, "{applied}");
+    assert_ne!(read(&store.paths.preset), first);
+    let applies: serde_json::Value = client
+        .get(api("/applied/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = applies["applied"][0]["id"]
+        .as_u64()
+        .expect("an earlier apply is kept");
+    let pid = state.supervisor.state().pid;
+    let op: serde_json::Value = send(client.post(api(&format!("/applied/{id}/restore"))))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let operation = op["operation_id"].as_str().unwrap().to_owned();
+    let mut status = String::new();
+    for _ in 0..100 {
+        let op: serde_json::Value = client
+            .get(api(&format!("/operations/{operation}")))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        status = op["status"].as_str().unwrap_or_default().to_owned();
+        if status == "done" || status == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, "done");
+    assert_eq!(
+        read(&store.paths.preset),
+        first,
+        "the earlier preset runs again"
+    );
+    assert_ne!(state.supervisor.state().pid, pid, "Ares was restarted");
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// Calls one MCP tool and returns `(is_error, parsed text)`.
 async fn mcp_tool(
     server: &easy_ares::mcp::McpServer,

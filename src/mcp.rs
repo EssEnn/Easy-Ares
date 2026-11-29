@@ -499,9 +499,61 @@ fn tools() -> &'static [ToolSpec] {
         ToolSpec {
             name: "delete_config",
             title: "Delete configuration",
-            description: "Delete a saved configuration. There is no undo yet.",
+            description: "Move a saved configuration to the trash. Ares keeps serving it until the next apply; restore_from_trash brings it back for 30 days.",
             effect: Destructive,
             input: id_input,
+        },
+        ToolSpec {
+            name: "config_history",
+            title: "Configuration history",
+            description: "Every saved version of a configuration, newest first, with what saved it (create, edit, favorite, copy, restore, undo) and the configuration as it was. The last 20 are kept.",
+            effect: Read,
+            input: id_input,
+        },
+        ToolSpec {
+            name: "undo_config",
+            title: "Undo the last save",
+            description: "Put back the saved version of a configuration from before its latest save. Optionally `revision` restores that version instead. Saves only; Ares uses it after apply.",
+            effect: Write,
+            input: || {
+                object(
+                    json!({ "id": { "type": "string" }, "revision": { "type": "integer", "description": "A version from config_history to restore." } }),
+                    &["id"],
+                )
+            },
+        },
+        ToolSpec {
+            name: "list_trash",
+            title: "Trash",
+            description: "Deleted configurations, kept 30 days.",
+            effect: Read,
+            input: no_input,
+        },
+        ToolSpec {
+            name: "restore_from_trash",
+            title: "Restore from trash",
+            description: "Bring a deleted configuration back, with its favorite flag; it becomes active again if it was and nothing else is.",
+            effect: Write,
+            input: id_input,
+        },
+        ToolSpec {
+            name: "applied_history",
+            title: "Earlier applies",
+            description: "The last 5 presets Ares ran before an apply replaced them, newest first.",
+            effect: Read,
+            input: no_input,
+        },
+        ToolSpec {
+            name: "undo_apply",
+            title: "Undo an apply",
+            description: "Restart Ares with the preset it ran before the last apply, or before the apply `id` from applied_history, through the safe apply flow with rollback. Saved configurations are not changed. Waits for the restart and returns the operation.",
+            effect: Destructive,
+            input: || {
+                object(
+                    json!({ "id": { "type": "integer", "description": "An entry of applied_history; the newest when left out." } }),
+                    &[],
+                )
+            },
         },
         ToolSpec {
             name: "start_ares",
@@ -794,6 +846,36 @@ impl McpServer {
                     .delete(&format!("/configs/{}", id_arg(args, "id")?))
                     .await
             }
+            "config_history" => {
+                client
+                    .get(&format!("/configs/{}/history", id_arg(args, "id")?))
+                    .await
+            }
+            "undo_config" => {
+                let id = id_arg(args, "id")?;
+                match args.get("revision").and_then(Value::as_u64) {
+                    Some(revision) => {
+                        client
+                            .post(
+                                &format!("/configs/{id}/revisions/{revision}/restore"),
+                                json!({}),
+                            )
+                            .await
+                    }
+                    None => client.post(&format!("/configs/{id}/undo"), json!({})).await,
+                }
+            }
+            "list_trash" => client.get("/trash").await,
+            "restore_from_trash" => {
+                client
+                    .post(
+                        &format!("/trash/{}/restore", id_arg(args, "id")?),
+                        json!({}),
+                    )
+                    .await
+            }
+            "applied_history" => client.get("/applied/history").await,
+            "undo_apply" => self.undo_apply(args).await,
             "start_ares" => client.post("/ares/start", json!({})).await,
             "stop_ares" => client.post("/ares/stop", json!({})).await,
             "restart_ares" => client.post("/ares/restart", json!({})).await,
@@ -999,6 +1081,50 @@ impl McpServer {
             "models": after["models"],
         });
         self.client.put("/settings", body).await
+    }
+
+    /// Restarts Ares with an earlier preset and waits for the operation.
+    async fn undo_apply(&self, args: &Map<String, Value>) -> ToolResult {
+        let id = match args.get("id").and_then(Value::as_u64) {
+            Some(id) => id,
+            None => {
+                let list = self.client.get("/applied/history").await?;
+                list.get("applied")
+                    .and_then(|a| a.get(0))
+                    .and_then(|a| a.get("id"))
+                    .and_then(Value::as_u64)
+                    .ok_or("there is no earlier apply to go back to")?
+            }
+        };
+        let started = self
+            .client
+            .post(&format!("/applied/{id}/restore"), json!({}))
+            .await?;
+        let operation = started
+            .get("operation_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("undo apply did not return an operation id: {started}"))?
+            .to_owned();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(DEFAULT_APPLY_WAIT_SECONDS);
+        loop {
+            let state = self.client.get(&format!("/operations/{operation}")).await?;
+            match state.get("status").and_then(Value::as_str) {
+                Some("done") => return Ok(state),
+                Some("failed") => {
+                    return Err(format!(
+                        "undo apply failed: {}",
+                        serde_json::to_string_pretty(&state).unwrap_or_default()
+                    ));
+                }
+                _ if tokio::time::Instant::now() >= deadline => {
+                    return Ok(
+                        json!({ "operation": state, "note": "still running; call get_operation" }),
+                    );
+                }
+                _ => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
     }
 
     async fn apply(&self, args: &Map<String, Value>) -> ToolResult {

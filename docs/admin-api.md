@@ -513,19 +513,31 @@ sampling, chat or `expert-prune`. Options the installed build does not take
 are moved to `omitted`. `keep` is what a configuration stores as
 `recommended` (see Configurations) so the dashboard can mark its fields.
 
-## Planned: undo and tuning endpoints (not implemented)
+## History, undo and trash
+
+Kept in the state folder (`config-history.jsonl`, `trash.json`,
+`applied-history.json`), never in the settings file.
+
+| Route | Does |
+|---|---|
+| `GET /configs/{id}/history` | `revisions`, newest first: `revision`, `at`, `action` (create, edit, saved, favorite, copy, restore, undo) and `config` as saved. The last 20 per configuration are kept; a save that changed nothing adds none. A configuration saved before history existed gets its state as a `saved` revision at its next save. |
+| `GET /configs/{id}/history/{revision}` | one revision |
+| `POST /configs/{id}/undo` | saves again the newest revision that differs from what is saved now; 409 when there is none |
+| `POST /configs/{id}/revisions/{revision}/restore` | saves that revision again (adds it back if the configuration was deleted) |
+| `DELETE /configs/{id}` | moves the configuration to the trash; Ares keeps serving it until the next apply |
+| `GET /trash` | `trash`: `config`, `deleted_at`, `was_active`; entries older than 30 days are deleted |
+| `POST /trash/{id}/restore` | puts it back (409 if that id exists), active again if it was and nothing else is |
+| `DELETE /trash/{id}` | deletes it for good |
+| `GET /applied/history` | the presets of the last 5 applies before they were replaced: `id`, `at`, `active`, `config_ids`, `applied_at` |
+| `POST /applied/{id}/restore` | an operation (`undo-apply`) that restarts Ares with that preset through the safe apply flow (rollback on failure) and restores the active configuration; the preset it replaces is kept the same way. Saved configurations are not changed and show as not applied where they differ. |
+
+Configuration saves take an optional `action` (edit, reset, recommended) for
+the history label.
+
+## Planned: tuning endpoints (not implemented)
 
 ```text
 POST /configs                       # optional base_config_id / use_recommended
-GET  /configs/{id}/history
-POST /configs/{id}/undo
-POST /configs/{id}/revisions/{rev}/restore
-DELETE /configs/{id}                # soft delete
-GET  /trash
-POST /trash/{id}/restore
-DELETE /trash/{id}
-GET  /applied/history
-POST /applied/{id}/restore
 POST /tuning/jobs
 GET  /tuning/jobs
 GET  /tuning/jobs/{id}

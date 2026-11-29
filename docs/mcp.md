@@ -93,7 +93,13 @@ them.
 | `load_config` / `unload_config` `{id}` | `POST /configs/{id}/load`, `/unload` | loads or frees a model |
 | `update_settings` `{ui, ares, models}` | `GET` + `PUT /settings` | settings |
 | `apply` `{config_id, force, wait, timeout_seconds}` | `POST /apply` + `GET /operations/{id}` | destructive |
-| `delete_config` `{id}` | `DELETE /configs/{id}` | destructive |
+| `delete_config` `{id}` | `DELETE /configs/{id}` (to the trash) | destructive |
+| `config_history` `{id}` | `GET /configs/{id}/history` | read |
+| `undo_config` `{id, revision}` | `POST /configs/{id}/undo` or `.../revisions/{revision}/restore` | draft |
+| `list_trash` | `GET /trash` | read |
+| `restore_from_trash` `{id}` | `POST /trash/{id}/restore` | draft |
+| `applied_history` | `GET /applied/history` | read |
+| `undo_apply` `{id}` | `POST /applied/{id}/restore` + `GET /operations/{id}` | destructive |
 | `start_ares` | `POST /ares/start` | write |
 | `stop_ares` / `restart_ares` | `POST /ares/stop`, `/restart` | destructive |
 

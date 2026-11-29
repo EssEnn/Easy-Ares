@@ -75,8 +75,8 @@ or documentation. It is local user data.
 
 ## What is deliberately not implemented
 
-- auto-tune Phases 2 to 4: undo, tuning jobs, measured profiles (Phase 1,
-  hardware and recommended settings, is done; see `docs/auto-tune.md`)
+- auto-tune Phases 3 and 4: tuning jobs and measured profiles (Phases 1
+  and 2, recommended settings and undo, are done; see `docs/auto-tune.md`)
 - kept Ares builds, switching between them and config compatibility
   (`docs/ares-builds.md` Phases B to D; Phase A is done)
 - config revisions/trash/undo
@@ -182,8 +182,9 @@ http://127.0.0.1:8080
 ## Next feature
 
 `docs/auto-tune.md` is the complete handoff plan. Phase 1 (hardware detection,
-recommended settings, autofill, markers and reset) is done; Phase 2 (undo:
-revisions, trash, applied history) is next. The plan covers:
+recommended settings, autofill, markers and reset) and Phase 2 (undo:
+revisions, trash, applied history) are done; Phase 3 (tuning infrastructure)
+is next. The plan covers:
 
 - hardware-aware safe defaults
 - autofill + reset

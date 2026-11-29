@@ -80,7 +80,7 @@ function ago(at) {
   return humanDuration(delta) + ' ago';
 }
 
-function toast(message, kind = 'info') {
+function toast(message, kind = 'info', action = null) {
   let box = $('#toasts');
   if (!box) {
     box = document.createElement('div');
@@ -90,8 +90,17 @@ function toast(message, kind = 'info') {
   const item = document.createElement('div');
   item.className = `toast ${kind}`;
   item.textContent = message;
+  // An action button, such as Undo, keeps the toast up a little longer.
+  if (action) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'small toast-action';
+    button.textContent = action.label;
+    button.addEventListener('click', () => { item.remove(); action.run(); });
+    item.appendChild(button);
+  }
   box.appendChild(item);
-  setTimeout(() => item.remove(), 5000);
+  setTimeout(() => item.remove(), action ? 10000 : 5000);
 }
 
 async function api(path, options = {}) {
@@ -846,9 +855,11 @@ function renderConfigs() {
       <span class="muted small toolbar-note">${plural(state.configs.length, 'configuration')} · ${plural(state.configs.filter((c) => c.favorite).length, 'favorite')} · ${state.configPending ? 'changes not applied yet' : 'all applied'}</span>
     </div>
     ${config ? configEditorHtml(config) : emptyConfigHtml()}
+    ${trashAndAppliedHtml()}
   `;
   bindConfigsPage();
   if (config) fillConfigEditor(config);
+  if (!config) bindHistoryPanels();
 }
 
 function modelSize(path) {
@@ -953,7 +964,17 @@ function configEditorHtml(config) {
         <button id="preview-config" class="ghost">Preview</button>
       </details>
     </div>
+    <div class="card">
+      <details id="history-card">
+        <summary><strong>History</strong> <span class="muted small">every saved version of this configuration; restore puts one back as a draft save</span></summary>
+        <div id="history-list" class="history-list"><p class="muted small">Open to load.</p></div>
+      </details>
+    </div>
     <div class="savebar">
+      <span class="draft-undo">
+        <button type="button" id="draft-undo" class="small ghost" title="Undo the last change to this draft (Ctrl+Z)" disabled>Undo</button>
+        <button type="button" id="draft-redo" class="small ghost" title="Redo (Ctrl+Shift+Z)" disabled>Redo</button>
+      </span>
       <span id="dirty-note" class="muted small">Save keeps your changes as a draft. Apply &amp; restart makes Ares use them.</span>
       <button id="save-config-bottom" class="primary">Save draft</button>
     </div>`;
@@ -1467,6 +1488,7 @@ function formatValue(value) {
 // With `ask`, show what would change first. Nothing is saved.
 async function applyRecommendation({ ask }) {
   if (!state.configDraft) return;
+  draftCheckpoint();
   const draft = { ...state.configDraft, ...collectConfig() };
   if (!draft.model) {
     toast('Choose a model file first.', 'error');
@@ -1749,8 +1771,11 @@ function fillConfigEditor(config) {
       if (note) note.textContent = 'You have unsaved changes.';
       scheduleEstimate();
       updateMarkers();
+      scheduleCheckpoint();
     });
   });
+  startDraftHistory(config);
+  bindHistoryPanels();
   scheduleEstimate(0);
 }
 
@@ -1810,7 +1835,7 @@ async function saveConfig(apply = false) {
     state.configDraft = clone(saved);
     await loadConfigs();
     renderConfigs();
-    toast('Draft saved');
+    toast('Draft saved', 'info', { label: 'Undo', run: () => undoLastSave(saved.id) });
     if (apply) await applyConfig(saved.id);
   } catch (error) {
     const message = $('#config-message');
@@ -1860,7 +1885,7 @@ async function pollOperation(id) {
     try {
       const operation = await api(`/_easy/api/v1/operations/${encodeURIComponent(id)}`);
       if (operation.status === 'done') {
-        toast('Configuration applied', 'success');
+        toast('Configuration applied', 'success', { label: 'Undo apply', run: undoLastApply });
         await loadConfigs();
         renderConfigs();
         return;
@@ -1894,17 +1919,249 @@ async function duplicateConfig() {
   } catch (error) { toast(error.message, 'error'); }
 }
 
+// ---------------------------------------------------------------------------
+// Undo (docs/auto-tune.md section 11)
+
+// Draft undo/redo: snapshots of the unsaved draft, per configuration.
+const DRAFT_STEPS = 50;
+let checkpointTimer = null;
+
+function startDraftHistory(config) {
+  if (state.draftHistory?.id === config.id) {
+    updateDraftButtons();
+    return;
+  }
+  state.draftHistory = { id: config.id, past: [], future: [], current: JSON.stringify(collectConfig()) };
+  updateDraftButtons();
+}
+
+function scheduleCheckpoint() {
+  clearTimeout(checkpointTimer);
+  checkpointTimer = setTimeout(draftCheckpoint, 500);
+}
+
+// Keep the draft as it was before the latest changes, if they changed it.
+function draftCheckpoint() {
+  const h = state.draftHistory;
+  if (!h || h.id !== state.configDraft?.id) return;
+  const now = JSON.stringify(collectConfig());
+  if (now === h.current) return;
+  h.past.push(h.current);
+  while (h.past.length > DRAFT_STEPS) h.past.shift();
+  h.current = now;
+  h.future = [];
+  updateDraftButtons();
+}
+
+function showDraft(snapshot) {
+  state.configDraft = { ...state.configDraft, ...JSON.parse(snapshot) };
+  state.draftHistory.current = snapshot;
+  renderConfigs();
+  const note = $('#dirty-note');
+  if (note) note.textContent = 'You have unsaved changes.';
+}
+
+function draftUndo() {
+  draftCheckpoint();
+  const h = state.draftHistory;
+  if (!h?.past.length) return;
+  h.future.push(h.current);
+  showDraft(h.past.pop());
+}
+
+function draftRedo() {
+  const h = state.draftHistory;
+  if (!h?.future.length) return;
+  h.past.push(h.current);
+  showDraft(h.future.pop());
+}
+
+function updateDraftButtons() {
+  const h = state.draftHistory;
+  const undo = $('#draft-undo');
+  const redo = $('#draft-redo');
+  if (undo) undo.disabled = !h?.past.length;
+  if (redo) redo.disabled = !h?.future.length;
+}
+
+document.addEventListener('keydown', (event) => {
+  if (state.page !== '/configs' || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'z') return;
+  // Text fields keep the browser's own undo for what is typed in them.
+  if (event.target.closest?.('input, textarea, select')) return;
+  event.preventDefault();
+  if (event.shiftKey) draftRedo(); else draftUndo();
+});
+
+// Saved versions, the trash and earlier applies.
+
+const ACTION_LABEL = {
+  create: 'created', edit: 'saved', saved: 'saved before history began', favorite: 'favorite changed',
+  copy: 'copied', restore: 'restored', undo: 'undo', recommended: 'recommended settings', reset: 'reset',
+};
+
+function when(at) {
+  return new Date(at * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+// Option keys that differ between two saved versions.
+function changedKeys(a, b) {
+  const keys = new Set([...Object.keys(a?.options || {}), ...Object.keys(b?.options || {})]);
+  const out = [...keys].filter((k) => !sameValue(a?.options?.[k], b?.options?.[k]));
+  for (const field of ['name', 'model', 'favorite', 'aliases', 'exclusive_vram', 'idle_unload', 'load_on_startup']) {
+    if (JSON.stringify(a?.[field]) !== JSON.stringify(b?.[field])) out.push(field);
+  }
+  return out;
+}
+
+async function loadHistory() {
+  const box = $('#history-list');
+  const id = state.configDraft?.id;
+  if (!box || !id || state.configIsNew) {
+    if (box) box.innerHTML = '<p class="muted small">Saved versions appear here once this configuration is saved.</p>';
+    return;
+  }
+  try {
+    const { revisions } = await api(`/_easy/api/v1/configs/${encodeURIComponent(id)}/history`);
+    if (!revisions.length) {
+      box.innerHTML = '<p class="muted small">No saved versions yet; the next save starts the history.</p>';
+      return;
+    }
+    box.innerHTML = `<ol class="revisions">${revisions.map((r, i) => {
+      const older = revisions[i + 1];
+      const changes = older ? changedKeys(older.config, r.config) : [];
+      return `<li>
+        <span><strong>${esc(ACTION_LABEL[r.action] || r.action)}</strong> <span class="muted small">${esc(when(r.at))} · version ${r.revision}</span>
+        ${changes.length ? `<span class="muted small">changed: ${esc(changes.join(', '))}</span>` : ''}</span>
+        ${i === 0 ? '<span class="tag">current</span>' : `<button type="button" class="small ghost" data-restore-revision="${r.revision}">Restore</button>`}
+      </li>`;
+    }).join('')}</ol>`;
+    $$('[data-restore-revision]', box).forEach((button) => button.addEventListener('click', () => restoreRevision(id, button.dataset.restoreRevision)));
+  } catch (error) {
+    box.innerHTML = `<p class="error small">${esc(error.message)}</p>`;
+  }
+}
+
+async function afterConfigChange(config, message) {
+  state.selectedConfig = config.id;
+  state.configDraft = clone(config);
+  state.configIsNew = false;
+  state.draftHistory = null;
+  await loadConfigs();
+  renderConfigs();
+  toast(message, 'success');
+}
+
+async function restoreRevision(id, revision) {
+  try {
+    const config = await api(`/_easy/api/v1/configs/${encodeURIComponent(id)}/revisions/${revision}/restore`, { method: 'POST', body: {} });
+    await afterConfigChange(config, `Version ${revision} restored. Apply & restart makes Ares use it.`);
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function undoLastSave(id) {
+  try {
+    const config = await api(`/_easy/api/v1/configs/${encodeURIComponent(id)}/undo`, { method: 'POST', body: {} });
+    await afterConfigChange(config, 'The previous saved version is back.');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function restoreFromTrash(id) {
+  try {
+    const config = await api(`/_easy/api/v1/trash/${encodeURIComponent(id)}/restore`, { method: 'POST', body: {} });
+    await afterConfigChange(config, `"${config.name}" is back.`);
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function deleteFromTrash(id) {
+  if (!confirm(`Delete "${id}" for good? It cannot be restored afterwards.`)) return;
+  try {
+    await api(`/_easy/api/v1/trash/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await loadTrash();
+    toast('Deleted for good.');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function restoreApply(id, label) {
+  if (!confirm(`${label}? Ares restarts with the configurations as they were applied then; requests fail for a moment. Your saved configurations stay as they are.`)) return;
+  try {
+    const result = await api(`/_easy/api/v1/applied/${id}/restore`, { method: 'POST', body: {} });
+    toast('Restarting Ares with the earlier configuration…');
+    pollOperation(result.operation_id);
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function undoLastApply() {
+  try {
+    const { applied } = await api('/_easy/api/v1/applied/history');
+    if (!applied.length) { toast('There is no earlier apply to go back to.'); return; }
+    await restoreApply(applied[0].id, 'Undo the last apply');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+function trashAndAppliedHtml() {
+  return `<div class="card">
+      <details id="trash-card">
+        <summary><strong>Trash</strong> <span class="muted small">deleted configurations, kept 30 days</span></summary>
+        <div id="trash-list"><p class="muted small">Open to load.</p></div>
+      </details>
+    </div>
+    <div class="card">
+      <details id="applied-card">
+        <summary><strong>Earlier applies</strong> <span class="muted small">the last 5 configurations Ares ran; go back to one if an apply made things worse</span></summary>
+        <div id="applied-list"><p class="muted small">Open to load.</p></div>
+      </details>
+    </div>`;
+}
+
+async function loadTrash() {
+  const box = $('#trash-list');
+  if (!box) return;
+  try {
+    const { trash } = await api('/_easy/api/v1/trash');
+    box.innerHTML = trash.length
+      ? `<ul class="revisions">${trash.map((t) => `<li>
+          <span><strong>${esc(t.config.name || t.config.id)}</strong> <span class="muted small">${esc(t.config.id)} · deleted ${esc(when(t.deleted_at))}</span></span>
+          <span class="actions"><button type="button" class="small" data-untrash="${esc(t.config.id)}">Restore</button>
+          <button type="button" class="small ghost danger" data-purge="${esc(t.config.id)}">Delete for good</button></span></li>`).join('')}</ul>`
+      : '<p class="muted small">The trash is empty.</p>';
+    $$('[data-untrash]', box).forEach((b) => b.addEventListener('click', () => restoreFromTrash(b.dataset.untrash)));
+    $$('[data-purge]', box).forEach((b) => b.addEventListener('click', () => deleteFromTrash(b.dataset.purge)));
+  } catch (error) { box.innerHTML = `<p class="error small">${esc(error.message)}</p>`; }
+}
+
+async function loadApplied() {
+  const box = $('#applied-list');
+  if (!box) return;
+  try {
+    const { applied } = await api('/_easy/api/v1/applied/history');
+    box.innerHTML = applied.length
+      ? `<ul class="revisions">${applied.map((a, i) => `<li>
+          <span><strong>${i === 0 ? 'Before the last apply' : `Applied ${esc(a.applied_at ? when(a.applied_at) : 'earlier')}`}</strong>
+          <span class="muted small">replaced ${esc(when(a.at))} · ${esc((a.config_ids || []).join(', ') || 'no configurations')}${a.active ? ` · active ${esc(a.active)}` : ''}</span></span>
+          <button type="button" class="small${i === 0 ? '' : ' ghost'}" data-restore-apply="${a.id}">${i === 0 ? 'Undo last apply' : 'Go back to this'}</button></li>`).join('')}</ul>`
+      : '<p class="muted small">No earlier apply yet.</p>';
+    $$('[data-restore-apply]', box).forEach((b) => b.addEventListener('click', () => restoreApply(b.dataset.restoreApply, b.textContent)));
+  } catch (error) { box.innerHTML = `<p class="error small">${esc(error.message)}</p>`; }
+}
+
+function bindHistoryPanels() {
+  $('#history-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadHistory(); });
+  $('#trash-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadTrash(); });
+  $('#applied-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadApplied(); });
+  $('#draft-undo')?.addEventListener('click', draftUndo);
+  $('#draft-redo')?.addEventListener('click', draftRedo);
+}
+
 async function deleteConfig() {
   const config = state.configDraft;
   if (!config?.id) return;
-  if (!confirm(`Delete “${config.name}”? This cannot be undone. Ares keeps serving it until the next Apply.`)) return;
   try {
     await api(`/_easy/api/v1/configs/${encodeURIComponent(config.id)}`, { method: 'DELETE' });
     state.configDraft = null;
     state.selectedConfig = '';
     await loadConfigs();
     renderConfigs();
-    toast('Configuration deleted');
+    toast(`"${config.name}" moved to the trash. Ares keeps serving it until the next apply.`, 'info', { label: 'Undo', run: () => restoreFromTrash(config.id) });
   } catch (error) { toast(error.message, 'error'); }
 }
 

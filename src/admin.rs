@@ -5,7 +5,7 @@ use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -35,6 +35,18 @@ pub fn router() -> Router<AppState> {
         )
         .route("/configs/estimate", post(estimate_draft))
         .route("/configs/recommend", post(recommend_config))
+        .route("/configs/{id}/history", get(config_history))
+        .route("/configs/{id}/history/{revision}", get(config_revision))
+        .route("/configs/{id}/undo", post(undo_config))
+        .route(
+            "/configs/{id}/revisions/{revision}/restore",
+            post(restore_revision),
+        )
+        .route("/trash", get(list_trash))
+        .route("/trash/{id}/restore", post(restore_trash))
+        .route("/trash/{id}", delete(delete_trash))
+        .route("/applied/history", get(applied_history))
+        .route("/applied/{id}/restore", post(restore_applied))
         .route("/hardware", get(get_hardware))
         .route("/hardware/refresh", post(refresh_hardware))
         .route("/configs/{id}/estimate", get(estimate_saved))
@@ -360,6 +372,9 @@ struct ConfigInput {
     options: std::collections::BTreeMap<String, Value>,
     #[serde(default)]
     recommended: Option<crate::recommend::Recommended>,
+    /// How the history labels this save: edit (default), reset, recommended.
+    #[serde(default)]
+    action: Option<String>,
 }
 
 fn default_idle() -> String {
@@ -400,12 +415,14 @@ async fn create_config(State(state): State<AppState>, Json(input): Json<ConfigIn
     {
         return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));
     }
+    let action = "create";
     match state.store.update(|data| {
         data.configs.push(config.clone());
         data.configs.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(())
     }) {
         Ok(()) => {
+            remember(&state, action, &config);
             state
                 .events
                 .send("configs", json!({ "changed": config.id }));
@@ -439,7 +456,13 @@ async fn update_config(
     let Some(existing) = data.config(&id) else {
         return json_error(StatusCode::NOT_FOUND, "config not found");
     };
+    let action = input.action.clone().unwrap_or_else(|| "edit".into());
     let config = input.into_config(Some(existing.created_at));
+    // A configuration saved before history existed gets its current state as
+    // the first revision, so this save can be undone.
+    if state.history.revisions(&id).is_empty() {
+        remember(&state, "saved", existing);
+    }
     if let Err(error) = config.validate(&data, true) {
         return json_error(StatusCode::BAD_REQUEST, &error.to_string());
     }
@@ -455,6 +478,7 @@ async fn update_config(
         Ok(())
     }) {
         Ok(()) => {
+            remember(&state, &action, &config);
             state.events.send("configs", json!({ "changed": id }));
             Json(config_json(&state.store.snapshot(), &config)).into_response()
         }
@@ -467,6 +491,13 @@ async fn delete_config(State(state): State<AppState>, Path(id): Path<String>) ->
     if !data.configs.iter().any(|c| c.id == id) {
         return json_error(StatusCode::NOT_FOUND, "config not found");
     }
+    // A delete moves the configuration to the trash; Ares keeps serving it
+    // until the next apply.
+    let config = data.config(&id).unwrap().clone();
+    let was_active = data.active.as_deref() == Some(id.as_str());
+    if let Err(error) = state.history.trash(&config, was_active) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}"));
+    }
     match state.store.update(|data| {
         data.configs.retain(|c| c.id != id);
         if data.active.as_deref() == Some(id.as_str()) {
@@ -476,7 +507,7 @@ async fn delete_config(State(state): State<AppState>, Path(id): Path<String>) ->
     }) {
         Ok(()) => {
             state.events.send("configs", json!({ "deleted": id }));
-            Json(json!({ "success": true })).into_response()
+            Json(json!({ "success": true, "trashed": true })).into_response()
         }
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
@@ -504,9 +535,11 @@ async fn favorite_config(
         Ok(())
     }) {
         Ok(()) => {
-            state.events.send("configs", json!({ "changed": id }));
             let data = state.store.snapshot();
-            Json(config_json(&data, data.config(&id).unwrap())).into_response()
+            let config = data.config(&id).unwrap();
+            remember(&state, "favorite", config);
+            state.events.send("configs", json!({ "changed": id }));
+            Json(config_json(&data, config)).into_response()
         }
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
@@ -542,12 +575,14 @@ async fn duplicate_config(
     if let Err(error) = config.validate(&data, true) {
         return json_error(StatusCode::BAD_REQUEST, &error.to_string());
     }
+    let action = "copy";
     match state.store.update(|data| {
         data.configs.push(config.clone());
         data.configs.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(())
     }) {
         Ok(()) => {
+            remember(&state, action, &config);
             state
                 .events
                 .send("configs", json!({ "changed": config.id }));
@@ -791,6 +826,9 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
         ));
     }
 
+    // What Ares runs now, so this apply can be undone.
+    let previous_preset = std::fs::read_to_string(&state.store.paths.preset).ok();
+    let previous_applied = data.applied.clone();
     let result = state.supervisor.apply(&preset_text).await;
     match result {
         Ok(()) => {
@@ -802,6 +840,14 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
                 });
                 Ok(())
             })?;
+            if let Some(preset) = previous_preset
+                && let Err(error) =
+                    state
+                        .history
+                        .record_apply(preset, previous_applied, old_active.clone())
+            {
+                tracing::warn!("keeping the previous apply for undo: {error:#}");
+            }
             let note = preload_active(state, data.active.as_deref()).await;
             Ok(format!("configuration applied; Ares restarted{note}"))
         }
@@ -1416,8 +1462,232 @@ async fn measured_loads(State(state): State<AppState>) -> Response {
     Json(json!({ "loads": state.memory.all() })).into_response()
 }
 
-/// Estimates a configuration against this machine. Reading the model file and
-/// asking nvidia-smi block, so they run off the async workers.
+// ---------------------------------------------------------------------------
+// History, undo and trash (docs/auto-tune.md section 11)
+
+/// Records a saved configuration in its history. A failure to keep history
+/// never fails the save itself.
+fn remember(state: &AppState, action: &str, config: &Config) {
+    if let Err(error) = state.history.record(action, config) {
+        tracing::warn!("keeping a revision of '{}': {error:#}", config.id);
+    }
+}
+
+/// Saves `config` as the configuration with its id, adding it when it does
+/// not exist, and records it with `action`.
+fn put_config(state: &AppState, mut config: Config, action: &str) -> Response {
+    let data = state.store.snapshot();
+    if let Err(error) = config.validate(&data, false) {
+        return json_error(StatusCode::BAD_REQUEST, &error.to_string());
+    }
+    config.updated_at = now_secs();
+    let saved = config.clone();
+    match state.store.update(|data| {
+        match data.configs.iter_mut().find(|c| c.id == saved.id) {
+            Some(slot) => *slot = saved.clone(),
+            None => {
+                data.configs.push(saved.clone());
+                data.configs.sort_by(|a, b| a.id.cmp(&b.id));
+            }
+        }
+        Ok(())
+    }) {
+        Ok(()) => {
+            remember(state, action, &config);
+            state
+                .events
+                .send("configs", json!({ "changed": config.id }));
+            Json(config_json(&state.store.snapshot(), &config)).into_response()
+        }
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+async fn config_history(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let revisions: Vec<Value> = state
+        .history
+        .revisions(&id)
+        .iter()
+        .map(|r| {
+            json!({
+                "revision": r.revision,
+                "at": r.at,
+                "action": r.action,
+                "config": r.config,
+            })
+        })
+        .collect();
+    Json(json!({ "config_id": id, "revisions": revisions })).into_response()
+}
+
+async fn config_revision(
+    State(state): State<AppState>,
+    Path((id, revision)): Path<(String, u64)>,
+) -> Response {
+    match state.history.revision(&id, revision) {
+        Some(r) => Json(r).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "no such revision"),
+    }
+}
+
+/// Puts back the saved configuration before the latest save: the newest
+/// revision that differs from what is saved now.
+async fn undo_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let data = state.store.snapshot();
+    let Some(current) = data.config(&id) else {
+        return json_error(StatusCode::NOT_FOUND, "config not found");
+    };
+    let current = serde_json::to_value(Config {
+        created_at: 0,
+        updated_at: 0,
+        ..current.clone()
+    })
+    .unwrap_or_default();
+    let previous = state.history.revisions(&id).into_iter().find(|r| {
+        serde_json::to_value(Config {
+            created_at: 0,
+            updated_at: 0,
+            ..r.config.clone()
+        })
+        .unwrap_or_default()
+            != current
+    });
+    match previous {
+        Some(r) => put_config(&state, r.config, "undo"),
+        None => json_error(
+            StatusCode::CONFLICT,
+            "nothing to undo: no earlier saved version",
+        ),
+    }
+}
+
+async fn restore_revision(
+    State(state): State<AppState>,
+    Path((id, revision)): Path<(String, u64)>,
+) -> Response {
+    match state.history.revision(&id, revision) {
+        Some(r) => put_config(&state, r.config, "restore"),
+        None => json_error(StatusCode::NOT_FOUND, "no such revision"),
+    }
+}
+
+async fn list_trash(State(state): State<AppState>) -> Response {
+    state.history.purge_trash();
+    Json(json!({ "trash": state.history.trashed(), "days_kept": crate::history::TRASH_DAYS }))
+        .into_response()
+}
+
+async fn restore_trash(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if state.store.snapshot().config(&id).is_some() {
+        return json_error(
+            StatusCode::CONFLICT,
+            "a configuration with this id exists; rename or delete it first",
+        );
+    }
+    let entry = match state.history.untrash(&id) {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "not in the trash"),
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
+    };
+    let response = put_config(&state, entry.config.clone(), "restore");
+    if response.status().is_success() && entry.was_active {
+        let _ = state.store.update(|data| {
+            if data.active.is_none() {
+                data.active = Some(id.clone());
+            }
+            Ok(())
+        });
+    }
+    if !response.status().is_success() {
+        // Put it back in the trash rather than lose it.
+        let _ = state.history.trash(&entry.config, entry.was_active);
+    }
+    response
+}
+
+async fn delete_trash(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.history.untrash(&id) {
+        Ok(Some(_)) => Json(json!({ "deleted": id })).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not in the trash"),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
+    }
+}
+
+async fn applied_history(State(state): State<AppState>) -> Response {
+    let list: Vec<Value> = state
+        .history
+        .applies()
+        .iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "at": a.at,
+                "active": a.active,
+                "config_ids": a.config_ids,
+                "applied_at": a.applied.as_ref().map(|x| x.at),
+            })
+        })
+        .collect();
+    Json(json!({ "applied": list })).into_response()
+}
+
+/// Starts Ares again with an earlier preset, through the same safe apply
+/// (stop, install, start, roll back on failure). The saved configurations
+/// are left as they are; they show as not applied when they differ.
+async fn restore_applied(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
+    let Some(snapshot) = state.history.apply_snapshot(id) else {
+        return json_error(StatusCode::NOT_FOUND, "no such earlier apply");
+    };
+    let operation = state.start_operation("undo-apply", snapshot.active.clone());
+    let state2 = state.clone();
+    let operation2 = operation.clone();
+    tokio::spawn(async move {
+        let before = state2.store.snapshot();
+        let current_preset = std::fs::read_to_string(&state2.store.paths.preset).ok();
+        let result = state2.supervisor.apply(&snapshot.preset).await;
+        match result {
+            Ok(()) => {
+                let _ = state2.store.update(|data| {
+                    data.applied = snapshot.applied.clone();
+                    data.active = snapshot.active.clone();
+                    Ok(())
+                });
+                // The undone apply can itself be put back.
+                if let Some(preset) = current_preset
+                    && let Err(error) = state2.history.record_apply(
+                        preset,
+                        before.applied.clone(),
+                        before.active.clone(),
+                    )
+                {
+                    tracing::warn!("keeping the undone apply: {error:#}");
+                }
+                let note = preload_active(&state2, snapshot.active.as_deref()).await;
+                state2.update_operation(
+                    &operation2,
+                    "done",
+                    &format!("earlier configuration restored; Ares restarted{note}"),
+                    None,
+                );
+                state2
+                    .events
+                    .send("configs", json!({ "changed": "applied" }));
+            }
+            Err(error) => state2.update_operation(
+                &operation2,
+                "failed",
+                "undo apply failed",
+                Some(format!("{error:#}")),
+            ),
+        }
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "operation_id": operation })),
+    )
+        .into_response()
+}
+
 /// Where recommendations put the prompt cache: the folder another
 /// configuration already uses, so all models share one, else a default.
 fn shared_cache_dir(data: &crate::store::FileData) -> String {
@@ -1523,6 +1793,8 @@ async fn recommend_config(
     }
 }
 
+/// Estimates a configuration against this machine. Reading the model file and
+/// asking nvidia-smi block, so they run off the async workers.
 pub async fn memory_estimate(
     state: &AppState,
     request: EstimateRequest,
