@@ -249,6 +249,7 @@ See `AGENTS.md` and `docs/development.md`.
 - [MCP server](docs/mcp.md)
 - [Memory estimate](docs/memory.md)
 - [Research: other tuners and dashboards](docs/research/tuners-and-dashboards.md)
+- [Research: memory measurements](docs/research/memory-measurements.md)
 - [Ares compatibility](docs/ares-compatibility.md)
 - [Development](docs/development.md)
 - [Auto-tune and safe defaults — proposed](docs/auto-tune.md)

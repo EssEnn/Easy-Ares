@@ -29,8 +29,24 @@ const UNRESERVED: u64 = 256 * MIB;
 /// What the engine's CUDA context holds before a plan, when no load of this
 /// machine has been measured yet (measured 238 MiB on an RTX 4080).
 const ENGINE_HELD: u64 = 240 * MIB;
-/// RAM the engine leaves the machine below its limit (measured 501 MiB).
-const RAM_HEADROOM: u64 = 512 * MIB;
+/// What Ares leaves available below its RAM limit when it starts (Ares
+/// `crates/runtime/src/ram/machine.rs`): the kernel's own reserve (the high
+/// watermarks of its zones) plus what other programs could take while it
+/// releases (2 GiB/s for 150 ms), at most a sixteenth of the machine. It grows
+/// toward that most as Ares sees other programs grow; 501.1 MiB measured on a
+/// fresh start here, up to 3.91 GiB later.
+fn ram_headroom(host: &Host) -> u64 {
+    let start = host.kernel_reserve + (2.0 * GIB as f64 * 0.15) as u64;
+    if host.ram_total > 0 {
+        start.min(host.ram_total / 16)
+    } else {
+        start
+    }
+}
+/// Ares decides whether a dense model's context fits by its own plan, which
+/// came out about 100 MiB above what the load then took (measured: it held
+/// 99,968 tokens where the measured parts leave room for 103,000).
+const PLAN_MARGIN: u64 = 112 * MIB;
 /// Less than this to spare is shown as tight.
 const TIGHT: u64 = 512 * MIB;
 
@@ -104,7 +120,9 @@ impl ModelFacts {
                 facts.token_embd_bytes = tensor.bytes;
                 facts.vocab = tensor.dims.get(1).copied().unwrap_or(0);
             }
-            if name.contains("_exps") {
+            // `blk.N.ffn_*_exps` in a model, `mtp.layers.N.mlp.experts.*` in a
+            // Flash-Next MTP block file.
+            if name.contains("_exps") || name.contains(".mlp.experts.") {
                 facts.expert_bytes += tensor.bytes;
             }
             if name.ends_with(".ffn_down_exps.weight") {
@@ -226,6 +244,9 @@ pub struct Inputs {
     pub kv: (String, String),
     pub mtp: bool,
     pub drafter_file_bytes: u64,
+    /// Experts inside the drafter files (Flash-Next's MTP block); they take
+    /// expert slots.
+    pub drafter_expert_bytes: u64,
     pub model_drafter: bool,
     pub draft_rows: u64,
     pub ubatch: u64,
@@ -309,6 +330,7 @@ impl Inputs {
         let drafters = text_option(options, "drafters");
         let mut mtp = false;
         let mut drafter_file_bytes = 0;
+        let mut drafter_expert_bytes = 0;
         let mut model_drafter = false;
         match drafters.as_deref() {
             None => {
@@ -328,6 +350,7 @@ impl Inputs {
                         file => match model_facts(&path(file)) {
                             Ok(drafter) => {
                                 drafter_file_bytes += drafter.tensor_bytes;
+                                drafter_expert_bytes += drafter.expert_bytes;
                                 model_drafter = true;
                             }
                             Err(error) => notes.push(format!("Drafter {file}: {error}.")),
@@ -366,6 +389,7 @@ impl Inputs {
             kv,
             mtp,
             drafter_file_bytes,
+            drafter_expert_bytes,
             model_drafter,
             draft_rows,
             ubatch: number_option(options, "ubatch-size").unwrap_or(512).max(8),
@@ -382,20 +406,51 @@ impl Inputs {
 // ---------------------------------------------------------------------------
 // The formula
 
-/// Bytes per stored K or V element. Formats from q7 on keep a tile of 128
-/// cells relative to its mean; the overhead per element is an estimate,
-/// calibrated by a measured load.
+/// Bytes per stored K or V element, measured (2026-11-29, Qwen3.8 27B and
+/// Flash-Next): q8 1.033 (34.3 MiB per 1000 tokens on the 27B), q6 0.813
+/// (27.0), q4 0.578 (19.2; Flash-Next the same), f16 2.0 on Flash-Next (the
+/// 27B logged 63.6 MiB, 4 % less). q7 and q5 lie between, by the bits.
 fn kv_element_bytes(format: &str) -> f64 {
     match format {
         "f16" => 2.0,
-        "q8" => 1.0 + 4.0 / 128.0,
-        "q7" => 7.0 / 8.0 + 8.0 / 128.0,
-        "q6" => 6.0 / 8.0 + 8.0 / 128.0,
-        "q5" => 5.0 / 8.0 + 8.0 / 128.0,
-        "q4" => 4.0 / 8.0 + 8.0 / 128.0,
-        _ => 1.0 + 4.0 / 128.0,
+        "q8" => 1.0331,
+        "q7" => 0.938,
+        "q6" => 0.8131,
+        "q5" => 0.6957,
+        "q4" => 0.5783,
+        _ => 1.0331,
     }
 }
+
+/// Flash-Next's step buffers on the GPU at 512 rows, MiB: 495.7 measured with
+/// K/V in q8 and f16, 1012 in q4 (the tiled formats q7 to q4 are taken to be
+/// like q4 until measured).
+fn moe_step_buffers(k_format: &str) -> f64 {
+    match k_format {
+        "q7" | "q6" | "q5" | "q4" => 1012.0,
+        _ => 495.7,
+    }
+}
+
+/// The same in page-locked RAM, MiB: 47.4 in q8 and f16, 225.5 in q4.
+fn moe_ram_step_buffers(k_format: &str) -> f64 {
+    match k_format {
+        "q7" | "q6" | "q5" | "q4" => 225.5,
+        _ => 47.4,
+    }
+}
+
+/// What Flash-Next's plan keeps from its room for expert slots apart from the
+/// drafter's experts, and how much larger a slot is than the average expert.
+/// Measured on four loads: the slots took 1.28 GiB less than the room the
+/// plan named, of which the MTP block's experts are 0.66 GiB; a slot held
+/// 2.56 MiB where the experts average 2.34 MiB (the layers' experts are of
+/// different sizes).
+const MOE_SLOT_OVERHEAD: f64 = 0.62 * GIB as f64;
+const MOE_SLOT_PADDING: f64 = 1.093;
+/// Flash-Next's step buffers before a K/V format adds to them, MiB at 512
+/// rows; the plan's room for slots is counted after these.
+const MOE_BASE_STEP: f64 = 480.7;
 
 /// Memory of one configuration by purpose, before the context is chosen.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -408,6 +463,9 @@ pub struct Parts {
     pub kv_per_token: f64,
     /// Flash-Next's indexer keys for one token; they stay in VRAM.
     pub indexer_per_token: f64,
+    /// Flash-Next's MTP block: its K, V and keys for one token, in VRAM
+    /// (measured 90.1 MiB at 131072 tokens, 22.6 MiB at 32768).
+    pub drafter_per_token: f64,
     /// Recurrent state of one sequence.
     pub recurrent: f64,
     /// Step scratch, draft windows and small buffers.
@@ -423,21 +481,33 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
     } else {
         0.0
     };
-    // The 27B keeps its token table in RAM; Flash-Next keeps it with its
-    // dense part on the GPU. Experts are placed apart, and the n-gram table
-    // is read from the SSD.
-    let in_ram_table = if facts.moe() { 0.0 } else { token_embd };
+    // The token table is not on the GPU (the 27B keeps it in RAM; Flash-Next
+    // measured 3.85 GiB of dense weights without it). Experts are placed
+    // apart, and the n-gram table is read from the SSD.
     let weights = facts.tensor_bytes as f64
-        - in_ram_table
+        - token_embd
         - facts.mtp_bytes as f64
         - facts.expert_bytes as f64
         - facts.ngram_table_bytes as f64;
-    let drafter = if inputs.mtp {
-        facts.mtp_bytes as f64
+    let mib = MIB as f64;
+    let drafter = if facts.moe() {
+        // Flash-Next's MTP block file: its dense part and its experts (which
+        // take expert slots) plus buffers of its own, measured 41.9, 56.4
+        // and 75.7 MiB for 1, 4 and 8 parallel requests. Its K, V and keys
+        // are `drafter_per_token`. It drafts from the model's own head.
+        if inputs.model_drafter {
+            inputs.drafter_file_bytes as f64 + (37.1 + 4.83 * inputs.parallel as f64) * mib
+        } else {
+            0.0
+        }
     } else {
-        0.0
-    } + inputs.drafter_file_bytes as f64
-        + rows;
+        let mtp = if inputs.mtp {
+            facts.mtp_bytes as f64
+        } else {
+            0.0
+        };
+        mtp + inputs.drafter_file_bytes as f64 + rows
+    };
     let layers = facts.attention_layers
         + if inputs.mtp {
             facts.mtp_attention_layers
@@ -452,15 +522,29 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
         (facts.indexer_layers * facts.indexer_key_length) as f64 * kv_element_bytes(&inputs.kv.0);
     let recurrent = (facts.recurrent_layers * facts.recurrent_bytes_per_layer) as f64;
     // Measured on the 27B: 244.5 MiB of step scratch at 512 rows, 3.4 MiB per
-    // draft-window row and sequence, and small buffers.
-    let mib = MIB as f64;
-    let buffers = 25.0 * mib
+    // draft-window row and sequence, and small buffers. Flash-Next: 495.7 MiB
+    // of step buffers at 512 rows.
+    let buffers = if facts.moe() {
+        moe_step_buffers(&inputs.kv.0) * mib * inputs.ubatch.max(64) as f64 / 512.0
+    } else {
+        25.0 * mib
         + 244.5 * mib * inputs.ubatch as f64 / 512.0
         + if inputs.model_drafter {
             3.4 * mib * (inputs.window * inputs.parallel) as f64
         } else {
             0.0
-        };
+        }
+            // Every sequence after the first adds 19.5 MiB of step scratch
+            // (measured with 2 sequences).
+            + 19.5 * mib * inputs.parallel.saturating_sub(1) as f64
+            // The tiled formats (q7 to q4) take 36.5 MiB more step scratch
+            // and keep 72 to 80 MiB more exact K/V entries (measured q4, q6).
+            + if matches!(inputs.kv.0.as_str(), "q7" | "q6" | "q5" | "q4") {
+                112.5 * mib
+            } else {
+                0.0
+            }
+    };
     let images = if inputs.projector_bytes > 0 {
         // 190.9 MiB at 1024 rows (measured), about 340 MiB at 4096 (Ares docs).
         141.2 * mib
@@ -478,6 +562,11 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
         drafter,
         kv_per_token,
         indexer_per_token,
+        drafter_per_token: if facts.moe() && inputs.model_drafter {
+            90.1 * mib / 131_072.0
+        } else {
+            0.0
+        },
         recurrent,
         buffers,
         images,
@@ -531,6 +620,7 @@ impl MeasuredLoad {
             kv,
             mtp,
             drafter_file_bytes: 0,
+            drafter_expert_bytes: 0,
             model_drafter: self.draft_rows.is_some() || mtp,
             draft_rows: self.draft_rows.unwrap_or(0),
             ubatch: 512,
@@ -608,6 +698,7 @@ fn apply(parts: Parts, c: &Calibration) -> Parts {
         drafter: parts.drafter,
         kv_per_token: parts.kv_per_token * c.kv_scale,
         indexer_per_token: parts.indexer_per_token,
+        drafter_per_token: parts.drafter_per_token,
         recurrent: (parts.recurrent + c.recurrent).max(0.0),
         buffers: (parts.buffers + c.buffers).max(16.0 * MIB as f64),
         images: if parts.images > 0.0 {
@@ -889,6 +980,8 @@ pub struct Host {
     pub ram_available: u64,
     /// RAM the running Ares process holds; available again when it reloads.
     pub ares_ram: u64,
+    /// The kernel's reserve: the high watermarks of its zones.
+    pub kernel_reserve: u64,
 }
 
 /// Host RAM now, and what the running Ares holds of it. Blocking.
@@ -901,13 +994,48 @@ pub fn read_host(ares_pid: Option<u32>) -> Host {
         ram_total: sys.total_memory(),
         ram_available: sys.available_memory(),
         ares_ram: 0,
+        kernel_reserve: kernel_reserve().unwrap_or(128 * MIB),
     };
     if let Some(pid) = ares_pid {
-        let pid = sysinfo::Pid::from_u32(pid);
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-        host.ares_ram = sys.process(pid).map(|p| p.memory()).unwrap_or(0);
+        host.ares_ram = process_own_ram(pid).unwrap_or_else(|| {
+            let pid = sysinfo::Pid::from_u32(pid);
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+            sys.process(pid).map(|p| p.memory()).unwrap_or(0)
+        });
     }
     host
+}
+
+/// The high watermarks of the kernel's memory zones, as Ares reads them.
+fn kernel_reserve() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/zoneinfo").ok()?;
+    let pages: u64 = text
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("high "))
+        .filter_map(|p| p.trim().parse::<u64>().ok())
+        .sum();
+    (pages > 0).then_some(pages * 4096)
+}
+
+/// The RAM a process holds that only it can free: its own pages and the
+/// page-locked buffers (`RssAnon` + `RssShmem`). The model file's pages it
+/// maps (`RssFile`) are page cache, which the machine already counts as
+/// available, so adding them would count them twice.
+fn process_own_ram(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let kib = |key: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+    };
+    Some((kib("RssAnon:")? + kib("RssShmem:").unwrap_or(0)) * 1024)
 }
 
 /// Feeds Ares' log to a [`LoadRecorder`] and keeps every complete
@@ -1231,7 +1359,16 @@ pub fn estimate(
         + parts.buffers
         + parts.images
         + parts.recurrent * inputs.parallel as f64;
-    let budget = vram_budget(env);
+    // Ares judges the fit by its own plan, a little above what it then takes.
+    let budget = vram_budget(env).map(|(u, detail)| {
+        (
+            u.saturating_sub(PLAN_MARGIN),
+            format!(
+                "{detail}, less {} by which Ares' own plan exceeds what it then takes",
+                gib(PLAN_MARGIN)
+            ),
+        )
+    });
     let trained = facts.trained_context.max(1);
     let max_fit = budget.as_ref().ok().map(|(usable, _)| {
         let room = (*usable as f64 - fixed).max(0.0);
@@ -1530,10 +1667,11 @@ fn ram_pool(
 fn ram_budget(inputs: &Inputs, env: &Environment) -> (Option<u64>, String) {
     let machine = env.host.ram_available + env.host.ares_ram;
     let limit = inputs.ram_limit.or(env.server_ram_limit);
+    let headroom = ram_headroom(&env.host);
     let budget = if machine > 0 {
         Some(match limit {
-            Some(limit) => limit.min(machine.saturating_sub(RAM_HEADROOM)),
-            None => machine.saturating_sub(RAM_HEADROOM),
+            Some(limit) => limit.min(machine.saturating_sub(headroom)),
+            None => machine.saturating_sub(headroom),
         })
     } else {
         limit
@@ -1594,25 +1732,41 @@ fn estimate_moe(
     let ctx = context as f64;
     let kv_total = parts.kv_per_token * ctx;
     let indexer = parts.indexer_per_token * ctx;
+    let drafter = parts.drafter + parts.drafter_per_token * ctx;
     let state = parts.recurrent * inputs.parallel as f64;
-    let fixed = parts.weights + parts.drafter + parts.buffers + parts.images + state + indexer;
+    let mib = MIB as f64;
+    let base_step = MOE_BASE_STEP * mib * inputs.ubatch.max(64) as f64 / 512.0;
+    let drafter_experts = inputs.drafter_expert_bytes as f64;
     let expert_size = facts.expert_size();
+    let slot_size = expert_size * MOE_SLOT_PADDING;
     // A step needs at least the experts its token picks in every layer.
-    let min_slots = expert_size * (facts.experts_used.max(1) * facts.moe_layers) as f64;
+    let min_slots = slot_size * (facts.experts_used.max(1) * facts.moe_layers) as f64;
 
-    let budget = vram_budget(env);
-    let room = budget
-        .as_ref()
-        .ok()
-        .map(|(u, _)| (*u as f64 - fixed).max(0.0));
-    // The K and V of the first pages, up to a thirty-second of the room for
-    // slots, stay in VRAM (`plan::near_pages`); the rest is in RAM.
+    // Ares' plan for Flash-Next may take what the device has, without the
+    // 256 MiB the dense plan leaves unreserved (150 to 210 MiB stayed free).
+    let budget = vram_budget(env).map(|(u, d)| (u + UNRESERVED, d));
+    // The plan's room for expert slots: the device less the dense layers,
+    // the base step buffers, the recurrent state and the drafter's own dense
+    // part, K, V and buffers. The context's first pages come out of it.
+    let room = budget.as_ref().ok().map(|(u, _)| {
+        (*u as f64 - parts.weights - base_step - state - (drafter - drafter_experts) - parts.images)
+            .max(0.0)
+    });
+    // The K and V of the first pages, up to a thirty-second of that room,
+    // stay in VRAM (`plan::near_pages`); the rest is in RAM.
     let near_cap = room.map_or(kv_total, |r| r / 32.0);
     let near = kv_total.min(near_cap);
     let far = (kv_total - near) as u64;
-    let slots = room.map_or(0.0, |r| (r - near).max(0.0));
-    let in_vram = slots.min(facts.expert_bytes as f64) as u64;
+    // What the slots get: the room less the context, step buffers beyond the
+    // base, the drafter's experts and the plan's own overhead.
+    let slot_bytes = room.map_or(0.0, |r| {
+        (r - near - indexer - (parts.buffers - base_step) - drafter_experts - MOE_SLOT_OVERHEAD)
+            .max(0.0)
+    });
+    let slot_count = (slot_bytes / slot_size.max(1.0)) as u64;
+    let in_vram = ((slot_count as f64 * expert_size) as u64).min(facts.expert_bytes);
     let experts_left = facts.expert_bytes.saturating_sub(in_vram);
+    let fixed = parts.weights + drafter + parts.buffers + parts.images + state + indexer;
 
     // RAM: what the engine needs to run and the context beyond VRAM come
     // first; the expert tier takes the rest, the prompt cache what it leaves.
@@ -1638,8 +1792,18 @@ fn estimate_moe(
     ram_segments.push(Segment {
         key: "buffers",
         label: "Step buffers",
-        bytes: 19 * MIB,
+        bytes: (moe_ram_step_buffers(&inputs.kv.0) * MIB as f64) as u64,
         detail: "host-side buffers of a step".into(),
+        elastic: false,
+    });
+    // Measured 145.4 MiB with 112.6 MiB of recurrent state per sequence.
+    ram_segments.push(Segment {
+        key: "transit",
+        label: "Prompt cache floor",
+        bytes: (parts.recurrent + 32.8 * MIB as f64) as u64,
+        detail:
+            "a checkpoint place and pages the prompt cache keeps whatever the expert tier holds"
+                .into(),
         elastic: false,
     });
     if far > 0 {
@@ -1724,9 +1888,9 @@ fn estimate_moe(
         Segment {
             key: "drafter",
             label: "Drafter",
-            bytes: parts.drafter as u64,
+            bytes: drafter as u64,
             detail: if inputs.model_drafter {
-                "the MTP block's file and the head rows it drafts from".into()
+                "the MTP block: its weights, buffers and its own K and V".into()
             } else {
                 "no model drafter".into()
             },
@@ -1745,17 +1909,20 @@ fn estimate_moe(
         Segment {
             key: "buffers",
             label: "Working buffers",
-            bytes: parts.buffers as u64,
-            detail: format!("step scratch for {} rows and small buffers", inputs.ubatch),
+            bytes: (parts.buffers + MOE_SLOT_OVERHEAD) as u64,
+            detail: format!(
+                "step buffers for {} rows and the plan's own scratch",
+                inputs.ubatch
+            ),
             elastic: false,
         },
         Segment {
             key: "experts",
             label: "Expert slots",
-            bytes: in_vram,
+            bytes: slot_bytes as u64,
             detail: format!(
                 "{} of {} experts ({} a layer); the GPU's room after everything else",
-                tokens((in_vram as f64 / expert_size.max(1.0)) as u64),
+                tokens(slot_count),
                 tokens(facts.expert_count * facts.moe_layers),
                 facts.expert_count
             ),
@@ -1769,11 +1936,11 @@ fn estimate_moe(
     let mut suggestions = Vec::new();
     let (vram, mut status, mut headline) = match &budget {
         Ok((usable, detail)) => {
-            let over = slots < min_slots;
+            let over = slot_bytes < min_slots;
             let headline = if over {
                 format!(
                     "Won't load: after the dense layers and the context, {} of VRAM is left for expert slots, less than the {} one step needs.",
-                    gib(slots as u64),
+                    gib(slot_bytes as u64),
                     gib(min_slots as u64)
                 )
             } else if on_ssd > 0 {
@@ -2066,6 +2233,7 @@ mod tests {
             kv: ("q8".into(), "q8".into()),
             mtp: false,
             drafter_file_bytes: 889_017_216,
+            drafter_expert_bytes: 675 * MIB,
             model_drafter: true,
             draft_rows: 248_320,
             ubatch: 512,
@@ -2090,8 +2258,9 @@ mod tests {
     #[test]
     fn flash_next_keeps_experts_and_the_ngram_table_out_of_the_dense_part() {
         let parts = formula(&flash_next(), &flash_inputs(131_072, 32 * GIB));
-        // Dense layers and the token table only: no experts, no n-gram table.
-        approx(parts.weights as u64, 4.17 * 1024.0);
+        // Dense layers only: no token table, experts or n-gram table. Ares
+        // measured 3.85 GiB.
+        approx(parts.weights as u64, 3.85 * 1024.0);
         // Ares: 13.9 MiB of K, V and indexer keys per 1000 cells.
         approx(
             ((parts.kv_per_token + parts.indexer_per_token) * 1000.0) as u64,
@@ -2123,6 +2292,51 @@ mod tests {
         assert_eq!(roomy.status, "fits");
     }
 
+    /// A Flash-Next estimate on an RTX 4080 where Ares said "a plan may take
+    /// `may_take_mib`".
+    fn flash_measured(kv: &str, may_take_mib: u64, context: u64, parallel: u64) -> Estimate {
+        let facts = flash_next();
+        let mut inputs = flash_inputs(context, 50 * GIB);
+        inputs.kv = (kv.into(), kv.into());
+        inputs.parallel = parallel;
+        let parts = formula(&facts, &inputs);
+        // free = 15995 MiB usable - others - 240 MiB held by the engine.
+        let others = 15995 - 240 - may_take_mib;
+        let mut machine = env(vec![rtx4080(others * MIB, 0)], Some("14.8G"));
+        machine.host.ram_available = 60 * GIB;
+        estimate_moe(Value::Null, &facts, &inputs, &parts, &machine, Vec::new())
+    }
+
+    fn near(actual: u64, measured: u64, share: f64) {
+        let off = (actual as f64 - measured as f64).abs() / measured as f64;
+        assert!(off <= share, "{actual}, measured {measured}");
+    }
+
+    #[test]
+    fn flash_next_matches_measured_loads() {
+        let slots = |e: &Estimate| e.experts.as_ref().unwrap().in_vram / 2_457_066;
+        let near_tokens = |e: &Estimate, per_token: f64| {
+            (e.experts.as_ref().unwrap().context_in_vram as f64 / per_token) as u64
+        };
+        // q8, a plan of 14.37 GiB: 3168 slots, K and V of 24704 tokens in VRAM.
+        let q8 = flash_measured("q8", 14_715, 131_072, 1);
+        near(slots(&q8), 3168, 0.03);
+        near(near_tokens(&q8, 12_672.0), 24_704, 0.05);
+        // q4, a plan of 14.25 GiB and larger step buffers: 2880 slots, 44672 tokens.
+        let q4 = flash_measured("q4", 14_592, 131_072, 1);
+        near(slots(&q4), 2880, 0.03);
+        near(near_tokens(&q4, 6_912.0), 44_672, 0.05);
+        // f16, a plan of 14.42 GiB: 3168 slots, 13056 tokens.
+        let f16 = flash_measured("f16", 14_766, 131_072, 1);
+        near(slots(&f16), 3168, 0.03);
+        near(near_tokens(&f16, 24_576.0), 13_056, 0.05);
+        // A 32768-token context: 3264 slots. Parallel requests take slots for
+        // their state: 2976 with 4, 2736 with 8.
+        near(slots(&flash_measured("q8", 14_735, 32_768, 1)), 3264, 0.03);
+        near(slots(&flash_measured("q8", 14_612, 131_072, 4)), 2976, 0.03);
+        near(slots(&flash_measured("q8", 14_582, 131_072, 8)), 2736, 0.03);
+    }
+
     #[test]
     fn flash_next_context_is_limited_by_ram() {
         // 1.29 GiB of the context is kept in RAM: a 1 GiB budget cannot run it.
@@ -2140,6 +2354,7 @@ mod tests {
             kv: ("q8".into(), "q8".into()),
             mtp: true,
             drafter_file_bytes: 0,
+            drafter_expert_bytes: 0,
             model_drafter: true,
             draft_rows: 57903,
             ubatch: 512,
@@ -2161,7 +2376,16 @@ mod tests {
             9.88 * 1024.0 * 0.999,
         );
         approx(parts.recurrent as u64, 149.6);
-        approx((parts.kv_per_token * 1000.0) as u64, 34.2);
+        approx((parts.kv_per_token * 1000.0) as u64, 34.3);
+        // The other formats Ares logged for the same model (2026-11-29).
+        for (format, mib_per_1000) in [("q6", 27.0), ("q4", 19.2)] {
+            let mut inputs = measured_inputs();
+            inputs.kv = (format.into(), format.into());
+            approx(
+                (formula(&qwen27b(), &inputs).kv_per_token * 1000.0) as u64,
+                mib_per_1000,
+            );
+        }
         approx(parts.images as u64, 190.9);
     }
 
@@ -2202,6 +2426,7 @@ mod tests {
                 ram_total: 64 * GIB,
                 ram_available: 40 * GIB,
                 ares_ram: 0,
+                kernel_reserve: 194 * MIB,
             },
             measured: None,
             devices: Vec::new(),

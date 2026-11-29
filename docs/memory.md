@@ -52,10 +52,11 @@ cannot hold what the engine needs plus the context beyond VRAM. The context
 is limited by RAM, not VRAM, and every token of it in RAM is one less for
 experts.
 
-Checked against the IQ4_XS files on an RTX 4080 with a 14.8G limit: 4.17
-GiB of dense layers, 13.6 MiB of K, V and indexer keys per 1000 tokens
-(Ares documents 13.9), about 3,500 of the 24,576 experts in VRAM slots, and
-with a 32G RAM budget about 17.7 GiB of experts read from the SSD.
+Calibrated on eight real loads of the IQ4_XS files (K/V formats, context
+lengths, parallel requests, RAM budgets): the estimate gives the expert
+slots and the context kept in VRAM within 3 % and 5 % of what Ares placed.
+The measurements are in
+[research/memory-measurements.md](research/memory-measurements.md).
 
 Checked on an RTX 4080 with Qwen3.8 27B IQ3_XXS, 90,112 tokens of q8
 context, MTP drafter and image projector: the formula alone came within
@@ -91,6 +92,9 @@ The budget follows Ares' own rules (Ares `docs/user/hardware.md#vram`), from
   limit): the lower of that and the cap; without one, less a sixteenth of
   the card for a display and up to a sixteenth for other programs;
 - less the 256 MiB Ares leaves unreserved.
+- for a dense model, less about 100 MiB more: Ares decides whether a
+  context fits by its own plan, which comes out a little above what the
+  load then takes (Flash-Next's plan keeps no 256 MiB and no margin).
 
 The panel names the limit and where it is set (Settings, or the
 configuration's exclusive VRAM limit), and says when other programs leave
@@ -99,8 +103,9 @@ cards and the "fits up to" marker under the context slider all use this
 budget.
 
 RAM: the configuration's `ram`, else the server's RAM limit, else what the
-machine has available (plus what the running Ares holds), less a 512 MiB
-headroom.
+machine has available (plus what the running Ares holds of its own, not the
+model file in the page cache), less Ares' starting headroom: the kernel's
+reserve plus 307 MiB, at most a sixteenth of RAM.
 
 Status: *fits*; *tight* below 512 MiB to spare; *won't load* when the parts
 exceed the budget, with the largest context that fits and other ways to

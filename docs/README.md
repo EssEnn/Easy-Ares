@@ -9,6 +9,7 @@
 | [MCP server](mcp.md) | `easy-ares mcp` setup, tools and limits |
 | [Memory estimate](memory.md) | How the VRAM/RAM fit is worked out, measured and shown |
 | [Research](research/tuners-and-dashboards.md) | How Strata, qwfnfer and LM Studio tune, estimate and show memory |
+| [Memory measurements](research/memory-measurements.md) | Real loads of the 27B and Flash-Next by K/V format, context, parallel requests and RAM |
 | [Ares compatibility](ares-compatibility.md) | Exactly what Easy-Ares depends on and how to adapt it |
 | [Development](development.md) | Build, test, fake Ares, manual testing, debugging |
 | [Auto-tune and safe defaults](auto-tune.md) | Proposed hardware detection, autofill, undo and tuning design |

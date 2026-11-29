@@ -299,7 +299,10 @@ defaults unless copied from a base config.
 The memory side of this now exists: `src/memory.rs` estimates VRAM and RAM
 per configuration, calibrated by what Ares measured at its last load
 (`docs/memory.md`). Recommendations and the tuner build on it rather than on
-a second formula.
+a second formula. Real loads of the 27B and Flash-Next by K/V format,
+context, parallel requests and RAM budget, with what each costs, are in
+`docs/research/memory-measurements.md`; its last section lists what they mean
+for tuning.
 
 Every recommended option must carry:
 
