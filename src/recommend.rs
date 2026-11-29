@@ -164,11 +164,17 @@ fn moe_drafter(scanned: &[ScannedModel]) -> Option<&ScannedModel> {
 }
 
 /// `ram`: all experts and what the engine needs, within what the machine can
-/// spare (what is available less the larger of 8 GiB and 15 % of RAM).
-fn moe_ram(facts: &ModelFacts, hw: &Hardware) -> (u64, String) {
+/// spare: what is available less the most Ares itself keeps free for other
+/// programs, a sixteenth of RAM (Ares `crates/runtime/src/ram/machine.rs`).
+/// Its expert tier gives memory back when they need more, so a larger
+/// reserve only sends experts to the SSD (owner, 2026-11-29: 41G with 15 %
+/// held back ran 19 tok/s, 50G ran 21.5).
+/// `ares_ram` is what the running Ares holds of its own: it gives that back
+/// when it unloads a model to load this one, so it counts as free.
+fn moe_ram(facts: &ModelFacts, hw: &Hardware, ares_ram: u64) -> (u64, String) {
     let need = (facts.expert_bytes + 3 * GIB).div_ceil(GIB) * GIB;
-    let reserve = (8 * GIB).max(hw.ram.total * 15 / 100);
-    let spare = hw.ram.available.saturating_sub(reserve) / GIB * GIB;
+    let reserve = hw.ram.total / 16;
+    let spare = (hw.ram.available + ares_ram).saturating_sub(reserve) / GIB * GIB;
     if need <= spare {
         (
             need,
@@ -181,7 +187,7 @@ fn moe_ram(facts: &ModelFacts, hw: &Hardware) -> (u64, String) {
         (
             spare.max(4 * GIB),
             format!(
-                "All experts need {}; the machine can spare {} (what is free less {} kept for other programs), so the rest is read from the SSD.",
+                "All experts need {}; the machine can spare {} (what is free less the {} Ares keeps free for other programs), so the rest is read from the SSD.",
                 gib(need),
                 gib(spare),
                 gib(reserve)
@@ -373,7 +379,7 @@ pub fn recommend_facts(
     }
 
     if moe {
-        let (ram, reason) = moe_ram(facts, hw);
+        let (ram, reason) = moe_ram(facts, hw, inputs.env.host.ares_ram);
         plan.set("ram", json!(format!("{}G", ram / GIB)), reason);
     }
     plan.set(
@@ -724,6 +730,28 @@ mod tests {
         assert!(!plan.options.contains_key("queue"));
         assert!(plan.omitted["queue"].contains("does not take --queue"));
         assert!(plan.options.contains_key("context"));
+    }
+
+    #[test]
+    fn flash_next_ram_counts_what_the_running_ares_gives_back() {
+        let facts = ModelFacts {
+            expert_bytes: 60_384_870_400,
+            ..Default::default()
+        };
+        let hw = Hardware {
+            ram: crate::hardware::Ram {
+                total: 64 * GIB,
+                available: 41 * GIB,
+                swap_total: 0,
+            },
+            ..Default::default()
+        };
+        // 41 GiB free, less the 4 GiB Ares keeps free on 64 GiB; and 10 GiB more
+        // when another model gives back what it holds.
+        assert_eq!(moe_ram(&facts, &hw, 0).0, 37 * GIB);
+        assert_eq!(moe_ram(&facts, &hw, 10 * GIB).0, 47 * GIB);
+        // Enough for every expert: exactly what they need.
+        assert_eq!(moe_ram(&facts, &hw, 30 * GIB).0, 60 * GIB);
     }
 
     #[test]

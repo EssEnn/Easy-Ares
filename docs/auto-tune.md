@@ -257,10 +257,16 @@ other_process_reserve = memory held by other processes (at least 0.5 GiB)
 vram_budget = vram_total - display_reserve - other_process_reserve - safety
 vram_budget = min(vram_budget, user_vram_max)
 
-ram_available = host available RAM
-ram_reserve = max(8 GiB, 15% of total RAM)
+ram_available = host available RAM + what the running Ares holds of its own
+ram_reserve = total RAM / 16          # the most Ares itself keeps free
 ram_budget = ram_available - ram_reserve
 ```
+
+The RAM reserve follows Ares (owner decision, 2026-11-29). Ares keeps at most
+a sixteenth of RAM free for other programs and its Flash-Next expert tier
+gives memory back when they need more, so a larger reserve only sends experts
+to the SSD: on the development machine 15 % held back gave `ram 41G`, 18.5 %
+of experts on the SSD and 19 tok/s, against 21.5 tok/s at 50G.
 
 Do not set a global VRAM cap lower than what the model needs; instead reduce
 context/KV/parallel until it fits.

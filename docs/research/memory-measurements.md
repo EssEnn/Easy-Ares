@@ -130,3 +130,21 @@ during these runs: 1.84 to 3.91 GiB.
 - Flash-Next's speed depends on how many experts are in VRAM and RAM; a RAM
   budget below the experts' 56.24 GiB plus about 2 GiB sends the rest to the
   SSD.
+
+## A recommended configuration on the real Ares (2026-11-29)
+
+Flash-Next IQ4_XS with the settings `POST /configs/recommend` gave (context
+131,072 q8, MTP drafter `mtp-q2_0.gguf`, image projector in RAM with 1,024
+tokens per image, `ram 41G`), loaded and timed against the owner's own
+configuration (`ram 50G`, no images). Four replies of 400 tokens each; the
+speeds are the last three, after the tiers had filled.
+
+| | Expert slots in VRAM | RAM tier | Experts on the SSD | Generation | Drafts accepted |
+|---|---|---|---|---|---|
+| Estimate for the recommendation | ~3,140 | 38.4 GiB | 19 % | | |
+| Recommended, as Ares placed it | 3,024 | 39.6 GiB | 18.5 % | 19.1 tok/s | 79–94 % |
+| Owner's, `ram 50G` | 3,120 | 48.2 GiB | 2 % | 21.5 tok/s | 77–90 % |
+
+The 41G came from holding back 15 % of RAM for other programs. Ares itself
+keeps at most a sixteenth free and gives expert memory back on demand, so the
+recommendation now holds back what Ares does (about 47G on this machine).
