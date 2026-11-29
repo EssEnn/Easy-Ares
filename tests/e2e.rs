@@ -488,6 +488,117 @@ async fn crash_restarts_stop_at_the_limit_and_a_manual_start_counts_again() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// A copy of the fake Ares that is another build: `FAKE-ARES-VARIANT:<name>`
+/// appended changes its hash and makes it answer --help without some options.
+fn fake_variant(home: &std::path::Path, name: &str) -> String {
+    let path = home.join(format!("ares-{name}"));
+    let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_fake-ares")).unwrap();
+    bytes.extend_from_slice(format!("\nFAKE-ARES-VARIANT:{name}\n").as_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_without_an_option_refuses_it_before_ares_is_stopped() {
+    let (store, home) = fake_store(true);
+    let binary = fake_variant(&home, "no-vram,kv");
+    store
+        .update(|data| {
+            data.ares.binary = binary.clone();
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    let model = home.join("model.gguf").to_string_lossy().into_owned();
+
+    // The dashboard's catalog marks --kv as not in this build.
+    let options: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/options"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let kv = options["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["key"] == "kv")
+        .unwrap();
+    assert_eq!(kv["available"], false, "{kv}");
+    assert!(
+        options["build"]["id"]
+            .as_str()
+            .is_some_and(|id| id.len() == 12)
+    );
+
+    // Saving an option the build lacks is refused, naming it and the build.
+    let refused = client
+        .post(format!("{base}/_easy/api/v1/configs"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(
+            &serde_json::json!({ "id": "q4", "name": "q4", "model": model,
+                                    "options": { "kv": "q4" } }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+    let message = refused.text().await.unwrap();
+    assert!(
+        message.contains("'kv'") && message.contains("not accepted by Ares"),
+        "{message}"
+    );
+
+    // Ares runs; an apply with a config that uses --kv fails before stopping it.
+    state.supervisor.start().await.expect("start fake Ares");
+    let pid = state.supervisor.state().pid;
+    store
+        .update(|data| {
+            data.configs[0]
+                .options
+                .insert("kv".into(), serde_json::json!("q4"));
+            Ok(())
+        })
+        .unwrap();
+    let mcp = easy_ares::mcp::McpServer::new(easy_ares::mcp::Target {
+        base: base.clone(),
+        token: None,
+    });
+    let (error, applied) = mcp_tool(&mcp, "apply", serde_json::json!({})).await;
+    assert!(error, "{applied}");
+    assert!(
+        applied.to_string().contains("not accepted by Ares"),
+        "{applied}"
+    );
+    assert_eq!(state.supervisor.state().pid, pid, "Ares was stopped");
+
+    // A server flag the build lacks is refused before Ares is started.
+    state.supervisor.stop().await.unwrap();
+    store
+        .update(|data| {
+            data.configs[0].options.remove("kv");
+            data.ares.server.vram = "10G".into();
+            Ok(())
+        })
+        .unwrap();
+    let error = state
+        .supervisor
+        .start()
+        .await
+        .expect_err("--vram must be refused");
+    assert!(format!("{error:#}").contains("--vram"), "{error:#}");
+    assert!(state.supervisor.state().pid.is_none());
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// Calls one MCP tool and returns `(is_error, parsed text)`.
 async fn mcp_tool(
     server: &easy_ares::mcp::McpServer,

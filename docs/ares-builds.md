@@ -581,6 +581,10 @@ Manual:
 
 ### Phase A — Build identity and capabilities
 
+**Status: done (2026-11-29).** Implemented in `src/capabilities.rs`; the
+record is stored in `<state>/capabilities/<id>.json` until the build store of
+Phase B exists. Checked against Ares `0a8ffef` (build `7f4937ccfc16`).
+
 Deliver: fingerprinting, `--help` parser, capability record, `/options?build`,
 enforcement at save/apply, rework of `/options/check`.
 

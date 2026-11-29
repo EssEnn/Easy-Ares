@@ -261,6 +261,26 @@ impl Supervisor {
         });
 
         let args = crate::preset::build_args(&data, &preset, crate::preset::active_vram(&data))?;
+        // Never start Ares with a flag this build does not take: it would
+        // exit at once with "unknown option". When the build cannot be
+        // probed, its own start reports the problem.
+        if let Ok(build) = crate::capabilities::probe(
+            &data.ares.binary,
+            &data.ares.working_dir,
+            &self.inner.store.paths.state_dir,
+        )
+        .await
+            && let Err(error) = crate::capabilities::check_args(&args, &build)
+        {
+            let message = format!("{error:#}");
+            self.set_state(|state| {
+                state.desired = false;
+                state.status = "failed".into();
+                state.last_error = Some(message.clone());
+            });
+            self.append_log("easy-ares", message);
+            return Err(error);
+        }
         self.append_log(
             "easy-ares",
             format!("starting {} {}", binary.display(), args.join(" ")),

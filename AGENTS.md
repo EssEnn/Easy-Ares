@@ -42,6 +42,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/preset.rs` | Deterministic preset renderer and Ares CLI arguments |
 | `src/options.rs` | The complete Ares option catalog: group, scope, control, tooltip, default, restart behavior |
 | `src/ares.rs` | Small, tolerant HTTP client for Ares + binary detection/validation |
+| `src/capabilities.rs` | Ares build identity (SHA-256, version) and the options it accepts, parsed from `ares --help` |
 | `src/supervisor.rs` | Child process lifecycle, health, logs, restart, apply/rollback |
 | `src/gateway.rs` | Public proxy, `/v1/models`, API-key enforcement |
 | `src/admin.rs` | Admin API, auth middleware, SSE, apply operations, filesystem browser |
@@ -90,6 +91,9 @@ Ares is experimental. Keep its surface isolated.
    joining, JSON).
 4. The dashboard reads the catalog from `GET /_easy/api/v1/options`; no manual
    UI wiring is normally needed.
+   The catalog is merged with the installed build: an option the build does
+   not take is hidden and refused, so a new option only works once the
+   installed Ares has it.
 5. Add a unit test and, when the option affects startup, run the fake-Ares
    end-to-end test.
 6. Update `docs/ares-compatibility.md` if the upstream contract changed.
@@ -173,6 +177,9 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - config creation
 - apply rollback (rejected preset, startup timeout, failed first apply)
 - an unchanged apply with the preset file missing
+- an Ares build without some options (a copy of the fake with a marker
+  appended): the dashboard marks them, save and apply refuse them before Ares
+  is stopped, a start with an unsupported server flag is refused
 
 When changing the supervisor, add a test for the failure path. When changing
 the preset renderer, add a golden-style assertion.
@@ -217,8 +224,8 @@ future tuning fixtures stay in Rust.
 
 ## Planned: Ares builds and capabilities
 
-`docs/ares-builds.md` is the proposed design for detecting which Ares build is
-installed, showing only the options it accepts, checking configs against a new
-build and keeping proven builds to switch back to. Its Phase A (capabilities)
-should land before auto-tune Phase 1, which needs the capability probe. Its
-defaults in section 3 are proposals to confirm with the owner.
+`docs/ares-builds.md` is the design for Ares builds. Phase A (build identity
+and the options a build accepts, `src/capabilities.rs`) is done; auto-tune
+uses its capability record. Phases B to D (keeping proven builds, switching,
+config compatibility) are proposed; their defaults in section 3 are to
+confirm with the owner.

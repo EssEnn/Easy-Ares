@@ -789,6 +789,7 @@ async function loadConfigs() {
   state.options = options.options || [];
   state.groups = options.groups || [];
   state.groupNotes = options.group_notes || {};
+  state.build = options.build || null;
   state.models = models.models || [];
   state.settings = settings;
   applyUiSettings(settings.ui);
@@ -1010,7 +1011,9 @@ function field(label, control, summary = '', tip = '', extraClass = '') {
 function specTip(spec) {
   const facts = [];
   if (spec.default) facts.push(`Default: ${spec.default}`);
+  if (spec.build_default && spec.build_default !== spec.default) facts.push(`Ares' own help says: ${spec.build_default}`);
   if (takesEffect(spec.restart)) facts.push(takesEffect(spec.restart));
+  if (spec.available === false) facts.push(`${buildLabel(state.build)} does not take this option. Reset it before you apply.`);
   return [spec.help, facts.join('\n')].filter(Boolean).join('\n\n');
 }
 
@@ -1255,8 +1258,17 @@ function identityClass(key, config) {
   return `advanced${identityIsSet(key, config) ? ' set' : ''}`;
 }
 
+// Options the installed Ares build does not take are left out, except one
+// this configuration sets: it stays, marked, so it can be cleared.
 function configOptionSpecs() {
-  return state.options.filter((spec) => spec.scope !== 'server' && !SPECIAL_KEYS.has(spec.key));
+  return state.options.filter((spec) => spec.scope !== 'server'
+    && !SPECIAL_KEYS.has(spec.key)
+    && (spec.available !== false || optionIsSet(state.configDraft?.options?.[spec.key])));
+}
+
+function buildLabel(build) {
+  if (!build) return '';
+  return `Ares ${build.commit || build.version || 'build'} (${build.id})`;
 }
 
 function advancedSummary(config) {
@@ -1376,7 +1388,8 @@ function optionRow(spec, config) {
   const value = config.options?.[spec.key];
   const present = optionIsSet(value);
   const wide = spec.key === 'context' || ['chat-var', 'json'].includes(spec.control);
-  const rowClass = [spec.advanced ? `advanced${present ? ' set' : ''}` : '', wide ? 'wide' : ''].filter(Boolean).join(' ');
+  const unsupported = spec.available === false;
+  const rowClass = [spec.advanced ? `advanced${present ? ' set' : ''}` : '', wide ? 'wide' : '', unsupported ? 'unsupported' : ''].filter(Boolean).join(' ');
   const tip = [specTip(spec), spec.flag ? `Ares option: ${spec.flag}` : ''].filter(Boolean).join('\n\n');
   return `<div class="option-row ${rowClass}" data-key="${esc(spec.key)}" data-search="${esc(`${spec.key} ${spec.flag || ''}`)}">
     <div class="option-head">
@@ -1384,6 +1397,7 @@ function optionRow(spec, config) {
       ${helpIcon(tip)}
       ${spec.advanced ? '<span class="tag">advanced</span>' : ''}
       ${spec.restart === 'Ares restart' ? '<span class="tag warn">restart</span>' : ''}
+      ${unsupported ? '<span class="tag bad">not in this build</span>' : ''}
       <button type="button" class="reset-option link-button" data-reset="${esc(spec.key)}" title="Clear this setting so Ares uses its default">Reset</button>
     </div>
     <div class="option-control">${optionControl(spec, value, present)}</div>
@@ -1775,7 +1789,7 @@ async function renderSettingsPage() {
           ${field('Extra arguments', `<textarea id="set-extra-args" rows="3" placeholder="--option value">${esc((ares.extra_args || []).join('\n'))}</textarea>`, 'More Ares command-line options, one per line.', withEffect('For options that have no field here. Options Easy-Ares sets itself, such as --models-preset and --port, are refused, and per-model options belong in a configuration.', 'Ares restart'))}
           ${field('Environment', `<textarea id="set-env" rows="3" placeholder="NAME=value">${esc(Object.entries(ares.env || {}).map(([k, v]) => `${k}=${v}`).join('\n'))}</textarea>`, 'Environment variables for Ares, one NAME=value per line.', withEffect('For example ARES_LIBCUDA to load a particular CUDA driver library.', 'Ares restart'))}
         </div>
-        <div id="binary-result" class="muted small"></div>
+        <div id="binary-result" class="muted small">${state.build ? `Installed build: <code>${esc(buildLabel(state.build))}</code>${state.build.date ? `, built ${esc(state.build.date)}` : ''}. Its options decide what the Configurations page offers.` : ''}</div>
       </div>
 
       <div class="card">

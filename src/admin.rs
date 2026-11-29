@@ -388,6 +388,11 @@ async fn create_config(State(state): State<AppState>, Json(input): Json<ConfigIn
     if let Err(error) = config.validate(&data, true) {
         return json_error(StatusCode::BAD_REQUEST, &error.to_string());
     }
+    if let Some(build) = current_build(&state).await
+        && let Err(error) = crate::capabilities::check_config(&config, &build)
+    {
+        return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));
+    }
     match state.store.update(|data| {
         data.configs.push(config.clone());
         data.configs.sort_by(|a, b| a.id.cmp(&b.id));
@@ -430,6 +435,11 @@ async fn update_config(
     let config = input.into_config(Some(existing.created_at));
     if let Err(error) = config.validate(&data, true) {
         return json_error(StatusCode::BAD_REQUEST, &error.to_string());
+    }
+    if let Some(build) = current_build(&state).await
+        && let Err(error) = crate::capabilities::check_config(&config, &build)
+    {
+        return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));
     }
     match state.store.update(|data| {
         if let Some(slot) = data.configs.iter_mut().find(|c| c.id == id) {
@@ -728,6 +738,15 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
     for config in &data.configs {
         config.validate(&data, true)?;
     }
+    // Refuse what the installed build does not take before Ares is stopped.
+    if let Some(build) = current_build(state).await {
+        for config in &data.configs {
+            crate::capabilities::check_config(config, &build)?;
+        }
+        let args =
+            preset::build_args(&data, &state.store.paths.preset, preset::active_vram(&data))?;
+        crate::capabilities::check_args(&args, &build)?;
+    }
     let old_active = data.active.clone();
     if let Some(id) = &request.config_id {
         if data.config(id).is_none() {
@@ -983,27 +1002,166 @@ async fn rotate_token(State(state): State<AppState>) -> Response {
 // ---------------------------------------------------------------------------
 // Options and models
 
-async fn get_options() -> Response {
+/// The installed Ares build and what it accepts, or `None` when it cannot be
+/// probed (no binary yet, or it does not answer); checks are then skipped
+/// and Ares' own start reports the problem.
+async fn current_build(state: &AppState) -> Option<std::sync::Arc<crate::capabilities::Build>> {
+    let data = state.store.snapshot();
+    match crate::capabilities::probe(
+        &data.ares.binary,
+        &data.ares.working_dir,
+        &state.store.paths.state_dir,
+    )
+    .await
+    {
+        Ok(build) => Some(build),
+        Err(error) => {
+            tracing::debug!("no Ares build to check against: {error:#}");
+            None
+        }
+    }
+}
+
+/// The option catalog merged with the installed build: each option says
+/// whether this build takes it (`available`) and the build's default, and
+/// options the build has but the catalog does not describe are added as
+/// advanced options of their own group.
+async fn get_options(State(state): State<AppState>) -> Response {
+    let build = current_build(&state).await;
+    let mut groups = options::group_order();
+    let mut notes = options::group_notes();
+    let mut list: Vec<Value> = options::OPTIONS
+        .iter()
+        .map(|spec| {
+            let mut value = serde_json::to_value(spec).unwrap_or_default();
+            let name = spec.flag.trim_start_matches('-');
+            let ares_option = spec.flag.starts_with("--")
+                && !matches!(spec.scope, options::Scope::Easy | options::Scope::Preset);
+            let flag = build.as_ref().and_then(|b| b.capabilities.flags.get(name));
+            value["available"] = json!(match &build {
+                Some(b) if ares_option => b.capabilities.accepts(name),
+                _ => true,
+            });
+            value["build_default"] = json!(flag.and_then(|f| f.default.clone()));
+            value["source"] = json!(if flag.is_some() { "both" } else { "catalog" });
+            value
+        })
+        .collect();
+    if let Some(build) = &build {
+        let known: std::collections::BTreeSet<&str> = options::OPTIONS
+            .iter()
+            .map(|o| o.flag.trim_start_matches('-'))
+            .collect();
+        let extra: Vec<Value> = build
+            .capabilities
+            .flags
+            .values()
+            .filter(|f| {
+                !known.contains(f.name.as_str())
+                    && !options::NOT_OPTIONS.contains(&format!("--{}", f.name).as_str())
+                    && !preset::MANAGED_FLAGS.contains(&format!("--{}", f.name).as_str())
+            })
+            .map(build_only_option)
+            .collect();
+        if !extra.is_empty() {
+            groups.push(BUILD_ONLY_GROUP);
+            notes.insert(
+                BUILD_ONLY_GROUP,
+                "Options this Ares build takes that Easy-Ares has no description of yet. They are shown as Ares' own help describes them.",
+            );
+            list.extend(extra);
+        }
+    }
     Json(json!({
-        "options": options::OPTIONS,
-        "groups": options::group_order(),
-        "group_notes": options::group_notes(),
+        "options": list,
+        "groups": groups,
+        "group_notes": notes,
+        "build": build.as_ref().map(|b| &b.identity),
     }))
     .into_response()
 }
 
+const BUILD_ONLY_GROUP: &str = "Other Ares options";
+
+/// An option known only from the build's `--help`, in the catalog's shape.
+fn build_only_option(flag: &crate::capabilities::Flag) -> Value {
+    let control = match flag.value.as_str() {
+        "switch" => "toggle",
+        "choice" => "select",
+        "number" => "number",
+        "float" => "float",
+        "list" => "list",
+        "json" => "json",
+        _ => "text",
+    };
+    let summary = flag
+        .description
+        .split(". ")
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    let mut choices: Vec<&str> = vec![""];
+    choices.extend(flag.choices.iter().map(String::as_str));
+    json!({
+        "key": flag.name,
+        "flag": format!("--{}", flag.name),
+        "label": flag.name,
+        "group": BUILD_ONLY_GROUP,
+        "scope": "model",
+        "control": control,
+        "default": flag.default.clone().unwrap_or_default(),
+        "summary": if summary.is_empty() { String::new() } else { format!("{summary}.") },
+        "help": flag.description,
+        "choices": if flag.choices.is_empty() { Vec::new() } else { choices },
+        "secret": false,
+        "advanced": true,
+        "restart": "model load",
+        "available": true,
+        "build_default": flag.default,
+        "source": "build",
+    })
+}
+
+/// The catalog against the installed build's options, from the stored
+/// capability record. The response keeps the fields of the earlier check.
 async fn check_options(State(state): State<AppState>) -> Response {
     let data = state.store.snapshot();
-    let result = match crate::ares::help_text(
+    let build = match crate::capabilities::probe(
         &data.ares.binary,
         &data.ares.working_dir,
-        crate::ares::PROBE_TIMEOUT,
+        &state.store.paths.state_dir,
     )
     .await
     {
-        Ok(text) => options::flag_coverage(&text, preset::MANAGED_FLAGS),
-        Err(error) => json!({ "error": format!("{error:#}") }),
+        Ok(build) => build,
+        Err(error) => return Json(json!({ "error": format!("{error:#}") })).into_response(),
     };
+    let help = build
+        .capabilities
+        .flags
+        .values()
+        .map(|f| {
+            let mut line = format!("--{}", f.name);
+            if let Some(n) = &f.negation {
+                line.push_str(&format!(" --{n}"));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut result = options::flag_coverage(&help, preset::MANAGED_FLAGS);
+    result["build"] = json!(build.identity);
+    result["parse_warnings"] = json!(build.capabilities.parse_warnings);
+    result["unknown_env"] = json!(crate::capabilities::unknown_env(&data.ares.env, &build));
+    let configs: Vec<Value> = data
+        .configs
+        .iter()
+        .filter_map(|c| {
+            let missing = crate::capabilities::unsupported_options(c, &build);
+            (!missing.is_empty()).then(|| json!({ "id": c.id, "unsupported": missing }))
+        })
+        .collect();
+    result["configs_with_unsupported_options"] = json!(configs);
     Json(result).into_response()
 }
 

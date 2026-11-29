@@ -458,3 +458,7 @@ html[data-density="compact"] .topbar { padding-top: 14px; padding-bottom: 8px; }
 .seg-experts.elastic, .swatch.seg-experts.elastic {
   background: repeating-linear-gradient(135deg, var(--seg-experts) 0 5px, color-mix(in srgb, var(--seg-experts) 55%, transparent) 5px 10px);
 }
+/* An option the installed Ares build does not take, still set here. */
+.tag.bad { color: var(--over-fg); border-color: var(--over-border); background: var(--over-bg); }
+.option-row.unsupported .option-name { color: var(--over-fg); }
+.option-row.unsupported .reset-option { opacity: 1; color: var(--over-fg); }

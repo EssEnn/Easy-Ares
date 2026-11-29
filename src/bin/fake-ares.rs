@@ -44,20 +44,48 @@ struct App {
     generated_tokens: Arc<AtomicU64>,
 }
 
-const HELP: &str = "\
-ares: fake inference server for Easy-Ares tests
+/// The help of Ares `0a8ffef`, so the capability parser and the option checks
+/// see the real format and the real options.
+const HELP: &str = include_str!("../../tests/fixtures/ares-help/0a8ffef.txt");
 
-USAGE:
-    ares --models-preset <FILE> [OPTIONS]
+/// A copy of this binary with `FAKE-ARES-VARIANT:<name>` appended (an ELF file
+/// tolerates trailing bytes) is another build, with its own hash. `no-vram`
+/// answers --help without `--vram`, like Ares before it had the option;
+/// `no-vram,kv` drops both.
+fn variant() -> Option<String> {
+    let exe = std::fs::read(std::env::current_exe().ok()?).ok()?;
+    let tail = &exe[exe.len().saturating_sub(256)..];
+    let text = String::from_utf8_lossy(tail);
+    let (_, rest) = text.rsplit_once("FAKE-ARES-VARIANT:")?;
+    Some(rest.trim().to_owned())
+}
 
-OPTIONS:
-    -h, --help                 Print this help
-    -V, --version              Print the version, the commit and the date of the
-                               build: ares <version> (<commit>, <date>)
-        --models-preset <FILE> Serve several models from a preset file
-        --host <ADDR>          Address to listen on [default: 127.0.0.1]
-        --port <PORT>          Port to listen on [default: 18000]
-";
+fn help() -> String {
+    // `no-a,b` drops the options --a and --b.
+    let Some(dropped) = variant().and_then(|v| v.strip_prefix("no-").map(str::to_owned)) else {
+        return HELP.to_owned();
+    };
+    let dropped: Vec<String> = dropped.split(',').map(|n| format!("--{n} ")).collect();
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in HELP.lines() {
+        let indent = line.len() - line.trim_start().len();
+        if dropped
+            .iter()
+            .any(|d| line.trim_start().starts_with(d.as_str()))
+        {
+            skipping = true;
+            continue;
+        }
+        if skipping && indent > 8 {
+            continue;
+        }
+        skipping = false;
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
 
 #[tokio::main]
 async fn main() {
@@ -69,7 +97,7 @@ async fn main() {
     // Answer --help and exit, in the layout real Ares uses, instead of
     // starting a server.
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{HELP}");
+        print!("{}", help());
         return;
     }
     let mut port = 18000u16;

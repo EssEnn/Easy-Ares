@@ -350,6 +350,16 @@ Returns every catalogued Ares option with:
 The response also has `groups`, the display order, and `group_notes`, a one-line
 explanation per group that the dashboard shows under its heading.
 
+Each option is checked against the installed Ares build (its `--help`, see
+[ares-builds.md](ares-builds.md)): `available` is false when the build does
+not take it, `build_default` is the default its help names, and `source` is
+`both` (catalog and build), `catalog` (Ares does not receive it, or the build
+could not be probed) or `build` (only the build has it). Options only the
+build has are added as advanced options of the group `Other Ares options`.
+`build` is the build's identity: `id` (the first 12 hex digits of the
+SHA-256 of the binary), `sha256`, `size`, `path`, `raw_version`, `version`,
+`commit`, `date`; `null` when the binary cannot be probed.
+
 `advanced` is true for every configuration option not marked as an everyday
 setting; the dashboard hides those unless asked. Server options are never
 advanced.
@@ -358,7 +368,9 @@ The dashboard renders this catalog without a second copy in JavaScript.
 
 ### `GET /options/check`
 
-Compares the catalog with `ares --help` for the configured binary:
+Compares the catalog with the installed build's options, from its stored
+capability record (`state/capabilities/<id>.json`, made once per build from
+`ares --help`):
 
 ```json
 {
@@ -367,6 +379,10 @@ Compares the catalog with `ares --help` for the configured binary:
   "missing_from_catalog": [],
   "not_in_this_build": [],
   "handled_by_easy_ares": ["--config", "--help", "--models-preset", "--version"]
+  "build": { "id": "7f4937ccfc16", "commit": "0a8ffef", "date": "2026-11-28", ... },
+  "parse_warnings": [],
+  "unknown_env": [],
+  "configs_with_unsupported_options": []
 }
 ```
 
@@ -377,6 +393,15 @@ Compares the catalog with `ares --help` for the configured binary:
   (`exclusive-vram`) are not Ares flags and are never compared.
 - `handled_by_easy_ares`: flags Easy-Ares sets itself (`--models-preset`, ...)
   or never uses (`--help`, `--version`, `--config`).
+- `parse_warnings`: help lines the parser did not understand.
+- `unknown_env`: `ARES_*` variables in Settings that name no option of the
+  build.
+- `configs_with_unsupported_options`: each configuration with options the
+  build does not take.
+
+Saving a configuration with an option the build does not take, and applying
+when any configuration or server setting needs one, are refused with an
+error that names the option and the build, before Ares is stopped.
 
 The probe has an 8-second deadline; a binary that does not finish in time is
 killed and the response is `{ "error": "..." }`, like any other probe failure.

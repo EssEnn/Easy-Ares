@@ -95,6 +95,16 @@ with flags Easy-Ares manages.
 
 The output is deterministic so its SHA-256 can identify an applied snapshot.
 
+### Ares builds (`src/capabilities.rs`)
+
+Identifies the installed Ares binary by its SHA-256 (cached by size, mtime
+and inode) and the version, commit and date it reports, and parses its
+`--help` into a capability record: every option with its short form, value
+kind, default, choices and group. The record is kept per build in
+`state/capabilities/`. `GET /options` marks catalog options the build does not
+take; saving a configuration, applying, and starting Ares refuse an option or
+flag the build lacks, before anything is stopped.
+
 ### Ares adapter (`src/ares.rs`)
 
 A small tolerant HTTP client:

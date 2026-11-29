@@ -1144,7 +1144,7 @@ pub fn valid_size(text: &str) -> bool {
 
 /// Ares flags that are not options a configuration could set: they print
 /// information, or name a file of options that Easy-Ares never uses.
-const NOT_OPTIONS: &[&str] = &["--help", "--version", "--config"];
+pub const NOT_OPTIONS: &[&str] = &["--help", "--version", "--config"];
 
 /// Compare the flags in an `ares --help` text with the catalog.
 ///

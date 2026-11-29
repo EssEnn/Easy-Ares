@@ -77,8 +77,8 @@ or documentation. It is local user data.
 
 - auto-tune and hardware-safe defaults (this is the next feature; see
   `docs/auto-tune.md`)
-- Ares build detection, per-build options and kept builds (proposed in
-  `docs/ares-builds.md`)
+- kept Ares builds, switching between them and config compatibility
+  (`docs/ares-builds.md` Phases B to D; Phase A is done)
 - config revisions/trash/undo
 - request-level detailed tracing
 - TUI
@@ -192,10 +192,11 @@ http://127.0.0.1:8080
 
 Read it before touching the config UI or store.
 
-`docs/ares-builds.md` proposes Ares build detection, per-build option
-filtering, config compatibility checks and a store of proven builds. Its
-Phase A (capability probe) is a prerequisite of auto-tune Phase 1, so start
-there. Confirm the proposed defaults in its section 3 with the owner first. The plan contains locked
+`docs/ares-builds.md` Phase A is done: `src/capabilities.rs` identifies the
+installed build and its options, the dashboard and the save, apply and start
+paths use them. Auto-tune Phase 1 can build on it. Phases B to D (a store of
+proven builds, switching, config compatibility) need the owner to confirm
+the proposed defaults in its section 3 first. The plan contains locked
 decisions; do not re-litigate them without the owner.
 
 ## Documentation map

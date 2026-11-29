@@ -80,8 +80,13 @@ includes, for every option:
 - choices, secret flag, advanced flag
 - restart impact
 
-`GET /_easy/api/v1/options/check` runs `ares --help` (killed after 8 s, like
-`ares --version`) and reports:
+Easy-Ares identifies the installed build by the SHA-256 of its binary and
+parses its `ares --help` once per build (`src/capabilities.rs`; killed after
+8 s, like `ares --version`). The parsed record is kept in
+`state/capabilities/<id>.json` with the raw help. The dashboard hides options
+the build does not take; saving or applying one is refused before Ares is
+stopped, and Easy-Ares never starts Ares with a server flag the build lacks.
+`GET /_easy/api/v1/options/check` reports:
 
 - flags in Ares that are missing from the catalog
 - catalog flags absent from the installed build
@@ -90,14 +95,16 @@ includes, for every option:
 Only catalog entries passed to Ares as `--flags` are compared, and `--no-x` is
 treated as the off form of the switch `--x`.
 
-Unknown future options can still be added through the dashboard's advanced
-table; they are validated generically and passed through to Ares.
+Options a build has that the catalog does not describe appear in the
+dashboard's advanced group "Other Ares options", with the build's own help
+text; they are validated generically and passed through to Ares.
 
 ## When Ares changes
 
 1. Read the Ares `docs/user/options.md` and `crates/server/src/options.rs`.
-2. Run `ares --help` and update the capability probe. Never emit a flag the
-   installed binary does not accept; a stale binary can reject a newer flag.
+2. Capture `ares --help` as a fixture in `tests/fixtures/ares-help/<commit>.txt`
+   and run the parser test on it; fix the parser in `src/capabilities.rs` (and
+   bump `PARSER_VERSION`) if the format changed.
 3. Update `src/options.rs` scopes, defaults, controls and help.
 4. Update `src/ares.rs` only if an HTTP shape changed.
 5. Update `src/preset.rs` only if preset rendering changed.
@@ -131,8 +138,10 @@ the process state. It does not block startup on a mismatch. Use `doctor` and
 
 A real example from development: a configured Ares binary at commit `29c277e`
 rejected `--vram` with `error: unknown option '--vram'`, while `0a8ffef`
-accepted it. Any hardware-default or tuning feature must probe `ares --help`
-and only emit supported options.
+accepted it. Easy-Ares now refuses such a start itself, naming the flag and
+the build. Hardware defaults and tuning use the capability record, not their
+own `--help` parsing.
 
-The proposed design for per-build capabilities, config compatibility and
-keeping proven builds is in [ares-builds.md](ares-builds.md).
+Build identity and per-build options (Phase A) are implemented; config
+compatibility and keeping proven builds are proposed in
+[ares-builds.md](ares-builds.md).

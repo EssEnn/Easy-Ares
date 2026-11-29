@@ -85,10 +85,16 @@ It serves:
 It reads model sections from the preset file. Metrics are static-ish counters
 that increase on chat requests.
 
-It answers `--version` and `--help` in the Ares format and exits, instead of
-starting a server. Like Ares, it exits with code 2 when a section names a model file that does
-not exist. A section with `fake-unhealthy = true` makes `/health` return 503,
-which exercises the startup timeout.
+It answers `--version` and exits, and `--help` with the help of Ares
+`0a8ffef` (`tests/fixtures/ares-help/0a8ffef.txt`), instead of starting a
+server. Like Ares, it exits with code 2 when a section names a model file
+that does not exist. A section with `fake-unhealthy = true` makes `/health`
+return 503, which exercises the startup timeout, and `fake-crash-after = <ms>`
+makes it exit with code 1 that long after it starts.
+
+A copy of the fake with `FAKE-ARES-VARIANT:no-<a>,<b>` appended is another
+Ares build (its own hash) whose `--help` lacks `--<a>` and `--<b>`; the e2e
+tests use it for builds without an option.
 
 ## Manual test against real Ares
 
