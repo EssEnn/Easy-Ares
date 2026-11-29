@@ -1,0 +1,737 @@
+//! Safe runtime settings for a model on this machine (`docs/auto-tune.md`
+//! section 9): which K/V format, how much context, drafters, images, prompt
+//! cache and RAM, each with the reason it was chosen. The memory side comes
+//! from `memory::estimate`, so a recommendation and the memory panel agree.
+//!
+//! Sampling and chat settings are never recommended: they stay at Ares'
+//! defaults unless a configuration is copied. `expert-prune` is never
+//! recommended: it changes what the model writes.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::capabilities::Build;
+use crate::gguf::ScannedModel;
+use crate::hardware::Hardware;
+use crate::memory::{self, Environment, ModelFacts};
+
+const GIB: u64 = 1 << 30;
+const MIB: u64 = 1 << 20;
+
+/// The objective the owner chose as the default (`docs/auto-tune.md` §2).
+pub const OBJECTIVE: &str = "balanced";
+
+/// The runtime options a recommendation may set. Everything else (sampling,
+/// chat, thinking, identity) is left as it is.
+pub const RUNTIME_KEYS: &[&str] = &[
+    "context",
+    "kv",
+    "parallel",
+    "drafters",
+    "draft-vocab",
+    "mmproj",
+    "mmproj-weights",
+    "image-max-tokens",
+    "cache",
+    "cache-size",
+    "ram",
+    "queue",
+    "max-tokens",
+];
+
+/// What a recommendation keeps on a configuration, so the editor can mark
+/// fields as recommended or changed and reset them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Recommended {
+    pub at: u64,
+    pub objective: String,
+    pub confidence: String,
+    pub hardware: String,
+    pub options: BTreeMap<String, Value>,
+    pub reasons: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Estimates {
+    pub status: String,
+    pub headline: String,
+    pub vram_used: Option<u64>,
+    pub vram_budget: Option<u64>,
+    pub ram_used: Option<u64>,
+    pub ram_budget: Option<u64>,
+    pub context: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Recommendation {
+    pub model: String,
+    pub objective: String,
+    pub options: BTreeMap<String, Value>,
+    pub reasons: BTreeMap<String, String>,
+    /// Options left out, and why (the build lacks them, nothing to point at).
+    pub omitted: BTreeMap<String, String>,
+    pub estimates: Estimates,
+    /// `measured` when the estimate rests on a load Ares measured.
+    pub confidence: String,
+    pub warnings: Vec<String>,
+    pub hardware: String,
+}
+
+impl Recommendation {
+    pub fn keep(&self) -> Recommended {
+        Recommended {
+            at: crate::util::now_secs(),
+            objective: self.objective.clone(),
+            confidence: self.confidence.clone(),
+            hardware: self.hardware.clone(),
+            options: self.options.clone(),
+            reasons: self.reasons.clone(),
+        }
+    }
+}
+
+/// Everything a recommendation reads besides the model.
+pub struct Inputs<'a> {
+    pub hardware: &'a Hardware,
+    pub build: Option<&'a Build>,
+    pub scanned: &'a [ScannedModel],
+    pub env: &'a Environment<'a>,
+    /// Ares' working folder, for relative paths.
+    pub base: Option<&'a Path>,
+    /// Where the prompt cache goes; shared by all models.
+    pub cache_dir: String,
+    /// Ares' draft-vocabulary files (`<ares>/docs/user/draft-vocab`).
+    pub draft_vocab_dir: Option<PathBuf>,
+}
+
+fn gib(bytes: u64) -> String {
+    memory::gib(bytes)
+}
+
+fn tokens(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Lowercase letters and digits only: "Qwen3.8 Flash Next" → "qwen38flashnext".
+fn squash(text: &str) -> String {
+    text.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// The image projector made for this model: Ares refuses another model's.
+/// Its name must contain the model's, or it must be the only projector in
+/// the model's own folder.
+pub fn matching_projector<'a>(
+    model: &Path,
+    name: Option<&str>,
+    scanned: &'a [ScannedModel],
+) -> Option<&'a ScannedModel> {
+    let projectors: Vec<&ScannedModel> = scanned.iter().filter(|m| m.kind == "projector").collect();
+    if let Some(name) = name.map(squash).filter(|n| n.len() >= 4)
+        && let Some(found) = projectors.iter().find(|p| squash(&p.name).contains(&name))
+    {
+        return Some(found);
+    }
+    let folder = model.parent()?;
+    let mut here = projectors
+        .iter()
+        .filter(|p| Path::new(&p.path).parent() == Some(folder));
+    match (here.next(), here.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// A Flash-Next MTP block file among the scanned files.
+fn moe_drafter(scanned: &[ScannedModel]) -> Option<&ScannedModel> {
+    scanned
+        .iter()
+        .find(|m| m.architecture.as_deref() == Some("qwen4exp-mtp"))
+}
+
+/// `ram`: all experts and what the engine needs, within what the machine can
+/// spare (what is available less the larger of 8 GiB and 15 % of RAM).
+fn moe_ram(facts: &ModelFacts, hw: &Hardware) -> (u64, String) {
+    let need = (facts.expert_bytes + 3 * GIB).div_ceil(GIB) * GIB;
+    let reserve = (8 * GIB).max(hw.ram.total * 15 / 100);
+    let spare = hw.ram.available.saturating_sub(reserve) / GIB * GIB;
+    if need <= spare {
+        (
+            need,
+            format!(
+                "Holds all {} of experts in RAM, plus about 3 GiB the engine needs, so none is read from the SSD.",
+                gib(facts.expert_bytes)
+            ),
+        )
+    } else {
+        (
+            spare.max(4 * GIB),
+            format!(
+                "All experts need {}; the machine can spare {} (what is free less {} kept for other programs), so the rest is read from the SSD.",
+                gib(need),
+                gib(spare),
+                gib(reserve)
+            ),
+        )
+    }
+}
+
+/// `cache-size`: at most 48 GiB and 40 % of the free space, leaving 20 GiB.
+fn cache_size(free: Option<u64>) -> Option<u64> {
+    let free = free?;
+    let size = (48 * GIB)
+        .min(free * 40 / 100)
+        .min(free.saturating_sub(20 * GIB));
+    (size >= 2 * GIB).then_some(size / GIB * GIB)
+}
+
+/// The largest context the estimate allows, less room for 512 MiB to spare.
+fn safe_context(estimate: &memory::Estimate) -> Option<u64> {
+    let c = estimate.context.as_ref()?;
+    let fit = c.max_fit?;
+    let per_token = (c.per_1000_tokens as f64 / 1000.0).max(1.0);
+    let margin = (512.0 * MIB as f64 / per_token) as u64;
+    Some((fit.saturating_sub(margin).min(c.trained) / 1024) * 1024)
+}
+
+#[derive(Default)]
+struct Plan {
+    options: BTreeMap<String, Value>,
+    reasons: BTreeMap<String, String>,
+}
+
+impl Plan {
+    fn set(&mut self, key: &str, value: Value, reason: String) {
+        self.options.insert(key.into(), value);
+        self.reasons.insert(key.into(), reason);
+    }
+}
+
+pub fn recommend(model: &Path, inputs: &Inputs) -> Recommendation {
+    let hw = inputs.hardware;
+    let mut rec = Recommendation {
+        model: model.to_string_lossy().into_owned(),
+        objective: OBJECTIVE.into(),
+        confidence: "estimated".into(),
+        hardware: hw.fingerprint.clone(),
+        warnings: hw.warnings.clone(),
+        ..Default::default()
+    };
+    let facts = match memory::model_facts(model) {
+        Ok(facts) => facts,
+        Err(error) => {
+            rec.warnings
+                .push(format!("Cannot read the model file: {error}"));
+            return rec;
+        }
+    };
+    recommend_facts(model, &facts, inputs, rec)
+}
+
+/// The recommendation for a model whose facts are known (or made up, in tests).
+pub fn recommend_facts(
+    model: &Path,
+    facts: &ModelFacts,
+    inputs: &Inputs,
+    mut rec: Recommendation,
+) -> Recommendation {
+    let hw = inputs.hardware;
+    if !facts.supported() {
+        rec.warnings.push(format!(
+            "Ares does not run the {} architecture (it runs qwen35 and qwen4exp): it would refuse this model.",
+            facts.architecture
+        ));
+    }
+    let moe = facts.is_moe();
+    let vram = hw.vram_total();
+    let mut plan = Plan::default();
+    let mut omitted: BTreeMap<String, String> = BTreeMap::new();
+
+    plan.set(
+        "parallel",
+        json!(1),
+        if moe {
+            "One request at a time: each more takes 113 MiB of recurrent state from the expert slots (about 45 experts).".into()
+        } else {
+            format!(
+                "One request at a time suits a single user: each more needs about {} of recurrent state and step scratch, which comes out of the context.",
+                gib(facts.recurrent_layers * facts.recurrent_bytes_per_layer + 20 * MIB)
+            )
+        },
+    );
+
+    // Drafters: the model's own MTP block, or a Flash-Next MTP block file.
+    if moe {
+        match moe_drafter(inputs.scanned) {
+            Some(file) => plan.set(
+                "drafters",
+                json!([file.path]),
+                "Flash-Next's MTP block from its own file drafts tokens that the model then checks: faster replies, the same text.".into(),
+            ),
+            None => {
+                omitted.insert(
+                    "drafters".into(),
+                    "No Flash-Next MTP block file (architecture qwen4exp-mtp) was found in the model folders; name one to draft.".into(),
+                );
+            }
+        }
+    } else if facts.mtp_bytes > 0 {
+        plan.set(
+            "drafters",
+            json!(["mtp"]),
+            "The model file has an MTP block: Ares drafts tokens with it and checks them, so replies come faster with the same text.".into(),
+        );
+        let vocab = inputs
+            .draft_vocab_dir
+            .as_ref()
+            .map(|d| d.join("qwen35-general.txt"))
+            .filter(|p| p.is_file() && facts.architecture == "qwen35");
+        if let Some(path) = vocab {
+            plan.set(
+                "draft-vocab",
+                json!(path.to_string_lossy()),
+                "Ares' general draft vocabulary: the drafter scores only these 57,903 tokens, which saves VRAM and time.".into(),
+            );
+        }
+    }
+
+    // Images: the model's own projector, sized for the card.
+    if let Some(projector) = matching_projector(model, facts.name.as_deref(), inputs.scanned) {
+        let small = vram < 20 * GIB;
+        let image_tokens = if small {
+            1024
+        } else if vram < 28 * GIB {
+            2048
+        } else {
+            4096
+        };
+        plan.set(
+            "mmproj",
+            json!(projector.path),
+            format!(
+                "{} is this model's image projector; without it, requests with images are refused.",
+                projector.name
+            ),
+        );
+        plan.set(
+            "mmproj-weights",
+            json!(if small { "ram" } else { "vram" }),
+            if small {
+                "On a card of 16 GiB or less the projector's weights stay in RAM and are uploaded per image, which keeps VRAM for context.".into()
+            } else {
+                "On a card of 24 GiB or more the projector's weights fit in VRAM, so images start faster.".into()
+            },
+        );
+        plan.set(
+            "image-max-tokens",
+            json!(image_tokens),
+            format!(
+                "{} tokens per image suit a {} card: the image tower's scratch grows with it.",
+                tokens(image_tokens),
+                gib(vram)
+            ),
+        );
+    }
+
+    // Prompt cache on the SSD, shared by all models.
+    match cache_size(hw.storage.free) {
+        Some(size) => {
+            plan.set(
+                "cache",
+                json!(inputs.cache_dir),
+                "Conversations resume from the SSD after an unload or a restart instead of being read again.".into(),
+            );
+            plan.set(
+                "cache-size",
+                json!(format!("{}G", size / GIB)),
+                format!(
+                    "At most 48 GiB and 40 % of the {} free there, leaving at least 20 GiB.",
+                    gib(hw.storage.free.unwrap_or(0))
+                ),
+            );
+        }
+        None => {
+            omitted.insert(
+                "cache".into(),
+                "Too little free space for a prompt cache while keeping 20 GiB free.".into(),
+            );
+        }
+    }
+
+    if moe {
+        let (ram, reason) = moe_ram(facts, hw);
+        plan.set("ram", json!(format!("{}G", ram / GIB)), reason);
+    }
+    plan.set(
+        "queue",
+        json!(32),
+        "At most 32 requests wait; one more gets 503 with Retry-After instead of waiting without end.".into(),
+    );
+
+    // The K/V format and context: the most context that leaves 512 MiB to
+    // spare, preferring exact-enough q8 when it gives at least 32K tokens.
+    let estimate_with = |options: &BTreeMap<String, Value>| {
+        memory::estimate_facts(model, facts, options, inputs.base, inputs.env)
+    };
+    let mut chosen: Option<(&str, u64, String)> = None;
+    // What the model takes before context, and what Ares may plan, from the
+    // last format tried: for the warning when nothing fits.
+    let mut fixed_and_budget: Option<(u64, u64)> = None;
+    if hw.gpus.is_empty() {
+        omitted.insert(
+            "context".into(),
+            "No GPU reading: the context cannot be sized for this machine; Ares picks it at load."
+                .into(),
+        );
+        plan.set(
+            "kv",
+            json!("q8"),
+            "q8 keeps the context almost exact at half the memory of f16.".into(),
+        );
+    } else if moe {
+        let mut trial = plan.options.clone();
+        trial.insert("kv".into(), json!("q8"));
+        let e = estimate_with(&trial);
+        let limit = e
+            .context
+            .as_ref()
+            .and_then(|c| c.max_fit)
+            .unwrap_or(facts.trained_context);
+        let context = facts.trained_context.min(131_072).min(limit) / 1024 * 1024;
+        chosen = Some((
+            "q8",
+            context,
+            format!(
+                "Flash-Next keeps the first pages of K and V in VRAM and the rest in RAM, so RAM sets the length; {} tokens leaves the expert tier most of the RAM budget.",
+                tokens(context)
+            ),
+        ));
+    } else {
+        for kv in ["q8", "q6", "q4"] {
+            let mut trial = plan.options.clone();
+            trial.insert("kv".into(), json!(kv));
+            let e = estimate_with(&trial);
+            let Some(context) = safe_context(&e) else {
+                continue;
+            };
+            let per_1000 = e.context.as_ref().map_or(0, |c| c.per_1000_tokens);
+            let fixed = e
+                .vram
+                .as_ref()
+                .map_or(0, |v| v.used)
+                .saturating_sub(per_1000 * e.context.as_ref().map_or(0, |c| c.used) / 1000);
+            fixed_and_budget = e.vram.as_ref().and_then(|v| v.budget).map(|b| (fixed, b));
+            let reason = format!(
+                "The most context that fits with 512 MiB to spare: {} of model and buffers plus {} per 1000 tokens in {kv}{}.",
+                gib(e
+                    .vram
+                    .as_ref()
+                    .map_or(0, |v| v.used)
+                    .saturating_sub(per_1000 * e.context.as_ref().map_or(0, |c| c.used) / 1000)),
+                gib(per_1000),
+                e.vram
+                    .as_ref()
+                    .and_then(|v| v.budget)
+                    .map(|b| format!(", under the {} Ares may plan", gib(b)))
+                    .unwrap_or_default()
+            );
+            let enough = context >= 32_768 || kv == "q4";
+            if chosen.as_ref().is_none_or(|(_, best, _)| context > *best) {
+                chosen = Some((kv, context, reason));
+            }
+            if enough {
+                break;
+            }
+        }
+    }
+    if let Some((kv, context, reason)) = chosen {
+        plan.set(
+            "kv",
+            json!(kv),
+            match kv {
+                "q8" => "q8 keeps the context almost exact at half the memory of f16.".into(),
+                _ => format!(
+                    "q8 leaves less than 32K tokens of context on this card; {kv} stores it in fewer bits, with a small loss of accuracy."
+                ),
+            },
+        );
+        if context >= 4096 {
+            plan.set("context", json!(context), reason);
+            let max_tokens = (context / 4).min(32_768) / 1024 * 1024;
+            plan.set(
+                "max-tokens",
+                json!(max_tokens),
+                format!(
+                    "A reply may take a quarter of the context, at most 32,768 tokens, so the prompt keeps room: {}.",
+                    tokens(max_tokens)
+                ),
+            );
+        } else {
+            rec.warnings.push(match fixed_and_budget {
+                Some((fixed, budget)) => format!(
+                    "This model is too large for this card: before any context it takes about {} of the {} Ares may plan, so even with the context in q4 less than 4,096 tokens fit with 512 MiB to spare. Use a smaller quantization, or raise the VRAM limit in Settings.",
+                    gib(fixed),
+                    gib(budget)
+                ),
+                None => "This model is too large for this card: less than 4,096 tokens of context fit even in q4.".into(),
+            });
+        }
+    }
+
+    // Leave out what the installed build does not take.
+    if let Some(build) = inputs.build {
+        let keys: Vec<String> = plan.options.keys().cloned().collect();
+        for key in keys {
+            if crate::capabilities::ares_name(&key)
+                .is_some_and(|name| !build.capabilities.accepts(&name))
+            {
+                plan.options.remove(&key);
+                plan.reasons.remove(&key);
+                omitted.insert(
+                    key.clone(),
+                    format!("{} does not take --{key}.", build.identity.label()),
+                );
+            }
+        }
+    }
+
+    let e = estimate_with(&plan.options);
+    rec.estimates = Estimates {
+        status: e.status.into(),
+        headline: e.headline.clone(),
+        vram_used: e.vram.as_ref().map(|v| v.used),
+        vram_budget: e.vram.as_ref().and_then(|v| v.budget),
+        ram_used: e.ram.as_ref().map(|r| r.used),
+        ram_budget: e.ram.as_ref().and_then(|r| r.budget),
+        context: e.context.as_ref().map_or(0, |c| c.used),
+    };
+    if e.source == "measured" {
+        rec.confidence = "measured".into();
+    }
+    rec.options = plan.options;
+    rec.reasons = plan.reasons;
+    rec.omitted = omitted;
+    rec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scanned(kind: &str, name: &str, path: &str) -> ScannedModel {
+        ScannedModel {
+            key: path.into(),
+            path: path.into(),
+            name: name.into(),
+            architecture: None,
+            context_length: None,
+            quant: None,
+            size_bytes: 0,
+            split_count: 1,
+            kind: kind.into(),
+            modified: 0,
+        }
+    }
+
+    #[test]
+    fn a_projector_must_be_the_models_own() {
+        let list = vec![
+            scanned("projector", "Qwen3.8-27B", "/m/mmproj-Qwen3.8-27B-F16.gguf"),
+            scanned(
+                "projector",
+                "Qwen3.8-Flash-Next GSQ-RCO (mmproj)",
+                "/s/mmproj-flash.gguf",
+            ),
+            scanned("projector", "Inkling-2-Mini", "/i/mmproj-F16.gguf"),
+        ];
+        let found = |model: &str, name: &str| {
+            matching_projector(Path::new(model), Some(name), &list).map(|p| p.path.clone())
+        };
+        assert_eq!(
+            found("/m/27b.gguf", "Qwen3.8-27B").as_deref(),
+            Some("/m/mmproj-Qwen3.8-27B-F16.gguf")
+        );
+        assert_eq!(
+            found("/x/next.gguf", "Qwen3.8 Flash Next").as_deref(),
+            Some("/s/mmproj-flash.gguf")
+        );
+        // No name match and no lone projector beside it: none.
+        assert_eq!(found("/z/other.gguf", "Other-7B"), None);
+        // The only projector in the model's folder.
+        assert_eq!(
+            found("/i/model.gguf", "Something").as_deref(),
+            Some("/i/mmproj-F16.gguf")
+        );
+    }
+
+    /// The Qwen3.8 27B IQ3_XXS file's facts.
+    fn qwen27b() -> ModelFacts {
+        ModelFacts {
+            architecture: "qwen35".into(),
+            name: Some("Qwen3.8-27B".into()),
+            trained_context: 262_144,
+            tensor_bytes: (10.17 * GIB as f64) as u64,
+            token_embd_bytes: (397.9 * MIB as f64) as u64,
+            vocab: 248_320,
+            mtp_bytes: (334.7 * MIB as f64) as u64,
+            attention_layers: 16,
+            mtp_attention_layers: 1,
+            kv_heads: 4,
+            key_length: 256,
+            value_length: 256,
+            recurrent_layers: 48,
+            recurrent_bytes_per_layer: 48 * 128 * 128 * 4 + 3 * 10240 * 4,
+            ..Default::default()
+        }
+    }
+
+    fn plan_for(vram_mib: u64, build: Option<&Build>) -> Recommendation {
+        let reading = memory::GpuReading {
+            index: 0,
+            name: "test card".into(),
+            total: vram_mib * MIB,
+            reserved: 300 * MIB,
+            used: 600 * MIB,
+            display_active: true,
+            ares_used: 0,
+        };
+        let env = Environment {
+            gpus: Ok(vec![reading]),
+            host: memory::Host {
+                ram_total: 64 * GIB,
+                ram_available: 48 * GIB,
+                ares_ram: 0,
+                kernel_reserve: 194 * MIB,
+            },
+            measured: None,
+            devices: Vec::new(),
+            vram_cap: None,
+            cap_source: "Settings",
+            server_ram_limit: None,
+        };
+        let hardware = Hardware {
+            gpus: vec![crate::hardware::Gpu {
+                vram_total: vram_mib * MIB,
+                compute_capability: "8.9".into(),
+                ares_supported: true,
+                ..Default::default()
+            }],
+            ram: crate::hardware::Ram {
+                total: 64 * GIB,
+                available: 48 * GIB,
+                swap_total: 0,
+            },
+            storage: crate::hardware::Storage {
+                free: Some(500 * GIB),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let list = vec![scanned(
+            "projector",
+            "Qwen3.8-27B",
+            "/m/mmproj-Qwen3.8-27B-F16.gguf",
+        )];
+        let inputs = Inputs {
+            hardware: &hardware,
+            build,
+            scanned: &list,
+            env: &env,
+            base: None,
+            cache_dir: "~/.cache/ares-prompts".into(),
+            draft_vocab_dir: None,
+        };
+        let model = Path::new("/m/Qwen3.8-27B-UD-IQ3_XXS.gguf");
+        recommend_facts(model, &qwen27b(), &inputs, Recommendation::default())
+    }
+
+    #[test]
+    fn plans_differ_by_card_and_stay_within_it() {
+        let small = plan_for(12 * 1024, None);
+        let mid = plan_for(16 * 1024, None);
+        let large = plan_for(24 * 1024, None);
+        let context = |r: &Recommendation| r.options["context"].as_u64().unwrap();
+        // 12 GiB with a display: the 27B needs about 10.5 GiB before any
+        // context, so even q4 leaves no room. No context is set, and the plan
+        // says why. 16 and 24 GiB keep q8, with more context each.
+        assert!(
+            !small.options.contains_key("context"),
+            "{:?}",
+            small.options
+        );
+        assert!(
+            small.warnings.iter().any(|w| w.contains("too large")),
+            "{:?}",
+            small.warnings
+        );
+        assert_eq!(mid.options["kv"], "q8");
+        assert_eq!(large.options["kv"], "q8");
+        assert!(context(&mid) >= 32_768 && context(&large) > context(&mid));
+        // Images sized for the card.
+        assert_eq!(mid.options["mmproj-weights"], "ram");
+        assert_eq!(large.options["mmproj-weights"], "vram");
+        assert_eq!(large.options["image-max-tokens"], 2048);
+        // Every plan fits, and every option has a reason.
+        for plan in [&mid, &large] {
+            assert_ne!(plan.estimates.status, "over", "{plan:?}");
+            assert!(plan.estimates.vram_used <= plan.estimates.vram_budget);
+        }
+        for plan in [&small, &mid, &large] {
+            for key in plan.options.keys() {
+                assert!(plan.reasons.contains_key(key), "{key} has no reason");
+            }
+            // Sampling is never touched; expert-prune never set.
+            assert!(!plan.options.contains_key("temperature"));
+            assert!(!plan.options.contains_key("expert-prune"));
+            assert!(
+                plan.options
+                    .keys()
+                    .all(|k| RUNTIME_KEYS.contains(&k.as_str()))
+            );
+        }
+        assert_eq!(mid.options["drafters"], json!(["mtp"]));
+    }
+
+    #[test]
+    fn options_the_build_lacks_are_left_out() {
+        let mut capabilities = crate::capabilities::parse_help(include_str!(
+            "../tests/fixtures/ares-help/0a8ffef.txt"
+        ));
+        capabilities.flags.remove("queue");
+        let build = Build {
+            identity: crate::capabilities::BuildIdentity {
+                id: "b3f1c2d4e5f6".into(),
+                commit: Some("29c277e".into()),
+                ..Default::default()
+            },
+            capabilities,
+        };
+        let plan = plan_for(16 * 1024, Some(&build));
+        assert!(!plan.options.contains_key("queue"));
+        assert!(plan.omitted["queue"].contains("does not take --queue"));
+        assert!(plan.options.contains_key("context"));
+    }
+
+    #[test]
+    fn the_cache_never_fills_the_disk() {
+        assert_eq!(cache_size(Some(500 * GIB)), Some(48 * GIB));
+        assert_eq!(cache_size(Some(60 * GIB)), Some(24 * GIB));
+        assert_eq!(cache_size(Some(30 * GIB)), Some(10 * GIB));
+        assert_eq!(cache_size(Some(21 * GIB)), None);
+        assert_eq!(cache_size(None), None);
+    }
+}

@@ -599,6 +599,85 @@ async fn a_build_without_an_option_refuses_it_before_ares_is_stopped() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn recommendations_read_only_and_are_kept_as_metadata() {
+    let (store, home) = fake_store(true);
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    let model = home.join("model.gguf").to_string_lossy().into_owned();
+    let mcp = easy_ares::mcp::McpServer::new(easy_ares::mcp::Target {
+        base: base.clone(),
+        token: None,
+    });
+
+    // The hardware reading names the installed (fake) Ares build.
+    let (error, hardware) = mcp_tool(&mcp, "hardware", serde_json::json!({})).await;
+    assert!(!error, "{hardware}");
+    assert_eq!(hardware["fingerprint"].as_str().map(str::len), Some(12));
+    assert_eq!(
+        hardware["ares"]["build"]["id"].as_str().map(str::len),
+        Some(12)
+    );
+
+    // A model file that cannot be read gives no options, and says why.
+    let (error, rec) = mcp_tool(
+        &mcp,
+        "recommend_config",
+        serde_json::json!({ "model": model }),
+    )
+    .await;
+    assert!(!error, "{rec}");
+    assert!(
+        rec["warnings"]
+            .to_string()
+            .contains("Cannot read the model file"),
+        "{rec}"
+    );
+    assert_eq!(rec["objective"], "balanced");
+    let (error, _) = mcp_tool(&mcp, "recommend_config", serde_json::json!({})).await;
+    assert!(error, "a model is required");
+    assert_eq!(
+        store.snapshot().configs.len(),
+        1,
+        "recommending saved nothing"
+    );
+
+    // A configuration keeps what was recommended, as metadata only.
+    let created = client
+        .post(format!("{base}/_easy/api/v1/configs"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({
+            "id": "rec", "name": "rec", "model": model,
+            "options": { "context": 8192 },
+            "recommended": { "objective": "balanced", "confidence": "estimated",
+                             "options": { "context": 8192 },
+                             "reasons": { "context": "fits with room to spare" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201, "{}", created.text().await.unwrap());
+    let saved: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/configs/rec"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["recommended"]["options"]["context"], 8192);
+    assert_eq!(
+        saved["recommended"]["reasons"]["context"],
+        "fits with room to spare"
+    );
+    let preview = easy_ares::preset::render_preset_for_ares(&store.snapshot()).unwrap();
+    assert!(!preview.contains("recommended") && !preview.contains("room to spare"));
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// Calls one MCP tool and returns `(is_error, parsed text)`.
 async fn mcp_tool(
     server: &easy_ares::mcp::McpServer,

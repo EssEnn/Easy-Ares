@@ -231,10 +231,31 @@ Server options are edited in Settings and are never hidden.
 - The settings file can be exported/imported through the API. Treat it as a
   secret because it contains tokens and API keys.
 
+## Recommended settings
+
+A configuration created with recommended settings keeps what was
+recommended, as metadata the dashboard uses to mark fields as recommended or
+changed and to reset them. It is never rendered into the Ares preset.
+
+```toml
+[configs.recommended]
+at = 1795968000
+objective = "balanced"
+confidence = "measured"           # measured | estimated
+hardware = "96e8fbc15e94"          # the machine it was worked out for
+
+[configs.recommended.options]
+context = 82944
+kv = "q8"
+
+[configs.recommended.reasons]
+context = "The most context that fits with 512 MiB to spare: ..."
+```
+
 ## Planned: tuning metadata (not implemented)
 
-The auto-tune design adds UI-only metadata to a config, never rendered into
-the Ares preset:
+The auto-tune design adds more UI-only metadata to a config, never rendered
+into the Ares preset:
 
 ```toml
 [configs.tuning]

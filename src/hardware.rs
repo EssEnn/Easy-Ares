@@ -1,0 +1,386 @@
+//! What this machine has, for recommendations (`docs/auto-tune.md` section 7):
+//! GPUs from `nvidia-smi`, CPU features and RAM from `/proc`, free space and
+//! drive type for a folder, and the installed Ares build. Every probe is
+//! best effort: a part that cannot be read is `None` or empty, never an
+//! error, and the recommendation then leaves out what depends on it.
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Gpu {
+    pub index: u32,
+    pub uuid: String,
+    pub name: String,
+    pub vram_total: u64,
+    pub vram_reserved: u64,
+    pub vram_used: u64,
+    /// "8.9"
+    pub compute_capability: String,
+    pub driver: String,
+    pub display_active: bool,
+    pub pcie_gen: Option<u32>,
+    pub pcie_width: Option<u32>,
+    /// Ares runs on Ampere (8.6) and Ada (8.9) cards.
+    pub ares_supported: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Cpu {
+    pub model: String,
+    pub logical_cores: u32,
+    pub physical_cores: u32,
+    pub avx2: bool,
+    pub avx512f: bool,
+    /// AVX-VNNI or AVX-512 VNNI: Flash-Next computes experts on the CPU with it.
+    pub vnni: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Ram {
+    pub total: u64,
+    pub available: u64,
+    pub swap_total: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Storage {
+    pub path: String,
+    pub free: Option<u64>,
+    pub rotational: Option<bool>,
+    pub device: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AresInfo {
+    pub binary: String,
+    pub build: Option<crate::capabilities::BuildIdentity>,
+    pub error: Option<String>,
+    /// At least one GPU Ares runs on.
+    pub supported: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Hardware {
+    pub gpus: Vec<Gpu>,
+    pub gpu_error: Option<String>,
+    pub cpu: Cpu,
+    pub ram: Ram,
+    pub storage: Storage,
+    pub ares: AresInfo,
+    /// A hash of the stable parts (GPUs, driver, Ares build, architecture),
+    /// for profile keys and provenance; not of free memory or temperature.
+    pub fingerprint: String,
+    pub warnings: Vec<String>,
+    pub read_at: u64,
+}
+
+impl Hardware {
+    /// What a model may use of VRAM at most: the first GPU's size. Multi-GPU
+    /// plans are not recommended yet.
+    pub fn vram_total(&self) -> u64 {
+        self.gpus.first().map_or(0, |g| g.vram_total)
+    }
+}
+
+const SUPPORTED_COMPUTE: &[&str] = &["8.6", "8.9"];
+
+fn mib(text: &str) -> u64 {
+    text.trim().parse::<u64>().unwrap_or(0) * 1024 * 1024
+}
+
+/// GPUs from `nvidia-smi`. Blocking.
+pub fn read_gpus() -> Result<Vec<Gpu>, String> {
+    let output = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=index,uuid,name,memory.total,memory.reserved,memory.used,compute_cap,driver_version,display_active,pcie.link.gen.max,pcie.link.width.max",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .map_err(|e| format!("nvidia-smi: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    Ok(parse_gpus(&String::from_utf8_lossy(&output.stdout)))
+}
+
+pub fn parse_gpus(csv: &str) -> Vec<Gpu> {
+    csv.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split(',').map(str::trim).collect();
+            if f.len() < 9 {
+                return None;
+            }
+            let compute = f[6].to_owned();
+            Some(Gpu {
+                index: f[0].parse().unwrap_or(0),
+                uuid: f[1].to_owned(),
+                name: f[2].to_owned(),
+                vram_total: mib(f[3]),
+                vram_reserved: mib(f[4]),
+                vram_used: mib(f[5]),
+                ares_supported: SUPPORTED_COMPUTE.contains(&compute.as_str()),
+                compute_capability: compute,
+                driver: f[7].to_owned(),
+                display_active: f[8].eq_ignore_ascii_case("enabled"),
+                pcie_gen: f.get(9).and_then(|v| v.parse().ok()),
+                pcie_width: f.get(10).and_then(|v| v.parse().ok()),
+            })
+        })
+        .collect()
+}
+
+pub fn parse_cpuinfo(text: &str) -> Cpu {
+    let mut cpu = Cpu::default();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        match key {
+            "processor" => cpu.logical_cores += 1,
+            "model name" if cpu.model.is_empty() => cpu.model = value.to_owned(),
+            "cpu cores" if cpu.physical_cores == 0 => {
+                cpu.physical_cores = value.parse().unwrap_or(0);
+            }
+            "flags" if !cpu.avx2 && !cpu.avx512f => {
+                let flags: Vec<&str> = value.split_whitespace().collect();
+                cpu.avx2 = flags.contains(&"avx2");
+                cpu.avx512f = flags.contains(&"avx512f");
+                cpu.vnni = flags.contains(&"avx_vnni") || flags.contains(&"avx512_vnni");
+            }
+            _ => {}
+        }
+    }
+    cpu
+}
+
+pub fn parse_meminfo(text: &str) -> Ram {
+    let kib = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+            * 1024
+    };
+    Ram {
+        total: kib("MemTotal:"),
+        available: kib("MemAvailable:"),
+        swap_total: kib("SwapTotal:"),
+    }
+}
+
+/// Free space and drive type of the filesystem holding `path` (or its
+/// nearest existing parent).
+pub fn read_storage(path: &Path) -> Storage {
+    let mut existing = path.to_path_buf();
+    while !existing.exists() {
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut storage = Storage {
+        path: path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    if let Ok(c) = std::ffi::CString::new(existing.to_string_lossy().as_bytes()) {
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut stat) } == 0 {
+            storage.free = Some(stat.f_bavail as u64 * stat.f_frsize as u64);
+        }
+    }
+    // The mount with the longest matching prefix names the block device.
+    if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+        let target = existing.canonicalize().unwrap_or(existing);
+        let best = mounts
+            .lines()
+            .filter_map(|l| {
+                let mut parts = l.split_whitespace();
+                Some((parts.next()?, parts.next()?))
+            })
+            .filter(|(_, mount)| target.starts_with(mount))
+            .max_by_key(|(_, mount)| mount.len());
+        if let Some((source, _)) = best
+            && let Some(name) = source.strip_prefix("/dev/")
+        {
+            storage.device = Some(name.to_owned());
+            storage.rotational = rotational(name);
+        }
+    }
+    storage
+}
+
+/// `/sys/class/block/<partition>/../queue/rotational`, or the device's own.
+fn rotational(name: &str) -> Option<bool> {
+    let dev = std::fs::canonicalize(format!("/sys/class/block/{name}")).ok()?;
+    for dir in [dev.join("queue"), dev.parent()?.join("queue")] {
+        if let Ok(text) = std::fs::read_to_string(dir.join("rotational")) {
+            return Some(text.trim() == "1");
+        }
+    }
+    None
+}
+
+pub fn fingerprint(gpus: &[Gpu], ares_build: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    for gpu in gpus {
+        hasher.update(format!(
+            "{}|{}|{}|{}|{};",
+            gpu.name, gpu.uuid, gpu.vram_total, gpu.compute_capability, gpu.driver
+        ));
+    }
+    hasher.update(ares_build.unwrap_or("no-ares"));
+    hasher.update(std::env::consts::ARCH);
+    hasher
+        .finalize()
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The last reading, kept for half a minute.
+static CACHE: Mutex<Option<(Instant, Hardware)>> = Mutex::new(None);
+
+pub fn forget() {
+    *CACHE.lock().unwrap() = None;
+}
+
+/// Reads the machine. `storage_path` is where the prompt cache would go.
+pub async fn read(
+    binary: &str,
+    working_dir: &str,
+    state_dir: &Path,
+    storage_path: &Path,
+) -> Hardware {
+    if let Some((at, hw)) = CACHE.lock().unwrap().as_ref()
+        && at.elapsed() < Duration::from_secs(30)
+        && hw.storage.path == storage_path.to_string_lossy()
+    {
+        return hw.clone();
+    }
+    let storage_path = storage_path.to_path_buf();
+    let mut hw = tokio::task::spawn_blocking(move || {
+        let (gpus, gpu_error) = match read_gpus() {
+            Ok(gpus) => (gpus, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        Hardware {
+            gpus,
+            gpu_error,
+            cpu: std::fs::read_to_string("/proc/cpuinfo")
+                .map(|t| parse_cpuinfo(&t))
+                .unwrap_or_default(),
+            ram: std::fs::read_to_string("/proc/meminfo")
+                .map(|t| parse_meminfo(&t))
+                .unwrap_or_default(),
+            storage: read_storage(&storage_path),
+            ..Default::default()
+        }
+    })
+    .await
+    .unwrap_or_default();
+    hw.ares.binary = binary.to_owned();
+    match crate::capabilities::probe(binary, working_dir, state_dir).await {
+        Ok(build) => hw.ares.build = Some(build.identity.clone()),
+        Err(error) => hw.ares.error = Some(format!("{error:#}")),
+    }
+    hw.ares.supported = hw.gpus.iter().any(|g| g.ares_supported);
+    hw.fingerprint = fingerprint(&hw.gpus, hw.ares.build.as_ref().map(|b| b.id.as_str()));
+    hw.warnings = warnings(&hw);
+    hw.read_at = crate::util::now_secs();
+    *CACHE.lock().unwrap() = Some((Instant::now(), hw.clone()));
+    hw
+}
+
+pub fn warnings(hw: &Hardware) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(error) = &hw.gpu_error {
+        out.push(format!(
+            "No GPU reading ({error}): nothing hardware-specific can be recommended."
+        ));
+    }
+    for gpu in hw.gpus.iter().filter(|g| !g.ares_supported) {
+        out.push(format!(
+            "{} (compute capability {}) is not a card Ares runs on: it supports Ampere (8.6) and Ada (8.9).",
+            gpu.name, gpu.compute_capability
+        ));
+    }
+    if let Some(error) = &hw.ares.error {
+        out.push(format!("The Ares program could not be checked: {error}"));
+    }
+    if hw.storage.rotational == Some(true) {
+        out.push(format!(
+            "{} is on a spinning disk: a prompt cache there is slow.",
+            hw.storage.path
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvidia_smi_lines_parse() {
+        let gpus = parse_gpus(
+            "0, GPU-1d1d, NVIDIA GeForce RTX 4080, 16376, 381, 15606, 8.9, 620.73.04, Enabled, 4, 16\n\
+             1, GPU-2e2e, Tesla T4, 15360, 0, 0, 7.5, 620.73.04, Disabled, [N/A], [N/A]\n",
+        );
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].vram_total, 16376 << 20);
+        assert!(gpus[0].ares_supported && gpus[0].display_active);
+        assert_eq!(gpus[0].pcie_gen, Some(4));
+        assert!(!gpus[1].ares_supported);
+        assert_eq!(gpus[1].pcie_gen, None);
+        let hw = Hardware {
+            gpus,
+            ..Default::default()
+        };
+        assert!(warnings(&hw).iter().any(|w| w.contains("Tesla T4")));
+    }
+
+    #[test]
+    fn cpu_and_memory_parse() {
+        let cpu = parse_cpuinfo(
+            "processor\t: 0\nmodel name\t: Intel Core i9\ncpu cores\t: 8\nflags\t\t: fpu avx2 avx512f avx512_vnni\n\nprocessor\t: 1\n",
+        );
+        assert_eq!((cpu.logical_cores, cpu.physical_cores), (2, 8));
+        assert!(cpu.avx2 && cpu.avx512f && cpu.vnni);
+        let ram = parse_meminfo(
+            "MemTotal:       65649000 kB\nMemAvailable:   52000000 kB\nSwapTotal: 0 kB\n",
+        );
+        assert_eq!(ram.total, 65_649_000 * 1024);
+        assert_eq!(ram.available, 52_000_000 * 1024);
+    }
+
+    #[test]
+    fn the_fingerprint_ignores_free_memory() {
+        let gpu = |used| Gpu {
+            name: "RTX 4080".into(),
+            vram_total: 16 << 30,
+            vram_used: used,
+            compute_capability: "8.9".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            fingerprint(&[gpu(1 << 30)], Some("7f4937ccfc16")),
+            fingerprint(&[gpu(9 << 30)], Some("7f4937ccfc16"))
+        );
+        assert_ne!(
+            fingerprint(&[gpu(0)], Some("7f4937ccfc16")),
+            fingerprint(&[gpu(0)], Some("b3f1c2d4e5f6"))
+        );
+    }
+}

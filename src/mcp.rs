@@ -326,6 +326,30 @@ fn tools() -> &'static [ToolSpec] {
             },
         },
         ToolSpec {
+            name: "hardware",
+            title: "This machine",
+            description: "The GPUs (VRAM, compute capability, driver, whether Ares runs on them), CPU features, RAM, free space where the prompt cache goes, and the installed Ares build. Read again with refresh: true.",
+            effect: Read,
+            input: || {
+                object(
+                    json!({ "refresh": { "type": "boolean", "description": "Read the machine again instead of the reading of the last 30 s." } }),
+                    &[],
+                )
+            },
+        },
+        ToolSpec {
+            name: "recommend_config",
+            title: "Recommend settings",
+            description: "Safe runtime settings for a model on this machine (K/V format, context, drafters, images, prompt cache, RAM, queue, reply length), each with the reason it was chosen, the memory estimate they give, and options left out with why. Never sampling or chat settings. Reads only: nothing is saved and Ares is not touched; put the options into create_config or update_config to use them.",
+            effect: Read,
+            input: || {
+                object(
+                    json!({ "model": { "type": "string", "description": "The model file (any part of a split model)." } }),
+                    &["model"],
+                )
+            },
+        },
+        ToolSpec {
             name: "check_options",
             title: "Check options against Ares",
             description: "Compare the option catalog with `ares --help` of the installed build.",
@@ -702,6 +726,23 @@ impl McpServer {
             }
             "list_options" => self.list_options(args).await,
             "estimate_memory" => self.estimate_memory(args).await,
+            "hardware" => {
+                if bool_arg(args, "refresh")?.unwrap_or(false) {
+                    client.post("/hardware/refresh", json!({})).await
+                } else {
+                    client.get("/hardware").await
+                }
+            }
+            "recommend_config" => {
+                let model = args
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.trim().is_empty())
+                    .ok_or("'model' is required")?;
+                client
+                    .post("/configs/recommend", json!({ "model": model }))
+                    .await
+            }
             "check_options" => client.get("/options/check").await,
             "scan_models" => client.get("/models/scan").await,
             "preview_preset" => client.get("/preset/preview").await,

@@ -43,6 +43,8 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/options.rs` | The complete Ares option catalog: group, scope, control, tooltip, default, restart behavior |
 | `src/ares.rs` | Small, tolerant HTTP client for Ares + binary detection/validation |
 | `src/capabilities.rs` | Ares build identity (SHA-256, version) and the options it accepts, parsed from `ares --help` |
+| `src/hardware.rs` | GPUs, CPU, RAM, storage and the Ares build for recommendations; hardware fingerprint |
+| `src/recommend.rs` | Safe runtime settings per model and machine, with reasons; never sampling or chat |
 | `src/supervisor.rs` | Child process lifecycle, health, logs, restart, apply/rollback |
 | `src/gateway.rs` | Public proxy, `/v1/models`, API-key enforcement |
 | `src/admin.rs` | Admin API, auth middleware, SSE, apply operations, filesystem browser |

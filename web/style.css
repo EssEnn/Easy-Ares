@@ -462,3 +462,16 @@ html[data-density="compact"] .topbar { padding-top: 14px; padding-bottom: 8px; }
 .tag.bad { color: var(--over-fg); border-color: var(--over-border); background: var(--over-bg); }
 .option-row.unsupported .option-name { color: var(--over-fg); }
 .option-row.unsupported .reset-option { opacity: 1; color: var(--over-fg); }
+
+/* Recommended settings. */
+.tag.rec { color: var(--ok-fg); border-color: var(--ok-border); background: var(--ok-bg); }
+.tag.changed-tag { color: var(--tight-fg); border-color: var(--tight-border); background: var(--tight-bg); }
+.option-reason { color: var(--faint); font-size: 12px; line-height: 1.4; }
+.recommend-actions { margin-left: auto; display: inline-flex; flex-wrap: wrap; gap: 8px; }
+.recommend-notes p { margin: 2px 0; }
+#recommend-notes:empty { display: none; }
+.hardware-card summary { flex-wrap: wrap; }
+.hardware-list { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 12px 0; font-size: 13px; }
+.hardware-list dt { color: var(--muted); }
+.hardware-list dd { margin: 0; }
+.warn-text { color: var(--tight-fg); margin: 4px 0; }

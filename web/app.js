@@ -803,6 +803,7 @@ function refreshConfigsSoon() {
 
 function renderConfigsPage() {
   const view = $('#view');
+  if (!state.hardware) loadHardware();
   if (!state.options.length) {
     view.innerHTML = `<div class="empty">Loading configuration catalog…</div>`;
     loadConfigs().then(renderConfigs).catch((e) => { view.innerHTML = `<div class="error">${esc(e.message)}</div>`; });
@@ -897,6 +898,7 @@ function configEditorHtml(config) {
     </section>
     <div class="editor-layout">
     <div class="editor-main">
+    ${hardwareCardHtml()}
     <section class="starting-points" aria-label="Starting points">
       <div class="section-label"><h3>Starting points</h3><span class="muted small">Sets the context length; fine-tune below. The fit is for this GPU.</span></div>
       <div id="tier-cards" class="tier-cards">${tierCardsHtml(config)}</div>
@@ -908,7 +910,12 @@ function configEditorHtml(config) {
         <button type="button" id="show-all" class="${state.showAdvanced ? 'on' : ''}" aria-pressed="${state.showAdvanced}">Everyday + advanced</button>
       </div>
       <span id="advanced-summary" class="muted small">${esc(advancedSummary(config))}</span>
+      <span class="recommend-actions">
+        <button type="button" id="use-recommended" class="small" title="Work out the runtime settings that suit this machine and show what would change. Sampling and chat settings are left alone.">Recommended settings</button>
+        ${config.recommended ? '<button type="button" id="reset-runtime" class="small ghost" title="Put every recommended setting back to its recommended value.">Reset runtime to recommended</button>' : ''}
+      </span>
     </div>
+    <div id="recommend-notes">${recommendNotesHtml()}</div>
     <div class="card">
       <h2>Identity</h2>
       <div class="form-grid">
@@ -1398,11 +1405,156 @@ function optionRow(spec, config) {
       ${spec.advanced ? '<span class="tag">advanced</span>' : ''}
       ${spec.restart === 'Ares restart' ? '<span class="tag warn">restart</span>' : ''}
       ${unsupported ? '<span class="tag bad">not in this build</span>' : ''}
-      <button type="button" class="reset-option link-button" data-reset="${esc(spec.key)}" title="Clear this setting so Ares uses its default">Reset</button>
+      ${markerHtml(spec.key, value)}
+      <button type="button" class="reset-option link-button" data-reset="${esc(spec.key)}" title="${recommendedOptions()[spec.key] === undefined ? 'Clear this setting so Ares uses its default' : 'Back to the recommended value'}">Reset</button>
     </div>
     <div class="option-control">${optionControl(spec, value, present)}</div>
     ${spec.summary ? `<span class="option-summary">${esc(spec.summary)}</span>` : ''}
+    ${recommendedReasons()[spec.key] ? `<span class="option-reason">Why recommended: ${esc(recommendedReasons()[spec.key])}</span>` : ''}
   </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Recommended settings (docs/auto-tune.md, Phase 1)
+
+function recommendedOptions() {
+  return state.configDraft?.recommended?.options || {};
+}
+
+function recommendedReasons() {
+  return state.configDraft?.recommended?.reasons || {};
+}
+
+function sameValue(a, b) {
+  const norm = (v) => (Array.isArray(v) ? v.map(String).join(',') : v === undefined || v === null ? '' : String(v));
+  return norm(a) === norm(b);
+}
+
+// A value as the field's input shows it.
+function inputText(input, value) {
+  if (Array.isArray(value)) return input.dataset.control === 'chat-var' ? value.join('\n') : value.join(', ');
+  return String(value);
+}
+
+function markerHtml(key, value) {
+  const recommended = recommendedOptions()[key];
+  if (recommended === undefined) return '';
+  return sameValue(value, recommended)
+    ? '<span class="tag rec" data-marker>recommended</span>'
+    : '<span class="tag changed-tag" data-marker>changed</span>';
+}
+
+// Re-mark fields as recommended or changed while the user types.
+function updateMarkers() {
+  const recommended = recommendedOptions();
+  if (!Object.keys(recommended).length) return;
+  const current = collectOptions();
+  for (const [key, value] of Object.entries(recommended)) {
+    const tag = $(`.option-row[data-key="${CSS.escape(key)}"] [data-marker]`);
+    if (!tag) continue;
+    const same = sameValue(current[key], value);
+    tag.textContent = same ? 'recommended' : 'changed';
+    tag.className = same ? 'tag rec' : 'tag changed-tag';
+  }
+}
+
+function formatValue(value) {
+  if (value === undefined || value === null || value === '') return 'Ares default';
+  return Array.isArray(value) ? value.join(', ') : String(value);
+}
+
+// Fetch the recommendation for the draft's model and put it in the draft.
+// With `ask`, show what would change first. Nothing is saved.
+async function applyRecommendation({ ask }) {
+  if (!state.configDraft) return;
+  const draft = { ...state.configDraft, ...collectConfig() };
+  if (!draft.model) {
+    toast('Choose a model file first.', 'error');
+    return;
+  }
+  const note = $('#recommend-notes');
+  if (note) note.innerHTML = '<p class="muted small">Working out recommended settings for this machine…</p>';
+  let rec;
+  try {
+    rec = await api('/_easy/api/v1/configs/recommend', { method: 'POST', body: { model: draft.model } });
+  } catch (error) {
+    if (note) note.innerHTML = '';
+    toast(error.message, 'error');
+    return;
+  }
+  const changes = Object.entries(rec.options || {}).filter(([key, value]) => !sameValue(draft.options?.[key], value));
+  if (ask && changes.length) {
+    const lines = changes.map(([key, value]) => `${key}: ${formatValue(draft.options?.[key])} → ${formatValue(value)}`);
+    if (!confirm(`Change ${plural(changes.length, 'setting')} to the recommended values?\n\n${lines.join('\n')}\n\nSampling and chat settings stay as they are. Nothing is saved until you press Save draft.`)) {
+      if (note) note.innerHTML = '';
+      return;
+    }
+  }
+  draft.options = { ...(draft.options || {}), ...(rec.options || {}) };
+  draft.recommended = rec.keep;
+  state.configDraft = draft;
+  state.recommendInfo = { id: draft.id, warnings: rec.warnings || [], omitted: rec.omitted || {}, confidence: rec.confidence };
+  renderConfigs();
+  if (ask && !changes.length) toast('The runtime settings already match the recommendation.');
+}
+
+function resetRuntimeToRecommended() {
+  const recommended = recommendedOptions();
+  for (const [key, value] of Object.entries(recommended)) {
+    const row = $(`.option-row[data-key="${CSS.escape(key)}"]`);
+    const input = row?.querySelector('[data-option]');
+    if (!input) continue;
+    input.value = inputText(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    syncOptionWidgets(row);
+  }
+  updateMarkers();
+}
+
+function recommendNotesHtml() {
+  const info = state.recommendInfo;
+  if (!info || info.id !== state.configDraft?.id) return '';
+  const omitted = Object.entries(info.omitted || {});
+  if (!info.warnings.length && !omitted.length) return '';
+  return `<div class="banner warn recommend-notes">
+    <div>${info.warnings.map((w) => `<p>${esc(w)}</p>`).join('')}
+    ${omitted.length ? `<p class="small">Not recommended: ${omitted.map(([key, why]) => `<strong>${esc(key)}</strong> (${esc(why)})`).join('; ')}</p>` : ''}</div>
+  </div>`;
+}
+
+async function loadHardware(refresh = false) {
+  try {
+    state.hardware = await api(`/_easy/api/v1/hardware${refresh ? '/refresh' : ''}`, refresh ? { method: 'POST', body: {} } : {});
+    const card = $('#hardware-card');
+    if (card) card.outerHTML = hardwareCardHtml();
+    $('#hardware-refresh')?.addEventListener('click', () => loadHardware(true));
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+}
+
+function hardwareCardHtml() {
+  const hw = state.hardware;
+  if (!hw) return '<details id="hardware-card" class="card hardware-card"><summary><strong>This machine</strong> <span class="muted small">reading…</span></summary></details>';
+  const gpu = hw.gpus?.[0];
+  const summary = [
+    gpu ? `${gpu.name}, ${bytes(gpu.vram_total)}` : 'no GPU reading',
+    `${bytes(hw.ram?.total)} RAM`,
+    hw.ares?.build ? `Ares ${hw.ares.build.commit || hw.ares.build.version}` : 'Ares not checked',
+  ].join(' · ');
+  const rows = [
+    ...(hw.gpus || []).map((g) => [`GPU ${g.index}`, `${g.name}, ${bytes(g.vram_total)}, compute ${g.compute_capability}${g.ares_supported ? '' : ' (Ares does not run on it)'}, driver ${g.driver}${g.display_active ? ', drives a display' : ''}${g.pcie_gen ? `, PCIe ${g.pcie_gen} ×${g.pcie_width}` : ''}`]),
+    ['CPU', `${hw.cpu?.model || 'unknown'}, ${hw.cpu?.logical_cores || '?'} threads${hw.cpu?.avx2 ? ', AVX2' : ''}${hw.cpu?.vnni ? ', VNNI' : ''}`],
+    ['RAM', `${bytes(hw.ram?.total)}, ${bytes(hw.ram?.available)} free now${hw.ram?.swap_total ? `, ${bytes(hw.ram.swap_total)} swap` : ''}`],
+    ['Prompt cache drive', `${hw.storage?.path || ''}: ${hw.storage?.free != null ? `${bytes(hw.storage.free)} free` : 'free space unknown'}${hw.storage?.rotational === false ? ', SSD' : hw.storage?.rotational ? ', spinning disk' : ''}`],
+    ['Ares', hw.ares?.build ? `${buildLabel(hw.ares.build)}${hw.ares.build.date ? `, built ${hw.ares.build.date}` : ''}${hw.ares.supported ? '' : ', no supported GPU'}` : (hw.ares?.error || 'not checked')],
+  ];
+  return `<details id="hardware-card" class="card hardware-card">
+    <summary><strong>This machine</strong> <span class="muted small">${esc(summary)}</span></summary>
+    <dl class="hardware-list">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+    ${(hw.warnings || []).map((w) => `<p class="warn-text small">${esc(w)}</p>`).join('')}
+    <button type="button" id="hardware-refresh" class="small ghost">Read again</button>
+  </details>`;
 }
 
 // Keep the slider and chips in step with the input that is saved.
@@ -1535,8 +1687,14 @@ function bindConfigsPage() {
       options: {},
     };
     state.configIsNew = true;
+    state.recommendInfo = null;
     renderConfigs();
+    // A new configuration starts from what suits this machine.
+    applyRecommendation({ ask: false });
   });
+  $('#use-recommended')?.addEventListener('click', () => applyRecommendation({ ask: true }));
+  $('#reset-runtime')?.addEventListener('click', resetRuntimeToRecommended);
+  $('#hardware-refresh')?.addEventListener('click', () => loadHardware(true));
   // Toggle visibility in place: re-rendering would drop unsaved edits.
   const setAdvanced = (on) => {
     state.showAdvanced = on;
@@ -1569,7 +1727,9 @@ function bindConfigsPage() {
       const row = button.closest('.option-row');
       const input = row?.querySelector('[data-option]');
       if (input) {
-        input.value = '';
+        // Back to the recommended value when there is one, else Ares' default.
+        const recommended = recommendedOptions()[button.dataset.reset];
+        input.value = recommended === undefined ? '' : inputText(input, recommended);
         input.dispatchEvent(new Event('input', { bubbles: true }));
         syncOptionWidgets(row);
       }
@@ -1588,6 +1748,7 @@ function fillConfigEditor(config) {
       const note = $('#dirty-note');
       if (note) note.textContent = 'You have unsaved changes.';
       scheduleEstimate();
+      updateMarkers();
     });
   });
   scheduleEstimate(0);
@@ -1633,6 +1794,7 @@ function collectConfig() {
     idle_unload: $('#cfg-idle-unload')?.value.trim() || 'never',
     exclusive_vram: $('#cfg-exclusive-vram')?.value.trim() || '',
     options: collectOptions(),
+    recommended: existing.recommended || null,
   };
 }
 

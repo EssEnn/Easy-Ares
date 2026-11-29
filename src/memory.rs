@@ -176,6 +176,10 @@ impl ModelFacts {
         matches!(self.architecture.as_str(), "qwen35" | "qwen4exp")
     }
 
+    pub fn is_moe(&self) -> bool {
+        self.moe()
+    }
+
     fn moe(&self) -> bool {
         self.expert_bytes > 0
     }
@@ -1301,6 +1305,18 @@ pub fn estimate(
         Ok(facts) => facts,
         Err(error) => return Estimate::unavailable(format!("Cannot read the model file: {error}")),
     };
+    estimate_facts(model, &facts, options, base, env)
+}
+
+/// The estimate for a model whose facts are already known (or made up, in
+/// tests). `model` is only used to match a measured load.
+pub fn estimate_facts(
+    model: &Path,
+    facts: &ModelFacts,
+    options: &BTreeMap<String, Value>,
+    base: Option<&Path>,
+    env: &Environment,
+) -> Estimate {
     let model_info = serde_json::json!({
         "name": facts.name,
         "architecture": facts.architecture,
@@ -1323,16 +1339,16 @@ pub fn estimate(
     }
 
     let mut notes = Vec::new();
-    let inputs = Inputs::from_options(options, &facts, base, &mut notes);
-    let mut parts = formula(&facts, &inputs);
+    let inputs = Inputs::from_options(options, facts, base, &mut notes);
+    let mut parts = formula(facts, &inputs);
     if facts.moe() {
-        return estimate_moe(model_info, &facts, &inputs, &parts, env, notes);
+        return estimate_moe(model_info, facts, &inputs, &parts, env, notes);
     }
     let measured = env.measured.as_ref().filter(|m| {
         m.model_path == model.to_string_lossy()
             && file_stamp(model).map(|s| s.0) == Some(m.file_bytes)
     });
-    let calibration = measured.and_then(|m| calibrate(&facts, m));
+    let calibration = measured.and_then(|m| calibrate(facts, m));
     let (source, basis) = match (&calibration, measured) {
         (Some(c), Some(m)) => {
             parts = apply(parts, c);
@@ -1562,7 +1578,7 @@ pub fn estimate(
         ));
     }
 
-    let ram = ram_pool(&facts, &inputs, &parts, env, measured);
+    let ram = ram_pool(facts, &inputs, &parts, env, measured);
     let status = if ram.status == "over" { "over" } else { status };
     let headline = if ram.status == "over" {
         format!("Won't load: {}", ram.budget_detail)

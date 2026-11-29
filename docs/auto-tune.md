@@ -788,6 +788,15 @@ token-remote rules.
 
 ### Phase 1 — Hardware + safe defaults
 
+**Status: done (2026-11-29).** `src/hardware.rs`, `src/recommend.rs`,
+`GET /hardware`, `POST /hardware/refresh`, `POST /configs/recommend`, autofill
+of new configurations, recommended/changed markers with reasons, reset to
+recommended, and the MCP tools `hardware` and `recommend_config`. The
+context and memory come from `src/memory.rs`, so a recommendation and the
+memory panel agree. Not yet: `ram` for several models sharing a machine
+(dense models leave it to Ares), multi-GPU splits, and the expanded GGUF
+metadata beyond what `memory::ModelFacts` reads.
+
 Deliver:
 
 - `src/hardware.rs`, expanded GGUF metadata, `src/recommend.rs`

@@ -109,6 +109,28 @@ its size.
 
 Changing only the name or the favorite never restarts Ares.
 
+### Recommended settings
+
+**New configuration** fills the runtime settings with what suits this
+machine: the K/V format, the most context that fits with 512 MiB to spare,
+the model's MTP drafter and draft vocabulary, its own image projector, the
+shared prompt cache, Flash-Next's RAM budget, the request queue and the
+reply length. Sampling and chat settings stay at Ares' defaults.
+
+- Each such field is marked **recommended**, or **changed** once you edit
+  it, and says why it was recommended.
+- **Reset** on a field goes back to its recommended value.
+- **Reset runtime to recommended** puts them all back.
+- **Recommended settings** works the recommendation out again (for an
+  existing configuration too) and lists what would change before it fills
+  anything in. Nothing is saved until you press **Save draft**.
+- Options the installed Ares lacks are left out, with the reason above the
+  settings, as are warnings such as a model too large for the card.
+
+**This machine** (above the starting points) shows what the recommendation
+worked from: the GPU, CPU, RAM, the drive the prompt cache is on and the
+Ares build. **Read again** after changing hardware or Ares.
+
 ### Starting points
 
 ![Starting points](assets/starting-points.jpg)

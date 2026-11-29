@@ -34,6 +34,9 @@ pub fn router() -> Router<AppState> {
             get(get_config).put(update_config).delete(delete_config),
         )
         .route("/configs/estimate", post(estimate_draft))
+        .route("/configs/recommend", post(recommend_config))
+        .route("/hardware", get(get_hardware))
+        .route("/hardware/refresh", post(refresh_hardware))
         .route("/configs/{id}/estimate", get(estimate_saved))
         .route("/memory/measured", get(measured_loads))
         .route("/configs/{id}/favorite", put(favorite_config))
@@ -323,6 +326,7 @@ fn config_json(data: &crate::store::FileData, config: &Config) -> Value {
         "idle_unload": config.idle_unload,
         "exclusive_vram": config.exclusive_vram,
         "options": config.options,
+        "recommended": config.recommended,
         "created_at": config.created_at,
         "updated_at": config.updated_at,
         "applied": data.applied_contains(&config.id),
@@ -354,6 +358,8 @@ struct ConfigInput {
     exclusive_vram: String,
     #[serde(default)]
     options: std::collections::BTreeMap<String, Value>,
+    #[serde(default)]
+    recommended: Option<crate::recommend::Recommended>,
 }
 
 fn default_idle() -> String {
@@ -373,6 +379,7 @@ impl ConfigInput {
             idle_unload: self.idle_unload,
             exclusive_vram: self.exclusive_vram,
             options: self.options,
+            recommended: self.recommended,
             created_at: created_at.unwrap_or(now),
             updated_at: now,
         }
@@ -1411,6 +1418,111 @@ async fn measured_loads(State(state): State<AppState>) -> Response {
 
 /// Estimates a configuration against this machine. Reading the model file and
 /// asking nvidia-smi block, so they run off the async workers.
+/// Where recommendations put the prompt cache: the folder another
+/// configuration already uses, so all models share one, else a default.
+fn shared_cache_dir(data: &crate::store::FileData) -> String {
+    data.configs
+        .iter()
+        .find_map(|c| c.options.get("cache").and_then(Value::as_str))
+        .map(str::to_owned)
+        .unwrap_or_else(|| "~/.cache/easy-ares/prompts".into())
+}
+
+async fn read_hardware(state: &AppState) -> crate::hardware::Hardware {
+    let data = state.store.snapshot();
+    let cache = expand_path(&shared_cache_dir(&data), None);
+    crate::hardware::read(
+        &data.ares.binary,
+        &data.ares.working_dir,
+        &state.store.paths.state_dir,
+        &cache,
+    )
+    .await
+}
+
+async fn get_hardware(State(state): State<AppState>) -> Response {
+    Json(read_hardware(&state).await).into_response()
+}
+
+async fn refresh_hardware(State(state): State<AppState>) -> Response {
+    crate::hardware::forget();
+    Json(read_hardware(&state).await).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct RecommendRequest {
+    model: String,
+}
+
+/// Ares' draft-vocabulary files, beside its source tree:
+/// `<ares>/target/release/ares` → `<ares>/docs/user/draft-vocab`.
+fn draft_vocab_dir(binary: &str) -> Option<std::path::PathBuf> {
+    let resolved = crate::util::which(binary)?;
+    let resolved = resolved.canonicalize().unwrap_or(resolved);
+    resolved
+        .ancestors()
+        .take(5)
+        .map(|dir| dir.join("docs/user/draft-vocab"))
+        .find(|dir| dir.is_dir())
+}
+
+/// Safe runtime settings for a model on this machine, with reasons. It only
+/// reads: no configuration changes and Ares is not touched.
+async fn recommend_config(
+    State(state): State<AppState>,
+    Json(request): Json<RecommendRequest>,
+) -> Response {
+    if request.model.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "choose a model file first");
+    }
+    let data = state.store.snapshot();
+    let hardware = read_hardware(&state).await;
+    let build = current_build(&state).await;
+    let base = (!data.ares.working_dir.trim().is_empty())
+        .then(|| std::path::PathBuf::from(&data.ares.working_dir));
+    let model = expand_path(&request.model, base.as_deref());
+    let measured = state.memory.get(&model.to_string_lossy());
+    let pid = state.supervisor.state().pid;
+    let cap = data.ares.server.vram.clone();
+    let server_ram_limit = crate::memory::parse_size(&data.ares.server.ram_limit);
+    let models = data.models.clone();
+    let cache_dir = shared_cache_dir(&data);
+    let vocab = draft_vocab_dir(&data.ares.binary);
+    let result = tokio::task::spawn_blocking(move || {
+        let scanned = crate::gguf::scan(&models);
+        let env = crate::memory::Environment {
+            gpus: crate::memory::read_gpus(pid),
+            host: crate::memory::read_host(pid),
+            measured,
+            devices: Vec::new(),
+            vram_cap: Some(cap.as_str()),
+            cap_source: "Settings",
+            server_ram_limit,
+        };
+        let inputs = crate::recommend::Inputs {
+            hardware: &hardware,
+            build: build.as_deref(),
+            scanned: &scanned,
+            env: &env,
+            base: base.as_deref(),
+            cache_dir,
+            draft_vocab_dir: vocab,
+        };
+        let recommendation = crate::recommend::recommend(&model, &inputs);
+        let kept = recommendation.keep();
+        (recommendation, kept)
+    })
+    .await;
+    match result {
+        Ok((recommendation, kept)) => {
+            let mut value = serde_json::to_value(&recommendation).unwrap_or_default();
+            value["keep"] = serde_json::to_value(kept).unwrap_or_default();
+            Json(value).into_response()
+        }
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
 pub async fn memory_estimate(
     state: &AppState,
     request: EstimateRequest,

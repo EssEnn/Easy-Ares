@@ -112,7 +112,7 @@ const REQUIRED: &[&str] = &["models-preset", "host", "port"];
 
 /// The name Ares receives a configuration key under, or `None` when the key
 /// is not an Ares option (Easy-Ares additions, preset-only keys).
-fn ares_name(key: &str) -> Option<String> {
+pub fn ares_name(key: &str) -> Option<String> {
     use crate::options::{OPTIONS, Scope};
     match OPTIONS.iter().find(|o| o.key == key) {
         Some(spec) if matches!(spec.scope, Scope::Easy | Scope::Preset) => None,

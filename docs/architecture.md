@@ -95,6 +95,17 @@ with flags Easy-Ares manages.
 
 The output is deterministic so its SHA-256 can identify an applied snapshot.
 
+### Hardware and recommendations (`src/hardware.rs`, `src/recommend.rs`)
+
+`hardware` reads the GPUs (`nvidia-smi`), CPU features and RAM (`/proc`), free
+space and drive type of the prompt-cache folder, and the Ares build, and
+hashes the stable parts into a fingerprint. `recommend` turns a model and
+that reading into safe runtime settings with a reason each: it searches the
+K/V format and context with `memory::estimate`, matches the model's own
+projector and drafter files, sizes the prompt cache from free space, and
+drops options the build lacks. It only reads; the dashboard fills a draft
+with it, and a saved configuration keeps the recommendation as metadata.
+
 ### Ares builds (`src/capabilities.rs`)
 
 Identifies the installed Ares binary by its SHA-256 (cached by size, mtime

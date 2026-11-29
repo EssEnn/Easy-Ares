@@ -213,6 +213,11 @@ curl -X POST http://127.0.0.1:8080/_easy/api/v1/configs \
   }'
 ```
 
+A configuration may carry `recommended` (from `keep` of `POST
+/configs/recommend`): the recommended options, their reasons, confidence and
+the hardware fingerprint. It is metadata only and never rendered into the
+preset.
+
 ### Memory estimate
 
 The estimate response:
@@ -469,15 +474,48 @@ Easy-Ares version information.
 - `accept-encoding` is forced to `identity`; encoding headers are not forwarded.
 - `/health` is answered by Easy-Ares and reports the upstream state.
 
-## Planned: hardware, undo and tuning endpoints (not implemented)
+## Hardware and recommendations
 
-The next feature adds these routes. They are documented here so the handoff is
-complete, but they do not exist in the current binary.
+### `GET /hardware`, `POST /hardware/refresh`
+
+This machine: `gpus` (name, `vram_total`, `compute_capability`, `driver`,
+`display_active`, PCIe, `ares_supported`), `cpu` (model, cores, `avx2`,
+`avx512f`, `vnni`), `ram` (`total`, `available`, `swap_total`), `storage`
+(free space and drive type where the prompt cache goes), `ares` (the build
+identity, `supported`), `fingerprint` (a hash of the GPUs, driver, Ares build
+and architecture; not of free memory) and `warnings`. A reading is kept for
+30 s; `refresh` reads again.
+
+### `POST /configs/recommend`
+
+`{ "model": "/models/Qwen3.8-27B-UD-IQ3_XXS.gguf" }` returns safe runtime
+settings for that model on this machine. It reads only: nothing is saved and
+Ares is not touched.
+
+```json
+{
+  "objective": "balanced",
+  "options": { "context": 82944, "kv": "q8", "parallel": 1, "drafters": ["mtp"], "...": "..." },
+  "reasons": { "context": "The most context that fits with 512 MiB to spare: ..." },
+  "omitted": { "drafters": "No Flash-Next MTP block file ... was found" },
+  "estimates": { "status": "fits", "headline": "...", "vram_used": 14600260018, "vram_budget": 15172894720, "context": 82944 },
+  "confidence": "measured",
+  "warnings": [],
+  "hardware": "96e8fbc15e94",
+  "keep": { "objective": "balanced", "confidence": "measured", "options": {}, "reasons": {} }
+}
+```
+
+Only runtime options are recommended (`context`, `kv`, `parallel`,
+`drafters`, `draft-vocab`, `mmproj`, `mmproj-weights`, `image-max-tokens`,
+`cache`, `cache-size`, `ram` for Flash-Next, `queue`, `max-tokens`); never
+sampling, chat or `expert-prune`. Options the installed build does not take
+are moved to `omitted`. `keep` is what a configuration stores as
+`recommended` (see Configurations) so the dashboard can mark its fields.
+
+## Planned: undo and tuning endpoints (not implemented)
 
 ```text
-GET  /hardware
-POST /hardware/refresh
-POST /configs/recommend
 POST /configs                       # optional base_config_id / use_recommended
 GET  /configs/{id}/history
 POST /configs/{id}/undo

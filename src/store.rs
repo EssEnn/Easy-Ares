@@ -258,6 +258,11 @@ pub struct Config {
     /// Optional server-wide VRAM cap that requires an exclusive restart.
     pub exclusive_vram: String,
     pub options: BTreeMap<String, Value>,
+    /// The runtime settings Easy-Ares recommended for this configuration and
+    /// why, so the editor can mark fields as recommended or changed and reset
+    /// them. Metadata only: never rendered into the preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<crate::recommend::Recommended>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -274,6 +279,7 @@ impl Default for Config {
             idle_unload: "never".into(),
             exclusive_vram: String::new(),
             options: BTreeMap::new(),
+            recommended: None,
             created_at: now_secs(),
             updated_at: now_secs(),
         }
