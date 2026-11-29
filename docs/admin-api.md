@@ -240,8 +240,11 @@ The estimate response:
 `source`: `measured`, `estimated`, `rough` (mixture of experts),
 `unsupported` (Ares refuses the architecture) or `unavailable` (no model
 file, or it cannot be read). `status`: `fits`, `tight`, `over` or
-`unknown` (no GPU reading). `GET /memory/measured` lists the recorded
-loads. How it is worked out: [memory.md](memory.md).
+`unknown` (no GPU reading). For a mixture of experts, `experts` gives
+`total`, `in_vram`, `in_ram`, `on_ssd`, `expert_bytes`, `count`,
+`used_per_token`, `layers`, `ngram_table`, `context_in_vram` and
+`context_in_ram` (bytes); it is `null` for dense models. `GET
+/memory/measured` lists the recorded loads. How it is worked out: [memory.md](memory.md).
 
 ## Apply
 

@@ -1046,6 +1046,9 @@ function tierFit(tokens) {
   const c = e?.context;
   if (!vram?.budget || !c?.per_1000_tokens) return null;
   if (c.trained && tokens > c.trained) return 'over-trained';
+  // Flash-Next keeps the context beyond its first pages in RAM, so RAM, not
+  // VRAM, sets how long it can be.
+  if (e.experts) return c.max_fit && tokens <= c.max_fit ? 'fits' : 'over';
   const fixed = vram.used - (c.used * c.per_1000_tokens) / 1000;
   return fixed + (tokens * c.per_1000_tokens) / 1000 <= vram.budget ? 'fits' : 'over';
 }
@@ -1156,9 +1159,12 @@ function memoryPanelHtml(e) {
       ${memoryBar(e.vram)}
       <p class="muted small">${esc(e.vram.budget ? `Ares may plan ${bytes(e.vram.budget)}: ${e.vram.budget_detail}.` : e.vram.budget_detail)}</p>
       ${memoryLegend(e.vram)}</div>`;
-  const fit = c && c.max_fit ? `<div class="fit-context">
+  const fit = !c || !c.max_fit ? '' : e.experts
+    ? `<div class="fit-context"><span>The context beyond its first pages is kept in RAM, so RAM sets its length: up to <strong class="mono">${Number(c.max_fit).toLocaleString()}</strong> tokens here. Every token in RAM is one less for experts.</span></div>`
+    : `<div class="fit-context">
       <span>Context fits up to <strong class="mono">${Number(c.max_fit).toLocaleString()}</strong> tokens here${c.chosen_by_ares ? ' (Ares picks this when Context length is empty)' : ''}.</span>
-      ${!c.chosen_by_ares && c.max_fit !== c.used ? `<button type="button" id="use-max-context" class="small">Use ${Number(c.max_fit).toLocaleString()}</button>` : ''}</div>` : '';
+      ${!c.chosen_by_ares && c.max_fit !== c.used ? `<button type="button" id="use-max-context" class="small">Use ${Number(c.max_fit).toLocaleString()}</button>` : ''}</div>`;
+  const experts = e.experts ? expertPlacementHtml(e.experts) : '';
   const ram = e.ram ? `<div class="mem-pool">
       <div class="mem-pool-head"><strong>RAM</strong><span class="mono">${esc(bytes(e.ram.used))} needed${e.ram.budget ? ` of ${esc(bytes(e.ram.budget))}` : ''}</span></div>
       ${memoryBar(e.ram, { elasticScale: true })}
@@ -1168,9 +1174,36 @@ function memoryPanelHtml(e) {
   const notes = [...(e.notes || [])].map((s) => `<li>${esc(s)}</li>`).join('');
   return `${head}${status}
     ${tips ? `<ul class="fit-tips">${tips}</ul>` : ''}
-    ${vram}${fit}${ram}
+    ${vram}${fit}${experts}${ram}
     ${notes ? `<ul class="fit-notes muted small">${notes}</ul>` : ''}
-    <p class="muted small memory-basis">${esc(sourceText || e.basis || '')} Ares plans for itself at load; this is a forecast.</p>`;
+    <p class="muted small memory-basis">${esc(e.experts ? e.basis : (sourceText || e.basis || ''))} Ares plans for itself at load; this is a forecast.</p>`;
+}
+
+// A mixture of experts: how its experts divide between VRAM slots, the RAM
+// tier and the SSD, which is what decides its speed.
+function expertPlacementHtml(x) {
+  const total = x.total || 1;
+  const share = (n) => `${((100 * n) / total).toFixed(n && n < total / 100 ? 1 : 0)} %`;
+  const count = (n) => Math.round(n / Math.max(1, x.expert_bytes)).toLocaleString();
+  const parts = [
+    ['vram', 'VRAM slots', x.in_vram, 'computed on the GPU'],
+    ['ram', 'RAM tier', x.in_ram, 'uploaded or computed on the CPU when picked'],
+    ['ssd', 'Read from the SSD', x.on_ssd, 'read from the model file while it runs; slowest'],
+  ];
+  return `<div class="mem-pool">
+    <div class="mem-pool-head"><strong>Experts</strong><span class="mono">${esc(bytes(x.total))}</span></div>
+    <div class="owner-bar" role="img" aria-label="${esc(parts.map(([, l, n]) => `${l} ${share(n)}`).join(', '))}">
+      ${parts.map(([key, l, n]) => `<span class="place-${key}" style="width:${((100 * n) / total).toFixed(2)}%" title="${esc(`${l}: ${bytes(n)}`)}"></span>`).join('')}
+    </div>
+    <p class="muted small">${esc(`${x.count} experts in each of ${x.layers} layers, ${x.used_per_token} used per token, ${bytes(x.expert_bytes)} each.`)}</p>
+    <ul class="mem-legend">${parts.map(([key, l, n, what]) => `<li>
+      <span class="swatch place-${key}"></span>
+      <span><strong>${esc(l)}</strong><span class="muted small">${esc(`${count(n)} experts, ${share(n)}; ${what}`)}</span></span>
+      <span class="mono">${esc(bytes(n))}</span></li>`).join('')}
+      ${x.ngram_table ? `<li><span class="swatch place-table"></span>
+      <span><strong>N-gram table</strong><span class="muted small">read from the SSD row by row as tokens need it</span></span>
+      <span class="mono">${esc(bytes(x.ngram_table))}</span></li>` : ''}
+    </ul></div>`;
 }
 
 // Filter the option rows by label, key or description. Matching advanced
@@ -1785,7 +1818,7 @@ async function renderSettingsPage() {
           ${field('Startup timeout', `<input id="set-startup-timeout" type="number" min="1" value="${esc(ares.startup_timeout_seconds ?? 30)}">`, 'Seconds to wait for Ares to report healthy after it starts.', withEffect('If it takes longer, Easy-Ares stops it; during an apply it then restores the previous configuration. Raise it if starts time out.', 'Easy-Ares'))}
           ${field('Stop timeout', `<input id="set-graceful-stop" type="number" min="1" value="${esc(ares.graceful_stop_seconds ?? 60)}">`, 'Seconds Ares gets to finish running requests when it is stopped.', withEffect('After that Easy-Ares asks once more, waits another 10 seconds, and then forces it to stop.', 'Easy-Ares'))}
           ${field('Restart after a crash', yesNo('set-auto-restart', ares.auto_restart !== false), 'Start Ares again if it exits unexpectedly.', withEffect('Each attempt waits longer than the last, from 1 up to 32 seconds.', 'Easy-Ares'))}
-          ${field('Restart limit', `<input id="set-max-restarts" type="number" min="0" value="${esc(ares.max_restarts ?? 10)}">`, 'Stop restarting after this many unexpected exits.', withEffect('Counts every unexpected exit since Easy-Ares started; a successful start does not reset the count.', 'Easy-Ares'))}
+          ${field('Restart limit', `<input id="set-max-restarts" type="number" min="0" value="${esc(ares.max_restarts ?? 10)}">`, 'Stop restarting after this many unexpected exits in a row.', withEffect('The count starts again when Ares has run healthy for five minutes, and when you start, restart or apply by hand. Each automatic restart waits longer than the last, from 1 up to 32 seconds.', 'Easy-Ares'))}
         </div>
       </div>
 

@@ -50,6 +50,17 @@ pub struct ModelFacts {
     pub mtp_bytes: u64,
     /// Routed experts of a mixture of experts.
     pub expert_bytes: u64,
+    /// Experts per layer, how many a token uses, and the layers that have them.
+    pub expert_count: u64,
+    pub experts_used: u64,
+    pub moe_layers: u64,
+    /// Flash-Next's per-layer n-gram embedding table, which Ares reads from
+    /// the SSD row by row instead of loading it.
+    pub ngram_table_bytes: u64,
+    /// Flash-Next's attention indexer: layers and key length. Its keys of
+    /// every page stay in VRAM.
+    pub indexer_layers: u64,
+    pub indexer_key_length: u64,
     pub attention_layers: u64,
     pub mtp_attention_layers: u64,
     pub kv_heads: u64,
@@ -76,6 +87,9 @@ impl ModelFacts {
             kv_heads: get("attention.head_count_kv"),
             key_length: get("attention.key_length"),
             value_length: get("attention.value_length"),
+            expert_count: get("expert_count"),
+            experts_used: get("expert_used_count"),
+            indexer_key_length: get("attention.indexer.key_length"),
             ..Default::default()
         };
         if facts.key_length == 0 {
@@ -92,6 +106,15 @@ impl ModelFacts {
             }
             if name.contains("_exps") {
                 facts.expert_bytes += tensor.bytes;
+            }
+            if name.ends_with(".ffn_down_exps.weight") {
+                facts.moe_layers += 1;
+            }
+            if name == "per_layer_token_embd.weight" {
+                facts.ngram_table_bytes = tensor.bytes;
+            }
+            if name.ends_with(".indexer.k_proj.weight") {
+                facts.indexer_layers += 1;
             }
             let Some(block) = name
                 .strip_prefix("blk.")
@@ -137,6 +160,16 @@ impl ModelFacts {
 
     fn moe(&self) -> bool {
         self.expert_bytes > 0
+    }
+
+    /// Bytes of one expert of one layer.
+    fn expert_size(&self) -> f64 {
+        let n = self.expert_count * self.moe_layers;
+        if n == 0 {
+            0.0
+        } else {
+            self.expert_bytes as f64 / n as f64
+        }
     }
 }
 
@@ -373,6 +406,8 @@ pub struct Parts {
     pub drafter: f64,
     /// K and V for one token of context.
     pub kv_per_token: f64,
+    /// Flash-Next's indexer keys for one token; they stay in VRAM.
+    pub indexer_per_token: f64,
     /// Recurrent state of one sequence.
     pub recurrent: f64,
     /// Step scratch, draft windows and small buffers.
@@ -388,9 +423,15 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
     } else {
         0.0
     };
-    // The 27B keeps its token table in RAM; experts are placed apart.
-    let weights =
-        facts.tensor_bytes as f64 - token_embd - facts.mtp_bytes as f64 - facts.expert_bytes as f64;
+    // The 27B keeps its token table in RAM; Flash-Next keeps it with its
+    // dense part on the GPU. Experts are placed apart, and the n-gram table
+    // is read from the SSD.
+    let in_ram_table = if facts.moe() { 0.0 } else { token_embd };
+    let weights = facts.tensor_bytes as f64
+        - in_ram_table
+        - facts.mtp_bytes as f64
+        - facts.expert_bytes as f64
+        - facts.ngram_table_bytes as f64;
     let drafter = if inputs.mtp {
         facts.mtp_bytes as f64
     } else {
@@ -407,6 +448,8 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
         * facts.kv_heads as f64
         * (facts.key_length as f64 * kv_element_bytes(&inputs.kv.0)
             + facts.value_length as f64 * kv_element_bytes(&inputs.kv.1));
+    let indexer_per_token =
+        (facts.indexer_layers * facts.indexer_key_length) as f64 * kv_element_bytes(&inputs.kv.0);
     let recurrent = (facts.recurrent_layers * facts.recurrent_bytes_per_layer) as f64;
     // Measured on the 27B: 244.5 MiB of step scratch at 512 rows, 3.4 MiB per
     // draft-window row and sequence, and small buffers.
@@ -434,6 +477,7 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
         weights: weights.max(0.0),
         drafter,
         kv_per_token,
+        indexer_per_token,
         recurrent,
         buffers,
         images,
@@ -563,6 +607,7 @@ fn apply(parts: Parts, c: &Calibration) -> Parts {
         weights: (parts.weights + c.weights).max(0.0),
         drafter: parts.drafter,
         kv_per_token: parts.kv_per_token * c.kv_scale,
+        indexer_per_token: parts.indexer_per_token,
         recurrent: (parts.recurrent + c.recurrent).max(0.0),
         buffers: (parts.buffers + c.buffers).max(16.0 * MIB as f64),
         images: if parts.images > 0.0 {
@@ -932,9 +977,31 @@ pub struct Estimate {
     pub model: Option<Value>,
     pub vram: Option<Pool>,
     pub ram: Option<Pool>,
+    /// Mixtures of experts: where the experts and the n-gram table end up.
+    pub experts: Option<ExpertPlacement>,
     pub context: Option<ContextInfo>,
     pub suggestions: Vec<String>,
     pub notes: Vec<String>,
+}
+
+/// Where Flash-Next's experts go: VRAM slots first, the RAM tier next, and
+/// the rest is read from the model file on the SSD while the model runs.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpertPlacement {
+    pub total: u64,
+    pub in_vram: u64,
+    pub in_ram: u64,
+    pub on_ssd: u64,
+    /// One expert of one layer.
+    pub expert_bytes: u64,
+    pub count: u64,
+    pub used_per_token: u64,
+    pub layers: u64,
+    /// The n-gram embedding table, read from the SSD row by row.
+    pub ngram_table: u64,
+    /// The context's K and V: in VRAM (first pages) and in RAM (the rest).
+    pub context_in_vram: u64,
+    pub context_in_ram: u64,
 }
 
 impl Estimate {
@@ -951,6 +1018,7 @@ impl Estimate {
             model: None,
             vram: None,
             ram: None,
+            experts: None,
             context: None,
             suggestions: Vec::new(),
             notes: Vec::new(),
@@ -1129,17 +1197,16 @@ pub fn estimate(
     let mut notes = Vec::new();
     let inputs = Inputs::from_options(options, &facts, base, &mut notes);
     let mut parts = formula(&facts, &inputs);
+    if facts.moe() {
+        return estimate_moe(model_info, &facts, &inputs, &parts, env, notes);
+    }
     let measured = env.measured.as_ref().filter(|m| {
         m.model_path == model.to_string_lossy()
             && file_stamp(model).map(|s| s.0) == Some(m.file_bytes)
     });
     let calibration = measured.and_then(|m| calibrate(&facts, m));
-    let (source, basis) = match (&calibration, measured, facts.moe()) {
-        (_, _, true) => (
-            "rough",
-            "Rough estimate: this is a mixture of experts, and Ares places its experts in VRAM, RAM and on the SSD as they fit.".to_owned(),
-        ),
-        (Some(c), Some(m), _) => {
+    let (source, basis) = match (&calibration, measured) {
+        (Some(c), Some(m)) => {
             parts = apply(parts, c);
             (
                 "measured",
@@ -1178,8 +1245,7 @@ pub fn estimate(
     let (context, chosen_by_ares) = match inputs.context {
         Some(c) => (c, false),
         // Without a context Ares takes the model's own, as far as free VRAM
-        // holds it (dense models) or all of it (Flash-Next, RAM beyond VRAM).
-        None if facts.moe() => (trained, true),
+        // holds it.
         None => (max_fit.unwrap_or(trained.min(8192)).max(1024), true),
     };
     let kv_bytes = parts.kv_per_token * context as f64;
@@ -1189,11 +1255,7 @@ pub fn estimate(
             key: "weights",
             label: "Model weights",
             bytes: parts.weights as u64,
-            detail: if facts.moe() {
-                "the dense part of the model; experts are counted apart".into()
-            } else {
-                "every layer of the model".into()
-            },
+            detail: "every layer of the model".into(),
             elastic: false,
         },
         Segment {
@@ -1277,13 +1339,7 @@ pub fn estimate(
     let (vram, status, headline) = match &budget {
         Ok((usable, detail)) => {
             let spare = *usable as i64 - used as i64;
-            let status = if facts.moe() {
-                if (fixed as u64) > *usable {
-                    "over"
-                } else {
-                    "fits"
-                }
-            } else if spare < 0 {
+            let status = if spare < 0 {
                 "over"
             } else if (spare as u64) < TIGHT {
                 "tight"
@@ -1297,13 +1353,9 @@ pub fn estimate(
                     gib(*usable)
                 ),
                 "tight" => format!("Fits, but only {} of VRAM to spare.", gib(spare as u64)),
-                _ if facts.moe() => format!(
-                    "Loads. Experts fill the {} of VRAM left after the dense part, then RAM, then the SSD.",
-                    gib(usable.saturating_sub(fixed as u64))
-                ),
                 _ => format!("Fits, with {} of VRAM to spare.", gib(spare as u64)),
             };
-            if status == "over" && !facts.moe() {
+            if status == "over" {
                 if let Some(fit) = max_fit.filter(|f| *f >= 1024) {
                     suggestions.push(format!(
                         "Lower the context to {} tokens or less.",
@@ -1360,7 +1412,7 @@ pub fn estimate(
             )
         }
     };
-    if chosen_by_ares && !facts.moe() {
+    if chosen_by_ares {
         notes.push(format!(
             "No context set: Ares fills the free VRAM, about {} tokens here.",
             tokens(context)
@@ -1389,6 +1441,7 @@ pub fn estimate(
         model: Some(model_info),
         vram,
         ram: Some(ram),
+        experts: None,
         context: Some(ContextInfo {
             requested: inputs.context,
             used: context,
@@ -1411,7 +1464,7 @@ fn ram_pool(
 ) -> Pool {
     let m = |f: fn(&MeasuredLoad) -> Option<u64>| measured.and_then(f);
     let mut segments = Vec::new();
-    if !facts.moe() && facts.token_embd_bytes > 0 {
+    if facts.token_embd_bytes > 0 {
         segments.push(Segment {
             key: "embedding",
             label: "Token table",
@@ -1445,7 +1498,36 @@ fn ram_pool(
         detail: "host-side buffers of a step".into(),
         elastic: false,
     });
-    let fixed: u64 = segments.iter().map(|s| s.bytes).sum();
+    let (budget, mut detail) = ram_budget(inputs, env);
+    let used_fixed: u64 = segments.iter().map(|s| s.bytes).sum();
+    let (status, spare) = match budget {
+        Some(b) if used_fixed > b => ("over", Some(b as i64 - used_fixed as i64)),
+        Some(b) => {
+            let rest = b - used_fixed;
+            segments.push(prompt_cache_segment(rest));
+            ("fits", Some(rest as i64))
+        }
+        None => ("unknown", None),
+    };
+    if status == "over" {
+        detail = format!(
+            "it needs {} of RAM to run, more than {}.",
+            gib(used_fixed),
+            detail
+        );
+    }
+    Pool {
+        budget,
+        budget_detail: detail,
+        used: used_fixed,
+        spare,
+        status,
+        segments,
+    }
+}
+
+/// What a configuration may use of RAM, and the sentence that says why.
+fn ram_budget(inputs: &Inputs, env: &Environment) -> (Option<u64>, String) {
     let machine = env.host.ram_available + env.host.ares_ram;
     let limit = inputs.ram_limit.or(env.server_ram_limit);
     let budget = if machine > 0 {
@@ -1466,62 +1548,389 @@ fn ram_pool(
     {
         detail.push_str(&format!(", but only {} is free now", gib(machine)));
     }
-    if facts.moe() {
-        let usable_vram = vram_budget(env).map(|(u, _)| u).unwrap_or(0);
-        let in_vram = usable_vram
-            .saturating_sub((parts.weights + parts.buffers + parts.drafter + parts.images) as u64);
-        let experts_left = facts.expert_bytes.saturating_sub(in_vram);
-        let tier = budget
-            .map(|b| b.saturating_sub(fixed))
-            .unwrap_or(0)
-            .min(experts_left);
-        segments.push(Segment {
-            key: "experts",
-            label: "Expert tier",
-            bytes: tier,
-            detail: format!(
-                "experts beyond VRAM; {} more stay on the SSD",
-                gib(experts_left.saturating_sub(tier))
-            ),
-            elastic: true,
+    (budget, detail)
+}
+
+fn prompt_cache_segment(bytes: u64) -> Segment {
+    Segment {
+        key: "prompt_cache",
+        label: "Prompt cache",
+        bytes,
+        detail: "reused conversations; takes what is left and gives it back when other programs need RAM".into(),
+        elastic: true,
+    }
+}
+
+fn percent(part: u64, whole: u64) -> u64 {
+    if whole == 0 {
+        0
+    } else {
+        ((part as f64 / whole as f64) * 100.0).round() as u64
+    }
+}
+
+/// Flash-Next by Ares' placement rules (Ares
+/// `docs/dev/architecture/flash-next.md`, `docs/user/hardware.md`): the dense
+/// part, the drafter, the indexer keys of every page and the K and V of the
+/// first pages stay on the GPU, and what the GPU has left is slots for
+/// experts. The rest of the context is booked in RAM, the experts without a
+/// VRAM slot fill the RAM tier, and the remainder is read from the model file
+/// on the SSD while the model runs. The n-gram table is read from the SSD
+/// row by row and is neither in VRAM nor in RAM.
+fn estimate_moe(
+    model_info: Value,
+    facts: &ModelFacts,
+    inputs: &Inputs,
+    parts: &Parts,
+    env: &Environment,
+    mut notes: Vec<String>,
+) -> Estimate {
+    let trained = facts.trained_context.max(1);
+    // Without a context Flash-Next takes the model's own all the same.
+    let (context, chosen_by_ares) = match inputs.context {
+        Some(c) => (c, false),
+        None => (trained, true),
+    };
+    let ctx = context as f64;
+    let kv_total = parts.kv_per_token * ctx;
+    let indexer = parts.indexer_per_token * ctx;
+    let state = parts.recurrent * inputs.parallel as f64;
+    let fixed = parts.weights + parts.drafter + parts.buffers + parts.images + state + indexer;
+    let expert_size = facts.expert_size();
+    // A step needs at least the experts its token picks in every layer.
+    let min_slots = expert_size * (facts.experts_used.max(1) * facts.moe_layers) as f64;
+
+    let budget = vram_budget(env);
+    let room = budget
+        .as_ref()
+        .ok()
+        .map(|(u, _)| (*u as f64 - fixed).max(0.0));
+    // The K and V of the first pages, up to a thirty-second of the room for
+    // slots, stay in VRAM (`plan::near_pages`); the rest is in RAM.
+    let near_cap = room.map_or(kv_total, |r| r / 32.0);
+    let near = kv_total.min(near_cap);
+    let far = (kv_total - near) as u64;
+    let slots = room.map_or(0.0, |r| (r - near).max(0.0));
+    let in_vram = slots.min(facts.expert_bytes as f64) as u64;
+    let experts_left = facts.expert_bytes.saturating_sub(in_vram);
+
+    // RAM: what the engine needs to run and the context beyond VRAM come
+    // first; the expert tier takes the rest, the prompt cache what it leaves.
+    let mut ram_segments = Vec::new();
+    if inputs.projector_bytes > 0 && !inputs.projector_in_vram {
+        ram_segments.push(Segment {
+            key: "projector",
+            label: "Image projector",
+            bytes: inputs.projector_bytes,
+            detail: "projector weights, uploaded for each new image".into(),
+            elastic: false,
         });
     }
-    let used_fixed: u64 = segments
-        .iter()
-        .filter(|s| !s.elastic)
-        .map(|s| s.bytes)
-        .sum();
-    let (status, spare) = match budget {
-        Some(b) if used_fixed > b => ("over", Some(b as i64 - used_fixed as i64)),
+    if inputs.cache {
+        ram_segments.push(Segment {
+            key: "transit",
+            label: "Cache transfers",
+            bytes: (parts.recurrent * 3.0) as u64,
+            detail: "checkpoints on their way to the prompt cache on disk".into(),
+            elastic: false,
+        });
+    }
+    ram_segments.push(Segment {
+        key: "buffers",
+        label: "Step buffers",
+        bytes: 19 * MIB,
+        detail: "host-side buffers of a step".into(),
+        elastic: false,
+    });
+    if far > 0 {
+        ram_segments.push(Segment {
+            key: "context",
+            label: "Context beyond VRAM",
+            bytes: far,
+            detail: "K and V of the pages after the first ones, locked in RAM as requests grow"
+                .into(),
+            elastic: false,
+        });
+    }
+    let required: u64 = ram_segments.iter().map(|s| s.bytes).sum();
+    let (ram_limit, mut ram_detail) = ram_budget(inputs, env);
+    let (ram_status, ram_spare, tier) = match ram_limit {
+        Some(b) if required > b => ("over", Some(b as i64 - required as i64), 0),
         Some(b) => {
-            let rest = b - used_fixed;
-            if !facts.moe() {
-                segments.push(Segment {
-                    key: "prompt_cache",
-                    label: "Prompt cache",
-                    bytes: rest,
-                    detail: "reused conversations; takes what is left and gives it back when other programs need RAM".into(),
+            let free = b - required;
+            let tier = free.min(experts_left);
+            if tier > 0 {
+                ram_segments.push(Segment {
+                    key: "experts",
+                    label: "Expert tier",
+                    bytes: tier,
+                    detail: format!(
+                        "{} experts that have no slot in VRAM",
+                        tokens((tier as f64 / expert_size.max(1.0)) as u64)
+                    ),
                     elastic: true,
                 });
             }
-            ("fits", Some(rest as i64))
+            if free > tier {
+                ram_segments.push(prompt_cache_segment(free - tier));
+            }
+            ("fits", Some(free as i64), tier)
         }
-        None => ("unknown", None),
+        None => ("unknown", None, 0),
     };
-    if status == "over" {
-        detail = format!(
+    let on_ssd = experts_left.saturating_sub(tier);
+    if ram_status == "over" {
+        ram_detail = format!(
             "it needs {} of RAM to run, more than {}.",
-            gib(used_fixed),
-            detail
+            gib(required),
+            ram_detail
         );
     }
-    Pool {
-        budget,
-        budget_detail: detail,
-        used: used_fixed,
-        spare,
+
+    let mut vram_segments = vec![
+        Segment {
+            key: "weights",
+            label: "Dense layers",
+            bytes: parts.weights as u64,
+            detail: "attention, routers, shared experts and the token table".into(),
+            elastic: false,
+        },
+        Segment {
+            key: "context",
+            label: "Context (K/V cache)",
+            bytes: (near + indexer) as u64,
+            detail: if far > 0 {
+                format!(
+                    "the first {} of {} tokens and the indexer keys; the rest is in RAM",
+                    tokens((near / parts.kv_per_token.max(1.0)) as u64),
+                    tokens(context)
+                )
+            } else {
+                format!("{} tokens and the indexer keys", tokens(context))
+            },
+            elastic: false,
+        },
+        Segment {
+            key: "state",
+            label: "Per-request state",
+            bytes: state as u64,
+            detail: format!(
+                "{} parallel × {} of recurrent state",
+                inputs.parallel,
+                gib(parts.recurrent as u64)
+            ),
+            elastic: false,
+        },
+        Segment {
+            key: "drafter",
+            label: "Drafter",
+            bytes: parts.drafter as u64,
+            detail: if inputs.model_drafter {
+                "the MTP block's file and the head rows it drafts from".into()
+            } else {
+                "no model drafter".into()
+            },
+            elastic: false,
+        },
+        Segment {
+            key: "images",
+            label: "Images",
+            bytes: parts.images as u64,
+            detail: format!(
+                "tower scratch for {} tokens per image",
+                tokens(inputs.image_max_tokens)
+            ),
+            elastic: false,
+        },
+        Segment {
+            key: "buffers",
+            label: "Working buffers",
+            bytes: parts.buffers as u64,
+            detail: format!("step scratch for {} rows and small buffers", inputs.ubatch),
+            elastic: false,
+        },
+        Segment {
+            key: "experts",
+            label: "Expert slots",
+            bytes: in_vram,
+            detail: format!(
+                "{} of {} experts ({} a layer); the GPU's room after everything else",
+                tokens((in_vram as f64 / expert_size.max(1.0)) as u64),
+                tokens(facts.expert_count * facts.moe_layers),
+                facts.expert_count
+            ),
+            elastic: true,
+        },
+    ];
+    vram_segments.retain(|s| s.bytes > 0);
+    let used: u64 = vram_segments.iter().map(|s| s.bytes).sum();
+
+    let total = facts.expert_bytes;
+    let mut suggestions = Vec::new();
+    let (vram, mut status, mut headline) = match &budget {
+        Ok((usable, detail)) => {
+            let over = slots < min_slots;
+            let headline = if over {
+                format!(
+                    "Won't load: after the dense layers and the context, {} of VRAM is left for expert slots, less than the {} one step needs.",
+                    gib(slots as u64),
+                    gib(min_slots as u64)
+                )
+            } else if on_ssd > 0 {
+                format!(
+                    "Loads, but {} % of the experts ({}) are read from the SSD while it runs, which slows generation.",
+                    percent(on_ssd, total),
+                    gib(on_ssd)
+                )
+            } else {
+                format!(
+                    "Loads. Experts: {} % in VRAM, {} % in RAM, none read from the SSD.",
+                    percent(in_vram, total),
+                    percent(tier, total)
+                )
+            };
+            if over {
+                if inputs.parallel > 1 {
+                    suggestions.push(format!(
+                        "Run fewer parallel requests ({} each needs {}).",
+                        inputs.parallel,
+                        gib(parts.recurrent as u64)
+                    ));
+                }
+                suggestions.push("A shorter context needs fewer indexer keys in VRAM.".into());
+                suggestions.push("Use a smaller quantization of the model.".into());
+            }
+            let status = if over {
+                "over"
+            } else if on_ssd > 0 {
+                "tight"
+            } else {
+                "fits"
+            };
+            (
+                Some(Pool {
+                    budget: Some(*usable),
+                    budget_detail: detail.clone(),
+                    used,
+                    spare: Some(*usable as i64 - used as i64),
+                    status,
+                    segments: vram_segments,
+                }),
+                status,
+                headline,
+            )
+        }
+        Err(error) => {
+            notes.push(format!(
+                "No GPU reading ({error}), so the expert slots cannot be worked out."
+            ));
+            (
+                Some(Pool {
+                    budget: None,
+                    budget_detail: error.clone(),
+                    used,
+                    spare: None,
+                    status: "unknown",
+                    segments: vram_segments,
+                }),
+                "unknown",
+                format!(
+                    "Needs about {} of VRAM before expert slots.",
+                    gib(fixed as u64)
+                ),
+            )
+        }
+    };
+    if ram_status == "over" {
+        status = "over";
+        headline = format!("Won't load: {ram_detail}");
+        if far > 0 {
+            suggestions.push("Lower the context: the part beyond VRAM is kept in RAM.".into());
+        }
+        suggestions.push("Raise this configuration's RAM budget.".into());
+    } else if on_ssd > 0 && status != "over" {
+        let all_in_ram = required + experts_left;
+        let machine = env.host.ram_available + env.host.ares_ram;
+        suggestions.push(format!(
+            "A RAM budget of {} or more keeps every expert in RAM{}.",
+            gib(all_in_ram),
+            if machine > 0 {
+                format!(" ({} is free on this machine)", gib(machine))
+            } else {
+                String::new()
+            }
+        ));
+        if far > 0 {
+            suggestions.push(format!(
+                "A shorter context leaves more RAM for experts: the {} beyond VRAM is kept in RAM.",
+                gib(far)
+            ));
+        }
+    }
+
+    // Context is limited by RAM, not VRAM: the part beyond the first pages
+    // is booked there before the expert tier.
+    let max_fit = ram_limit.map(|b| {
+        let others = required.saturating_sub(far) as f64;
+        let fit = if parts.kv_per_token > 0.0 {
+            ((b as f64 - others).max(0.0) + near_cap) / parts.kv_per_token
+        } else {
+            f64::MAX
+        };
+        let most = trained.saturating_mul(inputs.parallel);
+        ((fit as u64).min(most) / 1024) * 1024
+    });
+    if chosen_by_ares {
+        notes.push(format!(
+            "No context set: Flash-Next takes the model's own, {} tokens, and keeps what does not fit in VRAM in RAM.",
+            tokens(context)
+        ));
+    }
+    if facts.ngram_table_bytes > 0 {
+        notes.push(format!(
+            "The {} n-gram table is read from the SSD row by row as tokens need it; it takes no VRAM or locked RAM.",
+            gib(facts.ngram_table_bytes)
+        ));
+    }
+
+    Estimate {
+        source: "rough",
+        basis: "Worked out from the model file and Ares' placement rules for Flash-Next. It has not been checked against a Flash-Next load yet.".into(),
         status,
-        segments,
+        headline,
+        model: Some(model_info),
+        vram,
+        ram: Some(Pool {
+            budget: ram_limit,
+            budget_detail: ram_detail,
+            used: required,
+            spare: ram_spare,
+            status: ram_status,
+            segments: ram_segments,
+        }),
+        experts: Some(ExpertPlacement {
+            total,
+            in_vram,
+            in_ram: tier,
+            on_ssd,
+            expert_bytes: expert_size as u64,
+            count: facts.expert_count,
+            used_per_token: facts.experts_used,
+            layers: facts.moe_layers,
+            ngram_table: facts.ngram_table_bytes,
+            context_in_vram: near as u64,
+            context_in_ram: far,
+        }),
+        context: Some(ContextInfo {
+            requested: inputs.context,
+            used: context,
+            chosen_by_ares,
+            max_fit,
+            trained,
+            per_1000_tokens: ((parts.kv_per_token + parts.indexer_per_token) * 1000.0) as u64,
+        }),
+        suggestions,
+        notes,
     }
 }
 
@@ -1617,7 +2026,111 @@ mod tests {
             value_length: 256,
             recurrent_layers: 48,
             recurrent_bytes_per_layer: 48 * 128 * 128 * 4 + 3 * 10240 * 4,
+            ..Default::default()
         }
+    }
+
+    /// Facts of the Qwen3.8 Flash-Next UD-IQ4_XS files (four parts), as read
+    /// by `easy-ares model-info`.
+    fn flash_next() -> ModelFacts {
+        let dense = (4.17 * GIB as f64) as u64;
+        let experts = 60_384_870_400;
+        let ngram = 28_800_138_240;
+        ModelFacts {
+            architecture: "qwen4exp".into(),
+            trained_context: 262_144,
+            tensor_bytes: dense + experts + ngram,
+            token_embd_bytes: (322.1 * MIB as f64) as u64,
+            vocab: 248_320,
+            expert_bytes: experts,
+            expert_count: 512,
+            experts_used: 10,
+            moe_layers: 48,
+            ngram_table_bytes: ngram,
+            attention_layers: 12,
+            kv_heads: 2,
+            key_length: 256,
+            value_length: 256,
+            indexer_layers: 12,
+            indexer_key_length: 128,
+            recurrent_layers: 36,
+            recurrent_bytes_per_layer: 48 * 128 * 128 * 4 + 3 * 10240 * 4,
+            ..Default::default()
+        }
+    }
+
+    fn flash_inputs(context: u64, ram: u64) -> Inputs {
+        Inputs {
+            context: Some(context),
+            parallel: 1,
+            kv: ("q8".into(), "q8".into()),
+            mtp: false,
+            drafter_file_bytes: 889_017_216,
+            model_drafter: true,
+            draft_rows: 248_320,
+            ubatch: 512,
+            window: 4,
+            projector_bytes: 0,
+            image_max_tokens: 4096,
+            projector_in_vram: false,
+            cache: true,
+            ram_limit: Some(ram),
+        }
+    }
+
+    fn flash_estimate(context: u64, ram: u64) -> Estimate {
+        let facts = flash_next();
+        let inputs = flash_inputs(context, ram);
+        let parts = formula(&facts, &inputs);
+        let mut machine = env(vec![rtx4080(800 * MIB, 0)], Some("14.8G"));
+        machine.host.ram_available = 60 * GIB;
+        estimate_moe(Value::Null, &facts, &inputs, &parts, &machine, Vec::new())
+    }
+
+    #[test]
+    fn flash_next_keeps_experts_and_the_ngram_table_out_of_the_dense_part() {
+        let parts = formula(&flash_next(), &flash_inputs(131_072, 32 * GIB));
+        // Dense layers and the token table only: no experts, no n-gram table.
+        approx(parts.weights as u64, 4.17 * 1024.0);
+        // Ares: 13.9 MiB of K, V and indexer keys per 1000 cells.
+        approx(
+            ((parts.kv_per_token + parts.indexer_per_token) * 1000.0) as u64,
+            13.6,
+        );
+    }
+
+    #[test]
+    fn flash_next_places_experts_in_vram_then_ram_then_the_ssd() {
+        let e = flash_estimate(131_072, 32 * GIB);
+        let x = e.experts.as_ref().unwrap();
+        assert_eq!(x.in_vram + x.in_ram + x.on_ssd, x.total);
+        let vram = e.vram.as_ref().unwrap();
+        // The GPU is filled up to its budget with expert slots.
+        assert!(vram.used <= vram.budget.unwrap());
+        assert!(vram.budget.unwrap() - vram.used < MIB);
+        assert!(x.in_vram > 7 * GIB, "{x:?}");
+        // 56.2 GiB of experts: about 8.2 in VRAM and 30.4 in a 32 GiB RAM
+        // budget leave about 17.7 GiB on the SSD. It loads, slower.
+        assert!(x.on_ssd > 16 * GIB && x.on_ssd < 19 * GIB, "{x:?}");
+        assert_eq!(e.status, "tight");
+        // Most of the context is in RAM, ahead of the expert tier.
+        assert!(x.context_in_ram > x.context_in_vram);
+        assert_eq!(x.ngram_table, 28_800_138_240);
+
+        // With RAM for every expert, nothing is read from the SSD.
+        let roomy = flash_estimate(131_072, 52 * GIB);
+        assert_eq!(roomy.experts.unwrap().on_ssd, 0);
+        assert_eq!(roomy.status, "fits");
+    }
+
+    #[test]
+    fn flash_next_context_is_limited_by_ram() {
+        // 1.29 GiB of the context is kept in RAM: a 1 GiB budget cannot run it.
+        let e = flash_estimate(131_072, GIB);
+        assert_eq!(e.status, "over");
+        assert!(e.headline.contains("RAM"), "{}", e.headline);
+        let fit = e.context.unwrap().max_fit.unwrap();
+        assert!(fit < 131_072 && fit > 20_000, "{fit}");
     }
 
     fn measured_inputs() -> Inputs {

@@ -157,8 +157,14 @@ RAM the configuration needs and whether Ares can load it:
   a shorter context or fewer K/V bits.
 - **Source:** **measured** means the estimate is calibrated by what Ares
   logged the last time it loaded this file. **estimated** works from the model
-  file alone; **rough** marks a mixture-of-experts model, whose experts Ares
-  places wherever they fit.
+  file alone; **rough** marks a mixture-of-experts model (Flash-Next),
+  worked out from Ares' placement rules but not yet checked against a load.
+- **Flash-Next:** an **Experts** block shows how much of the experts sit
+  in VRAM slots, in the RAM tier and are read from the SSD, and the n-gram
+  table that is read from the SSD. **Fits, but tight** here means it loads
+  but some experts come from the SSD, which slows generation; the
+  suggestions say what RAM budget would hold them all. Its context is
+  limited by RAM, not VRAM.
 - **VRAM bar:** one colour per use (model weights, context, per-request
   state, drafter, images, working buffers). The white line is what Ares may
   use. The sentence under the bar says how that budget is made up: the VRAM

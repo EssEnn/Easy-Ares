@@ -25,6 +25,7 @@
   --seg-drafter: #8b5cf6;
   --seg-images: #d6458f;
   --seg-buffers: #7b8798;
+  --seg-experts: #0e8fb0;
   --ok-bg: #e5f6ef; --ok-fg: #0b7a57; --ok-border: #a9dcc8;
   --tight-bg: #fdf3df; --tight-fg: #8a5300; --tight-border: #ecd09a;
   --over-bg: #fde9e7; --over-fg: #b52a1f; --over-border: #f1b7b0;
@@ -63,6 +64,7 @@ html[data-theme="dark"] {
   --seg-drafter: #c4a5ff;
   --seg-images: #ff8fc8;
   --seg-buffers: #8c9ab0;
+  --seg-experts: #5ec8e5;
   --ok-bg: #10372c; --ok-fg: #7bebc5; --ok-border: #1e5a47;
   --tight-bg: #3a2e12; --tight-fg: #f7cf7a; --tight-border: #5a4618;
   --over-bg: #3a1c1c; --over-fg: #ff9a8d; --over-border: #5a2a26;
@@ -376,9 +378,14 @@ html[data-theme="dark"] .chip.on { color: #fff; }
 .seg-weights, .seg-embedding { background: var(--seg-weights); }
 .seg-context { background: var(--seg-context); }
 .seg-state, .seg-transit { background: var(--seg-state); }
-.seg-drafter, .seg-experts { background: var(--seg-drafter); }
+.seg-drafter { background: var(--seg-drafter); }
+.seg-experts { background: var(--seg-experts); }
 .seg-images, .seg-projector { background: var(--seg-images); }
 .seg-buffers { background: var(--seg-buffers); }
+.place-vram { background: var(--accent); }
+.place-ram { background: var(--accent-2); }
+.place-ssd { background: repeating-linear-gradient(135deg, var(--warn) 0 5px, color-mix(in srgb, var(--warn) 55%, transparent) 5px 10px); }
+.place-table { background: var(--seg-buffers); }
 .seg.elastic, .swatch.elastic {
   background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--accent) 42%, transparent) 0 5px, color-mix(in srgb, var(--accent) 22%, transparent) 5px 10px);
 }
@@ -445,4 +452,9 @@ html[data-density="compact"] .topbar { padding-top: 14px; padding-bottom: 8px; }
   .fit-track { margin-right: 0; }
   .savebar { position: static; }
   .filter-box input { width: 120px; }
+}
+/* Experts in VRAM slots or the RAM tier: striped like other elastic parts,
+   in their own colour so the tier is not mistaken for the prompt cache. */
+.seg-experts.elastic, .swatch.seg-experts.elastic {
+  background: repeating-linear-gradient(135deg, var(--seg-experts) 0 5px, color-mix(in srgb, var(--seg-experts) 55%, transparent) 5px 10px);
 }

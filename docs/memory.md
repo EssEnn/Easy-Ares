@@ -25,8 +25,37 @@ A measured load calibrates the formula part by part (the difference between
 what Ares took and what the formula gives for the same settings), so the
 estimate still moves as you change context, parallel requests, K/V format,
 drafters or the image settings. The panel says which source it rests on.
-Mixtures of experts (Flash-Next) are marked *rough*: Ares places experts in
-VRAM, RAM and on the SSD as they fit.
+Mixtures of experts (Flash-Next) are worked out differently and marked
+*rough* until checked against a Flash-Next load; see below.
+
+## Flash-Next (mixture of experts)
+
+Flash-Next does not have to fit in VRAM. Ares places it by these rules
+(Ares `docs/dev/architecture/flash-next.md`, `weights.md`,
+`docs/user/hardware.md`), and the estimate follows them:
+
+| Part | Where |
+|---|---|
+| Dense layers (attention, routers, shared experts, token table, output) | VRAM |
+| Drafter (an MTP block file and the head rows it drafts from) | VRAM |
+| Indexer keys of every page of context | VRAM |
+| K and V of the first pages, up to a thirty-second of the room for expert slots | VRAM |
+| K and V of the rest of the context | RAM, booked before the expert tier |
+| Experts | VRAM slots with what the GPU has left, then the RAM tier with what the RAM budget has left, then read from the model file on the SSD while it runs |
+| N-gram embedding table (`per_layer_token_embd`, 26.8 GiB for IQ4_XS) | read from the SSD row by row through a cache; neither VRAM nor locked RAM |
+
+The panel shows how the experts divide between VRAM, RAM and the SSD,
+which is what decides the speed: *fits* when no expert is read from the
+SSD, *tight* (it loads, slower) when some are, and *won't load* when the
+GPU has no room left for the experts one step needs, or the RAM budget
+cannot hold what the engine needs plus the context beyond VRAM. The context
+is limited by RAM, not VRAM, and every token of it in RAM is one less for
+experts.
+
+Checked against the IQ4_XS files on an RTX 4080 with a 14.8G limit: 4.17
+GiB of dense layers, 13.6 MiB of K, V and indexer keys per 1000 tokens
+(Ares documents 13.9), about 3,500 of the 24,576 experts in VRAM slots, and
+with a 32G RAM budget about 17.7 GiB of experts read from the SSD.
 
 Checked on an RTX 4080 with Qwen3.8 27B IQ3_XXS, 90,112 tokens of q8
 context, MTP drafter and image projector: the formula alone came within
