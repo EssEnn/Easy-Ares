@@ -135,13 +135,21 @@ or SSE shutdown handling.
 Ares counters restart when a model loads. Rate calculations must treat a
 decrease as a reset, not a negative rate.
 
-### Two live streams per dashboard tab
+### Browser connection limit
 
-Every dashboard tab keeps two SSE connections open (`/events` and
-`/logs/stream`). Browsers allow six HTTP/1.1 connections per server, so a
-fourth open tab can stall while loading. Taking screenshots with headless
-Chromium hit this after three page loads in one tab. Opening the log stream
-only on the Logs page, or carrying logs on the events stream, would fix it.
+Browsers allow six HTTP/1.1 connections per server across all tabs, and each
+SSE stream holds one. A dashboard tab keeps only the events stream open, adds
+the log stream on the Logs page, and closes both after 15 seconds in the
+background. Six tabs shown side by side at once would still use them all.
+Do not add another always-open stream; carry new live data on `/events`.
+
+### Apply shortcut with a missing preset
+
+`do_apply` skips the restart when the rendered preset's hash matches the
+last applied one. If `state/preset.ini` is missing (for example a settings
+file copied to a new data directory), the shortcut then fails to start Ares
+with "no applied configuration". `force: true` works around it; the
+shortcut should also check the preset file on disk.
 
 ## How to run and verify
 

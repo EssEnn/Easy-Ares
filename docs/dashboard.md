@@ -70,7 +70,8 @@ and **Models in Ares** lists every model Ares knows with its live figures.
 
 The **1 min / 5 min / 30 min** switch beside the title sets how much history
 the charts show. The default comes from **Settings → Appearance → Chart
-history**. Charts start empty when the page is opened.
+history**. Charts start with the last 15 minutes that Easy-Ares kept; a
+longer window fills up while the page stays open.
 
 A yellow banner appears when saved configuration changes are not applied yet;
 its **Apply & restart** applies them.

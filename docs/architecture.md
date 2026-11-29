@@ -237,6 +237,13 @@ kept in memory for the charts.
 Static HTML/CSS/JS embedded with `rust-embed`. No Node/npm build. The app uses
 `fetch` and a small SSE parser so it can send the admin token when needed.
 
+Browsers allow six HTTP/1.1 connections per server across all tabs, so each
+tab keeps as few streams open as it can: the events stream always, the log
+stream only while the Logs page is shown. A tab in the background closes its
+streams after 15 seconds and reopens them when shown again. The Overview
+charts are filled from `GET /stats/history` (the last 15 minutes) when the
+page opens and when a tab comes back, then from the events stream.
+
 The dashboard has four pages:
 
 - Overview: what Ares is serving with its process controls, speed tiles,

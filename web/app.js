@@ -25,7 +25,8 @@ const state = {
   logs: [],
   logsPaused: false,
   abort: new AbortController(),
-  streamAbort: new AbortController(),
+  // Open live streams by name, so one can be closed without the others.
+  streams: {},
 };
 
 // A per-browser preference. Storage can be blocked (private windows, cleared
@@ -299,9 +300,18 @@ function updateSideStatus() {
 // ---------------------------------------------------------------------------
 // SSE
 
+// Browsers allow six connections per server across all tabs, so each tab
+// keeps as few streams open as it can: the events stream always, the log
+// stream only while the Logs page is shown.
+function stopStream(key) {
+  state.streams[key]?.abort();
+  delete state.streams[key];
+}
+
 async function startStream(path, onEvent, key = 'default') {
+  stopStream(key);
   const controller = new AbortController();
-  state.streamAbort = controller;
+  state.streams[key] = controller;
   while (!controller.signal.aborted) {
     try {
       const headers = state.token ? { Authorization: `Bearer ${state.token}` } : {};
@@ -367,9 +377,64 @@ function connectEvents() {
   });
 }
 
+// Chart points the server kept (one a second, up to 15 minutes), merged with
+// what this page already has, so charts do not start empty or show a gap
+// after the tab was in the background.
+async function loadHistory() {
+  try {
+    const result = await api('/_easy/api/v1/stats/history?window=900');
+    const points = (result.points || []).map((p) => ({
+      at: p.at * 1000,
+      generated: p.generated_tokens_per_s || 0,
+      prompt: p.prompt_tokens_per_s || 0,
+      gpu: p.gpu_utilization || 0,
+      vram: p.vram_used || 0,
+    }));
+    if (!points.length) return;
+    const first = points[0].at;
+    const last = points[points.length - 1].at;
+    state.history = [
+      ...state.history.filter((p) => p.at < first),
+      ...points,
+      ...state.history.filter((p) => p.at > last),
+    ].slice(-3600);
+    if (state.page === '/') drawAllCharts();
+  } catch { /* charts fill from the live stream instead */ }
+}
+
+// A tab in the background gives its streams back after a short while, so
+// many open tabs do not use up the browser's connections to Easy-Ares.
+const HIDDEN_GRACE_MS = 15000;
+let hiddenTimer = null;
+function watchVisibility() {
+  document.addEventListener('visibilitychange', () => {
+    clearTimeout(hiddenTimer);
+    if (document.hidden) {
+      hiddenTimer = setTimeout(() => {
+        stopStream('default');
+        stopStream('logs');
+      }, HIDDEN_GRACE_MS);
+      return;
+    }
+    if (!state.streams.default) {
+      loadHistory();
+      connectEvents();
+      refreshAll();
+      if (state.page === '/logs') renderLogsPage();
+    }
+  });
+}
+
+function sameLogLine(a, b) {
+  return a.at === b.at && a.stream === b.stream && a.line === b.line;
+}
+
+// The stream sends only new lines. The Logs page opens it and then loads the
+// recent lines, so a line can arrive both ways; keep it once.
 function connectLogs() {
   startStream('/_easy/api/v1/logs/stream', (line) => {
     if (state.logsPaused) return;
+    if (state.logs.slice(-50).some((seen) => sameLogLine(seen, line))) return;
     state.logs.push(line);
     while (state.logs.length > 3000) state.logs.shift();
     if (state.page === '/logs') appendLogLine(line);
@@ -381,6 +446,7 @@ function connectLogs() {
 
 function render() {
   clearPageActionsFor(state.page);
+  if (state.page !== '/logs') stopStream('logs');
   updateSideStatus();
   if (state.page === '/') renderOverview();
   else if (state.page === '/configs') renderConfigsPage();
@@ -1752,7 +1818,7 @@ async function renderSettingsPage() {
           ${field('Theme', `<select id="set-theme"><option value="system" ${state.theme === 'system' ? 'selected' : ''}>System</option><option value="light" ${state.theme === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${state.theme === 'dark' ? 'selected' : ''}>Dark</option></select>`, 'Light, dark, or follow your system. Saved in this browser only.', 'immediate')}
           ${field('Default theme', `<select id="set-default-theme"><option value="system" ${server.default_theme === 'system' ? 'selected' : ''}>System</option><option value="light" ${server.default_theme === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${server.default_theme === 'dark' ? 'selected' : ''}>Dark</option></select>`, 'The theme for browsers that have not chosen one.', 'Easy-Ares')}
           ${field('Density', `<select id="set-density"><option value="comfortable" ${ui.density !== 'compact' ? 'selected' : ''}>Comfortable</option><option value="compact" ${ui.density === 'compact' ? 'selected' : ''}>Compact</option></select>`, 'Spacing on every page. Compact fits more on screen.', 'Easy-Ares')}
-          ${field('Chart history', `<input id="set-chart-window" type="number" min="30" max="3600" value="${esc(ui.chart_window_seconds ?? 300)}">`, 'Seconds of history the Overview charts show.', withEffect('From 30 to 3600. The charts start empty each time the dashboard is opened.', 'Easy-Ares'))}
+          ${field('Chart history', `<input id="set-chart-window" type="number" min="30" max="3600" value="${esc(ui.chart_window_seconds ?? 300)}">`, 'Seconds of history the Overview charts show.', withEffect('From 30 to 3600. The charts start with the last 15 minutes Easy-Ares kept; a longer window fills up while the page stays open.', 'Easy-Ares'))}
           ${field('Motion', `<label class="check"><input id="set-reduce-motion" type="checkbox" ${ui.reduce_motion ? 'checked' : ''}> Turn off animations</label>`, 'Turn off transitions and animations in the dashboard.', withEffect('Your system\'s reduce-motion setting turns them off too.', 'Easy-Ares'))}
         </div>
       </div>
@@ -1903,14 +1969,21 @@ async function renderLogsPage() {
   $('#log-pause').addEventListener('change', (e) => { state.logsPaused = e.target.checked; });
   $('#log-refresh').addEventListener('click', loadLogs);
   $('#log-clear').addEventListener('click', () => { state.logs = []; renderLogLines(); });
-  if (!state.logs.length) await loadLogs();
-  renderLogLines();
+  // Lines are not streamed while another page is shown: stream from now on,
+  // then fill in what came before.
+  connectLogs();
+  await loadLogs();
 }
 
 async function loadLogs() {
   try {
     const result = await api('/_easy/api/v1/logs?limit=1000');
-    state.logs = result.lines || [];
+    const lines = result.lines || [];
+    // Keep lines the stream delivered after the server read these.
+    const lastAt = lines.at(-1)?.at ?? 0;
+    const tail = lines.slice(-200);
+    const newer = state.logs.filter((l) => (l.at ?? 0) >= lastAt && !tail.some((seen) => sameLogLine(seen, l)));
+    state.logs = [...lines, ...newer];
     renderLogLines();
   } catch (error) { toast(error.message, 'error'); }
 }
@@ -2025,7 +2098,8 @@ async function boot() {
   }
   updateSideStatus();
   connectEvents();
-  connectLogs();
+  watchVisibility();
+  loadHistory();
   if (!state.options.length) {
     try { await loadConfigs(); } catch (error) { toast(error.message, 'error'); }
   }
