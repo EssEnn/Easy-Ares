@@ -20,6 +20,9 @@ pub struct Paths {
     pub preset_previous: PathBuf,
     pub logs_dir: PathBuf,
     pub lock_file: PathBuf,
+    /// Stored Ares builds: `~/.local/share/easy-ares/builds`, or `<home>/builds`
+    /// when the home folder is given.
+    pub builds_dir: PathBuf,
 }
 
 impl Paths {
@@ -28,6 +31,7 @@ impl Paths {
     }
 
     pub fn discover_from(explicit_home: Option<PathBuf>) -> Result<Self> {
+        let chosen = explicit_home.is_some() || std::env::var_os("EASY_ARES_HOME").is_some();
         let home = if let Some(home) = explicit_home {
             home
         } else if let Some(home) = std::env::var_os("EASY_ARES_HOME") {
@@ -54,6 +58,13 @@ impl Paths {
             state_dir,
             logs_dir,
             lock_file: home.join("easy-ares.lock"),
+            builds_dir: if chosen {
+                home.join("builds")
+            } else {
+                directories::ProjectDirs::from("", "", "easy-ares")
+                    .map(|d| d.data_dir().join("builds"))
+                    .unwrap_or_else(|| home.join("builds"))
+            },
             home,
         })
     }
@@ -583,6 +594,7 @@ mod tests {
             preset_previous: dir.join("state/preset.previous.ini"),
             logs_dir: dir.join("logs"),
             lock_file: dir.join("easy-ares.lock"),
+            builds_dir: dir.join("builds"),
         }
     }
 

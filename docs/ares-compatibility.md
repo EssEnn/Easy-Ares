@@ -142,6 +142,7 @@ accepted it. Easy-Ares now refuses such a start itself, naming the flag and
 the build. Hardware defaults and tuning use the capability record, not their
 own `--help` parsing.
 
-Build identity and per-build options (Phase A) are implemented; config
-compatibility and keeping proven builds are proposed in
+Build identity, per-build options and the build store (Phases A and B) are
+implemented: Ares runs from a stored copy, so an Ares rebuild is reported
+rather than picked up. Config compatibility across builds is proposed in
 [ares-builds.md](ares-builds.md).

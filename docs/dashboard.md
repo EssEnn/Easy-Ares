@@ -241,6 +241,7 @@ effect.
 | Section | Contains |
 |---|---|
 | **Ares program** | The `ares` path, its working folder, extra arguments and environment |
+| **Ares builds** | The Ares builds kept to run and switch between |
 | **Memory limits** | The RAM and VRAM limits for Ares as a whole |
 | **Ares network** | The private address Easy-Ares uses for Ares, client timeout, CORS and host names |
 | **Logging** | Ares log level, format and file; prompts and replies are not logged unless you turn it on |
@@ -255,6 +256,29 @@ the dashboard asks before restarting it.
 The **VRAM limit** is what the memory fit uses as the budget for every
 configuration without its own exclusive limit. On a GPU that also drives your
 display, a limit a little below the card's size keeps room for the desktop.
+
+### Ares builds
+
+Ares runs from a copy of its program that Easy-Ares keeps, so rebuilding
+Ares in its folder does not change what runs. The first start stores the
+program set in **Ares program**; choosing another program there switches to
+it at the next restart.
+
+- When a different build appears at the program path, a banner says so and
+  **Ares builds** offers **Switch to it**. Ares keeps running its current
+  build until you switch.
+- Each build shows whether Ares runs it, whether it is **proven** (a
+  configuration ran on it for 5 minutes, or until you stopped Ares, without
+  a crash), how often it crashed, and which configurations last worked on
+  it.
+- **Switch to this** restarts Ares on that build. A build that lacks an
+  option your configurations use is refused before Ares stops. A build
+  that fails to start stays selected so you can read why in the log;
+  switch back from the same list.
+- **Disable** keeps a build but stops offering it; **Delete** removes it,
+  and asks first when a configuration last worked on it.
+- The newest 5 builds, the one Ares runs and each configuration's last
+  good build are kept; older ones are deleted.
 
 ## Logs
 

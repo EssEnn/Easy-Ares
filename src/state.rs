@@ -22,6 +22,7 @@ pub struct AppState {
     pub memory: Arc<crate::memory::Profiles>,
     /// Revisions, trash and earlier applies, for undo.
     pub history: Arc<crate::history::History>,
+    pub builds: Arc<crate::builds::Builds>,
     pub operations: Arc<RwLock<HashMap<String, Operation>>>,
     pub started_at: u64,
     pub active_requests: Arc<AtomicU64>,
@@ -54,13 +55,15 @@ pub struct Operation {
 impl AppState {
     pub fn new(store: Arc<Store>) -> Self {
         let events = EventBus::new(4096);
-        let supervisor = Supervisor::new(store.clone(), events.clone());
+        let builds = Arc::new(crate::builds::Builds::open(store.paths.builds_dir.clone()));
+        let supervisor = Supervisor::new(store.clone(), builds.clone(), events.clone());
         let stats = Stats::spawn(store.clone(), supervisor.clone(), events.clone());
         let memory = Arc::new(crate::memory::Profiles::open(
             store.paths.state_dir.join("memory-profiles.json"),
         ));
         crate::memory::spawn_recorder(memory.clone(), supervisor.subscribe_logs());
         let history = Arc::new(crate::history::History::open(&store.paths.state_dir));
+        spawn_build_watch(store.clone(), builds.clone(), events.clone());
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             store,
@@ -69,6 +72,7 @@ impl AppState {
             events,
             memory,
             history,
+            builds,
             operations: Arc::new(RwLock::new(HashMap::new())),
             started_at: now_secs(),
             active_requests: Arc::new(AtomicU64::new(0)),
@@ -141,4 +145,42 @@ impl AppState {
     pub fn emit(&self, kind: &str, data: Value) {
         self.events.send(kind, data);
     }
+}
+
+/// Every 30 s, looks at the configured Ares program. A build there that
+/// differs from the one Ares runs is announced once as a `builds` event; it
+/// is never switched to on its own. The probe is cached by size, time and
+/// inode, so an unchanged file costs a `stat`.
+fn spawn_build_watch(store: Arc<Store>, builds: Arc<crate::builds::Builds>, events: EventBus) {
+    tokio::spawn(async move {
+        let mut announced: Option<String> = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let data = store.snapshot();
+            let Some(active) = builds.active_id() else {
+                continue;
+            };
+            let Ok(build) = crate::capabilities::probe(
+                &data.ares.binary,
+                &data.ares.working_dir,
+                &store.paths.state_dir,
+            )
+            .await
+            else {
+                continue;
+            };
+            let id = build.identity.id.clone();
+            if id != active && announced.as_deref() != Some(id.as_str()) {
+                events.send(
+                    "builds",
+                    serde_json::json!({ "new_build": {
+                        "id": id,
+                        "name": build.identity.label(),
+                        "path": data.ares.binary,
+                    }}),
+                );
+                announced = Some(id);
+            }
+        }
+    });
 }

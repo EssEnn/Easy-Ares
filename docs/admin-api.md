@@ -453,6 +453,24 @@ Read-only directory listing. Returns entries with `name`, `path`, `is_dir` and
 | `POST` | `/ares/stop` | graceful stop |
 | `POST` | `/ares/restart` | stop + start with current settings/preset |
 
+### Ares builds
+
+Ares runs from a copy in the build store (`~/.local/share/easy-ares/builds`,
+or `<home>/builds` with `--home` or `EASY_ARES_HOME`). See
+[ares-builds.md](ares-builds.md) Phase B.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/ares/builds` | `builds` (newest first: `id`, `name`, `raw_version`, `version`, `commit`, `date`, `size`, `imported_at`, `last_used_at`, `proven_at`, `crashes`, `last_crash_at`, `enabled`, `label`, `active`, `previous`, `needed_by`), `active`, `previous`, `dir`, `keep_recent`, and `source`: the program at the configured path (`id`, `name`, `stored`, `differs`, or `error`) |
+| `PUT` | `/ares/builds/{id}` | `{"enabled": bool, "label": "..."}`; the running build cannot be disabled (409) |
+| `DELETE` | `/ares/builds/{id}?force=true` | deletes the stored copy; 409 for the running build, and 409 with `needed_by` for a build a saved configuration last worked on unless `force` |
+| `POST` | `/ares/builds/{id}/activate` | an operation (`switch-build`) that restarts Ares on that build; `id` `source` stores and uses the program at the configured path. Options the build lacks are refused before Ares is stopped. A build that fails to start is not rolled back; the error names the build to switch back to. |
+
+A build is proven once a configuration has run on it without a crash (5
+minutes loaded, or a requested stop after a load). SSE `builds` events
+announce a new build at the configured path (`new_build`) and changes to the
+store.
+
 ## Doctor and version
 
 ### `GET /doctor`

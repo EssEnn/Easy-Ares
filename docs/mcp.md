@@ -102,6 +102,8 @@ them.
 | `undo_apply` `{id}` | `POST /applied/{id}/restore` + `GET /operations/{id}` | destructive |
 | `start_ares` | `POST /ares/start` | write |
 | `stop_ares` / `restart_ares` | `POST /ares/stop`, `/restart` | destructive |
+| `list_builds` | `GET /ares/builds` | read |
+| `switch_build` `{id}` | `POST /ares/builds/{id}/activate` + `GET /operations/{id}` | destructive |
 
 Details:
 
@@ -130,7 +132,8 @@ Details:
   user turns it on
 
 These stay dashboard-only. There is no tool to rotate the admin token or to
-browse the filesystem.
+browse the filesystem. An agent can switch Ares between stored builds and the
+program the user configured, but cannot disable or delete builds.
 
 ## Testing
 

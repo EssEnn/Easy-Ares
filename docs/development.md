@@ -95,6 +95,8 @@ makes it exit with code 1 that long after it starts.
 A copy of the fake with `FAKE-ARES-VARIANT:no-<a>,<b>` appended is another
 Ares build (its own hash) whose `--help` lacks `--<a>` and `--<b>`; the e2e
 tests use it for builds without an option.
+The variant `broken` answers `--version` and `--help` but exits at once when
+started, like a build that fails at startup.
 
 ## Manual test against real Ares
 

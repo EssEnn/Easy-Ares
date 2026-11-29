@@ -100,6 +100,12 @@ async fn main() {
         print!("{}", help());
         return;
     }
+    // The variant `broken` answers --version and --help but cannot serve,
+    // like a build that fails at startup.
+    if variant().as_deref() == Some("broken") {
+        eprintln!("fake-ares: this build is broken on purpose");
+        std::process::exit(3);
+    }
     let mut port = 18000u16;
     let mut host = "127.0.0.1".to_owned();
     let mut preset = None;

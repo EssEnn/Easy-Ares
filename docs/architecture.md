@@ -114,15 +114,26 @@ projector and drafter files, sizes the prompt cache from free space, and
 drops options the build lacks. It only reads; the dashboard fills a draft
 with it, and a saved configuration keeps the recommendation as metadata.
 
-### Ares builds (`src/capabilities.rs`)
+### Ares builds (`src/capabilities.rs`, `src/builds.rs`)
 
-Identifies the installed Ares binary by its SHA-256 (cached by size, mtime
+Identifies an Ares binary by its SHA-256 (cached by size, mtime
 and inode) and the version, commit and date it reports, and parses its
 `--help` into a capability record: every option with its short form, value
 kind, default, choices and group. The record is kept per build in
 `state/capabilities/`. `GET /options` marks catalog options the build does not
 take; saving a configuration, applying, and starting Ares refuse an option or
 flag the build lacks, before anything is stopped.
+
+The build store keeps a read-only copy of each build
+(`~/.local/share/easy-ares/builds/<id>/ares`) and the supervisor always starts
+Ares from the active copy, after checking its hash; the configured program is
+only where new builds are found. The supervisor reports each run's start and
+end, and the stats loop reports loaded models, so a build is marked proven
+once a configuration ran on it without a crash, and each configuration
+remembers its last good build. A check every 30 s announces a new build at
+the configured program; switching is the user's choice and is not rolled
+back. Capability checks, the hardware card and recommendations read the
+active build.
 
 ### Ares adapter (`src/ares.rs`)
 
@@ -324,12 +335,12 @@ Still planned in [auto-tune.md](auto-tune.md):
 It does not tune sampling or chat behavior, and it never enables
 `expert-prune`.
 
-## Planned: kept Ares builds
+## Planned: config compatibility across builds
 
-Build identity and per-build options are built. [ares-builds.md](ares-builds.md)
-proposes keeping a copy of every build that has loaded a config, switching
-between them with rollback, and checking configs against a new build
-(Phases B to D).
+Build identity, per-build options and the build store with switching are
+built. [ares-builds.md](ares-builds.md) proposes checking every config
+against a new build and offering migrations (Phase C), and pinning a config
+to a build (Phase D).
 
 ## Known trade-offs
 

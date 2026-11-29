@@ -26,6 +26,7 @@ fn paths(home: &std::path::Path) -> Paths {
         preset_previous: home.join("state/preset.previous.ini"),
         logs_dir: home.join("logs"),
         lock_file: home.join("easy-ares.lock"),
+        builds_dir: home.join("builds"),
     }
 }
 
@@ -244,6 +245,35 @@ async fn gateway_and_supervisor_work_against_the_fake_ares() {
             .unwrap()
             .contains("Cannot read the model file"),
         "{estimate}"
+    );
+
+    // Unloading frees memory but keeps the active configuration; with none
+    // active, loading one makes it active.
+    let active = state.store.snapshot().active.clone().expect("active");
+    let post = |path: String| {
+        client
+            .post(format!("{base}/_easy/api/v1/{path}"))
+            .header("X-Easy-Ares-Request", "1")
+            .send()
+    };
+    let unloaded = post(format!("configs/{active}/unload")).await.unwrap();
+    assert!(unloaded.status().is_success());
+    assert_eq!(
+        state.store.snapshot().active.as_deref(),
+        Some(active.as_str())
+    );
+    state
+        .store
+        .update(|data| {
+            data.active = None;
+            Ok(())
+        })
+        .unwrap();
+    let loaded = post(format!("configs/{active}/load")).await.unwrap();
+    assert!(loaded.status().is_success());
+    assert_eq!(
+        state.store.snapshot().active.as_deref(),
+        Some(active.as_str())
     );
 
     state.supervisor.stop().await.expect("stop fake Ares");
@@ -1059,6 +1089,179 @@ async fn mcp_stdio_binary_answers_a_client_session() {
     );
     assert_eq!(replies["null"]["error"]["code"], -32700);
 
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// Starts switching to build `id` and waits for the operation.
+async fn switch_build(client: &reqwest::Client, base: &str, id: &str) -> serde_json::Value {
+    let started: serde_json::Value = client
+        .post(format!("{base}/_easy/api/v1/ares/builds/{id}/activate"))
+        .header("X-Easy-Ares-Request", "1")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let op = started["operation_id"].as_str().unwrap().to_owned();
+    for _ in 0..200 {
+        let operation: serde_json::Value = client
+            .get(format!("{base}/_easy/api/v1/operations/{op}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if operation["status"] != "running" {
+            return operation;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("switching to {id} did not finish");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ares_runs_a_stored_build_and_switches_without_rollback() {
+    let (store, home) = fake_store(true);
+    let program = fake_variant(&home, "first");
+    store
+        .update(|data| {
+            data.ares.binary = program.clone();
+            data.applied = Some(Applied {
+                at: now_secs(),
+                preset_hash: String::new(),
+                configs: data.configs.clone(),
+            });
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    let builds = || async {
+        client
+            .get(format!("{base}/_easy/api/v1/ares/builds"))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    let exe = |state: &AppState| {
+        let pid = state.supervisor.state().pid.expect("Ares runs");
+        std::fs::read_link(format!("/proc/{pid}/exe")).unwrap()
+    };
+
+    // The first start stores the program and runs the copy.
+    state.supervisor.start().await.expect("start fake Ares");
+    let first = state.builds.active_id().expect("the program was stored");
+    assert_eq!(exe(&state), state.builds.binary_path(&first));
+
+    // A load followed by a requested stop proves the build.
+    let loaded = client
+        .post(format!("{base}/_easy/api/v1/configs/test-model/load"))
+        .header("X-Easy-Ares-Request", "1")
+        .send()
+        .await
+        .unwrap();
+    assert!(loaded.status().is_success());
+    wait_for("the stats loop to see the load", 10, || {
+        state.builds.run_loaded() == vec!["test-model".to_string()]
+    })
+    .await;
+    state.supervisor.stop().await.unwrap();
+    assert!(state.builds.get(&first).unwrap().proven_at.is_some());
+    assert_eq!(state.builds.last_good("test-model"), Some(first.clone()));
+
+    // Rebuilding Ares at the program path changes nothing that runs; it is
+    // reported as a new build.
+    std::fs::rename(fake_variant(&home, "second"), &program).unwrap();
+    let list = builds().await;
+    assert_eq!(list["source"]["differs"], true, "{list}");
+    assert_eq!(list["source"]["stored"], false, "{list}");
+    state.supervisor.start().await.unwrap();
+    assert_eq!(exe(&state), state.builds.binary_path(&first));
+
+    // Switching stores the new build and restarts Ares on it.
+    let done = switch_build(&client, &base, "source").await;
+    assert_eq!(done["status"], "done", "{done}");
+    let second = state.builds.active_id().unwrap();
+    assert_ne!(second, first);
+    assert_eq!(exe(&state), state.builds.binary_path(&second));
+    assert_eq!(state.builds.previous_id(), Some(first.clone()));
+
+    // A build that fails to start stays selected: nothing is rolled back.
+    std::fs::rename(fake_variant(&home, "broken"), &program).unwrap();
+    let failed = switch_build(&client, &base, "source").await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let error = failed["error"].as_str().unwrap();
+    assert!(
+        error.contains("stays selected") && error.contains(&second),
+        "{error}"
+    );
+    let broken = state.builds.active_id().unwrap();
+    assert!(broken != first && broken != second);
+    assert!(state.supervisor.state().pid.is_none());
+
+    // Switching back is one step.
+    let back = switch_build(&client, &base, &second).await;
+    assert_eq!(back["status"], "done", "{back}");
+    assert_eq!(exe(&state), state.builds.binary_path(&second));
+
+    // A disabled build is not offered; the running one cannot be disabled
+    // or deleted; one a configuration last worked on needs force.
+    let edit = |id: String, enabled: bool| {
+        client
+            .put(format!("{base}/_easy/api/v1/ares/builds/{id}"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&serde_json::json!({ "enabled": enabled }))
+            .send()
+    };
+    assert_eq!(edit(second.clone(), false).await.unwrap().status(), 409);
+    assert!(
+        edit(broken.clone(), false)
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let refused = switch_build(&client, &base, &broken).await;
+    assert!(
+        refused["error"].as_str().unwrap().contains("disabled"),
+        "{refused}"
+    );
+    let delete = |id: &str, force: bool| {
+        client
+            .delete(format!(
+                "{base}/_easy/api/v1/ares/builds/{id}{}",
+                if force { "?force=true" } else { "" }
+            ))
+            .header("X-Easy-Ares-Request", "1")
+            .send()
+    };
+    assert_eq!(delete(&second, true).await.unwrap().status(), 409);
+    // The model loads at startup, so it last worked on the second build;
+    // the first is no longer needed.
+    assert_eq!(state.builds.last_good("test-model"), Some(second.clone()));
+    let list = builds().await;
+    let row = |id: &str| {
+        list["builds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row(&second)["needed_by"], serde_json::json!(["test-model"]));
+    assert_eq!(row(&broken)["crashes"], 1);
+    assert!(delete(&first, false).await.unwrap().status().is_success());
+    assert!(!state.builds.binary_path(&first).exists());
+
+    state.supervisor.stop().await.unwrap();
     server.abort();
     let _ = std::fs::remove_dir_all(home);
 }

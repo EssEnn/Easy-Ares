@@ -124,7 +124,10 @@ async function api(path, options = {}) {
   try { data = text ? JSON.parse(text) : null; } catch { data = { error: text }; }
   if (!response.ok) {
     const message = data?.error?.message || data?.error || data?.message || response.statusText;
-    throw new Error(message);
+    const error = new Error(message);
+    error.status = response.status;
+    error.data = data;
+    throw error;
   }
   return data;
 }
@@ -300,6 +303,8 @@ function updateSideStatus() {
         ${!state.bootstrap.has_configs ? ' Create your first <a href="/configs" data-link>configuration</a>.' : ''}
         ${!state.bootstrap.has_applied ? ' Then press <em>Apply &amp; restart</em>.' : ''}
       </div>`;
+    } else if (state.newBuild && state.newBuild.id !== state.dismissedBuild) {
+      banner.innerHTML = newBuildBannerHtml(state.newBuild);
     } else {
       banner.innerHTML = '';
     }
@@ -375,12 +380,16 @@ function connectEvents() {
       if (state.status) state.status.process = event.data;
       updateSideStatus();
       if (state.page === '/') renderOverviewLive();
+    } else if (event.kind === 'builds') {
+      if (event.data.new_build) { state.newBuild = event.data.new_build; updateSideStatus(); }
+      if (state.page === '/settings') loadBuilds();
     } else if (event.kind === 'configs') {
       if (state.page === '/configs') loadConfigs().then(renderConfigs).catch(() => {});
       refreshAll();
     } else if (event.kind === 'operation') {
-      if (event.data.status === 'done') toast('Apply finished', 'success');
-      if (event.data.status === 'failed') toast(event.data.error || 'Apply failed', 'error');
+      const applying = event.data.kind === 'apply';
+      if (event.data.status === 'done') toast(applying ? 'Apply finished' : event.data.message, 'success');
+      if (event.data.status === 'failed') toast(event.data.error || (applying ? 'Apply failed' : event.data.message), 'error');
       if (state.page === '/configs') refreshConfigsSoon();
     }
   });
@@ -2211,6 +2220,12 @@ async function renderSettingsPage() {
         <div id="binary-result" class="muted small">${state.build ? `Installed build: <code>${esc(buildLabel(state.build))}</code>${state.build.date ? `, built ${esc(state.build.date)}` : ''}. Its options decide what the Configurations page offers.` : ''}</div>
       </div>
 
+      <div class="card" id="builds-card">
+        <h2>Ares builds</h2>
+        <p class="group-note muted small">Ares runs from a copy kept here, so rebuilding Ares does not change what runs until you switch. The newest 5 builds, the one Ares runs and the last build each configuration worked on are kept.</p>
+        <div id="builds-list"><p class="muted small">Loading…</p></div>
+      </div>
+
       <div class="card">
         <h2>Memory limits</h2>
         <p class="group-note muted small">Limits for Ares as a whole. Each configuration takes its share within them.</p>
@@ -2300,6 +2315,7 @@ async function renderSettingsPage() {
   $('#validate-binary')?.addEventListener('click', validateBinary);
   $('#rotate-token')?.addEventListener('click', rotateToken);
   $('#settings-form')?.addEventListener('submit', saveSettings);
+  loadBuilds();
 }
 
 async function detectBinary() {
@@ -2587,3 +2603,126 @@ function navigationReady() {
 }
 
 boot();
+
+// ---------------------------------------------------------------------------
+// Ares builds
+
+function newBuildBannerHtml(build) {
+  return `<div class="banner">
+    <span><strong>A new Ares build was found:</strong> <code>${esc(build.name || build.id)}</code>. Ares keeps running its current build until you switch.</span>
+    <a href="/settings" data-link>Review in Settings → Ares builds</a>
+    <button type="button" class="small ghost" id="dismiss-build">Dismiss</button>
+  </div>`;
+}
+
+document.addEventListener('click', (event) => {
+  if (event.target?.id !== 'dismiss-build') return;
+  state.dismissedBuild = state.newBuild?.id || null;
+  try { localStorage.setItem('easy-ares-dismissed-build', state.dismissedBuild || ''); } catch { /* optional */ }
+  updateSideStatus();
+});
+try { state.dismissedBuild = localStorage.getItem('easy-ares-dismissed-build') || null; } catch { /* optional */ }
+
+// The banner also shows a new build found before this page was opened.
+async function checkNewBuild() {
+  try {
+    const { source } = await api('/_easy/api/v1/ares/builds');
+    state.newBuild = source && source.differs && !source.stored ? source : null;
+    updateSideStatus();
+  } catch { /* the banner is optional */ }
+}
+setTimeout(checkNewBuild, 1500);
+
+function buildTags(b) {
+  const tags = [];
+  if (b.active) tags.push('<span class="tag rec">Ares runs this</span>');
+  if (b.previous) tags.push('<span class="tag">previous</span>');
+  tags.push(b.proven_at ? '<span class="tag">proven</span>' : '<span class="tag changed-tag">not proven yet</span>');
+  if (!b.enabled) tags.push('<span class="tag">disabled</span>');
+  if (b.label) tags.push(`<span class="tag">${esc(b.label)}</span>`);
+  return tags.join(' ');
+}
+
+function buildDetail(b) {
+  const crashes = b.crashes === 1 ? '1 crash' : `${b.crashes} crashes`;
+  return [
+    b.date ? `built ${b.date}` : null,
+    `stored ${when(b.imported_at)}`,
+    b.last_used_at ? `last run ${when(b.last_used_at)}` : null,
+    bytes(b.size),
+    b.crashes ? `${crashes}${b.last_crash_at ? `, last ${when(b.last_crash_at)}` : ''}` : null,
+    b.needed_by?.length ? `last worked for ${b.needed_by.join(', ')}` : null,
+  ].filter(Boolean).join(' · ');
+}
+
+async function loadBuilds() {
+  const box = $('#builds-list');
+  if (!box) return;
+  try {
+    const result = await api('/_easy/api/v1/ares/builds');
+    const source = result.source || {};
+    let notice = '';
+    if (source.error) {
+      notice = `<p class="error small">The Ares program could not be read: ${esc(source.error)}</p>`;
+    } else if (source.differs && !source.stored) {
+      notice = `<div class="banner"><span><strong>New build at the Ares program path:</strong> <code>${esc(source.name)}</code>, not used until you switch.</span> <button type="button" class="small primary" data-switch-build="source" data-name="${esc(source.name)}">Switch to it</button></div>`;
+    } else if (source.differs) {
+      notice = `<p class="muted small">The Ares program path holds <code>${esc(source.name)}</code>, a stored build Ares does not run now.</p>`;
+    }
+    const rows = result.builds.map((b) => `<li>
+        <span><span><strong>${esc(b.name)}</strong> ${buildTags(b)}</span>
+        <span class="muted small">${esc(buildDetail(b))}</span></span>
+        <span class="actions">
+          ${!b.active && b.enabled ? `<button type="button" class="small" data-switch-build="${esc(b.id)}" data-name="${esc(b.name)}">Switch to this</button>` : ''}
+          ${!b.active ? `<button type="button" class="small ghost" data-enable-build="${esc(b.id)}" data-enabled="${b.enabled}">${b.enabled ? 'Disable' : 'Enable'}</button>` : ''}
+          ${!b.active ? `<button type="button" class="small ghost danger" data-delete-build="${esc(b.id)}">Delete</button>` : ''}
+        </span></li>`).join('');
+    box.innerHTML = `${notice}${result.builds.length
+      ? `<ul class="revisions">${rows}</ul>`
+      : '<p class="muted small">No build stored yet. The Ares program is stored the first time Ares starts.</p>'}
+      <p class="muted small">Stored in <code>${esc(result.dir)}</code>.</p>`;
+    $$('[data-switch-build]', box).forEach((b) => b.addEventListener('click', () => switchBuild(b.dataset.switchBuild, b.dataset.name)));
+    $$('[data-enable-build]', box).forEach((b) => b.addEventListener('click', () => enableBuild(b.dataset.enableBuild, b.dataset.enabled !== 'true')));
+    $$('[data-delete-build]', box).forEach((b) => b.addEventListener('click', () => deleteBuild(b.dataset.deleteBuild)));
+  } catch (error) { box.innerHTML = `<p class="error small">${esc(error.message)}</p>`; }
+}
+
+async function switchBuild(id, name) {
+  if (!confirm(`Switch Ares to ${name}? Ares restarts with the configurations it runs now; requests fail for a moment. If it does not start, it stays on ${name} so you can see why, and you can switch back here.`)) return;
+  try {
+    const { operation_id: op } = await api(`/_easy/api/v1/ares/builds/${encodeURIComponent(id)}/activate`, { method: 'POST', body: {} });
+    toast(`Switching Ares to ${name}…`);
+    for (let i = 0; i < 180; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const operation = await api(`/_easy/api/v1/operations/${encodeURIComponent(op)}`);
+      if (operation.status === 'running') continue;
+      if (operation.status === 'done') state.newBuild = null;
+      updateSideStatus();
+      loadBuilds();
+      refreshAll();
+      return;
+    }
+  } catch (error) { toast(error.message, 'error'); loadBuilds(); }
+}
+
+async function enableBuild(id, enabled) {
+  try {
+    await api(`/_easy/api/v1/ares/builds/${encodeURIComponent(id)}`, { method: 'PUT', body: { enabled } });
+    loadBuilds();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function deleteBuild(id, force = false) {
+  if (!force && !confirm(`Delete build ${id}? Its stored copy goes, and Ares can no longer be switched back to it.`)) return;
+  try {
+    await api(`/_easy/api/v1/ares/builds/${encodeURIComponent(id)}${force ? '?force=true' : ''}`, { method: 'DELETE' });
+    toast(`Deleted build ${id}`);
+    loadBuilds();
+  } catch (error) {
+    if (error.status === 409 && error.data?.needed_by && !force) {
+      if (confirm(`${error.data.needed_by.join(', ')} last worked on this build. Delete it anyway?`)) deleteBuild(id, true);
+      return;
+    }
+    toast(error.message, 'error');
+  }
+}

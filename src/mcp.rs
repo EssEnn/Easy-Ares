@@ -556,6 +556,25 @@ fn tools() -> &'static [ToolSpec] {
             },
         },
         ToolSpec {
+            name: "list_builds",
+            title: "Ares builds",
+            description: "The stored Ares builds, newest first: which one Ares runs, which was before, whether each is proven (a configuration ran on it without a crash), crashes, and the configurations whose last good build it is. `source` is the program at the configured path; `differs` with `stored` false means a new build there that Ares does not run yet.",
+            effect: Read,
+            input: no_input,
+        },
+        ToolSpec {
+            name: "switch_build",
+            title: "Switch Ares build",
+            description: "Restart Ares on another stored build, or on the program at the configured path with id `source`. A build that lacks an option the applied configurations or server settings use is refused before Ares is stopped. A build that then fails to start is not rolled back: it stays selected and the error says how to switch back. Waits for the restart and returns the operation.",
+            effect: Destructive,
+            input: || {
+                object(
+                    json!({ "id": { "type": "string", "description": "A build id from list_builds, or `source`." } }),
+                    &["id"],
+                )
+            },
+        },
+        ToolSpec {
             name: "start_ares",
             title: "Start Ares",
             description: "Start Ares with the applied preset.",
@@ -876,6 +895,8 @@ impl McpServer {
             }
             "applied_history" => client.get("/applied/history").await,
             "undo_apply" => self.undo_apply(args).await,
+            "list_builds" => client.get("/ares/builds").await,
+            "switch_build" => self.switch_build(args).await,
             "start_ares" => client.post("/ares/start", json!({})).await,
             "stop_ares" => client.post("/ares/stop", json!({})).await,
             "restart_ares" => client.post("/ares/restart", json!({})).await,
@@ -1115,6 +1136,47 @@ impl McpServer {
                     return Err(format!(
                         "undo apply failed: {}",
                         serde_json::to_string_pretty(&state).unwrap_or_default()
+                    ));
+                }
+                _ if tokio::time::Instant::now() >= deadline => {
+                    return Ok(
+                        json!({ "operation": state, "note": "still running; call get_operation" }),
+                    );
+                }
+                _ => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+    }
+
+    async fn switch_build(&self, args: &Map<String, Value>) -> ToolResult {
+        let id = args
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
+            .ok_or("id must be a build id from list_builds, or source")?;
+        let started = self
+            .client
+            .post(&format!("/ares/builds/{id}/activate"), json!({}))
+            .await?;
+        let operation = started
+            .get("operation_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("switching did not return an operation id: {started}"))?
+            .to_owned();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(DEFAULT_APPLY_WAIT_SECONDS);
+        loop {
+            let state = self.client.get(&format!("/operations/{operation}")).await?;
+            match state.get("status").and_then(Value::as_str) {
+                Some("done") => return Ok(state),
+                Some("failed") => {
+                    return Err(format!(
+                        "switching builds failed: {}",
+                        state
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown error")
                     ));
                 }
                 _ if tokio::time::Instant::now() >= deadline => {

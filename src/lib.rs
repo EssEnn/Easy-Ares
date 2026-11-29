@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod ares;
+pub mod builds;
 pub mod capabilities;
 pub mod events;
 pub mod gateway;

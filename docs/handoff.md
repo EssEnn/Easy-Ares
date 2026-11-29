@@ -20,6 +20,8 @@ Easy-Ares has a working Rust MVP:
 - live VRAM/RAM estimate per configuration, calibrated on 22 real loads of
   the 27B and Flash-Next (`docs/research/memory-measurements.md`)
 - Ares build identity and the options it accepts (`ares --help`)
+- a build store: Ares runs from a stored copy, new builds are reported, the
+  user switches (no rollback), the last builds are kept
 - hardware detection and recommended runtime settings with autofill, markers
   and reset
 - undo: draft undo/redo, saved revisions, trash, earlier applies
@@ -77,6 +79,7 @@ or documentation. It is local user data.
 | MCP server | `src/mcp.rs` |
 | Memory estimate | `src/memory.rs` |
 | Ares build capabilities | `src/capabilities.rs` |
+| Stored Ares builds | `src/builds.rs` |
 | Hardware detection | `src/hardware.rs` |
 | Recommended settings | `src/recommend.rs` |
 | Revisions, trash, earlier applies | `src/history.rs` |
@@ -90,8 +93,8 @@ or documentation. It is local user data.
 
 - auto-tune Phases 3 and 4: tuning jobs and measured profiles (Phases 1
   and 2, recommended settings and undo, are done; see `docs/auto-tune.md`)
-- kept Ares builds, switching between them and config compatibility
-  (`docs/ares-builds.md` Phases B to D; Phase A is done)
+- config compatibility across Ares builds and pinning (`docs/ares-builds.md`
+  Phases C and D; Phases A and B are done)
 - request-level detailed tracing
 - TUI
 - chat playground
@@ -206,11 +209,11 @@ test oracle for the estimate.
 
 Read it before touching the config UI or store.
 
-`docs/ares-builds.md` Phase A is done: `src/capabilities.rs` identifies the
+`docs/ares-builds.md` Phases A and B are done: `src/capabilities.rs` identifies the
 installed build and its options, the dashboard and the save, apply and start
-paths use them. Phases B to D (a store of
-proven builds, switching, config compatibility) need the owner to confirm
-the proposed defaults in its section 3 first. The plan contains locked
+paths use them; `src/builds.rs` keeps the copies Ares runs from and switches
+between them. The owner's decisions are in its section 3. Phases C and D
+(config compatibility, pinning) are next on that track. The plan contains locked
 decisions; do not re-litigate them without the owner.
 
 ## Documentation map
@@ -226,7 +229,7 @@ decisions; do not re-litigate them without the owner.
 | `docs/ares-compatibility.md` | Ares assumptions and drift handling |
 | `docs/development.md` | Build/test/debug workflow |
 | `docs/auto-tune.md` | Auto-tune plan: Phases 1–2 done, Phase 3 next |
-| `docs/ares-builds.md` | Ares builds: Phase A done, B to D proposed |
+| `docs/ares-builds.md` | Ares builds: Phases A and B done, C and D proposed |
 | `docs/memory.md` | How the memory estimate works |
 | `docs/research/memory-measurements.md` | Real loads behind the estimate |
 | `docs/handoff.md` | This file |

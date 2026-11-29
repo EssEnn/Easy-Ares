@@ -55,6 +55,7 @@ pub struct Supervisor {
 
 struct SupervisorInner {
     store: Arc<Store>,
+    builds: Arc<crate::builds::Builds>,
     state: RwLock<ProcessState>,
     op: Mutex<()>,
     logs: RwLock<VecDeque<LogLine>>,
@@ -64,12 +65,13 @@ struct SupervisorInner {
 }
 
 impl Supervisor {
-    pub fn new(store: Arc<Store>, events: EventBus) -> Self {
+    pub fn new(store: Arc<Store>, builds: Arc<crate::builds::Builds>, events: EventBus) -> Self {
         let (log_tx, _) = broadcast::channel(2048);
         let (restart_tx, mut restart_rx) = mpsc::channel(8);
         let supervisor = Self {
             inner: Arc::new(SupervisorInner {
                 store,
+                builds,
                 state: RwLock::new(ProcessState::default()),
                 op: Mutex::new(()),
                 logs: RwLock::new(VecDeque::new()),
@@ -85,6 +87,11 @@ impl Supervisor {
             }
         });
         supervisor
+    }
+
+    /// The stored Ares builds this supervisor starts from.
+    pub fn builds(&self) -> &Arc<crate::builds::Builds> {
+        &self.inner.builds
     }
 
     pub fn state(&self) -> ProcessState {
@@ -236,21 +243,48 @@ impl Supervisor {
             anyhow::bail!("no applied configuration: press Apply & restart first");
         }
         let preset = self.inner.store.paths.preset.clone();
-        let binary = which(&data.ares.binary).with_context(|| {
+        which(&data.ares.binary).with_context(|| {
             format!(
                 "Ares binary not found or not executable: {}",
                 data.ares.binary
             )
         })?;
+        // Ares runs from its copy in the build store, so rebuilding Ares
+        // cannot change the program under a running Easy-Ares.
+        let saved: Vec<String> = data.configs.iter().map(|c| c.id.clone()).collect();
+        let (binary, build_id) = match self
+            .inner
+            .builds
+            .run_binary(
+                &data.ares.binary,
+                &data.ares.working_dir,
+                &self.inner.store.paths.state_dir,
+                &saved,
+            )
+            .await
+        {
+            Ok(found) => found,
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.set_state(|state| {
+                    state.desired = false;
+                    state.status = "failed".into();
+                    state.last_error = Some(message.clone());
+                });
+                self.append_log("easy-ares", message);
+                return Err(error);
+            }
+        };
+        let binary_text = binary.to_string_lossy().into_owned();
 
-        let version =
-            match crate::ares::validate_binary(&data.ares.binary, &data.ares.working_dir).await {
-                Ok(v) => Some(v.raw),
-                Err(error) => {
-                    self.append_log("easy-ares", format!("ares --version failed: {error}"));
-                    None
-                }
-            };
+        let version = match crate::ares::validate_binary(&binary_text, &data.ares.working_dir).await
+        {
+            Ok(v) => Some(v.raw),
+            Err(error) => {
+                self.append_log("easy-ares", format!("ares --version failed: {error}"));
+                None
+            }
+        };
 
         self.set_state(|state| {
             state.status = "starting".into();
@@ -265,7 +299,7 @@ impl Supervisor {
         // exit at once with "unknown option". When the build cannot be
         // probed, its own start reports the problem.
         if let Ok(build) = crate::capabilities::probe(
-            &data.ares.binary,
+            &binary_text,
             &data.ares.working_dir,
             &self.inner.store.paths.state_dir,
         )
@@ -318,6 +352,10 @@ impl Supervisor {
 
         let mut child = command.spawn().context("spawning Ares")?;
         let pid = child.id();
+        self.inner.builds.run_started(&build_id);
+        self.inner
+            .events
+            .send("builds", serde_json::json!({ "running": build_id }));
         self.set_state(|state| {
             state.pid = pid;
             state.started_at = Some(now_secs());
@@ -371,6 +409,12 @@ impl Supervisor {
                     ))
                 };
                 let ran_secs = started_at.map_or(0, |at| now_secs().saturating_sub(at));
+                // A stop Easy-Ares asked for is not a crash of the build.
+                if sup.inner.builds.run_ended(stopping) {
+                    sup.inner
+                        .events
+                        .send("builds", serde_json::json!({ "changed": true }));
+                }
                 let mut crashes = 0;
                 sup.set_state(|state| {
                     state.pid = None;

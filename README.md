@@ -50,8 +50,10 @@ How to use every page is in the [dashboard guide](docs/dashboard.md).
 - **Undo** — undo and redo while editing, the last 20 saved versions of
   each configuration, a 30-day trash for deleted ones, and undo of the last
   5 applies.
-- **Knows its Ares build** — reads the options the installed Ares accepts
-  from `ares --help`, hides the rest and refuses them before stopping Ares.
+- **Keeps Ares builds** — runs Ares from a stored copy, so rebuilding Ares
+  changes nothing until you switch; keeps the last builds to switch back to,
+  and reads the options each build accepts from `ares --help`, hiding and
+  refusing the rest before stopping Ares.
 - **MCP server** — `easy-ares mcp` lets an AI agent check status, edit
   configurations and apply them over stdio. Access and executable settings stay
   dashboard-only. See [docs/mcp.md](docs/mcp.md).
@@ -266,24 +268,24 @@ See `AGENTS.md` and `docs/development.md`.
 - [Ares compatibility](docs/ares-compatibility.md)
 - [Development](docs/development.md)
 - [Auto-tune and safe defaults — Phases 1–2 done, tuning planned](docs/auto-tune.md)
-- [Ares builds and config compatibility — Phase A done, rest proposed](docs/ares-builds.md)
+- [Ares builds and config compatibility — Phases A–B done, rest proposed](docs/ares-builds.md)
 - [Handoff](docs/handoff.md)
 - [Agent notes](AGENTS.md)
 
 ## Roadmap
 
-Done: build detection (per-build options), hardware-aware recommended
-settings with autofill and reset, and undo for edits, saves, deletes and
-applies.
+Done: build detection (per-build options), kept Ares builds with
+switching, hardware-aware recommended settings with autofill and reset, and
+undo for edits, saves, deletes and applies.
 
 Next:
 
 - Auto-tune jobs: load candidate settings, measure memory and speed, and
   create a tuned configuration ([docs/auto-tune.md](docs/auto-tune.md),
   Phases 3 and 4)
-- Kept Ares builds: keep every build that loaded a config, switch back with
-  rollback, flag configs a new build breaks
-  ([docs/ares-builds.md](docs/ares-builds.md), Phases B to D)
+- Config compatibility across builds: flag configs a new build breaks and
+  offer migrations ([docs/ares-builds.md](docs/ares-builds.md), Phases C
+  and D)
 - More detailed request/stream statistics
 - Native packaging and a systemd unit
 

@@ -43,6 +43,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/options.rs` | The complete Ares option catalog: group, scope, control, tooltip, default, restart behavior |
 | `src/ares.rs` | Small, tolerant HTTP client for Ares + binary detection/validation |
 | `src/capabilities.rs` | Ares build identity (SHA-256, version) and the options it accepts, parsed from `ares --help` |
+| `src/builds.rs` | Stored Ares builds: the copy Ares runs, proven builds, retention, switching |
 | `src/hardware.rs` | GPUs, CPU, RAM, storage and the Ares build for recommendations; hardware fingerprint |
 | `src/recommend.rs` | Safe runtime settings per model and machine, with reasons; never sampling or chat |
 | `src/history.rs` | Saved revisions, trash and earlier applies, for undo |
@@ -57,7 +58,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
 | `docs/auto-tune.md` | Auto-tune plan: safe defaults and undo (done), tuning jobs and profiles (next) |
-| `docs/ares-builds.md` | Ares builds: identity and capabilities (done), build store and compatibility (proposed) |
+| `docs/ares-builds.md` | Ares builds: identity, capabilities and the build store (done), config compatibility (proposed) |
 | `docs/handoff.md` | Current state and known issues for the next agent |
 | `docs/` | Architecture, configuration, API, compatibility, development |
 
@@ -183,6 +184,9 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - an Ares build without some options (a copy of the fake with a marker
   appended): the dashboard marks them, save and apply refuse them before Ares
   is stopped, a start with an unsupported server flag is refused
+- the build store: Ares runs from a stored copy, a rebuild at the program
+  path is reported and used only after a switch, a build that fails to start
+  stays selected (no rollback) and switching back restarts Ares
 
 When changing the supervisor, add a test for the failure path. When changing
 the preset renderer, add a golden-style assertion.
@@ -227,10 +231,12 @@ future tuning fixtures stay in Rust.
   model files.
 - The remote is `https://github.com/EssEnn/Easy-Ares`.
 
-## Planned: Ares builds and capabilities
+## Ares builds and capabilities
 
 `docs/ares-builds.md` is the design for Ares builds. Phase A (build identity
-and the options a build accepts, `src/capabilities.rs`) is done; auto-tune
-uses its capability record. Phases B to D (keeping proven builds, switching,
-config compatibility) are proposed; their defaults in section 3 are to
-confirm with the owner.
+and the options a build accepts, `src/capabilities.rs`) and Phase B (the
+build store and switching, `src/builds.rs`) are done; section 3 has the
+owner's decisions. Ares always runs from a stored copy: anything that needs
+the running build uses `Builds::current_binary`, not `ares.binary`. A failed
+switch is deliberately not rolled back. Phases C and D (config
+compatibility, pinning) are proposed.

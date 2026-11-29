@@ -73,6 +73,9 @@ pub fn router() -> Router<AppState> {
         .route("/ares/start", post(start_ares))
         .route("/ares/stop", post(stop_ares))
         .route("/ares/restart", post(restart_ares))
+        .route("/ares/builds", get(list_builds))
+        .route("/ares/builds/{id}", put(edit_build).delete(delete_build))
+        .route("/ares/builds/{id}/activate", post(activate_build))
         .route("/doctor", get(doctor))
         .route("/version", get(version))
 }
@@ -678,23 +681,26 @@ async fn load_config(State(state): State<AppState>, Path(id): Path<String>) -> R
     }
     let client = AresClient::from_settings(&state.store.snapshot());
     match client.load(&id).await {
-        Ok(()) => Json(json!({ "success": true })).into_response(),
-        Err(error) => json_error(StatusCode::BAD_GATEWAY, &error.to_string()),
-    }
-}
-
-async fn unload_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let client = AresClient::from_settings(&state.store.snapshot());
-    match client.unload(&id).await {
         Ok(()) => {
+            // With nothing active, the model just loaded is what Ares serves.
             let _ = state.store.update(|data| {
-                if data.active.as_deref() == Some(id.as_str()) {
-                    data.active = None;
+                if data.active.is_none() {
+                    data.active = Some(id.clone());
                 }
                 Ok(())
             });
             Json(json!({ "success": true })).into_response()
         }
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, &error.to_string()),
+    }
+}
+
+/// Unloading frees memory but keeps the active configuration: active is the
+/// one chosen to serve first, and it loads again at its next request.
+async fn unload_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let client = AresClient::from_settings(&state.store.snapshot());
+    match client.unload(&id).await {
+        Ok(()) => Json(json!({ "success": true })).into_response(),
         Err(error) => json_error(StatusCode::BAD_GATEWAY, &error.to_string()),
     }
 }
@@ -1023,6 +1029,13 @@ async fn put_settings(
         || old.ares.server.timeout != payload.ares.server.timeout
         || old.server.api_key != server.api_key;
     let listen_changed = old.server.listen != server.listen;
+    // Choosing another Ares program is choosing its build: the next start
+    // stores it and runs it, and the build before stays to switch back to.
+    if old.ares.binary != payload.ares.binary
+        && let Err(error) = state.builds.clear_active()
+    {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}"));
+    }
     match state.store.update(|data| {
         data.server = server.clone();
         data.ui = payload.ui.clone();
@@ -1061,7 +1074,7 @@ async fn rotate_token(State(state): State<AppState>) -> Response {
 async fn current_build(state: &AppState) -> Option<std::sync::Arc<crate::capabilities::Build>> {
     let data = state.store.snapshot();
     match crate::capabilities::probe(
-        &data.ares.binary,
+        &state.builds.current_binary(&data.ares.binary),
         &data.ares.working_dir,
         &state.store.paths.state_dir,
     )
@@ -1180,7 +1193,7 @@ fn build_only_option(flag: &crate::capabilities::Flag) -> Value {
 async fn check_options(State(state): State<AppState>) -> Response {
     let data = state.store.snapshot();
     let build = match crate::capabilities::probe(
-        &data.ares.binary,
+        &state.builds.current_binary(&data.ares.binary),
         &data.ares.working_dir,
         &state.store.paths.state_dir,
     )
@@ -1702,7 +1715,7 @@ async fn read_hardware(state: &AppState) -> crate::hardware::Hardware {
     let data = state.store.snapshot();
     let cache = expand_path(&shared_cache_dir(&data), None);
     crate::hardware::read(
-        &data.ares.binary,
+        &state.builds.current_binary(&data.ares.binary),
         &data.ares.working_dir,
         &state.store.paths.state_dir,
         &cache,
@@ -1846,4 +1859,235 @@ pub async fn memory_estimate(
     })
     .await;
     result.unwrap_or_else(|error| crate::memory::Estimate::failed(&error.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// Ares builds (docs/ares-builds.md Phase B)
+
+fn saved_ids(data: &crate::store::FileData) -> Vec<String> {
+    data.configs.iter().map(|c| c.id.clone()).collect()
+}
+
+/// The program at the configured path, against the stored builds.
+async fn source_build(state: &AppState) -> Value {
+    let data = state.store.snapshot();
+    match crate::capabilities::probe(
+        &data.ares.binary,
+        &data.ares.working_dir,
+        &state.store.paths.state_dir,
+    )
+    .await
+    {
+        Ok(build) => {
+            let id = build.identity.id.clone();
+            json!({
+                "path": data.ares.binary,
+                "id": id,
+                "name": build.identity.label(),
+                "raw_version": build.identity.raw_version,
+                "stored": state.builds.get(&id).is_some(),
+                "differs": state.builds.active_id().is_some_and(|a| a != id),
+            })
+        }
+        Err(error) => json!({ "path": data.ares.binary, "error": format!("{error:#}") }),
+    }
+}
+
+async fn list_builds(State(state): State<AppState>) -> Response {
+    let data = state.store.snapshot();
+    let saved = saved_ids(&data);
+    let active = state.builds.active_id();
+    let previous = state.builds.previous_id();
+    let builds: Vec<Value> = state
+        .builds
+        .list()
+        .into_iter()
+        .map(|record| {
+            let mut value = serde_json::to_value(&record).unwrap_or_default();
+            value["name"] = json!(record.name());
+            value["active"] = json!(active.as_deref() == Some(record.id.as_str()));
+            value["previous"] = json!(previous.as_deref() == Some(record.id.as_str()));
+            value["needed_by"] = json!(state.builds.needed_by(&record.id, &saved));
+            value
+        })
+        .collect();
+    Json(json!({
+        "builds": builds,
+        "active": active,
+        "previous": previous,
+        "dir": state.builds.dir(),
+        "keep_recent": crate::builds::KEEP_RECENT,
+        "source": source_build(&state).await,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct EditBuild {
+    enabled: Option<bool>,
+    label: Option<String>,
+}
+
+async fn edit_build(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(edit): Json<EditBuild>,
+) -> Response {
+    if edit.enabled == Some(false) && state.builds.active_id().as_deref() == Some(id.as_str()) {
+        return json_error(
+            StatusCode::CONFLICT,
+            "the build Ares runs cannot be disabled; switch to another build first",
+        );
+    }
+    let mut record = None;
+    if let Some(enabled) = edit.enabled {
+        match state.builds.set_enabled(&id, enabled) {
+            Ok(r) => record = r,
+            Err(error) => {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}"));
+            }
+        }
+    }
+    if let Some(label) = &edit.label {
+        match state.builds.set_label(&id, label) {
+            Ok(r) => record = r,
+            Err(error) => {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}"));
+            }
+        }
+    }
+    let Some(record) = record.or_else(|| state.builds.get(&id)) else {
+        return json_error(StatusCode::NOT_FOUND, "build not found");
+    };
+    state.events.send("builds", json!({ "changed": id }));
+    Json(json!({ "success": true, "build": record })).into_response()
+}
+
+#[derive(Deserialize)]
+struct DeleteBuildQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn delete_build(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<DeleteBuildQuery>,
+) -> Response {
+    let saved = saved_ids(&state.store.snapshot());
+    match state.builds.delete(&id, &saved, query.force) {
+        Ok(Ok(())) => {
+            state.events.send("builds", json!({ "deleted": id }));
+            Json(json!({ "success": true })).into_response()
+        }
+        Ok(Err(crate::builds::DeleteRefusal::NotFound)) => {
+            json_error(StatusCode::NOT_FOUND, "build not found")
+        }
+        Ok(Err(crate::builds::DeleteRefusal::Active)) => json_error(
+            StatusCode::CONFLICT,
+            "Ares runs this build; switch to another build before deleting it",
+        ),
+        Ok(Err(crate::builds::DeleteRefusal::Needed(configs))) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!(
+                    "{} last ran on this build; delete it anyway with force",
+                    configs.join(", ")
+                ),
+                "needed_by": configs,
+            })),
+        )
+            .into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
+    }
+}
+
+/// Switches Ares to a stored build, or to the program at the configured
+/// path with `source`. An operation like apply. A build that lacks an option
+/// the applied configurations or server settings use is refused before Ares
+/// is stopped; a build that then fails to start is not rolled back.
+async fn activate_build(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let operation = state.start_operation("switch-build", None);
+    let state2 = state.clone();
+    let operation2 = operation.clone();
+    tokio::spawn(async move {
+        match do_switch_build(&state2, &id).await {
+            Ok(message) => state2.update_operation(&operation2, "done", &message, None),
+            Err(error) => state2.update_operation(
+                &operation2,
+                "failed",
+                "switching builds failed",
+                Some(format!("{error:#}")),
+            ),
+        }
+        state2.events.send("builds", json!({ "changed": true }));
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "operation_id": operation })),
+    )
+        .into_response()
+}
+
+async fn do_switch_build(state: &AppState, target: &str) -> anyhow::Result<String> {
+    let data = state.store.snapshot();
+    let record = if target == "source" {
+        state
+            .builds
+            .import(
+                &data.ares.binary,
+                &data.ares.working_dir,
+                &state.store.paths.state_dir,
+            )
+            .await?
+    } else {
+        state
+            .builds
+            .get(target)
+            .ok_or_else(|| anyhow::anyhow!("build '{target}' is not stored"))?
+    };
+    let name = record.name();
+    if !record.enabled {
+        anyhow::bail!("{name} is disabled; enable it in Settings → Ares builds first");
+    }
+    let previous = state.builds.active_id();
+    if previous.as_deref() == Some(record.id.as_str()) {
+        return Ok(format!("{name} is already the running build"));
+    }
+    // Refuse what the target build does not take before Ares is stopped.
+    let binary = state.builds.binary_path(&record.id);
+    let build = crate::capabilities::probe(
+        &binary.to_string_lossy(),
+        &data.ares.working_dir,
+        &state.store.paths.state_dir,
+    )
+    .await?;
+    if let Some(applied) = &data.applied {
+        for config in &applied.configs {
+            crate::capabilities::check_config(config, &build)?;
+        }
+    }
+    let args = preset::build_args(&data, &state.store.paths.preset, preset::active_vram(&data))?;
+    crate::capabilities::check_args(&args, &build)?;
+
+    state.builds.set_active(&record.id)?;
+    state.builds.prune(&saved_ids(&data));
+    // Start Ares when it runs, or when its last start failed (switching back
+    // from a build that did not start); a stopped Ares stays stopped.
+    let process = state.supervisor.state();
+    if !(process.desired || process.pid.is_some() || process.status == "failed") {
+        return Ok(format!(
+            "{name} is selected; Ares runs it at its next start"
+        ));
+    }
+    let back = previous
+        .and_then(|id| state.builds.get(&id))
+        .map(|r| format!(" Switch back to {} in Settings → Ares builds.", r.name()))
+        .unwrap_or_default();
+    state.supervisor.restart().await.map_err(|error| {
+        anyhow::anyhow!(
+            "Ares did not start on {name}: {error:#}. The build stays selected and nothing was rolled back.{back}"
+        )
+    })?;
+    Ok(format!("Switched to {name}"))
 }

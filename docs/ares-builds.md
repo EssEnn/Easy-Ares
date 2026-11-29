@@ -1,11 +1,12 @@
 # Ares builds, capabilities and config compatibility
 
-> **Status: Phase A done; Phases B to D proposed.** This document is the plan
-> for making Easy-Ares aware of *which* Ares build it runs. Phase A (build
-> identity and the options a build accepts) is implemented in
-> `src/capabilities.rs`; section 17 says what it covers. The build store,
-> switching, config compatibility and pinning (Phases B to D) are planned,
-> and their defaults in section 3 are still to confirm with the owner.
+> **Status: Phases A and B done; C and D proposed.** This document is the
+> plan for making Easy-Ares aware of *which* Ares build it runs. Phase A
+> (build identity and the options a build accepts, `src/capabilities.rs`)
+> and Phase B (the build store and switching, `src/builds.rs`) are
+> implemented; section 17 says what each covers and where Phase B differs
+> from sections 9 and 10. Config compatibility and pinning (Phases C and D)
+> are planned.
 
 All admin routes in this document are under `/_easy/api/v1`.
 
@@ -54,17 +55,17 @@ From the owner:
 | Keep a copy of an Ares build once a model has run on it | Yes |
 | The user can choose the original or the updated build | Yes |
 
-Proposed defaults, to confirm with the owner before implementation:
+Confirmed by the owner (2026-11-29):
 
-| Question | Proposal |
+| Question | Decision |
 |---|---|
-| When is a build "proven"? | When a config reaches `loaded` status in Ares' `/v1/models` on that build |
-| Is a new build adopted automatically? | No. Easy-Ares reports it and shows a compatibility check; the user switches |
-| Fallback if the new build fails to start the preset | Automatic rollback to the previous build and preset (same as apply today) |
-| How many unused builds are kept | 5, plus every build that is active, previous, or a config's last known good |
-| Per-config build pinning | Later phase; first version has one server-wide active build |
+| When is a build "proven"? | When a config has loaded on it and Ares has not crashed while using it: proven after 5 minutes with a model loaded, or at a requested stop or restart after a load. A model being swapped out or unloaded, or the user stopping Ares, is not a crash. A later crash is counted and shown on the build. |
+| Is a new build adopted automatically? | No. Easy-Ares reports it; the user switches. Choosing another program in Settings → Ares program is such a switch. |
+| Fallback if the new build fails to start | **None.** The user may be trying settings out, so nothing is reset behind their back: the build stays selected, the error and log tail are shown, and the previous build is one click away. Before stopping Ares, a switch still refuses a build that lacks an option the applied configs or server settings use. |
+| Which builds are kept | The newest 5, the active build, and every build that is a saved config's last known good build. Settings → Ares builds lists them, and each can be disabled (kept, but not offered for switching), enabled again, or deleted. |
+| Per-config build pinning | Later phase; one server-wide active build |
 | Where builds are stored | `~/.local/share/easy-ares/builds/`, or `<EASY_ARES_HOME>/builds/` when set |
-| Migration of renamed/removed options | Proposed as a diff, applied only on user confirmation, undoable |
+| Migration of renamed/removed options | Phase C: proposed as a diff, applied only on user confirmation, undoable |
 
 ## 4. Non-goals
 
@@ -601,16 +602,41 @@ This phase should land **before auto-tune Phase 1**, which depends on it.
 
 ### Phase B — Build store and switching
 
-Deliver: store layout, copy-on-first-proven-load, run from the stored copy,
-new-build detection, builds page, activate with rollback, retention,
-first-run import.
+**Status: done (2026-11-29).** `src/builds.rs`, the routes under
+`/ares/builds`, Settings → Ares builds, a new-build banner, and the MCP
+tools `list_builds` and `switch_build`. It follows the owner's decisions in
+section 3, which differ from the first proposal in sections 9 and 10:
 
-Acceptance:
+- Ares **always** runs from a copy in the store, not only after a build is
+  proven. The configured program is copied at the first start (or when
+  another program is chosen in Settings) and the copy is checked against its
+  hash before every start. A build is then marked proven by the rule in
+  section 3; until then it shows "not proven yet".
+- A failed switch is **not rolled back**: the build stays selected, the error
+  names the build to switch back to, and switching back also starts Ares.
+  Options the target build lacks are still refused before Ares is stopped.
+- Retention: the newest 5, the active build, and each saved configuration's
+  last good build. Builds can be disabled (kept, not offered), enabled again
+  and deleted; deleting a build a configuration last worked on asks first.
+- Layout: `<builds>/<id>/ares` (mode `0555`), `<builds>/<id>/build.json`,
+  `<builds>/index.json` (active, previous, last good build per
+  configuration). The parsed help stays in `<state>/capabilities/`.
+- No new settings keys: the active build lives in `index.json`, so saving
+  Settings cannot overwrite it; `keep_unreferenced_builds`, `auto_fallback`
+  and `on_new_build` are fixed by the decisions above.
+- New builds are noticed by a check of the configured program every 30 s
+  (a `stat`; hashed only when it changed), sent as a `builds` event, and
+  shown in a banner and in Settings → Ares builds.
+
+Not yet: labels in the dashboard (the API takes them), and recording the
+build in the applied snapshot so undo of an apply also restores the build.
+
+Acceptance (covered by `ares_runs_a_stored_build_and_switches_without_rollback`):
 
 - rebuilding Ares does not change the running binary
-- the user can switch between two stored builds, and a failed switch rolls
-  back to the previous build and preset
-- retention keeps protected builds
+- the user can switch between stored builds; a build that fails to start
+  stays selected and switching back is one step
+- retention keeps the active build and what configurations need
 
 ### Phase C — Config compatibility and migration
 

@@ -227,6 +227,22 @@ impl Stats {
                     }
                 }
 
+                // A build is proven once a model has run on it without a crash.
+                if snapshot.process.pid.is_some() {
+                    let loaded: Vec<String> = snapshot
+                        .models
+                        .iter()
+                        .filter(|m| m.loaded)
+                        .map(|m| m.id.clone())
+                        .collect();
+                    if supervisor.builds().observe_loaded(&loaded) {
+                        let saved: Vec<String> =
+                            data.configs.iter().map(|c| c.id.clone()).collect();
+                        supervisor.builds().prune(&saved);
+                        events.send("builds", serde_json::json!({ "changed": true }));
+                    }
+                }
+
                 // GPU sampling is a blocking driver call; do it at most
                 // every two seconds, and not on the async worker.
                 let now = now_secs();

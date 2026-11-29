@@ -232,6 +232,10 @@ Server options are edited in Settings and are never hidden.
   configuration), and every apply keeps the preset it replaced in
   `state/applied-history.json` (the last 5). None of these are in the
   settings file.
+- Ares builds are kept in `~/.local/share/easy-ares/builds/` (or
+  `<home>/builds/` with `--home` or `EASY_ARES_HOME`): a read-only copy per
+  build, and `index.json` with the build Ares runs. `ares.binary` is the
+  program new builds are taken from.
 - The settings file can be exported/imported through the API. Treat it as a
   secret because it contains tokens and API keys.
 
