@@ -967,6 +967,9 @@ pub struct Environment<'a> {
     pub devices: Vec<u32>,
     /// The VRAM cap that would apply: an exclusive cap or the server's.
     pub vram_cap: Option<&'a str>,
+    /// Where the cap is set, for the budget text: "Settings" or "this
+    /// configuration's exclusive VRAM limit".
+    pub cap_source: &'a str,
     pub server_ram_limit: Option<u64>,
 }
 
@@ -1038,13 +1041,26 @@ fn vram_budget(env: &Environment) -> Result<(u64, String), String> {
         let free = usable_total.saturating_sub(others).saturating_sub(held);
         let device_plan = match cap_for(env.vram_cap, gpu.index) {
             Some(cap) => {
-                parts.push(format!(
-                    "{}: cap {}, {} used by other programs",
-                    gpu.name,
-                    gib(cap),
-                    gib(others)
-                ));
-                free.min(cap.saturating_sub(held))
+                let capped = cap.saturating_sub(held);
+                parts.push(if free < capped {
+                    format!(
+                        "{}: the {} VRAM limit from {}, but other programs use {}, which leaves {}",
+                        gpu.name,
+                        gib(cap),
+                        env.cap_source,
+                        gib(others),
+                        gib(free)
+                    )
+                } else {
+                    format!(
+                        "{}: the {} VRAM limit from {}, less {} the engine holds",
+                        gpu.name,
+                        gib(cap),
+                        env.cap_source,
+                        gib(held)
+                    )
+                });
+                free.min(capped)
             }
             None => {
                 let sixteenth = gpu.total / 16;
@@ -1066,7 +1082,14 @@ fn vram_budget(env: &Environment) -> Result<(u64, String), String> {
         };
         plan += device_plan.saturating_sub(UNRESERVED);
     }
-    Ok((plan, parts.join("; ")))
+    Ok((
+        plan,
+        format!(
+            "{}, and the {} Ares keeps free",
+            parts.join("; "),
+            gib(UNRESERVED)
+        ),
+    ))
 }
 
 pub fn estimate(
@@ -1670,6 +1693,7 @@ mod tests {
             measured: None,
             devices: Vec::new(),
             vram_cap: cap,
+            cap_source: "Settings",
             server_ram_limit: None,
         }
     }

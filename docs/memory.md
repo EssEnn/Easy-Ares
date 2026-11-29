@@ -60,6 +60,12 @@ The budget follows Ares' own rules (Ares `docs/user/hardware.md#vram`), from
   the card for a display and up to a sixteenth for other programs;
 - less the 256 MiB Ares leaves unreserved.
 
+The panel names the limit and where it is set (Settings, or the
+configuration's exclusive VRAM limit), and says when other programs leave
+less than the limit. The largest context that fits, the starting-point
+cards and the "fits up to" marker under the context slider all use this
+budget.
+
 RAM: the configuration's `ram`, else the server's RAM limit, else what the
 machine has available (plus what the running Ares holds), less a 512 MiB
 headroom.

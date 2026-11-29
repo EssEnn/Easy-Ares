@@ -50,6 +50,10 @@ pub struct GpuStats {
     pub power_w: Option<f64>,
     pub fan: Option<f64>,
     pub clock_mhz: Option<f64>,
+    /// What the running Ares process holds on this GPU.
+    pub ares_memory: Option<u64>,
+    /// What the driver reserves; not available to any program.
+    pub reserved_memory: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -60,6 +64,8 @@ pub struct HostStats {
     pub swap_total: u64,
     pub cpu_usage: f64,
     pub load1: f64,
+    /// RAM the running Ares process holds.
+    pub ares_ram: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -228,9 +234,11 @@ impl Stats {
                     .as_ref()
                     .is_none_or(|(at, _, _)| now.saturating_sub(*at) >= 2)
                 {
-                    let (gpus, error) = tokio::task::spawn_blocking(sample_gpus)
-                        .await
-                        .unwrap_or((Vec::new(), Some("GPU sampling task failed".into())));
+                    let pid = snapshot.process.pid;
+                    let (gpus, error) =
+                        tokio::task::spawn_blocking(move || sample_gpus_with_ares(pid))
+                            .await
+                            .unwrap_or((Vec::new(), Some("GPU sampling task failed".into())));
                     gpu_cache = Some((now, gpus, error));
                 }
                 if let Some((_, gpus, error)) = &gpu_cache {
@@ -242,6 +250,10 @@ impl Stats {
                     if tick.is_multiple_of(2) {
                         sys.refresh_memory();
                         sys.refresh_cpu_usage();
+                        if let Some(pid) = snapshot.process.pid {
+                            let pid = sysinfo::Pid::from_u32(pid);
+                            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+                        }
                     }
                     snapshot.host = HostStats {
                         ram_used: sys.used_memory(),
@@ -252,6 +264,11 @@ impl Stats {
                         load1: sysinfo::System::load_average()
                             .map(|l| l.one)
                             .unwrap_or(0.0),
+                        ares_ram: snapshot
+                            .process
+                            .pid
+                            .and_then(|pid| sys.process(sysinfo::Pid::from_u32(pid)))
+                            .map(|p| p.memory()),
                     };
                 }
 
@@ -516,6 +533,21 @@ fn percentile_ms(metrics: &Metrics, name: &str, p: f64) -> Option<f64> {
     None
 }
 
+/// GPU readings plus, from the memory module's per-process query, what the
+/// running Ares and the driver hold on each GPU. Blocking.
+fn sample_gpus_with_ares(ares_pid: Option<u32>) -> (Vec<GpuStats>, Option<String>) {
+    let (mut gpus, error) = sample_gpus();
+    if let Ok(readings) = crate::memory::read_gpus(ares_pid) {
+        for gpu in &mut gpus {
+            if let Some(r) = readings.iter().find(|r| r.index == gpu.index) {
+                gpu.ares_memory = Some(r.ares_used);
+                gpu.reserved_memory = Some(r.reserved);
+            }
+        }
+    }
+    (gpus, error)
+}
+
 fn sample_gpus() -> (Vec<GpuStats>, Option<String>) {
     let output = std::process::Command::new("nvidia-smi")
         .args([
@@ -550,6 +582,8 @@ fn sample_gpus() -> (Vec<GpuStats>, Option<String>) {
             power_w: number(fields[6]),
             fan: number(fields[7]),
             clock_mhz: number(fields[8]),
+            ares_memory: None,
+            reserved_memory: None,
         });
     }
     (gpus, None)

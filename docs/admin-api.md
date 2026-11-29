@@ -95,10 +95,12 @@ second after startup.
       "memory_used": 15833497600,
       "memory_total": 17171480576,
       "temperature": 65.0,
-      "power_w": 280.0
+      "power_w": 280.0,
+      "ares_memory": 14537457664,
+      "reserved_memory": 399507456
     }
   ],
-  "host": { "ram_used": 6883336192, "ram_total": 67224457216, "cpu_usage": 3.4 },
+  "host": { "ram_used": 6883336192, "ram_total": 67224457216, "cpu_usage": 3.4, "ares_ram": 3971350528 },
   "warnings": []
 }
 ```

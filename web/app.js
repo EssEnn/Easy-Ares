@@ -151,6 +151,20 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () 
 // ---------------------------------------------------------------------------
 // Layout
 
+const svg = (path) => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+const NAV_ICONS = {
+  overview: svg('<path d="M3 12h4l3-8 4 16 3-8h4"></path>'),
+  configs: svg('<path d="M4 6h16M4 12h16M4 18h10"></path>'),
+  settings: svg('<circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"></path>'),
+  logs: svg('<path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5"></path>'),
+};
+
+// Controls beside the page title; each page sets its own.
+function setPageActions(html = '') {
+  const slot = $('#page-actions');
+  if (slot) slot.innerHTML = html;
+}
+
 function shell() {
   const app = $('#app');
   app.innerHTML = `
@@ -160,16 +174,21 @@ function shell() {
           <span class="brand-mark">A</span>
           <span><strong>Easy-Ares</strong><small>Ares control plane</small></span>
         </a>
-        <nav>
-          <a href="/" data-link data-nav="/">Overview</a>
-          <a href="/configs" data-link data-nav="/configs">Configurations</a>
-          <a href="/settings" data-link data-nav="/settings">Settings</a>
-          <a href="/logs" data-link data-nav="/logs">Logs</a>
+        <nav aria-label="Main">
+          <a href="/" data-link data-nav="/">${NAV_ICONS.overview}Overview</a>
+          <a href="/configs" data-link data-nav="/configs">${NAV_ICONS.configs}Configurations</a>
+          <a href="/settings" data-link data-nav="/settings">${NAV_ICONS.settings}Settings</a>
+          <a href="/logs" data-link data-nav="/logs">${NAV_ICONS.logs}Logs</a>
         </nav>
         <div class="sidebar-foot">
-          <div id="side-status" class="status-pill">Ares: unknown</div>
-          <div class="muted small" id="side-version"></div>
-          <button id="theme-toggle" class="icon-button" title="Theme">◐</button>
+          <div class="side-card">
+            <div id="side-status" class="side-status"><span class="dot"></span>Ares: unknown</div>
+            <span class="muted small" id="side-detail"></span>
+          </div>
+          <div class="side-meta">
+            <span class="muted small" id="side-version"></span>
+            <button id="theme-toggle" class="icon-button ghost" title="Switch theme" aria-label="Switch theme">◐</button>
+          </div>
         </div>
       </aside>
       <section class="main">
@@ -179,7 +198,8 @@ function shell() {
             <div class="muted" id="page-subtitle"></div>
           </div>
           <div class="top-actions">
-            <button id="refresh" class="ghost">Refresh</button>
+            <div id="page-actions" class="page-actions"></div>
+            <button id="refresh" class="ghost" title="Reload status from Easy-Ares">Refresh</button>
           </div>
         </header>
         <div id="setup-banner"></div>
@@ -223,6 +243,14 @@ function navigate(path, push = true) {
   render();
 }
 
+// Page actions are part of the page, so clear them whenever it changes.
+function clearPageActionsFor(page) {
+  if (state.actionsPage !== page) {
+    setPageActions();
+    state.actionsPage = page;
+  }
+}
+
 async function refreshAll() {
   try {
     state.bootstrap = await fetch('/_easy/api/v1/bootstrap').then((r) => r.json());
@@ -238,8 +266,18 @@ function updateSideStatus() {
   const process = state.stats?.process || state.status?.process;
   const pill = $('#side-status');
   if (pill && process) {
-    pill.textContent = `Ares: ${process.status}`;
-    pill.className = `status-pill ${process.status}`;
+    const word = process.status === 'running' ? 'Ares running' : `Ares ${process.status || 'unknown'}`;
+    pill.innerHTML = `<span class="dot ${esc(process.status)}"></span>${esc(word)}`;
+    const active = state.stats?.active_config || state.status?.active;
+    const loaded = (state.stats?.models || []).find((m) => m.id === active);
+    const build = (process.version || '').match(/\(([0-9a-f]{6,})/)?.[1];
+    const detail = $('#side-detail');
+    if (detail) {
+      detail.textContent = [
+        active ? `${active}${loaded ? ` ${loaded.status}` : ''}` : 'no active configuration',
+        build ? `build ${build}` : null,
+      ].filter(Boolean).join(' · ');
+    }
   }
   const version = $('#side-version');
   if (version) version.textContent = `Easy-Ares ${state.bootstrap?.version || ''}`;
@@ -342,6 +380,7 @@ function connectLogs() {
 // Router render
 
 function render() {
+  clearPageActionsFor(state.page);
   updateSideStatus();
   if (state.page === '/') renderOverview();
   else if (state.page === '/configs') renderConfigsPage();
@@ -355,6 +394,7 @@ function render() {
 
 function renderOverview() {
   const view = $('#view');
+  overviewActions();
   if (!state.stats) {
     view.innerHTML = `<div class="empty">Waiting for the first statistics sample…</div>`;
     return;
@@ -380,30 +420,136 @@ function renderOverviewLive() {
   window.scrollTo(0, scroll);
 }
 
-// The configuration Ares serves, with the settings that shape it, so the
-// Overview says in one line what is running.
-function nowServingHtml(activeId, process) {
+const CHART_WINDOWS = [[60, '1 min'], [300, '5 min'], [1800, '30 min']];
+
+// The chart window switch beside the page title. It changes this view only;
+// the default is Chart history in Settings.
+function overviewActions() {
+  const current = state.chartWindow || 300;
+  const windows = CHART_WINDOWS.some(([seconds]) => seconds === current)
+    ? CHART_WINDOWS
+    : [...CHART_WINDOWS, [current, current < 120 ? `${current} s` : `${Math.round(current / 60)} min`]].sort((a, b) => a[0] - b[0]);
+  setPageActions(`<div class="segmented" role="group" aria-label="Chart window">
+    ${windows.map(([seconds, label]) => `<button type="button" data-window="${seconds}" class="${seconds === current ? 'on' : ''}" aria-pressed="${seconds === current}">${label}</button>`).join('')}
+  </div>`);
+  $$('#page-actions [data-window]').forEach((button) => button.addEventListener('click', () => {
+    state.chartWindow = Number(button.dataset.window);
+    overviewActions();
+    renderOverviewLive();
+  }));
+}
+
+// The configuration Ares serves, with the settings that shape it and the
+// controls for the process, so the Overview says in one place what is running.
+function nowServingHtml(activeId, process, model) {
   const config = state.configs.find((c) => c.id === activeId);
-  if (!config) return '';
+  const running = process.status === 'running';
+  const controls = `
+    ${running ? '<button type="button" id="stop-ares">Stop</button>' : '<button type="button" id="start-ares">Start</button>'}
+    <button type="button" id="restart-ares">Restart Ares</button>
+    ${model?.loaded ? '<button type="button" id="unload-active">Unload</button>' : ''}`;
+  if (!config) {
+    return `<section class="card now-serving" aria-label="Ares">
+      <div><span class="eyebrow">Ares ${esc(process.status || 'stopped')}</span>
+        <strong class="now-name">No active configuration</strong>
+        <span class="muted small">Pick one on the Configurations page and press Activate.</span></div>
+      <div class="actions">${controls}<a class="button-link" href="/configs" data-link>Configurations</a></div>
+    </section>`;
+  }
   const o = config.options || {};
   const list = (v) => (Array.isArray(v) ? v.join(',') : v);
+  const cap = config.exclusive_vram || state.settings?.ares?.server?.vram;
   const facts = [
     o.context ? `context ${Number(o.context).toLocaleString()}` : 'context: fills free VRAM',
     `parallel ${o.parallel ?? 4}`,
     `K/V ${o.kv || 'q8'}`,
     o.drafters ? `drafters ${list(o.drafters)}` : null,
     o.ram ? `RAM ${o.ram}` : null,
-    config.exclusive_vram ? `exclusive VRAM ${config.exclusive_vram}` : null,
+    cap ? `${config.exclusive_vram ? 'exclusive VRAM' : 'VRAM cap'} ${cap}` : null,
     o.mmproj ? 'images on' : null,
   ].filter(Boolean);
-  const running = process.status === 'running';
+  const label = running ? (model?.loaded ? 'Now serving' : `Active · ${model?.status || 'not loaded'}`) : `Ares ${process.status || 'stopped'}`;
   return `<section class="card now-serving" aria-label="Now serving">
     <div>
-      <span class="eyebrow">${running ? 'Now serving' : `Ares ${esc(process.status || 'stopped')}`}</span>
+      <span class="eyebrow">${esc(label)}</span>
       <strong class="now-name">${esc(config.name || config.id)}</strong>
       <span class="mono muted small">${esc(facts.join(' · '))}</span>
     </div>
-    <a class="button-link" href="/configs" data-link>Edit configuration</a>
+    <div class="actions">${controls}<a class="button-link" href="/configs" data-link>Edit configuration</a></div>
+  </section>`;
+}
+
+function tile(label, value, unit, note) {
+  return `<div class="card tile">
+    <span class="tile-label">${esc(label)}</span>
+    <span class="tile-value">${value}${unit ? ` <small>${esc(unit)}</small>` : ''}</span>
+    <span class="muted small">${esc(note)}</span>
+  </div>`;
+}
+
+function speedTilesHtml(models, active) {
+  const sum = (key) => models.reduce((total, m) => total + (m[key] || 0), 0);
+  const m = active || {};
+  const config = state.configs.find((c) => c.id === m.id);
+  const slots = config?.options?.parallel ?? 4;
+  const pct = (v) => (v == null ? '—' : (v * 100).toFixed(0));
+  return `<section class="tiles" aria-label="Speed">
+    ${tile('Generating', sum('generated_tokens_per_s').toFixed(1), 'tok/s', m.draft_acceptance != null ? `drafts ${pct(m.draft_acceptance)} % accepted` : 'tokens written per second')}
+    ${tile('Reading prompts', sum('prompt_tokens_per_s').toFixed(0), 'tok/s', 'prompt tokens processed per second')}
+    ${tile('First token', m.ttft_ms != null ? (m.ttft_ms / 1000).toFixed(2) : '—', 's', 'time to the first token, recent requests')}
+    ${tile('Prompt reuse', pct(m.cache_hit_ratio), '%', 'of prompt tokens taken from the cache')}
+    ${tile('Requests', String(sum('sequences')), 'running', `${plural(slots, 'parallel slot')} · ${sum('requests_per_min').toFixed(1)} a minute`)}
+  </section>`;
+}
+
+// GPU memory by owner (Ares, other programs, the driver), from nvidia-smi.
+function gpuMemoryHtml(gpu) {
+  const total = gpu.memory_total || 0;
+  if (!total) return '';
+  const ares = gpu.ares_memory ?? null;
+  const reserved = gpu.reserved_memory || 0;
+  const used = gpu.memory_used || 0;
+  const others = ares == null ? null : Math.max(0, used - reserved - ares);
+  const free = Math.max(0, total - used);
+  const parts = ares == null
+    ? [['used', 'In use', used - reserved], ['driver', 'Driver', reserved]]
+    : [['ares', 'Ares', ares], ['others', 'Other programs', others], ['driver', 'Driver', reserved]];
+  const pct = (v) => `${((100 * Math.max(0, v)) / total).toFixed(2)}%`;
+  return `<div class="owner-block">
+    <div class="mem-pool-head"><strong>${esc(gpu.name)}</strong><span class="mono">${esc(bytes(used))} of ${esc(bytes(total))}</span></div>
+    <div class="owner-bar" role="img" aria-label="${esc(parts.map(([, l, v]) => `${l} ${bytes(v)}`).join(', '))}, free ${esc(bytes(free))}">
+      ${parts.map(([key, l, v]) => `<span class="own-${key}" style="width:${pct(v)}" title="${esc(`${l}: ${bytes(v)}`)}"></span>`).join('')}
+    </div>
+    <div class="owner-legend">
+      ${parts.map(([key, l, v]) => `<span><i class="own-${key}"></i>${esc(l)} ${esc(bytes(v))}</span>`).join('')}
+      <span><i class="own-free"></i>Free ${esc(bytes(free))}</span>
+    </div>
+    <div class="mini-stats">
+      <div><span class="muted small">GPU busy</span><strong>${gpu.utilization != null ? `${gpu.utilization.toFixed(0)} %` : '—'}</strong></div>
+      <div><span class="muted small">Temperature</span><strong>${gpu.temperature != null ? `${gpu.temperature.toFixed(0)} °C` : '—'}</strong></div>
+      <div><span class="muted small">Power</span><strong>${gpu.power_w != null ? `${gpu.power_w.toFixed(0)} W` : '—'}</strong></div>
+    </div>
+  </div>`;
+}
+
+function computerHtml(stats) {
+  const host = stats.host || {};
+  const gpus = stats.gpus || [];
+  const ramTotal = host.ram_total || 0;
+  const aresRam = host.ares_ram ?? null;
+  const other = Math.max(0, (host.ram_used || 0) - (aresRam || 0));
+  const pct = (v) => (ramTotal ? `${((100 * v) / ramTotal).toFixed(2)}%` : '0%');
+  return `<section class="card computer" aria-label="This computer">
+    <div class="card-head"><h2>This computer</h2><span class="muted small">${stats.gpu_error ? esc(stats.gpu_error) : `CPU ${(host.cpu_usage ?? 0).toFixed(0)} % · load ${(host.load1 ?? 0).toFixed(2)}`}</span></div>
+    ${gpus.map(gpuMemoryHtml).join('') || '<p class="muted small">No GPU data. Is nvidia-smi installed?</p>'}
+    <div class="owner-block">
+      <div class="mem-pool-head"><strong>RAM</strong><span class="mono">${esc(bytes(host.ram_used))} of ${esc(bytes(ramTotal))} in use</span></div>
+      <div class="owner-bar thin">
+        ${aresRam != null ? `<span class="own-ares" style="width:${pct(aresRam)}" title="Ares: ${esc(bytes(aresRam))}"></span>` : ''}
+        <span class="own-others" style="width:${pct(other)}" title="Everything else: ${esc(bytes(other))}"></span>
+      </div>
+      <span class="muted small">${aresRam != null ? `Ares holds ${esc(bytes(aresRam))}, including its prompt cache, which it gives back when other programs need RAM.` : 'Ares is not running.'}${host.swap_used ? ` Swap in use: ${esc(bytes(host.swap_used))}.` : ''}</span>
+    </div>
   </section>`;
 }
 
@@ -412,113 +558,69 @@ function overviewHtml() {
   const process = stats.process || state.status?.process || {};
   const models = stats.models || [];
   const active = models.find((m) => m.id === stats.active_config);
-  const favorites = state.status?.favorites ?? 0;
-  const generated = models.reduce((sum, m) => sum + (m.generated_tokens_per_s || 0), 0);
   const pending = stats.pending;
+  const legend = (items) => `<span class="chart-legend">${items.map(([cls, label]) => `<span><i class="${cls}"></i>${esc(label)}</span>`).join('')}</span>`;
   return `
-    <div id="overview-root">
+    <div id="overview-root" class="page-stack">
       ${pending ? `<div class="banner warn">There are configuration changes not applied to Ares. <button class="primary" id="apply-pending">Apply &amp; restart</button></div>` : ''}
-      ${nowServingHtml(stats.active_config, process)}
-      <div class="grid cards">
-        <div class="card stat">
-          <div class="label">Ares process</div>
-          <div class="value"><span class="dot ${esc(process.status)}"></span>${esc(process.status || 'unknown')}</div>
-          <div class="muted small">${process.pid ? `pid ${process.pid}` : 'not running'} · ${process.version ? esc(process.version) : 'version unknown'}</div>
+      ${nowServingHtml(stats.active_config, process, active)}
+      ${speedTilesHtml(models, active)}
+
+      <div class="grid two">
+        <div class="card chart-card">
+          <div class="card-head"><h2>Tokens per second</h2>${legend([['line-accent', 'generating'], ['line-green dashed', 'reading prompts']])}</div>
+          <canvas id="chart-tokens" height="180"></canvas>
+          <span class="muted small">${chartWindowLabel()}</span>
         </div>
-        <div class="card stat">
-          <div class="label">Active configuration</div>
-          <div class="value">${esc(stats.active_config || 'none')}</div>
-          <div class="muted small">${active ? esc(active.status) : 'not preloaded'}</div>
-        </div>
-        <div class="card stat">
-          <div class="label">Generation throughput</div>
-          <div class="value">${generated.toFixed(1)} <small>tok/s</small></div>
-          <div class="muted small">prompt ${models.reduce((s, m) => s + (m.prompt_tokens_per_s || 0), 0).toFixed(0)} tok/s</div>
-        </div>
-        <div class="card stat">
-          <div class="label">Favorites</div>
-          <div class="value">${favorites}</div>
-          <div class="muted small">${state.status?.configs ?? 0} configurations total</div>
-        </div>
+        ${computerHtml(stats)}
       </div>
 
       <div class="grid two">
         <div class="card chart-card">
-          <div class="card-head"><h2>Tokens per second</h2><span class="muted small">${chartWindowLabel()}</span></div>
-          <canvas id="chart-tokens" height="160"></canvas>
+          <div class="card-head"><h2>GPU busy</h2><span class="muted small">${chartWindowLabel()}</span></div>
+          <canvas id="chart-gpu" height="150"></canvas>
         </div>
         <div class="card chart-card">
-          <div class="card-head"><h2>GPU utilization</h2><span class="muted small">${chartWindowLabel()}</span></div>
-          <canvas id="chart-gpu" height="160"></canvas>
-        </div>
-      </div>
-
-      <div class="grid two">
-        <div class="card chart-card">
-          <div class="card-head"><h2>VRAM</h2><span class="muted small">${humanBytes(stats.gpus?.reduce((s, g) => s + (g.memory_used || 0), 0))} used</span></div>
-          <canvas id="chart-vram" height="130"></canvas>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>GPUs</h2><span class="muted small">${stats.gpu_error ? esc(stats.gpu_error) : 'nvidia-smi'}</span></div>
-          ${(stats.gpus || []).map((gpu) => `
-            <div class="gpu-row">
-              <div><strong>${esc(gpu.name)}</strong><div class="muted small">GPU ${gpu.index}</div></div>
-              <div class="gpu-bar"><span style="width:${Math.min(100, gpu.utilization || 0)}%"></span></div>
-              <div class="right">${(gpu.utilization ?? 0).toFixed(0)}%</div>
-              <div class="muted small">${humanBytes(gpu.memory_used)} / ${humanBytes(gpu.memory_total)}</div>
-              <div class="muted small">${gpu.temperature != null ? `${gpu.temperature.toFixed(0)}°C` : ''} ${gpu.power_w != null ? `${gpu.power_w.toFixed(0)} W` : ''}</div>
-            </div>`).join('') || `<div class="empty small">No GPU data. Is nvidia-smi installed?</div>`}
+          <div class="card-head"><h2>VRAM in use</h2><span class="muted small">${chartWindowLabel()}</span></div>
+          <canvas id="chart-vram" height="150"></canvas>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-head"><h2>Models</h2><span class="muted small">Ares status and live metrics</span></div>
+        <div class="card-head"><h2>Models in Ares</h2><span class="muted small">status and live metrics</span></div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Model</th><th>Status</th><th>Gen tok/s</th><th>Prompt tok/s</th><th>TTFT</th><th>Cache</th><th>Drafts</th><th>Sequences</th></tr></thead>
+            <thead><tr><th>Model</th><th>Status</th><th class="right">Gen tok/s</th><th class="right">Prompt tok/s</th><th class="right">First token</th><th class="right">Reuse</th><th class="right">Drafts</th><th class="right">Running</th></tr></thead>
             <tbody>
               ${models.map((model) => `
                 <tr>
                   <td><strong>${esc(model.id)}</strong>${model.error ? `<div class="error small">${esc(model.error)}</div>` : ''}</td>
                   <td><span class="status ${esc(model.status)}">${esc(model.status)}</span>${model.reason ? `<div class="muted small">${esc(model.reason)}</div>` : ''}</td>
-                  <td>${(model.generated_tokens_per_s || 0).toFixed(1)}</td>
-                  <td>${(model.prompt_tokens_per_s || 0).toFixed(0)}</td>
-                  <td>${model.ttft_ms != null ? `${model.ttft_ms.toFixed(0)} ms` : '—'}</td>
-                  <td>${model.cache_hit_ratio != null ? `${(model.cache_hit_ratio * 100).toFixed(0)}%` : '—'}</td>
-                  <td>${model.draft_acceptance != null ? `${(model.draft_acceptance * 100).toFixed(0)}%` : '—'}</td>
-                  <td>${model.sequences ?? 0}</td>
+                  <td class="mono right">${(model.generated_tokens_per_s || 0).toFixed(1)}</td>
+                  <td class="mono right">${(model.prompt_tokens_per_s || 0).toFixed(0)}</td>
+                  <td class="mono right">${model.ttft_ms != null ? `${(model.ttft_ms / 1000).toFixed(2)} s` : '—'}</td>
+                  <td class="mono right">${model.cache_hit_ratio != null ? `${(model.cache_hit_ratio * 100).toFixed(0)} %` : '—'}</td>
+                  <td class="mono right">${model.draft_acceptance != null ? `${(model.draft_acceptance * 100).toFixed(0)} %` : '—'}</td>
+                  <td class="mono right">${model.sequences ?? 0}</td>
                 </tr>`).join('') || `<tr><td colspan="8" class="empty">No models listed.</td></tr>`}
             </tbody>
           </table>
         </div>
       </div>
-
-      <div class="grid two">
-        <div class="card">
-          <div class="card-head"><h2>Host</h2><span class="muted small">${humanBytes(stats.host?.ram_used)} / ${humanBytes(stats.host?.ram_total)} RAM</span></div>
-          <div class="bar"><span style="width:${stats.host?.ram_total ? (100 * stats.host.ram_used / stats.host.ram_total).toFixed(1) : 0}%"></span></div>
-          <div class="muted small">CPU ${(stats.host?.cpu_usage ?? 0).toFixed(0)}% · load ${(stats.host?.load1 ?? 0).toFixed(2)}</div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>Process controls</h2></div>
-          <div class="actions">
-            <button id="start-ares">Start</button>
-            <button id="stop-ares">Stop</button>
-            <button id="restart-ares">Restart Ares</button>
-            <button id="open-logs" class="ghost">View logs</button>
-          </div>
-          ${(stats.warnings || []).length ? `<div class="warnings">${stats.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
-        </div>
-      </div>
+      ${(stats.warnings || []).length ? `<div class="card warnings">${stats.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
     </div>`;
 }
 
 function bindOverview() {
   const actions = {
     'start-ares': () => api('/_easy/api/v1/ares/start', { method: 'POST', body: {} }).then(() => toast('Starting Ares')).catch((e) => toast(e.message, 'error')),
-    'stop-ares': () => api('/_easy/api/v1/ares/stop', { method: 'POST', body: {} }).then(() => toast('Stopping Ares')).catch((e) => toast(e.message, 'error')),
+    'stop-ares': () => confirm('Stop Ares? Requests fail until it is started again.') && api('/_easy/api/v1/ares/stop', { method: 'POST', body: {} }).then(() => toast('Stopping Ares')).catch((e) => toast(e.message, 'error')),
     'restart-ares': () => api('/_easy/api/v1/ares/restart', { method: 'POST', body: {} }).then(() => toast('Restarting Ares')).catch((e) => toast(e.message, 'error')),
-    'open-logs': () => navigate('/logs'),
+    'unload-active': () => {
+      const id = state.stats?.active_config;
+      if (!id) return;
+      api(`/_easy/api/v1/configs/${encodeURIComponent(id)}/unload`, { method: 'POST', body: {} }).then(() => toast('Unloading the model')).catch((e) => toast(e.message, 'error'));
+    },
     'apply-pending': () => api('/_easy/api/v1/apply', { method: 'POST', body: {} }).then((r) => toast(`Applying ${r.operation_id}`)).catch((e) => toast(e.message, 'error')),
   };
   for (const [id, fn] of Object.entries(actions)) {
@@ -655,30 +757,35 @@ function renderConfigs() {
     if (existing) state.configDraft = clone(existing);
   }
   const config = state.configDraft;
+  setPageActions(`
+    ${config ? `<label class="filter-box">${svg('<circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path>')}<span class="visually-hidden">Filter settings</span>
+      <input id="option-filter" type="search" placeholder="Filter settings" autocomplete="off"></label>` : ''}
+    <button id="new-config">New configuration</button>`);
   view.innerHTML = `
-    <div class="card">
-      <div class="config-toolbar">
-        <label class="field inline"><span>Model</span>
-          <select id="model-select">
-            <option value="">All models</option>
-            ${models.map((m) => `<option value="${esc(m.path)}" ${samePath(m.path, selectedModel) ? 'selected' : ''}>${esc(m.name)} ${m.quant ? `· ${esc(m.quant)}` : ''}${m.context_length ? ` · ${m.context_length}` : ''}</option>`).join('')}
-          </select>
-        </label>
-        <label class="field inline"><span>Configuration</span>
-          <select id="config-select">
-            ${filtered.map((c) => `<option value="${esc(c.id)}" ${c.id === selectedConfig ? 'selected' : ''}>${esc(c.name)}${c.favorite ? ' ★' : ''}${c.pending ? ' · pending' : ''}</option>`).join('')}
-            ${filtered.length === 0 ? '<option value="">No configurations</option>' : ''}
-          </select>
-        </label>
-        <button id="new-config" class="primary">New configuration</button>
-        ${config ? `<button id="duplicate-config" class="ghost">Duplicate</button><button id="delete-config" class="danger">Delete</button>` : ''}
-      </div>
-      <div class="muted small">${plural(state.configs.length, 'configuration')} · ${plural(state.configs.filter((c) => c.favorite).length, 'favorite')} · ${state.configPending ? 'changes not applied yet' : 'all applied'}</div>
+    <div class="config-toolbar">
+      <label class="field inline"><span>Model</span>
+        <select id="model-select">
+          <option value="">All models</option>
+          ${models.map((m) => `<option value="${esc(m.path)}" ${samePath(m.path, selectedModel) ? 'selected' : ''}>${esc(m.name)} ${m.quant ? `· ${esc(m.quant)}` : ''}${m.context_length ? ` · ${m.context_length}` : ''}</option>`).join('')}
+        </select>
+      </label>
+      <label class="field inline"><span>Configuration</span>
+        <select id="config-select">
+          ${filtered.map((c) => `<option value="${esc(c.id)}" ${c.id === selectedConfig ? 'selected' : ''}>${esc(c.name)}${c.favorite ? ' ★' : ''}${c.pending ? ' · pending' : ''}</option>`).join('')}
+          ${filtered.length === 0 ? '<option value="">No configurations</option>' : ''}
+        </select>
+      </label>
+      <span class="muted small toolbar-note">${plural(state.configs.length, 'configuration')} · ${plural(state.configs.filter((c) => c.favorite).length, 'favorite')} · ${state.configPending ? 'changes not applied yet' : 'all applied'}</span>
     </div>
     ${config ? configEditorHtml(config) : emptyConfigHtml()}
   `;
   bindConfigsPage();
   if (config) fillConfigEditor(config);
+}
+
+function modelSize(path) {
+  const model = state.models.find((m) => samePath(m.path, path));
+  return model?.size_bytes ? bytes(model.size_bytes) : '';
 }
 
 function samePath(a, b) {
@@ -699,25 +806,28 @@ function emptyConfigHtml() {
 
 function configEditorHtml(config) {
   return `
-    <div class="card editor-head">
+    <section class="card editor-head" aria-label="Selected configuration">
       <div class="editor-title">
-        <div>
-          <h2>${esc(config.name || config.id)} ${config.favorite ? '<span class="star">★</span>' : ''}</h2>
-          <div class="muted small">
-            <code>${esc(config.id)}</code> · ${esc(config.model)}
-            ${config.applied ? '<span class="status loaded">applied</span>' : '<span class="status failed">not applied</span>'}
-            ${config.active ? '<span class="status running">active</span>' : ''}
+        <div class="editor-name">
+          <div class="badges">
+            <h2>${esc(config.name || config.id)}</h2>
+            ${state.configIsNew ? '<span class="badge new">new</span>' : config.applied ? '<span class="badge applied">applied</span>' : '<span class="badge pending">not applied</span>'}
+            ${config.active ? '<span class="badge active">active</span>' : ''}
+            ${config.favorite ? '<span class="badge favorite">favorite</span>' : ''}
           </div>
+          <span class="mono muted small">${esc([config.id, config.model, modelSize(config.model)].filter(Boolean).join(' · '))}</span>
         </div>
         <div class="actions">
-          <button id="save-config" class="primary" title="Save your changes. Ares keeps using the applied version until you apply.">Save draft</button>
+          ${state.configIsNew ? '' : `<button id="duplicate-config" class="ghost" title="Copy this configuration under a new id.">Duplicate</button>
+          <button id="delete-config" class="ghost danger" title="Delete this configuration. Ares keeps serving it until the next Apply.">Delete</button>
           <button id="favorite-config" class="ghost" title="Favorites are the models clients see in /v1/models. Takes effect at once, without a restart.">${config.favorite ? '★ Unfavorite' : '☆ Favorite'}</button>
-          <button id="activate-config" class="ghost" title="Make this the active model and load it now.">Activate</button>
+          <button id="activate-config" class="ghost" title="Make this the active model and load it now.">Activate</button>`}
+          <button id="save-config" title="Save your changes. Ares keeps using the applied version until you apply.">Save draft</button>
           <button id="apply-config" class="primary" title="Save, then restart Ares with the saved configurations. Ares is unavailable for a moment.">Apply &amp; restart</button>
         </div>
       </div>
       <div id="config-message"></div>
-    </div>
+    </section>
     <div class="editor-layout">
     <div class="editor-main">
     <section class="starting-points" aria-label="Starting points">
@@ -730,9 +840,6 @@ function configEditorHtml(config) {
         <button type="button" id="show-everyday" class="${state.showAdvanced ? '' : 'on'}" aria-pressed="${!state.showAdvanced}">Everyday</button>
         <button type="button" id="show-all" class="${state.showAdvanced ? 'on' : ''}" aria-pressed="${state.showAdvanced}">Everyday + advanced</button>
       </div>
-      <label class="filter-box"><span class="visually-hidden">Filter settings</span>
-        <input id="option-filter" type="search" placeholder="Filter settings" autocomplete="off">
-      </label>
       <span id="advanced-summary" class="muted small">${esc(advancedSummary(config))}</span>
     </div>
     <div class="card">
@@ -923,6 +1030,7 @@ async function runEstimate() {
     if (seq !== estimateSeq) return;
     state.estimate = estimate;
     panel.innerHTML = memoryPanelHtml(estimate);
+    updateContextFit(estimate);
     const tiers = $('#tier-cards');
     if (tiers) tiers.innerHTML = tierCardsHtml();
     $('#use-max-context')?.addEventListener('click', () => setContextValue(estimate.context.max_fit));
@@ -1007,7 +1115,7 @@ function applyOptionFilter(text) {
   fields?.classList.toggle('filtering', !!query);
   let shown = 0;
   $$('#options-root .option-row').forEach((row) => {
-    const match = !query || row.textContent.toLowerCase().includes(query);
+    const match = !query || `${row.dataset.search || ''} ${row.textContent}`.toLowerCase().includes(query);
     row.classList.toggle('filtered-out', !match);
     if (match) shown += 1;
   });
@@ -1094,48 +1202,162 @@ function optionsHtml(config) {
   }).join('');
 }
 
-function optionRow(spec, config) {
-  const value = config.options?.[spec.key];
-  const present = optionIsSet(value);
+// Selects with a few short choices show as a row of buttons; the select stays
+// in the page (hidden) and is what gets saved.
+function chipChoices(spec) {
+  const choices = (spec.choices || []).filter(Boolean);
+  return choices.length > 0 && choices.length <= 8 && choices.every((c) => c.length <= 8) ? choices : null;
+}
+
+const CONTEXT_MIN = 4096;
+const CONTEXT_STEP = 1024;
+
+function contextMax() {
+  return state.estimate?.context?.trained || state.estimate?.model?.trained_context || 262144;
+}
+
+function optionControl(spec, value, present) {
+  const id = `opt-${esc(spec.key)}`;
   const displayValue = present ? value : '';
-  let control = '';
   if (spec.control === 'toggle') {
-    control = `<select data-option="${esc(spec.key)}" data-control="toggle">
+    return `<select id="${id}" data-option="${esc(spec.key)}" data-control="toggle">
       <option value="" ${!present ? 'selected' : ''}>Default (${esc(spec.default)})</option>
       <option value="true" ${present && value === true ? 'selected' : ''}>On</option>
       <option value="false" ${present && value === false ? 'selected' : ''}>Off</option>
     </select>`;
-  } else if (spec.control === 'select') {
-    control = `<select data-option="${esc(spec.key)}" data-control="select">
+  }
+  if (spec.control === 'select') {
+    const select = `<select id="${id}" data-option="${esc(spec.key)}" data-control="select">
       <option value="" ${!present ? 'selected' : ''}>Default (${esc(spec.default)})</option>
       ${spec.choices.filter(Boolean).map((choice) => `<option value="${esc(choice)}" ${String(displayValue) === choice ? 'selected' : ''}>${esc(choice)}</option>`).join('')}
     </select>`;
-  } else if (spec.control === 'number' || spec.control === 'float') {
-    control = `<input type="number" step="${spec.control === 'float' ? 'any' : '1'}" data-option="${esc(spec.key)}" data-control="${spec.control}" value="${esc(displayValue)}" placeholder="${esc(spec.default)}">`;
-  } else if (spec.control === 'chat-var') {
-    const text = Array.isArray(displayValue) ? displayValue.join('\n') : (displayValue || '');
-    control = `<textarea rows="3" data-option="${esc(spec.key)}" data-control="chat-var" placeholder="NAME=VALUE one per line">${esc(text)}</textarea>`;
-  } else if (spec.control === 'json') {
-    control = `<textarea rows="3" data-option="${esc(spec.key)}" data-control="json" placeholder="${esc(spec.default)}">${esc(displayValue)}</textarea>`;
-  } else if (spec.control === 'list') {
-    const text = Array.isArray(displayValue) ? displayValue.join(', ') : (displayValue || '');
-    control = `<input data-option="${esc(spec.key)}" data-control="list" value="${esc(text)}" placeholder="${esc(spec.default)}">`;
-  } else {
-    control = `<input data-option="${esc(spec.key)}" data-control="text" value="${esc(displayValue)}" placeholder="${esc(spec.default)}">`;
+    const chips = chipChoices(spec);
+    if (!chips) return select;
+    const current = present ? String(value) : '';
+    return `<div class="chips" role="group" aria-label="${esc(spec.label || spec.key)}">
+      <button type="button" class="chip ${current === '' ? 'on' : ''}" data-chip="" aria-pressed="${current === ''}">Default <span class="muted">${esc(spec.default)}</span></button>
+      ${chips.map((choice) => `<button type="button" class="chip mono ${current === choice ? 'on' : ''}" data-chip="${esc(choice)}" aria-pressed="${current === choice}">${esc(choice)}</button>`).join('')}
+    </div><span hidden>${select}</span>`;
   }
-  const rowClass = spec.advanced ? `advanced${present ? ' set' : ''}` : '';
-  return `<div class="option-row ${rowClass}" data-key="${esc(spec.key)}">
-    <div class="option-label">
-      <span><strong>${esc(spec.label || spec.key)}</strong> <code>${esc(spec.key)}</code> ${helpIcon(specTip(spec))}</span>
-      <span class="muted small">${esc(spec.summary || '')}</span>
+  if (spec.control === 'number' || spec.control === 'float') {
+    const input = `<input id="${id}" type="number" step="${spec.control === 'float' ? 'any' : '1'}" data-option="${esc(spec.key)}" data-control="${spec.control}" value="${esc(displayValue)}" placeholder="${esc(spec.default)}">`;
+    if (spec.key === 'context') {
+      const max = contextMax();
+      const at = present ? Number(value) : max;
+      return `<div class="range-control">
+        <input type="range" id="context-range" min="${CONTEXT_MIN}" max="${max}" step="${CONTEXT_STEP}" value="${Math.min(max, at)}" aria-label="Context length slider">
+        ${input}
+      </div>
+      <div class="fit-track" aria-hidden="true"><span id="fit-marker" class="fit-marker" hidden><span id="fit-marker-label"></span></span></div>`;
+    }
+    if (spec.key === 'parallel') {
+      return `<div class="stepper">
+        <button type="button" data-step="-1" aria-label="Fewer ${esc(spec.label || spec.key)}">−</button>
+        ${input.replace('type="number"', 'type="number" min="1"')}
+        <button type="button" data-step="1" aria-label="More ${esc(spec.label || spec.key)}">+</button>
+      </div>`;
+    }
+    return input;
+  }
+  if (spec.control === 'chat-var') {
+    const text = Array.isArray(displayValue) ? displayValue.join('\n') : (displayValue || '');
+    return `<textarea id="${id}" rows="3" data-option="${esc(spec.key)}" data-control="chat-var" placeholder="NAME=VALUE one per line">${esc(text)}</textarea>`;
+  }
+  if (spec.control === 'json') {
+    return `<textarea id="${id}" rows="3" data-option="${esc(spec.key)}" data-control="json" placeholder="${esc(spec.default)}">${esc(displayValue)}</textarea>`;
+  }
+  if (spec.control === 'list') {
+    const text = Array.isArray(displayValue) ? displayValue.join(', ') : (displayValue || '');
+    return `<input id="${id}" data-option="${esc(spec.key)}" data-control="list" value="${esc(text)}" placeholder="${esc(spec.default)}">`;
+  }
+  return `<input id="${id}" data-option="${esc(spec.key)}" data-control="text" value="${esc(displayValue)}" placeholder="${esc(spec.default)}">`;
+}
+
+function optionRow(spec, config) {
+  const value = config.options?.[spec.key];
+  const present = optionIsSet(value);
+  const wide = spec.key === 'context' || ['chat-var', 'json'].includes(spec.control);
+  const rowClass = [spec.advanced ? `advanced${present ? ' set' : ''}` : '', wide ? 'wide' : ''].filter(Boolean).join(' ');
+  const tip = [specTip(spec), spec.flag ? `Ares option: ${spec.flag}` : ''].filter(Boolean).join('\n\n');
+  return `<div class="option-row ${rowClass}" data-key="${esc(spec.key)}" data-search="${esc(`${spec.key} ${spec.flag || ''}`)}">
+    <div class="option-head">
+      <label class="option-name" for="opt-${esc(spec.key)}">${esc(spec.label || spec.key)}</label>
+      ${helpIcon(tip)}
+      ${spec.advanced ? '<span class="tag">advanced</span>' : ''}
+      ${spec.restart === 'Ares restart' ? '<span class="tag warn">restart</span>' : ''}
+      <button type="button" class="reset-option link-button" data-reset="${esc(spec.key)}" title="Clear this setting so Ares uses its default">Reset</button>
     </div>
-    <div class="option-control">
-      ${control}
-      <button type="button" class="reset-option ghost small" data-reset="${esc(spec.key)}" title="Clear this setting so Ares uses its default">Reset</button>
-    </div>
-    ${spec.advanced ? '<span class="tag">advanced</span>' : ''}
-    ${spec.restart === 'Ares restart' ? '<span class="tag warn">restart</span>' : ''}
+    <div class="option-control">${optionControl(spec, value, present)}</div>
+    ${spec.summary ? `<span class="option-summary">${esc(spec.summary)}</span>` : ''}
   </div>`;
+}
+
+// Keep the slider and chips in step with the input that is saved.
+function syncOptionWidgets(row) {
+  if (!row) return;
+  const input = row.querySelector('[data-option]');
+  if (!input) return;
+  $$('.chip', row).forEach((chip) => {
+    const on = chip.dataset.chip === input.value;
+    chip.classList.toggle('on', on);
+    chip.setAttribute('aria-pressed', String(on));
+  });
+  const range = row.querySelector('#context-range');
+  if (range) range.value = input.value === '' ? range.max : input.value;
+}
+
+function bindOptionWidgets() {
+  const root = $('#options-root');
+  if (!root) return;
+  root.addEventListener('click', (event) => {
+    const chip = event.target.closest('.chip');
+    const step = event.target.closest('[data-step]');
+    const row = event.target.closest('.option-row');
+    const input = row?.querySelector('[data-option]');
+    if (!input || (!chip && !step)) return;
+    if (chip) {
+      input.value = chip.dataset.chip;
+    } else {
+      const current = Number(input.value || input.placeholder) || 1;
+      input.value = String(Math.max(1, current + Number(step.dataset.step)));
+    }
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    syncOptionWidgets(row);
+  });
+  const range = $('#context-range');
+  range?.addEventListener('input', () => {
+    const input = contextInput();
+    if (!input) return;
+    input.value = range.value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const tiers = $('#tier-cards');
+    if (tiers) tiers.innerHTML = tierCardsHtml();
+  });
+  contextInput()?.addEventListener('input', () => syncOptionWidgets(contextInput().closest('.option-row')));
+}
+
+// The "fits up to" marker under the context slider, from the last estimate.
+function updateContextFit(estimate) {
+  const range = $('#context-range');
+  const marker = $('#fit-marker');
+  if (!range || !marker) return;
+  const trained = estimate?.context?.trained;
+  if (trained && Number(range.max) !== trained) {
+    range.max = String(trained);
+    syncOptionWidgets(range.closest('.option-row'));
+  }
+  const fit = estimate?.context?.max_fit;
+  if (!fit) {
+    marker.hidden = true;
+    return;
+  }
+  const min = Number(range.min);
+  const max = Number(range.max);
+  const share = Math.max(0, Math.min(1, (Math.min(fit, max) - min) / (max - min)));
+  marker.hidden = false;
+  marker.style.left = `${(share * 100).toFixed(2)}%`;
+  marker.classList.toggle('flip', share > 0.6);
+  $('#fit-marker-label').textContent = fit >= max ? 'fits at full length' : `fits up to ${Number(fit).toLocaleString()}`;
 }
 
 function serverOptionsHtml() {
@@ -1231,16 +1453,16 @@ function bindConfigsPage() {
   $('#preview-config')?.addEventListener('click', previewConfig);
   $$('.reset-option').forEach((button) => {
     button.addEventListener('click', () => {
-      const key = button.dataset.reset;
       const row = button.closest('.option-row');
       const input = row?.querySelector('[data-option]');
       if (input) {
-        if (input.tagName === 'SELECT') input.value = '';
-        else input.value = '';
-        input.classList.add('changed');
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        syncOptionWidgets(row);
       }
     });
   });
+  bindOptionWidgets();
 }
 
 function fillConfigEditor(config) {

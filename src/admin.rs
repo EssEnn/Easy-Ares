@@ -1279,6 +1279,11 @@ pub async fn memory_estimate(
     } else {
         request.exclusive_vram.clone()
     };
+    let cap_source = if request.exclusive_vram.trim().is_empty() {
+        "Settings"
+    } else {
+        "this configuration's exclusive VRAM limit"
+    };
     let server_ram_limit = memory::parse_size(&data.ares.server.ram_limit);
     let result = tokio::task::spawn_blocking(move || {
         let env = memory::Environment {
@@ -1287,6 +1292,7 @@ pub async fn memory_estimate(
             measured,
             devices,
             vram_cap: Some(cap.as_str()),
+            cap_source,
             server_ram_limit,
         };
         memory::estimate(model.as_deref(), &request.options, base.as_deref(), &env)

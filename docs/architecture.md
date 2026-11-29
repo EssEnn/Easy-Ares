@@ -239,9 +239,13 @@ Static HTML/CSS/JS embedded with `rust-embed`. No Node/npm build. The app uses
 
 The dashboard has four pages:
 
-- Overview: live charts, GPUs, models, process controls
-- Configurations: model/config dropdowns, everyday options with tooltips, and
-  advanced options behind a toggle (always shown when the config sets them)
+- Overview: what Ares is serving with its process controls, speed tiles,
+  token and GPU charts, GPU memory by owner (Ares, other programs, driver),
+  RAM, and the models table; the chart window switch sits by the title
+- Configurations: model/config dropdowns, starting points, a settings filter,
+  everyday options with tooltips (a slider for the context length, buttons
+  for short choices), advanced options behind a switch (always shown when
+  the config sets them), and the memory fit panel
 - Settings: binary discovery/validation, shared Ares settings, UI settings
 - Logs: live Ares and Easy-Ares output
 
