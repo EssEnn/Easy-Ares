@@ -25,9 +25,8 @@ Repository:
 https://github.com/EssEnn/Easy-Ares
 ```
 
-The implementation code is at commit `e0f0142` (`Harden gateway and add preset
-tests`). Documentation and handoff updates follow it. The working tree was
-clean before the documentation commit.
+The latest implementation commit is `8bed034` (`Make apply rollback safe and
+surface preload failures`). Later commits are documentation only.
 
 CI passes on `main`: format, clippy, tests, release build.
 
@@ -36,6 +35,8 @@ CI passes on `main`: format, clippy, tests, release build.
 This is environment-specific; do not encode it into the application.
 
 - Easy-Ares is running on `127.0.0.1:8080`
+  (started detached from the repo with `./target/release/easy-ares`; output
+  goes to `~/.config/easy-ares/logs/easy-ares.out`)
 - Ares is managed on `127.0.0.1:18000`
 - Ares binary: `/home/mo/ares/target/release/ares`
 - Ares version at handoff: `0.0.1 (0a8ffef, 2026-11-28)`

@@ -98,6 +98,12 @@ For a binary at a path:
    optional.
 3. Run `<binary> --help` and keep the raw text.
 
+Both probes run with stdin closed and an 8-second timeout, killing the child
+on expiry, like the existing `validate_binary`. (Current behavior:
+`GET /options/check` runs `--help` with no timeout. A binary that ignores
+`--help` and starts serving — today's fake Ares does exactly that — blocks a
+worker thread forever. Phase A fixes both.)
+
 The commit alone is not an identity: two builds of the same commit with local
 edits, or with different build flags, report the same commit but differ in
 bytes. The hash is the identity; the commit is for display.
@@ -120,8 +126,8 @@ Easy-Ares checks the source path:
 
 - at startup;
 - when Settings → Ares binary changes;
-- every 30 s while the dashboard is open (cheap `stat`; hash only when
-  size/mtime/inode changed);
+- every 30 s while at least one dashboard is subscribed to the SSE stream
+  (cheap `stat`; hash only when size/mtime/inode changed);
 - on `POST /ares/builds/scan`.
 
 When the source path's hash differs from every stored build, it is a **new
@@ -145,12 +151,33 @@ The current help format (Ares `0a8ffef`) is regular:
                                [default: single on one device. ...]
 ```
 
+Real cases the parser must handle, all present in `0a8ffef`:
+
+```text
+USAGE:
+    ares --model <PATH> [OPTIONS]                      usage lines, not options
+    -h, --help                 Print this help        option at 4 spaces
+    -ub, --ubatch-size <ROWS>  Most rows of a step... multi-letter short flag
+    -rea, --reasoning <on|off|auto>                   choices in the placeholder,
+                               Whether a request ...  description on the next line
+    Where the model goes. What is left out is decided from the devices and the
+    model, and the log says how.                      heading over two lines
+The log level is set with the RUST_LOG ...            closing notes at column 0
+```
+
 Parser rules:
 
-- **Group heading:** a line indented 4 spaces that does not start with `-`.
-  The sentence is the group label.
-- **Option line:** indented, matches `(-x, )?--name( <PLACEHOLDER>)?` followed
-  by two or more spaces and the start of the description.
+- **Sections:** only lines after `OPTIONS:` are parsed. Text before it (the
+  usage lines and the intro) is kept raw. Text at column 0 after the options
+  is the closing notes (environment variables, section 7.5).
+- **Option line:** indented 4 or more spaces and matching
+  `(-short, )?--name( <PLACEHOLDER>)?`, where `-short` may have several
+  letters (`-ub`, `-rea`). The description starts after two or more spaces on
+  the same line, or on the next line when the flag and placeholder fill the
+  column.
+- **Group heading:** a run of consecutive lines indented exactly 4 spaces that
+  do not start with `-`, between options. The lines are joined; the first
+  sentence is the group label and the rest is the group description.
 - **Continuation:** following lines indented to the description column belong
   to the same option.
 - **Default:** after joining the description, a trailing
@@ -160,6 +187,8 @@ Parser rules:
 - **Value kind:** from the placeholder (`<PATH>`, `<FILE>`, `<TOKENS>`,
   `<SECONDS>`, `<LIST>`, `<KIND>`, `<KEYS>`, `<ADDR>`, `<PORT>`, ...). Unknown
   placeholders become `text`.
+- **Choices:** a placeholder of the form `<a|b|c>` lists the exact choices
+  (`--reasoning <on|off|auto>`); these are validated.
 - **Choices hint:** for `<KIND>`-style options, description lines of the form
   `word: explanation` at the start of a line are recorded as choice hints.
   They are hints only; validation does not reject a value outside them.
@@ -240,9 +269,13 @@ the existing "When Ares changes" checklist in `docs/ares-compatibility.md`.
 - **Apply / start:** `build_args` and the preset renderer refuse to emit any
   flag or key that the target build lacks. This replaces "find out when Ares
   exits with code 2".
-- **Server settings:** the same check covers server-scoped settings
-  (`vram`, `timeout`, `log-text`, ...), which `build_args` emits today without
-  checking.
+- **Server settings:** the same check covers the server flags `build_args`
+  emits today without checking: `--timeout`, `--ram`, `--vram`, `--api-key`,
+  `--allowed-hosts`, `--cors-origins`, `--log-file`, `--log-text`, and
+  `--log-format`, which is emitted on every start. Only the startup flags
+  Easy-Ares cannot work without (`--models-preset`, `--host`, `--port`) are
+  required; a build lacking one of those is refused outright. `extra_args`
+  are checked against the build too.
 - **Environment:** Ares reads `ARES_*` environment variables as options. A
   key in `settings.ares.env` that maps to an unknown option is reported as a
   warning. Ares also reads a few non-option variables (`RUST_LOG`,
@@ -455,7 +488,23 @@ the `X-Easy-Ares-Request: 1` rule for mutations.
 
 No new framework; vanilla JS as today.
 
-## 13. Code structure
+## 13. Security
+
+- Probing a build runs it (`--version`, `--help`). Importing a build, or
+  changing the source path, therefore executes a file chosen by the caller.
+  That is no wider than today (setting `ares.binary` and `POST /ares/validate`
+  already run the file), and it stays behind the same rules: admin auth, and
+  `X-Easy-Ares-Request: 1` on every mutation.
+- `POST /ares/builds/import` accepts only an absolute path to a regular,
+  executable file; it does not follow it if it is a directory or device.
+- The builds directory is created `0700` and its files `0555`, owned by the
+  Easy-Ares user. Before each start the stored binary's hash is checked against
+  `build.toml`; a mismatch refuses the start and reports tampering or
+  corruption instead of running the file.
+- Build metadata and help text are data. They are shown escaped in the
+  dashboard and never interpreted.
+
+## 14. Code structure
 
 Proposed modules:
 
@@ -478,9 +527,9 @@ Existing modules to extend:
 - `src/stats.rs` — mark configs good when they reach `loaded`
 - `src/admin.rs` — routes and the `activate_build` operation
 - `src/bin/fake-ares.rs` — a `--help` that mirrors the Ares format, with
-  variants (section 15)
+  variants (section 16)
 
-## 14. Upstream asks for Ares
+## 15. Upstream asks for Ares
 
 Parsing human help text is the weakest part of this design. Since Ares and
 Easy-Ares are developed together, two small Ares additions would make it
@@ -495,7 +544,7 @@ back to `--help` parsing otherwise.
    validate a preset against the target build **before** stopping the running
    Ares, which removes most rollback restarts.
 
-## 15. Testing
+## 16. Testing
 
 All in Rust; no Python.
 
@@ -529,7 +578,7 @@ Manual:
 - rebuild Ares from a newer commit, confirm detection, review, switch, and
   switch back to the original build
 
-## 16. Phases
+## 17. Phases
 
 ### Phase A — Build identity and capabilities
 
@@ -578,7 +627,7 @@ like today's exclusive-VRAM restart. `/v1/models` shows favorites on other
 builds with status `needs-restart`. Built only if the server-wide switch
 proves insufficient.
 
-## 17. Risks
+## 18. Risks
 
 | Risk | Mitigation |
 |---|---|

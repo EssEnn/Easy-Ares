@@ -207,7 +207,7 @@ Hash stable fields:
 
 - GPU names, UUIDs, VRAM, compute capability
 - driver version
-- Ares commit
+- Ares build id (content hash; see ares-builds.md)
 - OS architecture (not hostname)
 
 Used for profile cache keys and config provenance. Do not include transient
@@ -613,7 +613,7 @@ Key:
 
 - GPU names/UUIDs/compute capability/VRAM
 - driver version
-- Ares commit
+- Ares build id
 - model file hash, quantization, split count
 - mmproj/drafter presence
 
@@ -627,7 +627,7 @@ Store:
 - benchmark results
 - created/updated timestamps
 
-Invalidate when model, Ares commit, GPU or driver changes.
+Invalidate when model, Ares build, GPU or driver changes.
 
 Recommendations use a measured profile when available; otherwise they say
 `estimated`.
@@ -643,7 +643,7 @@ source_config = "qwen38-27b"
 source_revision = 4
 objective = "balanced"
 hardware_fingerprint = "..."
-ares_commit = "0a8ffef"
+ares_build = "b3f1c2d4e5f6"         # build id; the commit is shown from the build record
 measured = false
 created_at = 1795890934
 notes = "RTX 4080, 14.8G cap, 90k context"
@@ -892,7 +892,7 @@ Acceptance:
 | OOM or driver instability | Margins, one job, load budget, thermal abort |
 | Ares flags change | `ares --help` capability probe; catalog drift check |
 | Benchmark noise | Fixed prompts, cache disabled, repeated runs, median |
-| Profile cache stale | Fingerprint includes GPU, driver, model hash, Ares commit |
+| Profile cache stale | Fingerprint includes GPU, driver, model hash, Ares build id |
 | User loses edits | Draft undo + revisions + trash + applied undo |
 | Quality accidentally changes | Never tune sampling/chat; never enable expert-prune |
 | Disk full | Cache free-space floor and size cap |
