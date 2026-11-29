@@ -94,6 +94,159 @@ pub fn parse_info(bytes: &[u8]) -> Result<GgufInfo> {
     Ok(info)
 }
 
+/// The full header of one GGUF file: scalar metadata and the tensor table.
+/// Used by the memory estimator; the scanner only needs [`GgufInfo`].
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GgufLayout {
+    /// Numeric and boolean metadata as numbers, strings as strings. Arrays are
+    /// recorded by length only, under `<key>.len`.
+    pub metadata: std::collections::BTreeMap<String, serde_json::Value>,
+    pub tensors: Vec<TensorInfo>,
+    /// Bytes of tensor data in this file (file size minus the header).
+    pub data_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TensorInfo {
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub kind: u32,
+    /// Bytes this tensor takes in the file, from the distance to the next
+    /// tensor's offset; exact without a table of type sizes.
+    pub bytes: u64,
+}
+
+impl GgufLayout {
+    pub fn architecture(&self) -> Option<&str> {
+        self.metadata.get("general.architecture")?.as_str()
+    }
+
+    /// A numeric metadata value of the model's architecture, such as
+    /// `block_count` for `qwen35.block_count`.
+    pub fn arch_u64(&self, key: &str) -> Option<u64> {
+        let arch = self.architecture()?;
+        self.metadata.get(&format!("{arch}.{key}"))?.as_u64()
+    }
+
+    pub fn tensor_bytes(&self) -> u64 {
+        self.tensors.iter().map(|t| t.bytes).sum()
+    }
+}
+
+/// Reads the header of a GGUF file, and of every part of a split model.
+pub fn read_layout(path: &Path) -> Result<GgufLayout> {
+    let parts = split_part_paths(path);
+    let mut layout = read_one_layout(&parts[0])?;
+    for part in &parts[1..] {
+        let more = read_one_layout(part)?;
+        layout.tensors.extend(more.tensors);
+        layout.data_bytes += more.data_bytes;
+    }
+    Ok(layout)
+}
+
+/// All parts of a split model in order, or just `path`.
+pub fn split_part_paths(path: &Path) -> Vec<PathBuf> {
+    let Some((prefix, _, total)) = split_parts(path) else {
+        return vec![path.to_path_buf()];
+    };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let parts: Vec<PathBuf> = (1..=total)
+        .map(|i| dir.join(format!("{prefix}-{i:05}-of-{total:05}.gguf")))
+        .collect();
+    if parts.iter().all(|p| p.exists()) {
+        parts
+    } else {
+        vec![path.to_path_buf()]
+    }
+}
+
+fn read_one_layout(path: &Path) -> Result<GgufLayout> {
+    let file_len = std::fs::metadata(path)?.len();
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_METADATA_BYTES).read_to_end(&mut bytes)?;
+    parse_layout(&bytes, file_len)
+}
+
+pub fn parse_layout(bytes: &[u8], file_len: u64) -> Result<GgufLayout> {
+    let mut r = Reader { bytes, pos: 0 };
+    if r.take(4) != Some(GGUF_MAGIC.as_slice()) {
+        anyhow::bail!("not a GGUF file");
+    }
+    let version = r.u32().unwrap_or(0);
+    if version < 2 {
+        anyhow::bail!("unsupported GGUF version {version}");
+    }
+    let tensor_count = r.u64().unwrap_or(0).min(1_000_000);
+    let kv_count = r.u64().unwrap_or(0).min(1_000_000);
+    let mut layout = GgufLayout::default();
+    for _ in 0..kv_count {
+        let key = r
+            .string()
+            .ok_or_else(|| anyhow::anyhow!("metadata is cut short"))?;
+        let kind = r
+            .u32()
+            .ok_or_else(|| anyhow::anyhow!("metadata is cut short"))?;
+        let value = r
+            .value_json(kind)
+            .ok_or_else(|| anyhow::anyhow!("metadata value of '{key}' is unreadable"))?;
+        match value {
+            JsonValue::Scalar(value) => {
+                layout.metadata.insert(key, value);
+            }
+            JsonValue::ArrayLen(len) => {
+                layout.metadata.insert(format!("{key}.len"), len.into());
+            }
+        }
+    }
+    let mut raw = Vec::with_capacity(tensor_count as usize);
+    for _ in 0..tensor_count {
+        let name = r
+            .string()
+            .ok_or_else(|| anyhow::anyhow!("tensor table is cut short"))?;
+        let n_dims = r.u32().unwrap_or(0).min(8);
+        let dims: Vec<u64> = (0..n_dims).filter_map(|_| r.u64()).collect();
+        let kind = r.u32().unwrap_or(0);
+        let offset = r.u64().unwrap_or(0);
+        raw.push((name, dims, kind, offset));
+    }
+    let alignment = layout
+        .metadata
+        .get("general.alignment")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|a| *a > 0)
+        .unwrap_or(32);
+    let data_start = (r.pos as u64).div_ceil(alignment) * alignment;
+    layout.data_bytes = file_len.saturating_sub(data_start);
+    let mut order: Vec<usize> = (0..raw.len()).collect();
+    order.sort_by_key(|&i| raw[i].3);
+    let mut sizes = vec![0u64; raw.len()];
+    for (n, &i) in order.iter().enumerate() {
+        let end = order
+            .get(n + 1)
+            .map(|&next| raw[next].3)
+            .unwrap_or(layout.data_bytes);
+        sizes[i] = end.saturating_sub(raw[i].3);
+    }
+    layout.tensors = raw
+        .into_iter()
+        .zip(sizes)
+        .map(|((name, dims, kind, _), bytes)| TensorInfo {
+            name,
+            dims,
+            kind,
+            bytes,
+        })
+        .collect();
+    Ok(layout)
+}
+
+enum JsonValue {
+    Scalar(serde_json::Value),
+    ArrayLen(u64),
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -183,6 +336,33 @@ impl<'a> Reader<'a> {
                 self.skip_value(kind);
                 None
             }
+        }
+    }
+
+    fn value_json(&mut self, kind: u32) -> Option<JsonValue> {
+        use serde_json::Value;
+        let scalar = |v: Value| Some(JsonValue::Scalar(v));
+        match kind {
+            0 => scalar(self.u8()?.into()),
+            1 => scalar((self.u8()? as i8).into()),
+            2 => scalar(u16::from_le_bytes(self.take(2)?.try_into().ok()?).into()),
+            3 => scalar(i16::from_le_bytes(self.take(2)?.try_into().ok()?).into()),
+            4 => scalar(self.u32()?.into()),
+            5 => scalar((self.u32()? as i32).into()),
+            6 => scalar(f32::from_le_bytes(self.take(4)?.try_into().ok()?).into()),
+            7 => scalar((self.u8()? != 0).into()),
+            8 => scalar(self.string()?.into()),
+            9 => {
+                let start = self.pos;
+                self.skip_value(9)?;
+                // Re-read the length from the array header just skipped.
+                let len = u64::from_le_bytes(self.bytes[start + 4..start + 12].try_into().ok()?);
+                Some(JsonValue::ArrayLen(len))
+            }
+            10 => scalar(self.u64()?.into()),
+            11 => scalar((self.u64()? as i64).into()),
+            12 => scalar(f64::from_le_bytes(self.take(8)?.try_into().ok()?).into()),
+            _ => None,
         }
     }
 

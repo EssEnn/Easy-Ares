@@ -200,6 +200,52 @@ async fn gateway_and_supervisor_work_against_the_fake_ares() {
     );
     assert!(check["flags_seen"].as_u64().unwrap_or(0) > 0, "{check}");
 
+    // The memory Ares logged while loading is recorded per model file.
+    let model_path = model.to_string_lossy().into_owned();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let measured = loop {
+        if let Some(load) = state.memory.get(&model_path) {
+            break load;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no load was recorded from the fake Ares log"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(measured.context, Some(32768));
+    assert_eq!(measured.parallel, Some(1));
+    assert!(measured.weights.unwrap() > 10_000_000_000);
+    assert!(
+        state
+            .store
+            .paths
+            .state_dir
+            .join("memory-profiles.json")
+            .exists()
+    );
+
+    // The estimate answers for a draft; the fixture is no real GGUF file, so
+    // it says it cannot read it rather than failing.
+    let estimate: serde_json::Value = client
+        .post(format!("{base}/_easy/api/v1/configs/estimate"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "model": model_path, "options": { "context": 8192 } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(estimate["source"], "unavailable", "{estimate}");
+    assert!(
+        estimate["headline"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot read the model file"),
+        "{estimate}"
+    );
+
     state.supervisor.stop().await.expect("stop fake Ares");
     server.abort();
 }

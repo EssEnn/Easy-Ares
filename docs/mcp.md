@@ -77,6 +77,7 @@ them.
 | `get_config` `{id}` | `GET /configs/{id}` | read |
 | `get_effective_config` `{id}` | `GET /configs/{id}/effective` | read |
 | `list_options` `{scope, include_advanced, group, key}` | `GET /options` | read |
+| `estimate_memory` `{id, model, options, exclusive_vram}` | `POST /configs/estimate` | read |
 | `check_options` | `GET /options/check` | read |
 | `scan_models` | `GET /models/scan` | read |
 | `preview_preset` | `GET /preset/preview` | read |

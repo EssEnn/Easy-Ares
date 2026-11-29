@@ -198,6 +198,16 @@ Authentication middleware:
 The admin API is the integration surface for scripts, the dashboard and the
 MCP server (`src/mcp.rs`, see `docs/mcp.md`).
 
+### Memory estimate (`src/memory.rs`)
+
+Works out the VRAM and RAM a configuration needs and checks it against the
+budget Ares would plan with (cap, reserves and 256 MiB unreserved, from
+`nvidia-smi`). Facts come from the GGUF header (`gguf::read_layout`, cached
+per file); a background task follows Ares' log and records the figures Ares
+measures at every load in `state/memory-profiles.json`, which then
+calibrate the formula. Blocking work (file reads, `nvidia-smi`) runs in
+`spawn_blocking`. See `docs/memory.md`.
+
 ### Statistics (`src/stats.rs`)
 
 Sampling loop, once per second:

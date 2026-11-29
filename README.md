@@ -33,6 +33,10 @@ and GPU statistics.
   power, host memory and process state.
 - **Admin API + SSE** — the dashboard is only a client of the same API that
   scripts and the MCP server use.
+- **Memory fit** — the configuration editor shows, live, how much VRAM and RAM a
+  configuration needs, what it is for, whether Ares can load it and the largest
+  context that fits, calibrated by what Ares measured at its last load. See
+  [docs/memory.md](docs/memory.md).
 - **MCP server** — `easy-ares mcp` lets an AI agent check status, edit
   configurations and apply them over stdio. Access and executable settings stay
   dashboard-only. See [docs/mcp.md](docs/mcp.md).
@@ -189,6 +193,7 @@ By default:
 ```text
 ~/.config/easy-ares/easy-ares.toml   settings + configurations
 ~/.config/easy-ares/state/preset.ini generated preset currently used by Ares
+~/.config/easy-ares/state/memory-profiles.json  what Ares measured when it loaded each model
 ~/.config/easy-ares/logs/            reserved for on-disk logs
 ```
 
@@ -202,6 +207,7 @@ easy-ares serve
 easy-ares doctor          # binary, GPU, model directories, config checks
 easy-ares token           # print the admin token
 easy-ares mcp             # MCP server on stdio for AI agents
+easy-ares model-info F    # GGUF metadata and tensor sizes of a model file
 ```
 
 ## Development and tests
@@ -228,6 +234,8 @@ See `AGENTS.md` and `docs/development.md`.
 - [Configuration](docs/configuration.md)
 - [Admin API](docs/admin-api.md)
 - [MCP server](docs/mcp.md)
+- [Memory estimate](docs/memory.md)
+- [Research: other tuners and dashboards](docs/research/tuners-and-dashboards.md)
 - [Ares compatibility](docs/ares-compatibility.md)
 - [Development](docs/development.md)
 - [Auto-tune and safe defaults — proposed](docs/auto-tune.md)

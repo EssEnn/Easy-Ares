@@ -1,0 +1,1718 @@
+//! Memory estimate for a configuration: how much VRAM and RAM Ares will take
+//! for it, what the memory is for, and whether it fits.
+//!
+//! Two sources, best first. Ares logs its own figures every time it loads a
+//! model; [`LoadRecorder`] reads them and [`Profiles`] keeps them per model
+//! file. Without them a formula works from the GGUF file: exact tensor sizes,
+//! layer and head counts. A measured load calibrates the formula part by
+//! part, so changing the context, the parallel requests or the K/V format
+//! still moves the estimate. Ares plans for itself at load; this is a
+//! forecast, and the result says which source it rests on.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::gguf::{GgufLayout, read_layout};
+use crate::util::{expand_path, now_secs};
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// What Ares leaves unreserved on a device after its plan (start log:
+/// "beyond the 256.0 MiB left unreserved").
+const UNRESERVED: u64 = 256 * MIB;
+/// What the engine's CUDA context holds before a plan, when no load of this
+/// machine has been measured yet (measured 238 MiB on an RTX 4080).
+const ENGINE_HELD: u64 = 240 * MIB;
+/// RAM the engine leaves the machine below its limit (measured 501 MiB).
+const RAM_HEADROOM: u64 = 512 * MIB;
+/// Less than this to spare is shown as tight.
+const TIGHT: u64 = 512 * MIB;
+
+// ---------------------------------------------------------------------------
+// Facts from the model file
+
+/// What the estimate needs from a GGUF file.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ModelFacts {
+    pub architecture: String,
+    pub name: Option<String>,
+    pub trained_context: u64,
+    pub tensor_bytes: u64,
+    pub token_embd_bytes: u64,
+    pub vocab: u64,
+    /// Tensors of the MTP block(s) at the end of the model.
+    pub mtp_bytes: u64,
+    /// Routed experts of a mixture of experts.
+    pub expert_bytes: u64,
+    pub attention_layers: u64,
+    pub mtp_attention_layers: u64,
+    pub kv_heads: u64,
+    pub key_length: u64,
+    pub value_length: u64,
+    pub recurrent_layers: u64,
+    pub recurrent_bytes_per_layer: u64,
+}
+
+impl ModelFacts {
+    pub fn from_layout(layout: &GgufLayout) -> Self {
+        let get = |key: &str| layout.arch_u64(key).unwrap_or(0);
+        let blocks = get("block_count");
+        let main_blocks = blocks.saturating_sub(get("nextn_predict_layers"));
+        let mut facts = ModelFacts {
+            architecture: layout.architecture().unwrap_or_default().to_owned(),
+            name: layout
+                .metadata
+                .get("general.name")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            trained_context: get("context_length"),
+            tensor_bytes: layout.tensor_bytes(),
+            kv_heads: get("attention.head_count_kv"),
+            key_length: get("attention.key_length"),
+            value_length: get("attention.value_length"),
+            ..Default::default()
+        };
+        if facts.key_length == 0 {
+            let heads = get("attention.head_count").max(1);
+            facts.key_length = get("embedding_length") / heads;
+            facts.value_length = facts.key_length;
+        }
+        let mut conv_channels = 0;
+        for tensor in &layout.tensors {
+            let name = tensor.name.as_str();
+            if name == "token_embd.weight" {
+                facts.token_embd_bytes = tensor.bytes;
+                facts.vocab = tensor.dims.get(1).copied().unwrap_or(0);
+            }
+            if name.contains("_exps") {
+                facts.expert_bytes += tensor.bytes;
+            }
+            let Some(block) = name
+                .strip_prefix("blk.")
+                .and_then(|rest| rest.split('.').next())
+                .and_then(|n| n.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let is_mtp = main_blocks > 0 && block >= main_blocks;
+            if is_mtp {
+                facts.mtp_bytes += tensor.bytes;
+            }
+            if name.ends_with(".attn_k.weight") {
+                if is_mtp {
+                    facts.mtp_attention_layers += 1;
+                } else {
+                    facts.attention_layers += 1;
+                }
+            }
+            if !is_mtp && name.ends_with(".ssm_out.weight") {
+                facts.recurrent_layers += 1;
+            }
+            if name.ends_with(".ssm_conv1d.weight") {
+                conv_channels = tensor.dims.get(1).copied().unwrap_or(0);
+            }
+        }
+        // Gated DeltaNet state of one sequence and layer: an f32 matrix per
+        // value head, plus the convolution's last (kernel - 1) inputs.
+        let v_heads = get("ssm.time_step_rank");
+        let state = get("ssm.state_size");
+        let inner = get("ssm.inner_size");
+        if v_heads > 0 && state > 0 {
+            let head_v = inner / v_heads;
+            facts.recurrent_bytes_per_layer = v_heads * state * head_v * 4
+                + get("ssm.conv_kernel").saturating_sub(1) * conv_channels * 4;
+        }
+        facts
+    }
+
+    pub fn supported(&self) -> bool {
+        matches!(self.architecture.as_str(), "qwen35" | "qwen4exp")
+    }
+
+    fn moe(&self) -> bool {
+        self.expert_bytes > 0
+    }
+}
+
+/// Reading a model's header costs tens of megabytes, and the editor asks for
+/// an estimate on every change: keep the facts per file, keyed by size and
+/// modification time.
+#[derive(Default)]
+struct FactsCache {
+    entries: HashMap<PathBuf, (u64, u64, Arc<ModelFacts>)>,
+}
+
+static FACTS: Mutex<Option<FactsCache>> = Mutex::new(None);
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((meta.len(), modified))
+}
+
+pub fn model_facts(path: &Path) -> anyhow::Result<Arc<ModelFacts>> {
+    let (size, modified) =
+        file_stamp(path).ok_or_else(|| anyhow::anyhow!("{} not found", path.display()))?;
+    {
+        let cache = FACTS.lock().unwrap();
+        if let Some((s, m, facts)) = cache.as_ref().and_then(|c| c.entries.get(path))
+            && *s == size
+            && *m == modified
+        {
+            return Ok(facts.clone());
+        }
+    }
+    let facts = Arc::new(ModelFacts::from_layout(&read_layout(path)?));
+    let mut cache = FACTS.lock().unwrap();
+    cache
+        .get_or_insert_with(FactsCache::default)
+        .entries
+        .insert(path.to_path_buf(), (size, modified, facts.clone()));
+    Ok(facts)
+}
+
+// ---------------------------------------------------------------------------
+// Inputs from a configuration
+
+/// The settings that move memory use, with Ares' defaults filled in.
+#[derive(Debug, Clone, Serialize)]
+pub struct Inputs {
+    pub context: Option<u64>,
+    pub parallel: u64,
+    pub kv: (String, String),
+    pub mtp: bool,
+    pub drafter_file_bytes: u64,
+    pub model_drafter: bool,
+    pub draft_rows: u64,
+    pub ubatch: u64,
+    pub window: u64,
+    pub projector_bytes: u64,
+    pub image_max_tokens: u64,
+    pub projector_in_vram: bool,
+    pub cache: bool,
+    pub ram_limit: Option<u64>,
+}
+
+/// Parses a size such as 16G, 512M, 1.5GiB or a plain number of bytes, in
+/// binary units as Ares reads them.
+pub fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let number: f64 = number.parse().ok()?;
+    let unit = unit.trim().to_ascii_lowercase();
+    let unit = unit.trim_end_matches("ib").trim_end_matches('b');
+    let factor = match unit {
+        "" => 1u64,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        "t" => 1 << 40,
+        _ => return None,
+    };
+    Some((number * factor as f64) as u64)
+}
+
+fn text_option(options: &BTreeMap<String, Value>, key: &str) -> Option<String> {
+    match options.get(key)? {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Array(items) => {
+            let joined: Vec<String> = items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            (!joined.is_empty()).then(|| joined.join(","))
+        }
+        _ => None,
+    }
+}
+
+fn number_option(options: &BTreeMap<String, Value>, key: &str) -> Option<u64> {
+    let value = options.get(key)?;
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// Lines of a draft-vocabulary file that name a token.
+fn count_tokens(path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .count() as u64,
+    )
+}
+
+impl Inputs {
+    pub fn from_options(
+        options: &BTreeMap<String, Value>,
+        facts: &ModelFacts,
+        base: Option<&Path>,
+        notes: &mut Vec<String>,
+    ) -> Self {
+        let path = |value: &str| expand_path(value, base);
+        let kv = text_option(options, "kv").unwrap_or_else(|| "q8".into());
+        let kv = match kv.split_once(',') {
+            Some((k, v)) => (k.trim().to_owned(), v.trim().to_owned()),
+            None => (kv.clone(), kv),
+        };
+        let drafters = text_option(options, "drafters");
+        let mut mtp = false;
+        let mut drafter_file_bytes = 0;
+        let mut model_drafter = false;
+        match drafters.as_deref() {
+            None => {
+                // Ares' default: the 27B drafts with its MTP block when the
+                // file has one; Flash-Next only with a drafter named here.
+                mtp = facts.mtp_bytes > 0 && !facts.moe();
+                model_drafter = mtp;
+            }
+            Some(list) => {
+                for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    match item {
+                        "none" => {}
+                        "mtp" => {
+                            mtp = facts.mtp_bytes > 0;
+                            model_drafter |= mtp;
+                        }
+                        file => match model_facts(&path(file)) {
+                            Ok(drafter) => {
+                                drafter_file_bytes += drafter.tensor_bytes;
+                                model_drafter = true;
+                            }
+                            Err(error) => notes.push(format!("Drafter {file}: {error}.")),
+                        },
+                    }
+                }
+            }
+        }
+        let draft_rows = if model_drafter {
+            text_option(options, "draft-vocab")
+                .and_then(|file| count_tokens(&path(&file)))
+                .unwrap_or(facts.vocab)
+        } else {
+            0
+        };
+        let window =
+            number_option(options, "window").unwrap_or(match (model_drafter, facts.moe()) {
+                (false, _) => 1,
+                (true, true) => 4,
+                (true, false) => 8,
+            });
+        let projector = text_option(options, "mmproj");
+        let projector_bytes = match &projector {
+            Some(file) => match model_facts(&path(file)) {
+                Ok(p) => p.tensor_bytes,
+                Err(error) => {
+                    notes.push(format!("Image projector: {error}."));
+                    0
+                }
+            },
+            None => 0,
+        };
+        Inputs {
+            context: number_option(options, "context").filter(|c| *c > 0),
+            parallel: number_option(options, "parallel").unwrap_or(4).max(1),
+            kv,
+            mtp,
+            drafter_file_bytes,
+            model_drafter,
+            draft_rows,
+            ubatch: number_option(options, "ubatch-size").unwrap_or(512).max(8),
+            window,
+            projector_bytes,
+            image_max_tokens: number_option(options, "image-max-tokens").unwrap_or(4096),
+            projector_in_vram: text_option(options, "mmproj-weights").as_deref() == Some("vram"),
+            cache: text_option(options, "cache").is_some(),
+            ram_limit: text_option(options, "ram").and_then(|s| parse_size(&s)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The formula
+
+/// Bytes per stored K or V element. Formats from q7 on keep a tile of 128
+/// cells relative to its mean; the overhead per element is an estimate,
+/// calibrated by a measured load.
+fn kv_element_bytes(format: &str) -> f64 {
+    match format {
+        "f16" => 2.0,
+        "q8" => 1.0 + 4.0 / 128.0,
+        "q7" => 7.0 / 8.0 + 8.0 / 128.0,
+        "q6" => 6.0 / 8.0 + 8.0 / 128.0,
+        "q5" => 5.0 / 8.0 + 8.0 / 128.0,
+        "q4" => 4.0 / 8.0 + 8.0 / 128.0,
+        _ => 1.0 + 4.0 / 128.0,
+    }
+}
+
+/// Memory of one configuration by purpose, before the context is chosen.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct Parts {
+    /// Model weights on the GPU (without the drafter).
+    pub weights: f64,
+    /// MTP block, drafter files, vocabulary rows on the GPU.
+    pub drafter: f64,
+    /// K and V for one token of context.
+    pub kv_per_token: f64,
+    /// Recurrent state of one sequence.
+    pub recurrent: f64,
+    /// Step scratch, draft windows and small buffers.
+    pub buffers: f64,
+    /// The image tower's scratch (and the projector, when it stays in VRAM).
+    pub images: f64,
+}
+
+pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
+    let token_embd = facts.token_embd_bytes as f64;
+    let rows = if facts.vocab > 0 {
+        token_embd * inputs.draft_rows.min(facts.vocab) as f64 / facts.vocab as f64
+    } else {
+        0.0
+    };
+    // The 27B keeps its token table in RAM; experts are placed apart.
+    let weights =
+        facts.tensor_bytes as f64 - token_embd - facts.mtp_bytes as f64 - facts.expert_bytes as f64;
+    let drafter = if inputs.mtp {
+        facts.mtp_bytes as f64
+    } else {
+        0.0
+    } + inputs.drafter_file_bytes as f64
+        + rows;
+    let layers = facts.attention_layers
+        + if inputs.mtp {
+            facts.mtp_attention_layers
+        } else {
+            0
+        };
+    let kv_per_token = layers as f64
+        * facts.kv_heads as f64
+        * (facts.key_length as f64 * kv_element_bytes(&inputs.kv.0)
+            + facts.value_length as f64 * kv_element_bytes(&inputs.kv.1));
+    let recurrent = (facts.recurrent_layers * facts.recurrent_bytes_per_layer) as f64;
+    // Measured on the 27B: 244.5 MiB of step scratch at 512 rows, 3.4 MiB per
+    // draft-window row and sequence, and small buffers.
+    let mib = MIB as f64;
+    let buffers = 25.0 * mib
+        + 244.5 * mib * inputs.ubatch as f64 / 512.0
+        + if inputs.model_drafter {
+            3.4 * mib * (inputs.window * inputs.parallel) as f64
+        } else {
+            0.0
+        };
+    let images = if inputs.projector_bytes > 0 {
+        // 190.9 MiB at 1024 rows (measured), about 340 MiB at 4096 (Ares docs).
+        141.2 * mib
+            + 0.0485 * mib * inputs.image_max_tokens as f64
+            + if inputs.projector_in_vram {
+                inputs.projector_bytes as f64
+            } else {
+                0.0
+            }
+    } else {
+        0.0
+    };
+    Parts {
+        weights: weights.max(0.0),
+        drafter,
+        kv_per_token,
+        recurrent,
+        buffers,
+        images,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Measured loads
+
+/// What Ares logged while loading one model file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MeasuredLoad {
+    pub model_path: String,
+    pub file_bytes: u64,
+    pub measured_at: u64,
+    pub device_name: Option<String>,
+    pub cuda_total: Option<u64>,
+    pub engine_held: Option<u64>,
+    pub plan_may_take: Option<u64>,
+    pub context: Option<u64>,
+    pub parallel: Option<u64>,
+    pub kv: Option<(String, String)>,
+    pub mtp: Option<bool>,
+    pub draft_rows: Option<u64>,
+    pub window: Option<u64>,
+    pub image_rows: Option<u64>,
+    pub projector_in_vram: Option<bool>,
+    pub weights: Option<u64>,
+    pub kv_per_1000: Option<u64>,
+    pub recurrent_per_sequence: Option<u64>,
+    pub images: Option<u64>,
+    pub taken: Option<u64>,
+    pub ram_step_buffers: Option<u64>,
+    pub ram_embedding: Option<u64>,
+    pub ram_transit: Option<u64>,
+    pub ram_projector: Option<u64>,
+}
+
+impl MeasuredLoad {
+    fn complete(&self) -> bool {
+        self.weights.is_some() && self.taken.is_some() && self.kv_per_1000.is_some()
+    }
+
+    /// The settings this load ran with, as estimate inputs.
+    fn inputs(&self, facts: &ModelFacts) -> Inputs {
+        let kv = self.kv.clone().unwrap_or(("q8".into(), "q8".into()));
+        let mtp = self.mtp.unwrap_or(false);
+        Inputs {
+            context: self.context,
+            parallel: self.parallel.unwrap_or(1),
+            kv,
+            mtp,
+            drafter_file_bytes: 0,
+            model_drafter: self.draft_rows.is_some() || mtp,
+            draft_rows: self.draft_rows.unwrap_or(0),
+            ubatch: 512,
+            window: self.window.unwrap_or(1),
+            projector_bytes: if self.images.is_some() {
+                self.ram_projector.unwrap_or(1)
+            } else {
+                0
+            },
+            image_max_tokens: self.image_rows.unwrap_or(4096),
+            projector_in_vram: self.projector_in_vram.unwrap_or(false),
+            cache: self.ram_transit.is_some(),
+            ram_limit: None,
+        }
+        .with_facts(facts)
+    }
+}
+
+impl Inputs {
+    fn with_facts(mut self, facts: &ModelFacts) -> Self {
+        if self.draft_rows > facts.vocab {
+            self.draft_rows = facts.vocab;
+        }
+        self
+    }
+}
+
+/// Corrections from a measured load: the difference between what Ares took
+/// and what the formula says for the same settings.
+#[derive(Debug, Clone, Copy, Default)]
+struct Calibration {
+    weights: f64,
+    kv_scale: f64,
+    recurrent: f64,
+    buffers: f64,
+    images: f64,
+}
+
+fn calibrate(facts: &ModelFacts, measured: &MeasuredLoad) -> Option<Calibration> {
+    if !measured.complete() {
+        return None;
+    }
+    let inputs = measured.inputs(facts);
+    let formula = formula(facts, &inputs);
+    let weights = measured.weights? as f64;
+    let kv_per_token = measured.kv_per_1000? as f64 / 1000.0;
+    let recurrent = measured
+        .recurrent_per_sequence
+        .map(|r| r as f64)
+        .unwrap_or(formula.recurrent);
+    let images = measured.images.map(|i| i as f64).unwrap_or(formula.images);
+    let context = measured.context.unwrap_or(0) as f64;
+    let buffers = measured.taken? as f64
+        - weights
+        - kv_per_token * context
+        - recurrent * inputs.parallel as f64
+        - images;
+    Some(Calibration {
+        // Weights include the drafter as Ares counts them.
+        weights: weights - (formula.weights + formula.drafter),
+        kv_scale: if formula.kv_per_token > 0.0 {
+            kv_per_token / formula.kv_per_token
+        } else {
+            1.0
+        },
+        recurrent: recurrent - formula.recurrent,
+        buffers: buffers - formula.buffers,
+        images: images - formula.images,
+    })
+}
+
+fn apply(parts: Parts, c: &Calibration) -> Parts {
+    Parts {
+        weights: (parts.weights + c.weights).max(0.0),
+        drafter: parts.drafter,
+        kv_per_token: parts.kv_per_token * c.kv_scale,
+        recurrent: (parts.recurrent + c.recurrent).max(0.0),
+        buffers: (parts.buffers + c.buffers).max(16.0 * MIB as f64),
+        images: if parts.images > 0.0 {
+            (parts.images + c.images).max(0.0)
+        } else {
+            0.0
+        },
+    }
+}
+
+/// Measured loads per model file, saved in the state directory.
+pub struct Profiles {
+    path: PathBuf,
+    loads: Mutex<BTreeMap<String, MeasuredLoad>>,
+}
+
+impl Profiles {
+    pub fn open(path: PathBuf) -> Self {
+        let loads = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            loads: Mutex::new(loads),
+        }
+    }
+
+    pub fn get(&self, model_path: &str) -> Option<MeasuredLoad> {
+        self.loads.lock().unwrap().get(model_path).cloned()
+    }
+
+    pub fn all(&self) -> BTreeMap<String, MeasuredLoad> {
+        self.loads.lock().unwrap().clone()
+    }
+
+    pub fn record(&self, load: MeasuredLoad) {
+        let mut loads = self.loads.lock().unwrap();
+        loads.insert(load.model_path.clone(), load);
+        if let Ok(text) = serde_json::to_string_pretty(&*loads)
+            && let Err(error) = crate::util::atomic_write(&self.path, text.as_bytes())
+        {
+            tracing::warn!("saving memory profiles: {error}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading Ares' load log
+
+/// The message of a log line, in Ares' json or text format, and the `path`
+/// field when there is one.
+fn message_of(line: &str) -> (String, Option<String>) {
+    if line.trim_start().starts_with('{')
+        && let Ok(value) = serde_json::from_str::<Value>(line)
+    {
+        let fields = value.get("fields");
+        let message = fields
+            .and_then(|f| f.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let path = fields
+            .and_then(|f| f.get("path"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        return (message, path);
+    }
+    let path = line
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("path="))
+        .map(|p| p.trim_matches('"').to_owned());
+    (line.to_owned(), path)
+}
+
+/// A size written as "<number> <unit>" at the start of `text`.
+fn leading_size(text: &str) -> Option<u64> {
+    let mut words = text.split_whitespace();
+    let number: f64 = words.next()?.trim_matches(['(', ',']).parse().ok()?;
+    let unit = words.next()?.trim_matches([',', ')', ';', ':']);
+    let factor = match unit {
+        "B" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => MIB as f64,
+        "GiB" => GIB as f64,
+        "TiB" => (GIB as f64) * 1024.0,
+        _ => return None,
+    };
+    Some((number * factor) as u64)
+}
+
+fn size_after(text: &str, marker: &str) -> Option<u64> {
+    let start = text.find(marker)? + marker.len();
+    leading_size(&text[start..])
+}
+
+/// The size that ends just before `marker`, as in "190.9 MiB of VRAM".
+fn size_before(text: &str, marker: &str) -> Option<u64> {
+    let end = text.find(marker)?;
+    let words: Vec<&str> = text[..end].split_whitespace().collect();
+    let n = words.len();
+    if n < 2 {
+        return None;
+    }
+    leading_size(&format!("{} {}", words[n - 2], words[n - 1]))
+}
+
+fn number_after(text: &str, marker: &str) -> Option<u64> {
+    let start = text.find(marker)? + marker.len();
+    text[start..]
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|s| !s.is_empty())?
+        .parse()
+        .ok()
+}
+
+fn number_before(text: &str, marker: &str) -> Option<u64> {
+    let end = text.find(marker)?;
+    text[..end].split_whitespace().last()?.parse().ok()
+}
+
+/// Follows Ares' log through a load and returns the measurement when the
+/// device's final account ("…; taken X GiB, free Y MiB") arrives.
+#[derive(Default)]
+pub struct LoadRecorder {
+    pending: Option<MeasuredLoad>,
+}
+
+impl LoadRecorder {
+    pub fn observe(&mut self, line: &str) -> Option<MeasuredLoad> {
+        // Most log lines are about requests; skip them before parsing JSON.
+        let relevant = ["GiB", "MiB", "opened the model", "plan: "];
+        if !relevant.iter().any(|word| line.contains(word)) {
+            return None;
+        }
+        let (message, path) = message_of(line);
+        let m = message.as_str();
+        if m.starts_with("opened the model file") {
+            let path = path?;
+            let file_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            self.pending = Some(MeasuredLoad {
+                model_path: path,
+                file_bytes,
+                ..Default::default()
+            });
+            return None;
+        }
+        let load = self.pending.as_mut()?;
+        if m.starts_with("device ") && m.contains("a plan may take") && load.plan_may_take.is_none()
+        {
+            load.device_name = m
+                .split(':')
+                .nth(1)
+                .and_then(|rest| rest.split(',').next())
+                .map(|name| name.trim().to_owned());
+            // "… 14.30 GiB of 15.62 GiB free, …": the total is the size before " free".
+            load.cuda_total = size_before(m, " free");
+            load.engine_held = size_before(m, " there already");
+            load.plan_may_take = size_after(m, "a plan may take ");
+        } else if m.starts_with("plan: context of ") {
+            load.context = number_after(m, "plan: context of ");
+            load.parallel = number_before(m, " sequence at once")
+                .or_else(|| number_before(m, " sequences at once"));
+        } else if let Some(rest) = m.strip_prefix("plan: K in ") {
+            let k = rest.split([',', ';']).next().map(str::trim);
+            let v = m
+                .find(" V in ")
+                .and_then(|i| m[i + 6..].split([',', ';']).next())
+                .map(str::trim);
+            if let (Some(k), Some(v)) = (k, v) {
+                load.kv = Some((k.to_owned(), v.to_owned()));
+            }
+            load.mtp = Some(m.contains("MTP block"));
+            load.draft_rows = number_after(m, "a vocabulary of ");
+            load.window = number_after(m, "windows of up to ");
+        } else if m.starts_with("images:") {
+            load.images = size_before(m, " of VRAM");
+            load.ram_projector = size_before(m, " of page-locked RAM");
+            load.image_rows = number_after(m, " to ").filter(|_| m.contains("images of"));
+            load.projector_in_vram = Some(!m.contains("its weights in RAM"));
+        } else if m.starts_with("plan: RAM") {
+            load.ram_step_buffers = size_before(m, " for its step buffers");
+            load.ram_embedding = size_before(m, " for the token embedding table");
+            load.ram_transit = size_before(m, " for checkpoints in transit");
+        } else if m.starts_with("device ") && m.contains("; taken ") {
+            load.weights = size_after(m, "): weights ");
+            load.recurrent_per_sequence = size_before(m, " per sequence)");
+            load.kv_per_1000 = size_before(m, " per 1000 tokens)");
+            load.taken = size_after(m, "; taken ");
+            load.measured_at = now_secs();
+            let done = self.pending.take()?;
+            return done.complete().then_some(done);
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GpuReading {
+    pub index: u32,
+    pub name: String,
+    pub total: u64,
+    pub reserved: u64,
+    pub used: u64,
+    pub display_active: bool,
+    /// What the running Ares process holds on this GPU.
+    pub ares_used: u64,
+}
+
+/// The last nvidia-smi reading and when it was taken.
+type GpuCache = Option<(Instant, Result<Vec<GpuReading>, String>)>;
+static GPUS: Mutex<GpuCache> = Mutex::new(None);
+
+/// GPU memory from nvidia-smi, cached for three seconds. Blocking.
+pub fn read_gpus(ares_pid: Option<u32>) -> Result<Vec<GpuReading>, String> {
+    if let Some((at, result)) = GPUS.lock().unwrap().as_ref()
+        && at.elapsed() < Duration::from_secs(3)
+    {
+        return result.clone();
+    }
+    let result = query_gpus(ares_pid);
+    *GPUS.lock().unwrap() = Some((Instant::now(), result.clone()));
+    result
+}
+
+fn query_gpus(ares_pid: Option<u32>) -> Result<Vec<GpuReading>, String> {
+    let run = |args: &[&str]| -> Result<String, String> {
+        let output = std::process::Command::new("nvidia-smi")
+            .args(args)
+            .output()
+            .map_err(|e| format!("nvidia-smi: {e}"))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let gpus = run(&[
+        "--query-gpu=index,uuid,name,memory.total,memory.reserved,memory.used,display_active",
+        "--format=csv,noheader,nounits",
+    ])?;
+    let apps = run(&[
+        "--query-compute-apps=gpu_uuid,pid,used_memory",
+        "--format=csv,noheader,nounits",
+    ])
+    .unwrap_or_default();
+    let mib = |s: &str| s.trim().parse::<u64>().unwrap_or(0) * MIB;
+    let mut out = Vec::new();
+    for line in gpus.lines() {
+        let f: Vec<&str> = line.split(',').map(str::trim).collect();
+        if f.len() < 7 {
+            continue;
+        }
+        let ares_used = apps
+            .lines()
+            .map(|l| l.split(',').map(str::trim).collect::<Vec<_>>())
+            .filter(|a| a.len() >= 3 && a[0] == f[1])
+            .filter(|a| ares_pid.is_some_and(|pid| a[1].parse::<u32>().ok() == Some(pid)))
+            .map(|a| mib(a[2]))
+            .sum();
+        out.push(GpuReading {
+            index: f[0].parse().unwrap_or(0),
+            name: f[2].to_owned(),
+            total: mib(f[3]),
+            reserved: mib(f[4]),
+            used: mib(f[5]),
+            display_active: f[6].eq_ignore_ascii_case("enabled"),
+            ares_used,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Host {
+    pub ram_total: u64,
+    pub ram_available: u64,
+    /// RAM the running Ares process holds; available again when it reloads.
+    pub ares_ram: u64,
+}
+
+/// Host RAM now, and what the running Ares holds of it. Blocking.
+pub fn read_host(ares_pid: Option<u32>) -> Host {
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return Host::default();
+    };
+    sys.refresh_memory();
+    let mut host = Host {
+        ram_total: sys.total_memory(),
+        ram_available: sys.available_memory(),
+        ares_ram: 0,
+    };
+    if let Some(pid) = ares_pid {
+        let pid = sysinfo::Pid::from_u32(pid);
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        host.ares_ram = sys.process(pid).map(|p| p.memory()).unwrap_or(0);
+    }
+    host
+}
+
+/// Feeds Ares' log to a [`LoadRecorder`] and keeps every complete
+/// measurement. Runs for the life of the process.
+pub fn spawn_recorder(
+    profiles: Arc<Profiles>,
+    mut logs: tokio::sync::broadcast::Receiver<crate::supervisor::LogLine>,
+) {
+    tokio::spawn(async move {
+        let mut recorder = LoadRecorder::default();
+        loop {
+            match logs.recv().await {
+                Ok(entry) if entry.stream != "easy-ares" => {
+                    if let Some(load) = recorder.observe(&entry.line) {
+                        tracing::info!("recorded the memory Ares measured for {}", load.model_path);
+                        profiles.record(load);
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The estimate
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Segment {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub bytes: u64,
+    pub detail: String,
+    /// Takes whatever is left, like the prompt cache in RAM.
+    pub elastic: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Pool {
+    pub budget: Option<u64>,
+    pub budget_detail: String,
+    pub segments: Vec<Segment>,
+    pub used: u64,
+    pub spare: Option<i64>,
+    pub status: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextInfo {
+    pub requested: Option<u64>,
+    pub used: u64,
+    pub chosen_by_ares: bool,
+    pub max_fit: Option<u64>,
+    pub trained: u64,
+    pub per_1000_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Estimate {
+    /// measured, estimated, rough, unsupported or unavailable.
+    pub source: &'static str,
+    pub basis: String,
+    pub status: &'static str,
+    pub headline: String,
+    pub model: Option<Value>,
+    pub vram: Option<Pool>,
+    pub ram: Option<Pool>,
+    pub context: Option<ContextInfo>,
+    pub suggestions: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+impl Estimate {
+    pub fn failed(error: &str) -> Self {
+        Self::unavailable(format!("The estimate failed: {error}"))
+    }
+
+    fn unavailable(headline: impl Into<String>) -> Self {
+        Estimate {
+            source: "unavailable",
+            basis: String::new(),
+            status: "unknown",
+            headline: headline.into(),
+            model: None,
+            vram: None,
+            ram: None,
+            context: None,
+            suggestions: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+}
+
+/// Everything an estimate needs besides the configuration.
+pub struct Environment<'a> {
+    pub gpus: Result<Vec<GpuReading>, String>,
+    pub host: Host,
+    pub measured: Option<MeasuredLoad>,
+    /// GPU indexes from the configuration's `devices`, empty for all.
+    pub devices: Vec<u32>,
+    /// The VRAM cap that would apply: an exclusive cap or the server's.
+    pub vram_cap: Option<&'a str>,
+    pub server_ram_limit: Option<u64>,
+}
+
+pub fn gib(bytes: u64) -> String {
+    let value = bytes as f64 / GIB as f64;
+    if value >= 10.0 {
+        format!("{value:.1} GiB")
+    } else if value >= 1.0 {
+        format!("{value:.2} GiB")
+    } else {
+        format!("{:.0} MiB", bytes as f64 / MIB as f64)
+    }
+}
+
+fn tokens(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Per-device VRAM caps: "10G" for every device or "0:10G,1:11G".
+fn cap_for(cap: Option<&str>, index: u32) -> Option<u64> {
+    let cap = cap?.trim();
+    if cap.is_empty() {
+        return None;
+    }
+    if cap.contains(':') {
+        cap.split(',').find_map(|part| {
+            let (i, size) = part.split_once(':')?;
+            (i.trim().parse::<u32>().ok()? == index)
+                .then(|| parse_size(size))
+                .flatten()
+        })
+    } else {
+        parse_size(cap)
+    }
+}
+
+/// What Ares may plan on the chosen GPUs, by its own rules (Ares
+/// docs/user/hardware.md#vram): free memory less a reserve, or a cap.
+fn vram_budget(env: &Environment) -> Result<(u64, String), String> {
+    let gpus = env.gpus.as_ref().map_err(|e| e.clone())?;
+    let chosen: Vec<&GpuReading> = gpus
+        .iter()
+        .filter(|g| env.devices.is_empty() || env.devices.contains(&g.index))
+        .collect();
+    if chosen.is_empty() {
+        return Err("no NVIDIA GPU found".into());
+    }
+    let held = env
+        .measured
+        .as_ref()
+        .and_then(|m| m.engine_held)
+        .unwrap_or(ENGINE_HELD);
+    let mut plan = 0u64;
+    let mut parts = Vec::new();
+    for gpu in &chosen {
+        let usable_total = gpu.total.saturating_sub(gpu.reserved);
+        let others = gpu
+            .used
+            .saturating_sub(gpu.reserved)
+            .saturating_sub(gpu.ares_used);
+        let free = usable_total.saturating_sub(others).saturating_sub(held);
+        let device_plan = match cap_for(env.vram_cap, gpu.index) {
+            Some(cap) => {
+                parts.push(format!(
+                    "{}: cap {}, {} used by other programs",
+                    gpu.name,
+                    gib(cap),
+                    gib(others)
+                ));
+                free.min(cap.saturating_sub(held))
+            }
+            None => {
+                let sixteenth = gpu.total / 16;
+                let display = if gpu.display_active { sixteenth } else { 0 };
+                let for_others = others.min(sixteenth);
+                parts.push(format!(
+                    "{}: {} free, {} used by other programs{}",
+                    gpu.name,
+                    gib(free),
+                    gib(others),
+                    if gpu.display_active {
+                        ", a reserve for the display"
+                    } else {
+                        ""
+                    }
+                ));
+                free.saturating_sub(display + for_others)
+            }
+        };
+        plan += device_plan.saturating_sub(UNRESERVED);
+    }
+    Ok((plan, parts.join("; ")))
+}
+
+pub fn estimate(
+    model: Option<&Path>,
+    options: &BTreeMap<String, Value>,
+    base: Option<&Path>,
+    env: &Environment,
+) -> Estimate {
+    let Some(model) = model else {
+        return Estimate::unavailable("Choose a model file to see how much memory it needs.");
+    };
+    let facts = match model_facts(model) {
+        Ok(facts) => facts,
+        Err(error) => return Estimate::unavailable(format!("Cannot read the model file: {error}")),
+    };
+    let model_info = serde_json::json!({
+        "name": facts.name,
+        "architecture": facts.architecture,
+        "file_bytes": facts.tensor_bytes,
+        "trained_context": facts.trained_context,
+    });
+    if !facts.supported() {
+        let mut e = Estimate::unavailable(format!(
+            "Ares does not run the {} architecture (it runs qwen35 and qwen4exp), so it would refuse this model.",
+            if facts.architecture.is_empty() {
+                "unknown"
+            } else {
+                &facts.architecture
+            }
+        ));
+        e.source = "unsupported";
+        e.status = "over";
+        e.model = Some(model_info);
+        return e;
+    }
+
+    let mut notes = Vec::new();
+    let inputs = Inputs::from_options(options, &facts, base, &mut notes);
+    let mut parts = formula(&facts, &inputs);
+    let measured = env.measured.as_ref().filter(|m| {
+        m.model_path == model.to_string_lossy()
+            && file_stamp(model).map(|s| s.0) == Some(m.file_bytes)
+    });
+    let calibration = measured.and_then(|m| calibrate(&facts, m));
+    let (source, basis) = match (&calibration, measured, facts.moe()) {
+        (_, _, true) => (
+            "rough",
+            "Rough estimate: this is a mixture of experts, and Ares places its experts in VRAM, RAM and on the SSD as they fit.".to_owned(),
+        ),
+        (Some(c), Some(m), _) => {
+            parts = apply(parts, c);
+            (
+                "measured",
+                format!(
+                    "Calibrated by what Ares measured when it loaded this file{}.",
+                    if m.measured_at > 0 {
+                        format!(" ({})", ago(m.measured_at))
+                    } else {
+                        String::new()
+                    }
+                ),
+            )
+        }
+        _ => (
+            "estimated",
+            "Estimated from the model file. It becomes exact once Ares has loaded this file with Easy-Ares.".to_owned(),
+        ),
+    };
+
+    let fixed = parts.weights
+        + parts.drafter
+        + parts.buffers
+        + parts.images
+        + parts.recurrent * inputs.parallel as f64;
+    let budget = vram_budget(env);
+    let trained = facts.trained_context.max(1);
+    let max_fit = budget.as_ref().ok().map(|(usable, _)| {
+        let room = (*usable as f64 - fixed).max(0.0);
+        let fit = if parts.kv_per_token > 0.0 {
+            (room / parts.kv_per_token) as u64
+        } else {
+            trained
+        };
+        (fit.min(trained) / 1024) * 1024
+    });
+    let (context, chosen_by_ares) = match inputs.context {
+        Some(c) => (c, false),
+        // Without a context Ares takes the model's own, as far as free VRAM
+        // holds it (dense models) or all of it (Flash-Next, RAM beyond VRAM).
+        None if facts.moe() => (trained, true),
+        None => (max_fit.unwrap_or(trained.min(8192)).max(1024), true),
+    };
+    let kv_bytes = parts.kv_per_token * context as f64;
+
+    let mut segments = vec![
+        Segment {
+            key: "weights",
+            label: "Model weights",
+            bytes: parts.weights as u64,
+            detail: if facts.moe() {
+                "the dense part of the model; experts are counted apart".into()
+            } else {
+                "every layer of the model".into()
+            },
+            elastic: false,
+        },
+        Segment {
+            key: "context",
+            label: "Context (K/V cache)",
+            bytes: kv_bytes as u64,
+            detail: format!(
+                "{} tokens at {} per 1000 ({}{})",
+                tokens(context),
+                gib((parts.kv_per_token * 1000.0) as u64),
+                inputs.kv.0,
+                if inputs.kv.0 == inputs.kv.1 {
+                    String::new()
+                } else {
+                    format!(",{}", inputs.kv.1)
+                }
+            ),
+            elastic: false,
+        },
+        Segment {
+            key: "state",
+            label: "Per-request state",
+            bytes: (parts.recurrent * inputs.parallel as f64) as u64,
+            detail: format!(
+                "{} parallel × {} of recurrent state",
+                inputs.parallel,
+                gib(parts.recurrent as u64)
+            ),
+            elastic: false,
+        },
+        Segment {
+            key: "drafter",
+            label: "Drafter",
+            bytes: parts.drafter as u64,
+            detail: if inputs.model_drafter {
+                format!(
+                    "{}{} vocabulary rows on the GPU",
+                    if inputs.mtp {
+                        "the MTP block and "
+                    } else {
+                        "drafter files and "
+                    },
+                    tokens(inputs.draft_rows)
+                )
+            } else {
+                "no model drafter".into()
+            },
+            elastic: false,
+        },
+        Segment {
+            key: "images",
+            label: "Images",
+            bytes: parts.images as u64,
+            detail: if inputs.projector_bytes == 0 {
+                "no image projector".into()
+            } else if inputs.projector_in_vram {
+                format!(
+                    "projector weights and scratch for {} tokens per image",
+                    tokens(inputs.image_max_tokens)
+                )
+            } else {
+                format!(
+                    "tower scratch for {} tokens per image",
+                    tokens(inputs.image_max_tokens)
+                )
+            },
+            elastic: false,
+        },
+        Segment {
+            key: "buffers",
+            label: "Working buffers",
+            bytes: parts.buffers as u64,
+            detail: format!("step scratch for {} rows and small buffers", inputs.ubatch),
+            elastic: false,
+        },
+    ];
+    segments.retain(|s| s.bytes > 0);
+    let used: u64 = segments.iter().map(|s| s.bytes).sum();
+
+    let mut suggestions = Vec::new();
+    let (vram, status, headline) = match &budget {
+        Ok((usable, detail)) => {
+            let spare = *usable as i64 - used as i64;
+            let status = if facts.moe() {
+                if (fixed as u64) > *usable {
+                    "over"
+                } else {
+                    "fits"
+                }
+            } else if spare < 0 {
+                "over"
+            } else if (spare as u64) < TIGHT {
+                "tight"
+            } else {
+                "fits"
+            };
+            let headline = match status {
+                "over" => format!(
+                    "Won't load: needs {} more VRAM than the {} Ares may use.",
+                    gib((-spare) as u64),
+                    gib(*usable)
+                ),
+                "tight" => format!("Fits, but only {} of VRAM to spare.", gib(spare as u64)),
+                _ if facts.moe() => format!(
+                    "Loads. Experts fill the {} of VRAM left after the dense part, then RAM, then the SSD.",
+                    gib(usable.saturating_sub(fixed as u64))
+                ),
+                _ => format!("Fits, with {} of VRAM to spare.", gib(spare as u64)),
+            };
+            if status == "over" && !facts.moe() {
+                if let Some(fit) = max_fit.filter(|f| *f >= 1024) {
+                    suggestions.push(format!(
+                        "Lower the context to {} tokens or less.",
+                        tokens(fit)
+                    ));
+                } else {
+                    suggestions.push(
+                        "The model does not fit even without context: choose a smaller quantization or another GPU.".into(),
+                    );
+                }
+                if inputs.kv.0 != "q4" {
+                    suggestions
+                        .push("Store the context in fewer bits (a lower K/V format).".into());
+                }
+                if inputs.parallel > 1 {
+                    suggestions.push(format!(
+                        "Run fewer parallel requests ({} each needs {}).",
+                        inputs.parallel,
+                        gib(parts.recurrent as u64)
+                    ));
+                }
+                if inputs.projector_in_vram {
+                    suggestions.push("Keep the image projector in RAM.".into());
+                }
+            }
+            (
+                Some(Pool {
+                    budget: Some(*usable),
+                    budget_detail: detail.clone(),
+                    used,
+                    spare: Some(spare),
+                    status,
+                    segments,
+                }),
+                status,
+                headline,
+            )
+        }
+        Err(error) => {
+            notes.push(format!(
+                "No GPU reading ({error}), so fit cannot be checked."
+            ));
+            (
+                Some(Pool {
+                    budget: None,
+                    budget_detail: error.clone(),
+                    used,
+                    spare: None,
+                    status: "unknown",
+                    segments,
+                }),
+                "unknown",
+                format!("Needs about {} of VRAM.", gib(used)),
+            )
+        }
+    };
+    if chosen_by_ares && !facts.moe() {
+        notes.push(format!(
+            "No context set: Ares fills the free VRAM, about {} tokens here.",
+            tokens(context)
+        ));
+    }
+    if inputs.context.is_some_and(|c| c > trained) {
+        notes.push(format!(
+            "The model was trained for {} tokens; one request holds at most that.",
+            tokens(trained)
+        ));
+    }
+
+    let ram = ram_pool(&facts, &inputs, &parts, env, measured);
+    let status = if ram.status == "over" { "over" } else { status };
+    let headline = if ram.status == "over" {
+        format!("Won't load: {}", ram.budget_detail)
+    } else {
+        headline
+    };
+
+    Estimate {
+        source,
+        basis,
+        status,
+        headline,
+        model: Some(model_info),
+        vram,
+        ram: Some(ram),
+        context: Some(ContextInfo {
+            requested: inputs.context,
+            used: context,
+            chosen_by_ares,
+            max_fit,
+            trained,
+            per_1000_tokens: (parts.kv_per_token * 1000.0) as u64,
+        }),
+        suggestions,
+        notes,
+    }
+}
+
+fn ram_pool(
+    facts: &ModelFacts,
+    inputs: &Inputs,
+    parts: &Parts,
+    env: &Environment,
+    measured: Option<&MeasuredLoad>,
+) -> Pool {
+    let m = |f: fn(&MeasuredLoad) -> Option<u64>| measured.and_then(f);
+    let mut segments = Vec::new();
+    if !facts.moe() && facts.token_embd_bytes > 0 {
+        segments.push(Segment {
+            key: "embedding",
+            label: "Token table",
+            bytes: m(|l| l.ram_embedding).unwrap_or(facts.token_embd_bytes + MIB),
+            detail: "the token embedding table, locked in RAM".into(),
+            elastic: false,
+        });
+    }
+    if inputs.projector_bytes > 0 && !inputs.projector_in_vram {
+        segments.push(Segment {
+            key: "projector",
+            label: "Image projector",
+            bytes: m(|l| l.ram_projector).unwrap_or(inputs.projector_bytes),
+            detail: "projector weights, uploaded for each new image".into(),
+            elastic: false,
+        });
+    }
+    if inputs.cache {
+        segments.push(Segment {
+            key: "transit",
+            label: "Cache transfers",
+            bytes: m(|l| l.ram_transit).unwrap_or((parts.recurrent * 3.0) as u64),
+            detail: "checkpoints on their way to the prompt cache on disk".into(),
+            elastic: false,
+        });
+    }
+    segments.push(Segment {
+        key: "buffers",
+        label: "Step buffers",
+        bytes: m(|l| l.ram_step_buffers).unwrap_or(11 * MIB),
+        detail: "host-side buffers of a step".into(),
+        elastic: false,
+    });
+    let fixed: u64 = segments.iter().map(|s| s.bytes).sum();
+    let machine = env.host.ram_available + env.host.ares_ram;
+    let limit = inputs.ram_limit.or(env.server_ram_limit);
+    let budget = if machine > 0 {
+        Some(match limit {
+            Some(limit) => limit.min(machine.saturating_sub(RAM_HEADROOM)),
+            None => machine.saturating_sub(RAM_HEADROOM),
+        })
+    } else {
+        limit
+    };
+    let mut detail = match (inputs.ram_limit, env.server_ram_limit) {
+        (Some(l), _) => format!("this configuration's RAM budget of {}", gib(l)),
+        (None, Some(l)) => format!("the server's RAM limit of {}", gib(l)),
+        _ => "the RAM the machine has free".into(),
+    };
+    if let (Some(l), true) = (limit, machine > 0)
+        && l > machine
+    {
+        detail.push_str(&format!(", but only {} is free now", gib(machine)));
+    }
+    if facts.moe() {
+        let usable_vram = vram_budget(env).map(|(u, _)| u).unwrap_or(0);
+        let in_vram = usable_vram
+            .saturating_sub((parts.weights + parts.buffers + parts.drafter + parts.images) as u64);
+        let experts_left = facts.expert_bytes.saturating_sub(in_vram);
+        let tier = budget
+            .map(|b| b.saturating_sub(fixed))
+            .unwrap_or(0)
+            .min(experts_left);
+        segments.push(Segment {
+            key: "experts",
+            label: "Expert tier",
+            bytes: tier,
+            detail: format!(
+                "experts beyond VRAM; {} more stay on the SSD",
+                gib(experts_left.saturating_sub(tier))
+            ),
+            elastic: true,
+        });
+    }
+    let used_fixed: u64 = segments
+        .iter()
+        .filter(|s| !s.elastic)
+        .map(|s| s.bytes)
+        .sum();
+    let (status, spare) = match budget {
+        Some(b) if used_fixed > b => ("over", Some(b as i64 - used_fixed as i64)),
+        Some(b) => {
+            let rest = b - used_fixed;
+            if !facts.moe() {
+                segments.push(Segment {
+                    key: "prompt_cache",
+                    label: "Prompt cache",
+                    bytes: rest,
+                    detail: "reused conversations; takes what is left and gives it back when other programs need RAM".into(),
+                    elastic: true,
+                });
+            }
+            ("fits", Some(rest as i64))
+        }
+        None => ("unknown", None),
+    };
+    if status == "over" {
+        detail = format!(
+            "it needs {} of RAM to run, more than {}.",
+            gib(used_fixed),
+            detail
+        );
+    }
+    Pool {
+        budget,
+        budget_detail: detail,
+        used: used_fixed,
+        spare,
+        status,
+        segments,
+    }
+}
+
+fn ago(at: u64) -> String {
+    let seconds = now_secs().saturating_sub(at);
+    match seconds {
+        0..=119 => "just now".into(),
+        120..=7199 => format!("{} minutes ago", seconds / 60),
+        7200..=172_799 => format!("{} hours ago", seconds / 3600),
+        _ => format!("{} days ago", seconds / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The real Ares log of a Qwen3.8 27B IQ3_XXS load on an RTX 4080
+    /// (2026-11-29), trimmed to the lines the recorder reads.
+    const LOAD: &[&str] = &[
+        r#"{"fields":{"message":"opened the model file","path":"/models/test.gguf","architecture":"qwen35","size":"10.18 GiB"}}"#,
+        r#"{"fields":{"message":"images: the projector's tower (27 blocks), images of 8 to 1024 rows, its weights in RAM, uploaded block by block for every new image (190.9 MiB of VRAM and 885.6 MiB of page-locked RAM)"}}"#,
+        r#"{"fields":{"message":"device 0: NVIDIA GeForce RTX 4080, compute capability 8.9, 14.30 GiB of 15.62 GiB free, memory interface 256 bit at 11201 MHz, PCI 0000:01:00.0 (16.0 GT/s PCIe x16); a cap of 14.80 GiB (--vram), of which the engine holds 238.0 MiB there already: a plan may take 14.30 GiB"}}"#,
+        r#"{"fields":{"message":"plan: context of 90112 tokens for all sequences together (as asked), 705 pages; a request holds at most 90112 tokens; 1 sequence at once (as asked)"}}"#,
+        r#"{"fields":{"message":"plan: K in q8, V in q8; drafts from the model's MTP block on device 0 (a vocabulary of 57903 tokens) and from earlier text, windows of up to 8 rows; whose drafts and how many are chosen for every step"}}"#,
+        r#"{"fields":{"message":"plan: RAM, at most 16.00 GiB for the engine (as asked): 10.8 MiB for its step buffers, 398.7 MiB for the token embedding table and the rows of a step (locked at load), at most 448.9 MiB for checkpoints in transit between RAM and the prompt cache's store on SSD"}}"#,
+        r#"{"fields":{"message":"device 0 (NVIDIA GeForce RTX 4080): weights 9.88 GiB in 3.7 s (of which the MTP block 334.7 MiB), token embedding 397.9 MiB in page-locked RAM (398.7 MiB locked, with the rows of a step; 57903 rows on the device (92.8 MiB)), recurrent state 149.6 MiB (149.6 MiB per sequence), K and V 3.03 GiB (34.3 MiB per 1000 tokens), exact K/V entries 5.0 MiB, step scratch 244.5 MiB, everything else 218.7 MiB; taken 13.53 GiB, free 780.3 MiB"}}"#,
+    ];
+
+    fn approx(actual: u64, expected_mib: f64) {
+        let actual_mib = actual as f64 / MIB as f64;
+        assert!(
+            (actual_mib - expected_mib).abs() <= expected_mib * 0.002 + 0.2,
+            "{actual_mib} MiB, expected {expected_mib}"
+        );
+    }
+
+    #[test]
+    fn the_recorder_reads_a_real_load() {
+        let mut recorder = LoadRecorder::default();
+        let mut done = None;
+        for line in LOAD {
+            if let Some(load) = recorder.observe(line) {
+                done = Some(load);
+            }
+        }
+        let load = done.expect("a complete measurement");
+        assert_eq!(load.model_path, "/models/test.gguf");
+        assert_eq!(load.device_name.as_deref(), Some("NVIDIA GeForce RTX 4080"));
+        approx(load.cuda_total.unwrap(), 15.62 * 1024.0);
+        approx(load.engine_held.unwrap(), 238.0);
+        approx(load.plan_may_take.unwrap(), 14.30 * 1024.0);
+        assert_eq!(load.context, Some(90112));
+        assert_eq!(load.parallel, Some(1));
+        assert_eq!(load.kv, Some(("q8".into(), "q8".into())));
+        assert_eq!(load.mtp, Some(true));
+        assert_eq!(load.draft_rows, Some(57903));
+        assert_eq!(load.window, Some(8));
+        assert_eq!(load.image_rows, Some(1024));
+        approx(load.images.unwrap(), 190.9);
+        approx(load.ram_projector.unwrap(), 885.6);
+        approx(load.weights.unwrap(), 9.88 * 1024.0);
+        approx(load.recurrent_per_sequence.unwrap(), 149.6);
+        approx(load.kv_per_1000.unwrap(), 34.3);
+        approx(load.taken.unwrap(), 13.53 * 1024.0);
+        approx(load.ram_step_buffers.unwrap(), 10.8);
+        approx(load.ram_embedding.unwrap(), 398.7);
+        approx(load.ram_transit.unwrap(), 448.9);
+    }
+
+    #[test]
+    fn a_line_without_a_load_in_progress_is_ignored() {
+        let mut recorder = LoadRecorder::default();
+        assert!(recorder.observe(LOAD[6]).is_none());
+    }
+
+    /// Facts of the Qwen3.8 27B IQ3_XXS file, as read by `easy-ares
+    /// model-info`.
+    fn qwen27b() -> ModelFacts {
+        ModelFacts {
+            architecture: "qwen35".into(),
+            name: Some("Qwen3.8-27B".into()),
+            trained_context: 262_144,
+            tensor_bytes: (10.17 * GIB as f64) as u64,
+            token_embd_bytes: (397.9 * MIB as f64) as u64,
+            vocab: 248_320,
+            mtp_bytes: (334.7 * MIB as f64) as u64,
+            expert_bytes: 0,
+            attention_layers: 16,
+            mtp_attention_layers: 1,
+            kv_heads: 4,
+            key_length: 256,
+            value_length: 256,
+            recurrent_layers: 48,
+            recurrent_bytes_per_layer: 48 * 128 * 128 * 4 + 3 * 10240 * 4,
+        }
+    }
+
+    fn measured_inputs() -> Inputs {
+        Inputs {
+            context: Some(90112),
+            parallel: 1,
+            kv: ("q8".into(), "q8".into()),
+            mtp: true,
+            drafter_file_bytes: 0,
+            model_drafter: true,
+            draft_rows: 57903,
+            ubatch: 512,
+            window: 8,
+            projector_bytes: 927_607_488,
+            image_max_tokens: 1024,
+            projector_in_vram: false,
+            cache: true,
+            ram_limit: Some(16 * GIB),
+        }
+    }
+
+    #[test]
+    fn the_formula_matches_what_ares_measured() {
+        let parts = formula(&qwen27b(), &measured_inputs());
+        // Ares: weights 9.88 GiB including the MTP block and 92.8 MiB of rows.
+        approx(
+            (parts.weights + parts.drafter) as u64,
+            9.88 * 1024.0 * 0.999,
+        );
+        approx(parts.recurrent as u64, 149.6);
+        approx((parts.kv_per_token * 1000.0) as u64, 34.2);
+        approx(parts.images as u64, 190.9);
+    }
+
+    #[test]
+    fn calibration_reproduces_the_measured_total_and_moves_with_settings() {
+        let facts = qwen27b();
+        let mut recorder = LoadRecorder::default();
+        let load = LOAD.iter().find_map(|l| recorder.observe(l)).unwrap();
+        let c = calibrate(&facts, &load).unwrap();
+        let inputs = measured_inputs();
+        let parts = apply(formula(&facts, &inputs), &c);
+        let total = parts.weights
+            + parts.drafter
+            + parts.buffers
+            + parts.images
+            + parts.recurrent
+            + parts.kv_per_token * 90112.0;
+        approx(total as u64, 13.53 * 1024.0);
+
+        // Twice the context adds 90112 × 34.3 KiB; q4 roughly halves it.
+        let mut longer = inputs.clone();
+        longer.context = Some(180_224);
+        let more = apply(formula(&facts, &longer), &c);
+        approx(
+            (more.kv_per_token * 180_224.0 - parts.kv_per_token * 90112.0) as u64,
+            34.3 * 90.112,
+        );
+        let mut smaller = inputs;
+        smaller.kv = ("q4".into(), "q4".into());
+        let q4 = apply(formula(&facts, &smaller), &c);
+        assert!(q4.kv_per_token < parts.kv_per_token * 0.6);
+    }
+
+    fn env(gpus: Vec<GpuReading>, cap: Option<&str>) -> Environment<'_> {
+        Environment {
+            gpus: Ok(gpus),
+            host: Host {
+                ram_total: 64 * GIB,
+                ram_available: 40 * GIB,
+                ares_ram: 0,
+            },
+            measured: None,
+            devices: Vec::new(),
+            vram_cap: cap,
+            server_ram_limit: None,
+        }
+    }
+
+    fn rtx4080(others: u64, ares: u64) -> GpuReading {
+        GpuReading {
+            index: 0,
+            name: "NVIDIA GeForce RTX 4080".into(),
+            total: 16376 * MIB,
+            reserved: 381 * MIB,
+            used: 381 * MIB + others + ares,
+            display_active: true,
+            ares_used: ares,
+        }
+    }
+
+    #[test]
+    fn the_budget_follows_ares_rules() {
+        // The measured load: 15.62 GiB usable, 1.09 GiB used by others, cap
+        // 14.8G: Ares said a plan may take 14.30 GiB; 256 MiB stay unreserved.
+        let gpus = vec![rtx4080(1116 * MIB, 0)];
+        let (usable, _) = vram_budget(&env(gpus, Some("14.8G"))).unwrap();
+        approx(usable, 14.30 * 1024.0 - 256.0 + 1.0);
+
+        // Ares' own memory does not count against it: it would be replaced.
+        let gpus = vec![rtx4080(1116 * MIB, 14_000 * MIB)];
+        let (same, _) = vram_budget(&env(gpus, Some("14.8G"))).unwrap();
+        assert_eq!(same, usable);
+
+        // Without a cap a display keeps a sixteenth of the card.
+        let gpus = vec![rtx4080(0, 0)];
+        let (uncapped, _) = vram_budget(&env(gpus, None)).unwrap();
+        approx(uncapped, 15995.0 - 240.0 - 1023.5 - 256.0);
+    }
+
+    #[test]
+    fn sizes_and_caps_parse() {
+        assert_eq!(parse_size("16G"), Some(16 * GIB));
+        assert_eq!(parse_size("512M"), Some(512 * MIB));
+        assert_eq!(parse_size("1.5GiB"), Some(GIB * 3 / 2));
+        assert_eq!(parse_size("lots"), None);
+        assert_eq!(cap_for(Some("0:10G,1:11G"), 1), Some(11 * GIB));
+        assert_eq!(cap_for(Some("10G"), 3), Some(10 * GIB));
+        assert_eq!(cap_for(Some(""), 0), None);
+    }
+}

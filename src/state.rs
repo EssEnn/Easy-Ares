@@ -18,6 +18,8 @@ pub struct AppState {
     pub supervisor: Supervisor,
     pub stats: Stats,
     pub events: EventBus,
+    /// What Ares measured when it loaded each model file.
+    pub memory: Arc<crate::memory::Profiles>,
     pub operations: Arc<RwLock<HashMap<String, Operation>>>,
     pub started_at: u64,
     pub active_requests: Arc<AtomicU64>,
@@ -52,12 +54,17 @@ impl AppState {
         let events = EventBus::new(4096);
         let supervisor = Supervisor::new(store.clone(), events.clone());
         let stats = Stats::spawn(store.clone(), supervisor.clone(), events.clone());
+        let memory = Arc::new(crate::memory::Profiles::open(
+            store.paths.state_dir.join("memory-profiles.json"),
+        ));
+        crate::memory::spawn_recorder(memory.clone(), supervisor.subscribe_logs());
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             store,
             supervisor,
             stats,
             events,
+            memory,
             operations: Arc::new(RwLock::new(HashMap::new())),
             started_at: now_secs(),
             active_requests: Arc::new(AtomicU64::new(0)),

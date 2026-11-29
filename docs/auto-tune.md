@@ -296,6 +296,11 @@ defaults unless copied from a base config.
 
 ### 9.4 Estimates and reasons
 
+The memory side of this now exists: `src/memory.rs` estimates VRAM and RAM
+per configuration, calibrated by what Ares measured at its last load
+(`docs/memory.md`). Recommendations and the tuner build on it rather than on
+a second formula.
+
 Every recommended option must carry:
 
 - value

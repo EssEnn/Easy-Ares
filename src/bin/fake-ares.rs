@@ -126,6 +126,9 @@ async fn main() {
             "fake-ares: model {} ({} tokens)",
             model.id, model.context_length
         );
+        if let Some(path) = &model.model_path {
+            print_load_log(path, model.context_length);
+        }
     }
     let app = App {
         unhealthy,
@@ -154,6 +157,25 @@ async fn main() {
         .with_graceful_shutdown(shutdown())
         .await
         .expect("serve fake-ares");
+}
+
+/// The memory lines real Ares logs while it loads a model (json format,
+/// trimmed), so Easy-Ares' load recorder can be tested end to end.
+fn print_load_log(path: &str, context: u64) {
+    let line = |message: String| {
+        eprintln!(
+            "{}",
+            json!({ "level": "INFO", "fields": { "message": message, "path": path } })
+        );
+    };
+    line("opened the model file".into());
+    line("device 0: Fake GPU, compute capability 8.9, 14.30 GiB of 15.62 GiB free; a cap of 14.80 GiB (--vram), of which the engine holds 238.0 MiB there already: a plan may take 14.30 GiB".into());
+    line(format!(
+        "plan: context of {context} tokens for all sequences together (as asked); 1 sequence at once (as asked)"
+    ));
+    line("plan: K in q8, V in q8; drafts from earlier text".into());
+    line("plan: RAM, at most 16.00 GiB for the engine (as asked): 10.8 MiB for its step buffers, 398.7 MiB for the token embedding table and the rows of a step (locked at load)".into());
+    line("device 0 (Fake GPU): weights 9.88 GiB in 3.7 s, recurrent state 149.6 MiB (149.6 MiB per sequence), K and V 1.07 GiB (34.3 MiB per 1000 tokens), step scratch 244.5 MiB; taken 11.43 GiB, free 2.87 GiB".into());
 }
 
 async fn shutdown() {

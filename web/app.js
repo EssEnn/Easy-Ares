@@ -380,6 +380,33 @@ function renderOverviewLive() {
   window.scrollTo(0, scroll);
 }
 
+// The configuration Ares serves, with the settings that shape it, so the
+// Overview says in one line what is running.
+function nowServingHtml(activeId, process) {
+  const config = state.configs.find((c) => c.id === activeId);
+  if (!config) return '';
+  const o = config.options || {};
+  const list = (v) => (Array.isArray(v) ? v.join(',') : v);
+  const facts = [
+    o.context ? `context ${Number(o.context).toLocaleString()}` : 'context: fills free VRAM',
+    `parallel ${o.parallel ?? 4}`,
+    `K/V ${o.kv || 'q8'}`,
+    o.drafters ? `drafters ${list(o.drafters)}` : null,
+    o.ram ? `RAM ${o.ram}` : null,
+    config.exclusive_vram ? `exclusive VRAM ${config.exclusive_vram}` : null,
+    o.mmproj ? 'images on' : null,
+  ].filter(Boolean);
+  const running = process.status === 'running';
+  return `<section class="card now-serving" aria-label="Now serving">
+    <div>
+      <span class="eyebrow">${running ? 'Now serving' : `Ares ${esc(process.status || 'stopped')}`}</span>
+      <strong class="now-name">${esc(config.name || config.id)}</strong>
+      <span class="mono muted small">${esc(facts.join(' · '))}</span>
+    </div>
+    <a class="button-link" href="/configs" data-link>Edit configuration</a>
+  </section>`;
+}
+
 function overviewHtml() {
   const stats = state.stats || {};
   const process = stats.process || state.status?.process || {};
@@ -391,6 +418,7 @@ function overviewHtml() {
   return `
     <div id="overview-root">
       ${pending ? `<div class="banner warn">There are configuration changes not applied to Ares. <button class="primary" id="apply-pending">Apply &amp; restart</button></div>` : ''}
+      ${nowServingHtml(stats.active_config, process)}
       <div class="grid cards">
         <div class="card stat">
           <div class="label">Ares process</div>
@@ -690,10 +718,22 @@ function configEditorHtml(config) {
       </div>
       <div id="config-message"></div>
     </div>
+    <div class="editor-layout">
+    <div class="editor-main">
+    <section class="starting-points" aria-label="Starting points">
+      <div class="section-label"><h3>Starting points</h3><span class="muted small">Sets the context length; fine-tune below. The fit is for this GPU.</span></div>
+      <div id="tier-cards" class="tier-cards">${tierCardsHtml(config)}</div>
+    </section>
     <div id="config-fields" class="${state.showAdvanced ? 'show-advanced' : ''}">
     <div class="card advanced-bar">
-      <label class="check"><input id="show-advanced" type="checkbox" ${state.showAdvanced ? 'checked' : ''}> Show advanced settings</label>
-      <span class="muted small">${esc(advancedSummary(config))}</span>
+      <div class="segmented" role="group" aria-label="Which settings to show">
+        <button type="button" id="show-everyday" class="${state.showAdvanced ? '' : 'on'}" aria-pressed="${!state.showAdvanced}">Everyday</button>
+        <button type="button" id="show-all" class="${state.showAdvanced ? 'on' : ''}" aria-pressed="${state.showAdvanced}">Everyday + advanced</button>
+      </div>
+      <label class="filter-box"><span class="visually-hidden">Filter settings</span>
+        <input id="option-filter" type="search" placeholder="Filter settings" autocomplete="off">
+      </label>
+      <span id="advanced-summary" class="muted small">${esc(advancedSummary(config))}</span>
     </div>
     <div class="card">
       <h2>Identity</h2>
@@ -709,6 +749,13 @@ function configEditorHtml(config) {
       </div>
     </div>
     <div id="options-root">${optionsHtml(config)}</div>
+    <p id="filter-empty" class="card muted" hidden>No setting matches this filter.</p>
+    </div>
+    </div>
+    <aside id="memory-panel" class="card memory-panel" aria-label="Memory fit" aria-live="polite">
+      <div class="memory-head"><h2>Memory fit</h2></div>
+      <p class="muted small">Working out how much memory this configuration needs…</p>
+    </aside>
     </div>
     <div class="card">
       <details>
@@ -798,6 +845,178 @@ function specTip(spec) {
 function specField(key, control, extraClass = '') {
   const spec = state.options.find((s) => s.key === key) || { key, label: key };
   return field(spec.label || key, control, spec.summary || '', specTip(spec), extraClass);
+}
+
+// ---------------------------------------------------------------------------
+// Memory fit: a live estimate of the VRAM and RAM the draft needs.
+
+const TIERS = [
+  { name: 'Chat', context: 32768, detail: '32K context · quick replies' },
+  { name: 'Coding', context: 131072, detail: '128K context · long files' },
+  { name: 'Long documents', context: 262144, detail: '256K context · the full length' },
+];
+
+function contextInput() {
+  return $('#options-root [data-option="context"]');
+}
+
+function currentContext() {
+  const value = Number(contextInput()?.value);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+// Whether a context of `tokens` fits, from the last estimate: everything but
+// the context stays the same, and the context costs per_1000_tokens.
+function tierFit(tokens) {
+  const e = state.estimate;
+  const vram = e?.vram;
+  const c = e?.context;
+  if (!vram?.budget || !c?.per_1000_tokens) return null;
+  if (c.trained && tokens > c.trained) return 'over-trained';
+  const fixed = vram.used - (c.used * c.per_1000_tokens) / 1000;
+  return fixed + (tokens * c.per_1000_tokens) / 1000 <= vram.budget ? 'fits' : 'over';
+}
+
+function tierCardsHtml() {
+  const current = currentContext() ?? state.configDraft?.options?.context ?? null;
+  const cards = TIERS.map((tier) => {
+    const fit = tierFit(tier.context);
+    const label = fit === null ? '' : fit === 'fits' ? 'Fits on this GPU' : fit === 'over-trained' ? 'Longer than the model was trained for' : 'Won’t fit as set';
+    return `<button type="button" class="tier ${current === tier.context ? 'on' : ''}" data-context="${tier.context}">
+      <strong>${esc(tier.name)}</strong><span class="muted small">${esc(tier.detail)}</span>
+      <span class="tier-fit ${fit || ''}">${esc(label)}</span></button>`;
+  });
+  const custom = current && !TIERS.some((t) => t.context === current);
+  cards.push(`<div class="tier ${custom ? 'on' : ''}"><strong>Custom</strong>
+    <span class="muted small">${current ? `${Number(current).toLocaleString()} tokens` : 'Ares fills the free VRAM'}</span>
+    <span class="tier-fit muted">set Context length below</span></div>`);
+  return cards.join('');
+}
+
+function setContextValue(tokens) {
+  const input = contextInput();
+  if (!input) return;
+  input.value = String(tokens);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  const tiers = $('#tier-cards');
+  if (tiers) tiers.innerHTML = tierCardsHtml();
+}
+
+let estimateTimer = null;
+let estimateSeq = 0;
+function scheduleEstimate(delay = 300) {
+  clearTimeout(estimateTimer);
+  estimateTimer = setTimeout(runEstimate, delay);
+}
+
+async function runEstimate() {
+  const panel = $('#memory-panel');
+  if (!panel || !state.configDraft) return;
+  const seq = ++estimateSeq;
+  const draft = collectConfig();
+  panel.classList.add('busy');
+  try {
+    const estimate = await api('/_easy/api/v1/configs/estimate', {
+      method: 'POST',
+      body: { model: draft.model, options: draft.options, exclusive_vram: draft.exclusive_vram },
+    });
+    if (seq !== estimateSeq) return;
+    state.estimate = estimate;
+    panel.innerHTML = memoryPanelHtml(estimate);
+    const tiers = $('#tier-cards');
+    if (tiers) tiers.innerHTML = tierCardsHtml();
+    $('#use-max-context')?.addEventListener('click', () => setContextValue(estimate.context.max_fit));
+  } catch (error) {
+    if (seq === estimateSeq) panel.innerHTML = `<div class="memory-head"><h2>Memory fit</h2></div><p class="error small">${esc(error.message)}</p>`;
+  } finally {
+    if (seq === estimateSeq) panel.classList.remove('busy');
+  }
+}
+
+function bytes(n) {
+  if (n === null || n === undefined) return '—';
+  const gib = n / 1073741824;
+  if (Math.abs(gib) >= 10) return `${gib.toFixed(1)} GiB`;
+  if (Math.abs(gib) >= 1) return `${gib.toFixed(2)} GiB`;
+  return `${Math.round(n / 1048576)} MiB`;
+}
+
+const SOURCE_LABEL = {
+  measured: ['measured', 'Calibrated by what Ares measured when it loaded this file.'],
+  estimated: ['estimated', 'Worked out from the model file; exact once Ares has loaded it.'],
+  rough: ['rough', 'A mixture of experts: Ares places experts where they fit.'],
+};
+
+// One stacked bar: segments scaled to the larger of use and budget, with a
+// marker at the budget so an overflow shows past it.
+function memoryBar(pool, { elasticScale = false } = {}) {
+  const total = pool.segments.reduce((sum, s) => sum + s.bytes, 0);
+  const scale = Math.max(elasticScale ? total : pool.used, pool.budget || 0, 1) * 1.02;
+  const parts = pool.segments.map((s) => `<span class="seg seg-${esc(s.key)}${s.elastic ? ' elastic' : ''}"
+      style="width:${((s.bytes / scale) * 100).toFixed(2)}%" title="${esc(`${s.label}: ${bytes(s.bytes)}`)}"></span>`).join('');
+  const marker = pool.budget ? `<span class="budget-marker" style="left:${((pool.budget / scale) * 100).toFixed(2)}%" title="Budget ${esc(bytes(pool.budget))}"></span>` : '';
+  return `<div class="mem-bar" role="img" aria-label="${esc(pool.segments.map((s) => `${s.label} ${bytes(s.bytes)}`).join(', '))}">${parts}${marker}</div>`;
+}
+
+function memoryLegend(pool) {
+  return `<ul class="mem-legend">${pool.segments.map((s) => `<li>
+      <span class="swatch seg-${esc(s.key)}${s.elastic ? ' elastic' : ''}"></span>
+      <span><strong>${esc(s.label)}</strong><span class="muted small">${esc(s.detail)}</span></span>
+      <span class="mono">${esc(bytes(s.bytes))}</span></li>`).join('')}</ul>`;
+}
+
+function memoryPanelHtml(e) {
+  const [sourceTag, sourceText] = SOURCE_LABEL[e.source] || ['', ''];
+  const head = `<div class="memory-head"><h2>Memory fit</h2>${sourceTag ? `<span class="source-tag ${esc(e.source)}">${esc(sourceTag)}</span>` : ''}</div>`;
+  const icon = e.status === 'over'
+    ? '<path d="M12 8v5M12 17h.01M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"></path>'
+    : e.status === 'unknown' ? '<circle cx="12" cy="12" r="9"></circle><path d="M12 8h.01M11 12h1v5h1"></path>'
+      : '<path d="M20 6 9 17l-5-5"></path>';
+  const status = `<div class="fit-status ${esc(e.status)}" role="status">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">${icon}</svg>
+      <span>${esc(e.headline)}</span></div>`;
+  if (!e.vram) return head + status;
+  const c = e.context;
+  const vram = `<div class="mem-pool">
+      <div class="mem-pool-head"><strong>VRAM</strong><span class="mono">${esc(bytes(e.vram.used))}${e.vram.budget ? ` of ${esc(bytes(e.vram.budget))}` : ''}</span></div>
+      ${memoryBar(e.vram)}
+      <p class="muted small">${esc(e.vram.budget ? `Ares may plan ${bytes(e.vram.budget)}: ${e.vram.budget_detail}.` : e.vram.budget_detail)}</p>
+      ${memoryLegend(e.vram)}</div>`;
+  const fit = c && c.max_fit ? `<div class="fit-context">
+      <span>Context fits up to <strong class="mono">${Number(c.max_fit).toLocaleString()}</strong> tokens here${c.chosen_by_ares ? ' (Ares picks this when Context length is empty)' : ''}.</span>
+      ${!c.chosen_by_ares && c.max_fit !== c.used ? `<button type="button" id="use-max-context" class="small">Use ${Number(c.max_fit).toLocaleString()}</button>` : ''}</div>` : '';
+  const ram = e.ram ? `<div class="mem-pool">
+      <div class="mem-pool-head"><strong>RAM</strong><span class="mono">${esc(bytes(e.ram.used))} needed${e.ram.budget ? ` of ${esc(bytes(e.ram.budget))}` : ''}</span></div>
+      ${memoryBar(e.ram, { elasticScale: true })}
+      <p class="muted small">${esc(`Budget: ${e.ram.budget_detail}`)}</p>
+      ${memoryLegend(e.ram)}</div>` : '';
+  const tips = [...(e.suggestions || [])].map((s) => `<li>${esc(s)}</li>`).join('');
+  const notes = [...(e.notes || [])].map((s) => `<li>${esc(s)}</li>`).join('');
+  return `${head}${status}
+    ${tips ? `<ul class="fit-tips">${tips}</ul>` : ''}
+    ${vram}${fit}${ram}
+    ${notes ? `<ul class="fit-notes muted small">${notes}</ul>` : ''}
+    <p class="muted small memory-basis">${esc(sourceText || e.basis || '')} Ares plans for itself at load; this is a forecast.</p>`;
+}
+
+// Filter the option rows by label, key or description. Matching advanced
+// settings show while a filter is typed.
+function applyOptionFilter(text) {
+  const query = text.trim().toLowerCase();
+  const fields = $('#config-fields');
+  fields?.classList.toggle('filtering', !!query);
+  let shown = 0;
+  $$('#options-root .option-row').forEach((row) => {
+    const match = !query || row.textContent.toLowerCase().includes(query);
+    row.classList.toggle('filtered-out', !match);
+    if (match) shown += 1;
+  });
+  $$('#options-root .option-group').forEach((group) => {
+    const any = $$('.option-row', group).some((row) => !row.classList.contains('filtered-out'));
+    group.classList.toggle('filtered-out', !!query && !any);
+  });
+  const empty = $('#filter-empty');
+  if (empty) empty.hidden = !query || shown > 0;
 }
 
 // Advanced settings are hidden unless "Show advanced settings" is on. One that
@@ -983,13 +1202,24 @@ function bindConfigsPage() {
     state.configIsNew = true;
     renderConfigs();
   });
-  $('#show-advanced')?.addEventListener('change', (e) => {
-    // Toggle visibility in place: re-rendering would drop unsaved edits.
-    state.showAdvanced = e.target.checked;
-    writePref('easy-ares-show-advanced', String(state.showAdvanced));
-    $('#config-fields')?.classList.toggle('show-advanced', state.showAdvanced);
-    const summary = $('.advanced-bar .muted');
+  // Toggle visibility in place: re-rendering would drop unsaved edits.
+  const setAdvanced = (on) => {
+    state.showAdvanced = on;
+    writePref('easy-ares-show-advanced', String(on));
+    $('#config-fields')?.classList.toggle('show-advanced', on);
+    $('#show-everyday')?.classList.toggle('on', !on);
+    $('#show-all')?.classList.toggle('on', on);
+    $('#show-everyday')?.setAttribute('aria-pressed', String(!on));
+    $('#show-all')?.setAttribute('aria-pressed', String(on));
+    const summary = $('#advanced-summary');
     if (summary && state.configDraft) summary.textContent = advancedSummary(state.configDraft);
+  };
+  $('#show-everyday')?.addEventListener('click', () => setAdvanced(false));
+  $('#show-all')?.addEventListener('click', () => setAdvanced(true));
+  $('#option-filter')?.addEventListener('input', (e) => applyOptionFilter(e.target.value));
+  $('#tier-cards')?.addEventListener('click', (e) => {
+    const card = e.target.closest('[data-context]');
+    if (card) setContextValue(Number(card.dataset.context));
   });
   $('#duplicate-config')?.addEventListener('click', duplicateConfig);
   $('#delete-config')?.addEventListener('click', deleteConfig);
@@ -1017,13 +1247,15 @@ function fillConfigEditor(config) {
   // Inputs are already populated by the template. Keep this hook for future
   // live validation and dirty-state tracking.
   $$('#config-fields input, #config-fields select, #config-fields textarea').forEach((input) => {
-    if (input.id === 'show-advanced') return;
+    if (input.id === 'option-filter') return;
     input.addEventListener('input', () => {
       input.classList.add('changed');
       const note = $('#dirty-note');
       if (note) note.textContent = 'You have unsaved changes.';
+      scheduleEstimate();
     });
   });
+  scheduleEstimate(0);
 }
 
 function collectOptions() {

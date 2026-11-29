@@ -66,6 +66,7 @@ or documentation. It is local user data.
 | Public gateway | `src/gateway.rs` |
 | Admin API/SSE/auth | `src/admin.rs` |
 | MCP server | `src/mcp.rs` |
+| Memory estimate | `src/memory.rs` |
 | Stats | `src/stats.rs` |
 | GGUF scanner | `src/gguf.rs` |
 | Embedded assets | `src/web.rs`, `web/` |

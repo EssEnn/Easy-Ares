@@ -187,6 +187,8 @@ A configuration object:
 | `POST` | `/configs/{id}/load` | ask Ares to load it |
 | `POST` | `/configs/{id}/unload` | ask Ares to unload it |
 | `GET` | `/configs/{id}/effective` | rendered preset section + warnings |
+| `POST` | `/configs/estimate` | memory estimate for a draft: `{"model","options","exclusive_vram"}` |
+| `GET` | `/configs/{id}/estimate` | memory estimate for a saved configuration |
 
 Activation requires that the configuration is in the running preset. For a
 non-exclusive configuration, activation preloads it with `/models/load`. For a
@@ -208,6 +210,36 @@ curl -X POST http://127.0.0.1:8080/_easy/api/v1/configs \
     "options": { "context": 32768, "kv": "q5", "parallel": 4 }
   }'
 ```
+
+### Memory estimate
+
+The estimate response:
+
+```json
+{
+  "source": "measured",
+  "status": "fits",
+  "headline": "Fits, with 796 MiB of VRAM to spare.",
+  "basis": "Calibrated by what Ares measured when it loaded this file (2 hours ago).",
+  "vram": {
+    "budget": 15354000000, "used": 14527000000, "spare": 827000000, "status": "fits",
+    "budget_detail": "NVIDIA GeForce RTX 4080: cap 14.8 GiB, 732 MiB used by other programs",
+    "segments": [
+      { "key": "weights", "label": "Model weights", "bytes": 10157000000, "detail": "every layer of the model", "elastic": false }
+    ]
+  },
+  "ram": { "budget": 17179869184, "used": 1825000000, "segments": [] },
+  "context": { "requested": 90112, "used": 90112, "chosen_by_ares": false, "max_fit": 112640, "trained": 262144, "per_1000_tokens": 35966156 },
+  "suggestions": [],
+  "notes": []
+}
+```
+
+`source`: `measured`, `estimated`, `rough` (mixture of experts),
+`unsupported` (Ares refuses the architecture) or `unavailable` (no model
+file, or it cannot be read). `status`: `fits`, `tight`, `over` or
+`unknown` (no GPU reading). `GET /memory/measured` lists the recorded
+loads. How it is worked out: [memory.md](memory.md).
 
 ## Apply
 

@@ -33,6 +33,9 @@ pub fn router() -> Router<AppState> {
             "/configs/{id}",
             get(get_config).put(update_config).delete(delete_config),
         )
+        .route("/configs/estimate", post(estimate_draft))
+        .route("/configs/{id}/estimate", get(estimate_saved))
+        .route("/memory/measured", get(measured_loads))
         .route("/configs/{id}/favorite", put(favorite_config))
         .route("/configs/{id}/duplicate", post(duplicate_config))
         .route("/configs/{id}/activate", post(activate_config))
@@ -1202,4 +1205,92 @@ async fn doctor(State(state): State<AppState>) -> Response {
         "detail": serde_json::to_value(state.supervisor.state()).unwrap_or_default(),
     }));
     Json(json!({ "checks": checks })).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Memory estimate
+
+/// The parts of a configuration that decide its memory use. The editor sends
+/// its unsaved draft; fields left out take Ares' defaults.
+#[derive(Debug, Default, Deserialize)]
+pub struct EstimateRequest {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub options: std::collections::BTreeMap<String, Value>,
+    #[serde(default)]
+    pub exclusive_vram: String,
+}
+
+async fn estimate_draft(
+    State(state): State<AppState>,
+    Json(request): Json<EstimateRequest>,
+) -> Response {
+    Json(memory_estimate(&state, request).await).into_response()
+}
+
+async fn estimate_saved(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let data = state.store.snapshot();
+    let Some(config) = data.config(&id) else {
+        return json_error(StatusCode::NOT_FOUND, "config not found");
+    };
+    let request = EstimateRequest {
+        model: config.model.clone(),
+        options: config.options.clone(),
+        exclusive_vram: config.exclusive_vram.clone(),
+    };
+    Json(memory_estimate(&state, request).await).into_response()
+}
+
+async fn measured_loads(State(state): State<AppState>) -> Response {
+    Json(json!({ "loads": state.memory.all() })).into_response()
+}
+
+/// Estimates a configuration against this machine. Reading the model file and
+/// asking nvidia-smi block, so they run off the async workers.
+pub async fn memory_estimate(
+    state: &AppState,
+    request: EstimateRequest,
+) -> crate::memory::Estimate {
+    use crate::memory;
+    let data = state.store.snapshot();
+    let base = (!data.ares.working_dir.trim().is_empty())
+        .then(|| std::path::PathBuf::from(&data.ares.working_dir));
+    let model =
+        (!request.model.trim().is_empty()).then(|| expand_path(&request.model, base.as_deref()));
+    let measured = model
+        .as_ref()
+        .and_then(|m| state.memory.get(&m.to_string_lossy()));
+    let pid = state.supervisor.state().pid;
+    let devices: Vec<u32> = match request.options.get("devices") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .and_then(|s| s.trim().parse().ok())
+                    .or(v.as_u64().map(|n| n as u32))
+            })
+            .collect(),
+        Some(Value::String(s)) => s.split(',').filter_map(|p| p.trim().parse().ok()).collect(),
+        _ => Vec::new(),
+    };
+    let cap = if request.exclusive_vram.trim().is_empty() {
+        data.ares.server.vram.clone()
+    } else {
+        request.exclusive_vram.clone()
+    };
+    let server_ram_limit = memory::parse_size(&data.ares.server.ram_limit);
+    let result = tokio::task::spawn_blocking(move || {
+        let env = memory::Environment {
+            gpus: memory::read_gpus(pid),
+            host: memory::read_host(pid),
+            measured,
+            devices,
+            vram_cap: Some(cap.as_str()),
+            server_ram_limit,
+        };
+        memory::estimate(model.as_deref(), &request.options, base.as_deref(), &env)
+    })
+    .await;
+    result.unwrap_or_else(|error| crate::memory::Estimate::failed(&error.to_string()))
 }

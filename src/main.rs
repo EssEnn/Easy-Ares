@@ -36,6 +36,11 @@ enum Command {
         #[arg(long, env = "EASY_ARES_URL")]
         url: Option<String>,
     },
+    /// Print a GGUF file's metadata and tensor sizes (for checking estimates).
+    ModelInfo {
+        /// The GGUF file (any part of a split model).
+        path: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -73,6 +78,7 @@ async fn main() -> Result<()> {
             let target = easy_ares::mcp::resolve_target(&paths, url)?;
             easy_ares::mcp::serve_stdio(easy_ares::mcp::McpServer::new(target)).await
         }
+        Command::ModelInfo { path } => model_info(&path),
     }
 }
 
@@ -200,5 +206,47 @@ async fn doctor(paths: Paths) -> Result<()> {
         data.configs.iter().filter(|c| c.favorite).count()
     );
     println!("applied:        {}", data.applied.is_some());
+    Ok(())
+}
+
+fn model_info(path: &std::path::Path) -> Result<()> {
+    let layout = easy_ares::gguf::read_layout(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    for (key, value) in &layout.metadata {
+        println!("{key} = {value}");
+    }
+    // Tensors grouped by name with the block number taken out, so a model's
+    // repeating layers read as one line each.
+    let mut groups: std::collections::BTreeMap<String, (u64, u64, String)> = Default::default();
+    for tensor in &layout.tensors {
+        let name = tensor
+            .name
+            .split('.')
+            .map(|part| {
+                if part.parse::<u64>().is_ok() {
+                    "N"
+                } else {
+                    part
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        let entry = groups.entry(name).or_insert((0, 0, String::new()));
+        entry.0 += 1;
+        entry.1 += tensor.bytes;
+        entry.2 = format!("{:?} type {}", tensor.dims, tensor.kind);
+    }
+    println!();
+    for (name, (count, bytes, example)) in &groups {
+        println!(
+            "{name:<48} x{count:<4} {:>10.1} MiB  {example}",
+            *bytes as f64 / 1048576.0
+        );
+    }
+    println!(
+        "\n{} tensors, {:.2} GiB of tensor data",
+        layout.tensors.len(),
+        layout.tensor_bytes() as f64 / 1073741824.0
+    );
     Ok(())
 }

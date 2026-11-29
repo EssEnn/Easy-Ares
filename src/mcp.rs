@@ -309,6 +309,23 @@ fn tools() -> &'static [ToolSpec] {
             },
         },
         ToolSpec {
+            name: "estimate_memory",
+            title: "Estimate memory",
+            description: "How much VRAM and RAM a configuration needs on this machine, what the memory is for, whether it fits, and the largest context that fits. Give `id` for a saved configuration, optionally with `options` to try changes (merged like update_config, null removes), or `model` and `options` for an unsaved one. Calibrated by what Ares measured when it last loaded the model file.",
+            effect: Read,
+            input: || {
+                object(
+                    json!({
+                        "id": { "type": "string", "description": "A saved configuration to start from." },
+                        "model": { "type": "string", "description": "Model file, when not starting from a saved configuration." },
+                        "options": { "type": "object", "description": "Options to estimate with, such as {\"context\": 131072, \"kv\": \"q6\"}." },
+                        "exclusive_vram": { "type": "string" },
+                    }),
+                    &[],
+                )
+            },
+        },
+        ToolSpec {
             name: "check_options",
             title: "Check options against Ares",
             description: "Compare the option catalog with `ares --help` of the installed build.",
@@ -684,6 +701,7 @@ impl McpServer {
                 client.get(&format!("/configs/{id}/effective")).await
             }
             "list_options" => self.list_options(args).await,
+            "estimate_memory" => self.estimate_memory(args).await,
             "check_options" => client.get("/options/check").await,
             "scan_models" => client.get("/models/scan").await,
             "preview_preset" => client.get("/preset/preview").await,
@@ -837,6 +855,48 @@ impl McpServer {
         }
         self.client
             .put(&format!("/configs/{id}"), Value::Object(body))
+            .await
+    }
+
+    async fn estimate_memory(&self, args: &Map<String, Value>) -> ToolResult {
+        let mut body = Map::new();
+        if let Some(id) = optional_id(args.get("id").and_then(Value::as_str), "id")? {
+            let current = self.client.get(&format!("/configs/{id}")).await?;
+            for field in ["model", "options", "exclusive_vram"] {
+                if let Some(value) = current.get(field) {
+                    body.insert(field.into(), value.clone());
+                }
+            }
+        }
+        if let Some(model) = args.get("model").and_then(Value::as_str) {
+            body.insert("model".into(), json!(model));
+        }
+        if let Some(cap) = args.get("exclusive_vram").and_then(Value::as_str) {
+            body.insert("exclusive_vram".into(), json!(cap));
+        }
+        match args.get("options") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(changes)) => {
+                let options = body
+                    .entry("options")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or("the stored options are not an object")?;
+                for (key, value) in changes {
+                    if value.is_null() {
+                        options.remove(key);
+                    } else {
+                        options.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            Some(_) => return Err("'options' must be an object".into()),
+        }
+        if !body.contains_key("model") {
+            return Err("give 'id' or 'model'".into());
+        }
+        self.client
+            .post("/configs/estimate", Value::Object(body))
             .await
     }
 
