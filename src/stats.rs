@@ -564,7 +564,7 @@ fn sample_gpus_with_ares(ares_pid: Option<u32>) -> (Vec<GpuStats>, Option<String
     (gpus, error)
 }
 
-fn sample_gpus() -> (Vec<GpuStats>, Option<String>) {
+pub(crate) fn sample_gpus() -> (Vec<GpuStats>, Option<String>) {
     let output = std::process::Command::new("nvidia-smi")
         .args([
             "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed,clocks.sm",

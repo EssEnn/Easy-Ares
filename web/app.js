@@ -2328,6 +2328,15 @@ async function renderSettingsPage() {
         </div>
       </div>
 
+      <div class="card" id="tuning-settings">
+        <h2>Tuning</h2>
+        <p class="group-note muted small">Limits for test loads, which load models on Ares one after another.</p>
+        <div class="form-grid">
+          ${field('Heat safeguard', `<label class="check"><input id="set-heat-guard" type="checkbox" ${(settings.tuning?.heat_guard ?? true) ? 'checked' : ''}> Stop a test when the GPU gets too hot</label>`, 'Checks the GPU temperature every 2 seconds while a test runs.', withEffect('The test stops its current load, skips the rest and puts Ares back. Ares serving normally is not limited by this.', 'Easy-Ares'))}
+          ${field('Highest GPU temperature', `<div class="input-row"><input id="set-max-gpu-temp" type="number" min="50" max="100" step="1" value="${esc(String(settings.tuning?.max_gpu_temp ?? 85))}"><span class="muted">°C</span></div>`, 'A test stops when any GPU reaches this.', withEffect('50 to 100 °C. 85 °C suits most cards; a lower value is gentler on a card in a warm room.', 'Easy-Ares'))}
+        </div>
+      </div>
+
       <div class="card">
         <h2>Appearance</h2>
         <div class="form-grid">
@@ -2434,6 +2443,10 @@ async function saveSettings(event) {
       max_restarts: Number($('#set-max-restarts').value) || 10,
       preload_active: $('#set-preload').value === 'true',
       start_on_launch: $('#set-start-on-launch').value === 'true',
+    },
+    tuning: {
+      heat_guard: $('#set-heat-guard')?.checked ?? true,
+      max_gpu_temp: Math.round(Number($('#set-max-gpu-temp')?.value) || 85),
     },
     models: {
       directories: $('#set-model-dirs').value.split('\n').map((s) => s.trim()).filter(Boolean),
@@ -2709,6 +2722,7 @@ async function loadBuilds() {
         <span class="muted small">${esc(buildDetail(b))}</span></span>
         <span class="actions">
           ${!b.active && b.enabled ? `<button type="button" class="small" data-switch-build="${esc(b.id)}" data-name="${esc(b.name)}">Switch to this</button>` : ''}
+          <button type="button" class="small ghost" data-label-build="${esc(b.id)}" data-label="${esc(b.label || '')}">${b.label ? 'Rename' : 'Label'}</button>
           ${!b.active ? `<button type="button" class="small ghost" data-enable-build="${esc(b.id)}" data-enabled="${b.enabled}">${b.enabled ? 'Disable' : 'Enable'}</button>` : ''}
           ${!b.active ? `<button type="button" class="small ghost danger" data-delete-build="${esc(b.id)}">Delete</button>` : ''}
         </span></li>`).join('');
@@ -2717,6 +2731,7 @@ async function loadBuilds() {
       : '<p class="muted small">No build stored yet. The Ares program is stored the first time Ares starts.</p>'}
       <p class="muted small">Stored in <code>${esc(result.dir)}</code>.</p>`;
     $$('[data-switch-build]', box).forEach((b) => b.addEventListener('click', () => switchBuild(b.dataset.switchBuild, b.dataset.name)));
+    $$('[data-label-build]', box).forEach((b) => b.addEventListener('click', () => labelBuild(b.dataset.labelBuild, b.dataset.label)));
     $$('[data-enable-build]', box).forEach((b) => b.addEventListener('click', () => enableBuild(b.dataset.enableBuild, b.dataset.enabled !== 'true')));
     $$('[data-delete-build]', box).forEach((b) => b.addEventListener('click', () => deleteBuild(b.dataset.deleteBuild)));
   } catch (error) { box.innerHTML = `<p class="error small">${esc(error.message)}</p>`; }
@@ -2854,7 +2869,7 @@ function tuningRowsHtml(job) {
       ? `${secs(cold.prompt_seconds)} <span class="muted small">${Number(cold.prompt_tokens).toLocaleString()} tokens${cold.prompt_tps ? ` at ${Math.round(cold.prompt_tps)} tok/s` : ''}</span>`
       : '';
     const warmCell = warm
-      ? `${secs(warm.prompt_seconds)}${warm.prompt_tokens ? ` <span class="muted small">${Math.round((100 * (warm.cached_tokens || 0)) / warm.prompt_tokens)} % cached</span>` : ''}`
+      ? `${secs(warm.prompt_seconds)}${warm.prompt_tokens ? ` <span class="muted small">${Math.round((100 * (warm.cached_tokens || 0)) / warm.prompt_tokens)} % cached${warm.replayed_tokens ? `, ${Number(warm.replayed_tokens).toLocaleString()} replayed` : ''}</span>` : ''}`
       : '';
     return `<tr>
       <td>${c.n}</td><td>${esc(candidateLabel(c))}</td>
@@ -2973,4 +2988,13 @@ function applyTemplate(id) {
   state.configDraft = draft;
   renderConfigs();
   toast(`${template.name} settings filled in. Save draft to keep them.`, 'info', { label: 'Undo', run: draftUndo });
+}
+
+async function labelBuild(id, current) {
+  const label = prompt('A name for this build, such as "before the K/V rework" (empty removes it):', current || '');
+  if (label === null) return;
+  try {
+    await api(`/_easy/api/v1/ares/builds/${encodeURIComponent(id)}`, { method: 'PUT', body: { label: label.trim() } });
+    loadBuilds();
+  } catch (error) { toast(error.message, 'error'); }
 }

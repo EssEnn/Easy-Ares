@@ -628,8 +628,10 @@ section 3, which differ from the first proposal in sections 9 and 10:
   (a `stat`; hashed only when it changed), sent as a `builds` event, and
   shown in a banner and in Settings → Ares builds.
 
-Not yet: labels in the dashboard (the API takes them), and recording the
-build in the applied snapshot so undo of an apply also restores the build.
+Each apply snapshot records the build that ran it, and undo of an apply
+switches back to that build when it is still kept and enabled (otherwise
+it stays on the current build and says so). Settings → Ares builds names a
+build with **Label**.
 
 Acceptance (covered by `ares_runs_a_stored_build_and_switches_without_rollback`):
 

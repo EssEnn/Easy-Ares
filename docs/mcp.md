@@ -134,6 +134,8 @@ Details:
   `ares.server.cors_origins`: they decide who can reach Ares directly
 - `ares.log.text` and `ares.log.file`: prompt logging stays off unless the
   user turns it on
+- `tuning.heat_guard`: the heat safeguard of tuning jobs (its limit,
+  `tuning.max_gpu_temp`, may be changed)
 
 These stay dashboard-only. There is no tool to rotate the admin token or to
 browse the filesystem. An agent can switch Ares between stored builds and the

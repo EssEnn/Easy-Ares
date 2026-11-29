@@ -243,7 +243,8 @@ estimate. How the numbers are worked out is in [memory.md](memory.md).
   **Delete for good**.
 - **Earlier applies** keeps the last 5 configurations Ares ran. **Undo last
   apply** (also in the message after an apply) restarts Ares with the one
-  before, with the same rollback as an apply; your saved configurations
+  before, with the same rollback as an apply, on the Ares build that ran
+  it when that build is still kept; your saved configurations
   stay as they are.
 
 ### Test loads
@@ -259,9 +260,11 @@ Ares took, and how fast a short reply was written and read.
   fewer K/V bits would hold.
 - **Measure speed** sends a prompt that fills **Prompt fill** of the
   context (25 % by default) and a 128-token reply. **Cold** reads the whole
-  prompt; **Cold and warm** then sends the same prompt again, so it comes
-  from the prompt cache. The table shows the time to the first token of
-  each, the reading rate, the share the cache gave and the writing speed.
+  prompt; **Cold and warm** then sends the next turn of that conversation,
+  as a chat would, so the prompt comes from the prompt cache. The table
+  shows the time to the first token of each, the reading rate, the share
+  the cache gave (and any tokens Ares had to compute again) and the
+  writing speed.
   Test prompts never go into your prompt cache.
 - Ares stops serving while the test runs: clients get "503, try again"
   and a banner on every page says so, with **Cancel**. Afterwards Ares is
@@ -270,6 +273,9 @@ Ares took, and how fast a short reply was written and read.
 - A combination that does not load is marked **failed** with Ares' reason,
   and the test goes on with the next.
 - Each load also corrects the memory estimate for this model.
+- With the **heat safeguard** on (Settings → Tuning), a test stops when the
+  GPU reaches the temperature set there (85 °C by default) and puts Ares
+  back; the results say which GPU reached what.
 
 ### Saving and applying
 
@@ -297,6 +303,7 @@ effect.
 | **Ares process** | Start with Easy-Ares, load the active model, timeouts and crash restarts |
 | **Easy-Ares address and access** | Public address, admin access, admin token, API key, folder browser |
 | **Model discovery** | Model folders, search depth, symbolic links, split models |
+| **Tuning** | The heat safeguard for test loads: on or off, and the highest GPU temperature |
 | **Appearance** | Theme, default theme, density, chart history, animations |
 
 **Save settings** writes them to disk. When a change needs Ares to restart,
@@ -326,6 +333,7 @@ it at the next restart.
   switch back from the same list.
 - **Disable** keeps a build but stops offering it; **Delete** removes it,
   and asks first when a configuration last worked on it.
+- **Label** names a build, such as "before the K/V rework".
 - The newest 5 builds, the one Ares runs and each configuration's last
   good build are kept; older ones are deleted.
 

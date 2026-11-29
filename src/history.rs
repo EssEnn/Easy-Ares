@@ -47,6 +47,9 @@ pub struct AppliedSnapshot {
     pub active: Option<String>,
     /// The configurations in that preset, for the list.
     pub config_ids: Vec<String>,
+    /// The Ares build that ran it; undo switches back to it when it is kept.
+    #[serde(default)]
+    pub build: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -223,6 +226,7 @@ impl History {
         preset: String,
         applied: Option<Applied>,
         active: Option<String>,
+        build: Option<String>,
     ) -> Result<u64> {
         let mut files = self.inner.lock().unwrap();
         let id = files.applied.iter().map(|a| a.id).max().unwrap_or(0) + 1;
@@ -237,6 +241,7 @@ impl History {
             applied,
             active,
             config_ids,
+            build,
         });
         let excess = files.applied.len().saturating_sub(APPLIES_KEPT);
         files.applied.drain(..excess);
@@ -332,7 +337,7 @@ mod tests {
         let history = History::open(dir.path());
         for n in 0..7 {
             history
-                .record_apply(format!("[m{n}]\n"), None, Some("m".into()))
+                .record_apply(format!("[m{n}]\n"), None, Some("m".into()), None)
                 .unwrap();
         }
         let list = History::open(dir.path()).applies();

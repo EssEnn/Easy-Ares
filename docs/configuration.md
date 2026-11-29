@@ -65,6 +65,10 @@ scan_depth = 4
 follow_symlinks = false
 group_split_files = true
 
+[tuning]
+heat_guard = true                 # stop a tuning job when a GPU reaches the limit
+max_gpu_temp = 85                 # °C, 50 to 100
+
 [[configs]]
 id = "qwen27-fast"
 name = "Qwen 3.8 27B — Q4, 32k"

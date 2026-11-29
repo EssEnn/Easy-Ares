@@ -35,12 +35,13 @@ pub const DEFAULT_LOAD_TIMEOUT: u64 = 900;
 const LOG_TAIL: usize = 40;
 /// The fixed benchmark: a short reply, so speed is measured, not stamina.
 const BENCH_TOKENS: u32 = 128;
-/// The questions after the test text. They differ, so the warm reply is not
-/// the cold one again (the drafters would guess all of it), and neither asks
-/// to copy from the text, so the writing speed is not a copying speed.
+/// The cold question ends the test text; the warm one is the next turn of
+/// the same conversation. They differ, so the warm reply is not the cold
+/// one again (the drafters would guess all of it), and neither asks to copy
+/// from the text, so the writing speed is not a copying speed.
 const COLD_QUESTION: &str =
     "\n\nSet the notes aside. Write a short story about a lighthouse keeper.";
-const WARM_QUESTION: &str = "\n\nSet the notes aside. Explain how a bicycle gear works.";
+const WARM_QUESTION: &str = "Thank you. Now explain how a bicycle gear works.";
 /// The share of a candidate's context the benchmark prompt fills by default.
 pub const DEFAULT_FILL: f64 = 0.25;
 
@@ -83,6 +84,10 @@ pub struct BenchRun {
     pub prompt_tokens: Option<u64>,
     /// Prompt tokens the prompt cache gave (`timings.cache_n`).
     pub cached_tokens: Option<u64>,
+    /// Cached tokens Ares had to compute again to rebuild the model's running
+    /// state from an earlier checkpoint.
+    #[serde(default)]
+    pub replayed_tokens: Option<u64>,
     /// From the request reaching the engine to the first token.
     pub prompt_seconds: Option<f64>,
     /// Prompt tokens computed per second (cached ones excluded).
@@ -154,6 +159,19 @@ pub struct Tuning {
     maintenance: AtomicBool,
     jobs: Mutex<BTreeMap<String, Job>>,
     cancel: Mutex<Option<(String, watch::Sender<bool>)>>,
+    /// Where the heat safeguard reads GPU temperatures; replaceable in tests.
+    temperatures: Mutex<TemperatureReader>,
+}
+
+/// GPU names and temperatures in °C.
+pub type TemperatureReader = std::sync::Arc<dyn Fn() -> Vec<(String, f64)> + Send + Sync>;
+
+fn read_gpu_temperatures() -> Vec<(String, f64)> {
+    crate::stats::sample_gpus()
+        .0
+        .into_iter()
+        .filter_map(|g| Some((format!("GPU {} ({})", g.index, g.name), g.temperature?)))
+        .collect()
 }
 
 impl Tuning {
@@ -186,6 +204,7 @@ impl Tuning {
             maintenance: AtomicBool::new(false),
             jobs: Mutex::new(jobs),
             cancel: Mutex::new(None),
+            temperatures: Mutex::new(std::sync::Arc::new(read_gpu_temperatures)),
         }
     }
 
@@ -214,6 +233,11 @@ impl Tuning {
         let mut list: Vec<Job> = self.jobs.lock().unwrap().values().cloned().collect();
         list.sort_by_key(|j| std::cmp::Reverse((j.created_at, j.id.clone())));
         list
+    }
+
+    /// Replaces where GPU temperatures come from (tests).
+    pub fn set_temperature_reader(&self, reader: TemperatureReader) {
+        *self.temperatures.lock().unwrap() = reader;
     }
 
     pub fn cancel(&self, id: &str) -> bool {
@@ -380,6 +404,35 @@ async fn run(
         failure = Some(format!("could not stop Ares: {error:#}"));
     }
 
+    // The heat safeguard: stop the job when a GPU reaches the limit.
+    let limits = state.store.snapshot().tuning;
+    let too_hot: std::sync::Arc<Mutex<Option<String>>> = std::sync::Arc::default();
+    let watching = std::sync::Arc::new(AtomicBool::new(true));
+    if limits.heat_guard {
+        let too_hot = too_hot.clone();
+        let watching = watching.clone();
+        let tuning = state.tuning.clone();
+        let id = job.id.clone();
+        let limit = f64::from(limits.max_gpu_temp);
+        let read = state.tuning.temperatures.lock().unwrap().clone();
+        tokio::spawn(async move {
+            while watching.load(Ordering::SeqCst) {
+                let read = read.clone();
+                let readings = tokio::task::spawn_blocking(move || read())
+                    .await
+                    .unwrap_or_default();
+                if let Some((gpu, celsius)) = readings.into_iter().find(|(_, t)| *t >= limit) {
+                    *too_hot.lock().unwrap() = Some(format!(
+                        "stopped by the heat safeguard: {gpu} reached {celsius:.0} °C, the limit in Settings → Tuning is {limit:.0} °C"
+                    ));
+                    tuning.cancel(&id);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+
     if failure.is_none() {
         for (index, overrides) in candidates.iter().enumerate() {
             if *cancel.borrow() {
@@ -421,7 +474,17 @@ async fn run(
             job.suggestions.push(text);
         }
     }
+    watching.store(false, Ordering::SeqCst);
+    let too_hot = too_hot.lock().unwrap().clone();
     let cancelled = *cancel.borrow();
+    if too_hot.is_some() {
+        for candidate in &mut job.candidates {
+            if candidate.status == "cancelled" {
+                candidate.status = "stopped".into();
+                candidate.error = too_hot.clone();
+            }
+        }
+    }
     for candidate in &mut job.candidates {
         if candidate.status == "pending" {
             candidate.status = "skipped".into();
@@ -446,16 +509,19 @@ async fn run(
     });
     job.status = if failure.is_some() {
         "failed"
+    } else if too_hot.is_some() {
+        "stopped"
     } else if cancelled {
         "cancelled"
     } else {
         "done"
     }
     .into();
-    job.error = failure;
+    job.error = failure.or(too_hot);
     job.stage = match job.status.as_str() {
         "done" => "finished",
         "cancelled" => "cancelled",
+        "stopped" => "stopped: the GPU was too hot",
         _ => "failed",
     }
     .into();
@@ -870,6 +936,16 @@ fn bench_run(kind: &str, reply: &Value) -> BenchRun {
         _ => None,
     };
     let cached = number("cache_n").map(|n| n as u64);
+    let total = reply
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_u64);
+    // Ares counts replayed rows in prompt_n: computed = new + replayed.
+    let replayed = match (number("prompt_n"), total, cached) {
+        (Some(computed), Some(total), Some(cached)) => {
+            Some((computed as u64).saturating_sub(total.saturating_sub(cached)))
+        }
+        _ => None,
+    };
     BenchRun {
         kind: kind.into(),
         prompt_tokens: reply
@@ -877,6 +953,7 @@ fn bench_run(kind: &str, reply: &Value) -> BenchRun {
             .and_then(Value::as_u64)
             .or_else(|| number("prompt_n").map(|n| n as u64 + cached.unwrap_or(0))),
         cached_tokens: cached,
+        replayed_tokens: replayed,
         prompt_seconds: number("prompt_ms").map(|ms| ms / 1000.0),
         prompt_tps: number("prompt_per_second"),
         decode_tps: number("predicted_per_second"),
@@ -895,7 +972,7 @@ async fn benchmark(
     candidate: &mut Candidate,
 ) -> Result<()> {
     client
-        .benchmark(id, "Say hello.", 16, false)
+        .benchmark(id, &user_turn("Say hello."), 16, false)
         .await
         .context("warm-up reply")?;
     let context = plan
@@ -911,17 +988,23 @@ async fn benchmark(
     let prompt = format!("{text}{COLD_QUESTION}");
     let warm = plan.runs == Runs::ColdWarm;
     let cold = client
-        .benchmark(id, &prompt, BENCH_TOKENS, warm)
+        .benchmark(id, &user_turn(&prompt), BENCH_TOKENS, warm)
         .await
         .context("cold reply")?;
-    let cold = bench_run("cold", &cold);
+    let cold_reply = cold;
+    let cold = bench_run("cold", &cold_reply);
     candidate.decode_tps = cold.decode_tps;
     candidate.prompt_tps = cold.prompt_tps;
     candidate.drafts_accepted = cold.drafts_accepted;
     candidate.runs.push(cold);
     if warm {
         let reply = client
-            .benchmark(id, &format!("{text}{WARM_QUESTION}"), BENCH_TOKENS, true)
+            .benchmark(
+                id,
+                &next_turn(&prompt, &cold_reply, WARM_QUESTION),
+                BENCH_TOKENS,
+                true,
+            )
             .await
             .context("warm reply")?;
         candidate.runs.push(bench_run("warm", &reply));
@@ -1052,4 +1135,31 @@ mod suggestion_tests {
         assert!(super::fewer_bits_suggestion(error, "q4").is_none());
         assert!(super::fewer_bits_suggestion("Ares exited", "q8").is_none());
     }
+}
+
+fn user_turn(text: &str) -> Value {
+    json!([{ "role": "user", "content": text }])
+}
+
+/// The conversation after the cold run: its prompt, the model's reply and a
+/// new question. Ares keeps a checkpoint where the cold prompt ended, so this
+/// resumes there as a chat's next turn does, instead of replaying from an
+/// earlier checkpoint as a prompt changed in the middle of a message would.
+fn next_turn(prompt: &str, reply: &Value, question: &str) -> Value {
+    let message = reply
+        .pointer("/choices/0/message")
+        .cloned()
+        .unwrap_or(json!({}));
+    let text = |key: &str| {
+        message
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    json!([
+        { "role": "user", "content": prompt },
+        { "role": "assistant", "content": text("content"), "reasoning_content": text("reasoning_content") },
+        { "role": "user", "content": question },
+    ])
 }

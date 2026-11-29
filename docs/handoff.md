@@ -25,8 +25,13 @@ Easy-Ares has a working Rust MVP:
 - hardware detection and recommended runtime settings with autofill, markers
   and reset
 - undo: draft undo/redo, saved revisions, trash, earlier applies
-- tuning jobs (test loads): candidates loaded on a real Ares, measured, Ares
-  put back
+- tuning jobs (test loads): candidates loaded on a real Ares, cold and warm
+  prefill and writing speed measured, Ares put back; a heat safeguard
+  (Settings → Tuning) stops a job at a set GPU temperature
+- built-in sampling templates per model (`src/sampling.rs`; Thinking and
+  Instruct for the Qwen3.8 27B); a new configuration starts from the first
+- the K/V format is never tuned or chosen: q8 or what the user set; fewer
+  bits are only suggested
 - MCP server (`easy-ares mcp`)
 - documentation and CI
 
@@ -36,8 +41,9 @@ Repository:
 https://github.com/EssEnn/Easy-Ares
 ```
 
-The latest implementation commit is `089b870` (`Undo for saves, deletes and
-applies (auto-tune Phase 2)`).
+`git log` names the latest commit. This note was last brought up to date
+with the heat safeguard, build labels, undo of an apply restoring its
+build, and the warm run as a conversation's next turn.
 
 CI passes on `main`: format, clippy, tests, release build.
 
@@ -49,7 +55,8 @@ This is environment-specific; do not encode it into the application.
   (started detached from the repo with `./target/release/easy-ares`; output
   goes to `~/.config/easy-ares/logs/easy-ares.out`)
 - Ares is managed on `127.0.0.1:18000`
-- Ares binary: `/home/mo/ares/target/release/ares`
+- Ares program: `/home/mo/ares/target/release/ares`; Ares runs from its
+  stored copy in `~/.local/share/easy-ares/builds/<id>/ares`
 - Ares version at handoff: `0.0.1 (0a8ffef, 2026-11-28)`
 - Configurations: `qwen38-27b` (`Qwen3.8-27B-UD-IQ3_XXS.gguf`, context
   90112, `ram 16G`) and `qwen38-flash-next` (Flash-Next UD-IQ4_XS in
@@ -163,6 +170,21 @@ the log stream on the Logs page, and closes both after 15 seconds in the
 background. Six tabs shown side by side at once would still use them all.
 Do not add another always-open stream; carry new live data on `/events`.
 
+### Testing on this machine
+
+Run a second Easy-Ares with its own data folder for hands-on tests, so the
+live install and its settings stay untouched:
+
+```sh
+./target/release/easy-ares --home /tmp/easy-ares-test serve
+```
+
+with `[server] listen = "127.0.0.1:8093"`, `[ares] internal_listen =
+"127.0.0.1:18093"` and `start_on_launch = false` in its `easy-ares.toml`,
+and the real Ares as its program. The GPU is shared: unload the live
+model first, or the test's loads fail for lack of VRAM. Stop processes
+by pid, never with `pkill -f` (it matches the shell that runs it).
+
 ### Apply shortcut
 
 `do_apply` skips the restart only when the rendered preset matches both the
@@ -244,4 +266,7 @@ decisions; do not re-litigate them without the owner.
 - Only favorites appear in public `/v1/models`.
 - Preserve the staged apply/rollback and security invariants.
 - Run the full checks before committing.
-- Commit and push to `main` when a coherent slice is done.
+- Never tune or pick the K/V format; never tune sampling or chat settings.
+- Check features by hand against the real Ares, not only the fake (see
+  "Testing on this machine").
+- Commit, push and restart only when the owner says so.

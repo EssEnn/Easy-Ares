@@ -311,7 +311,8 @@ Returns `server`, `ui`, `ares` and `models` sections. Secrets are masked.
 ### `PUT /settings`
 
 Accepts the full sections. `admin_token` and `api_key` may be `null` to keep the
-stored value. A new non-empty value replaces it. The response includes
+stored value. A new non-empty value replaces it. `tuning` (`heat_guard`, `max_gpu_temp`
+from 50 to 100 °C) is optional; left out, it stays as it is. The response includes
 `ares_restart_required`, `easy_ares_restart_required` and, when changed,
 `admin_token`.
 
@@ -560,8 +561,8 @@ Kept in the state folder (`config-history.jsonl`, `trash.json`,
 | `GET /trash` | `trash`: `config`, `deleted_at`, `was_active`; entries older than 30 days are deleted |
 | `POST /trash/{id}/restore` | puts it back (409 if that id exists), active again if it was and nothing else is |
 | `DELETE /trash/{id}` | deletes it for good |
-| `GET /applied/history` | the presets of the last 5 applies before they were replaced: `id`, `at`, `active`, `config_ids`, `applied_at` |
-| `POST /applied/{id}/restore` | an operation (`undo-apply`) that restarts Ares with that preset through the safe apply flow (rollback on failure) and restores the active configuration; the preset it replaces is kept the same way. Saved configurations are not changed and show as not applied where they differ. |
+| `GET /applied/history` | the presets of the last 5 applies before they were replaced: `id`, `at`, `active`, `config_ids`, `applied_at`, `build` (the Ares build that ran it) |
+| `POST /applied/{id}/restore` | an operation (`undo-apply`) that restarts Ares with that preset through the safe apply flow (rollback on failure) and restores the active configuration; it switches back to the build that ran it when that build is still kept and enabled; the preset it replaces is kept the same way. Saved configurations are not changed and show as not applied where they differ. |
 
 Configuration saves take an optional `action` (edit, reset, recommended) for
 the history label.
@@ -607,16 +608,20 @@ then a prompt that fills `fill` of its context (0.01 to 0.9, default 0.25;
 at most what one request may hold when the context is shared by parallel
 requests), counted with Ares' `/tokenize`, answered with 128 tokens. `runs`
 `cold` reads that prompt with nothing from the prompt cache; `cold_warm`
-(the default) then sends it again so it comes from the prompt cache. The
+(the default) then sends the conversation's next turn (that prompt, the
+reply and a new question), so the prompt comes from the prompt cache. The
 prompt cache of a tuning run is in the job's own folder, never the
 configuration's.
 
-A job has `status` (`running`, `done`, `failed`, `cancelled`,
-`interrupted`), `stage`, `build`, `ares_was_running`, `restore` and `error`,
-and per candidate `status` (`pending`, `starting`, `loading`,
-`benchmarking`, `done`, `failed`, `cancelled`, `skipped`), `load_seconds`,
+A job has `status` (`running`, `done`, `failed`, `cancelled`, `stopped` by
+the heat safeguard, `interrupted`), `stage`, `build`, `ares_was_running`,
+`restore`, `error` and `suggestions`, and per candidate `status` (`pending`,
+`starting`, `loading`, `benchmarking`, `done`, `failed`, `cancelled`,
+`stopped`, `skipped`), `load_seconds`,
 `measured` (Ares' load plan, as in `/memory/measured`), `runs` (per run:
-`kind` cold or warm, `prompt_tokens`, `cached_tokens`, `prompt_seconds` to
+`kind` cold or warm, `prompt_tokens`, `cached_tokens`, `replayed_tokens`
+(cached tokens Ares computed again to rebuild the model's running state),
+`prompt_seconds` to
 the first token, `prompt_tps` for the tokens read, `decode_tps`, `generated`,
 `drafts_accepted`), `decode_tps`, `prompt_tps` and `drafts_accepted` of the
 cold run, `error` and `log_tail`. Every change is sent

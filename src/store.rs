@@ -87,9 +87,29 @@ pub struct FileData {
     pub ui: UiSettings,
     pub ares: AresSettings,
     pub models: ModelSettings,
+    pub tuning: TuningSettings,
     pub configs: Vec<Config>,
     pub applied: Option<Applied>,
     pub active: Option<String>,
+}
+
+/// Safety limits for tuning jobs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TuningSettings {
+    /// Stop a tuning job when a GPU reaches `max_gpu_temp`.
+    pub heat_guard: bool,
+    /// Degrees Celsius.
+    pub max_gpu_temp: u32,
+}
+
+impl Default for TuningSettings {
+    fn default() -> Self {
+        Self {
+            heat_guard: true,
+            max_gpu_temp: 85,
+        }
+    }
 }
 
 impl Default for FileData {
@@ -100,6 +120,7 @@ impl Default for FileData {
             ui: UiSettings::default(),
             ares: AresSettings::default(),
             models: ModelSettings::default(),
+            tuning: TuningSettings::default(),
             configs: Vec::new(),
             applied: None,
             active: None,

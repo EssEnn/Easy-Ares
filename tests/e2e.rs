@@ -1487,6 +1487,47 @@ async fn tuning_probes_candidates_and_puts_ares_back() {
         "prompt of {tokens} tokens: {job}"
     );
 
+    // The heat safeguard: a GPU at the limit stops the job and Ares is put
+    // back; switched off in Settings, the same job runs to the end.
+    state
+        .tuning
+        .set_temperature_reader(Arc::new(|| vec![("GPU 0 (test)".to_string(), 90.0)]));
+    let hot_job = || async {
+        let started: serde_json::Value = post(
+            "tuning/jobs",
+            serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
+                                "candidates": [{ "context": 8192 }], "runs": "cold" }),
+        )
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        tuning_job(&client, &base, started["job_id"].as_str().unwrap()).await
+    };
+    let job = hot_job().await;
+    assert_eq!(job["status"], "stopped", "{job}");
+    let error = job["error"].as_str().unwrap();
+    assert!(
+        error.contains("heat safeguard") && error.contains("90 °C") && error.contains("85 °C"),
+        "{error}"
+    );
+    assert!(state.supervisor.state().pid.is_some(), "Ares was put back");
+    store
+        .update(|data| {
+            data.tuning.heat_guard = false;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(hot_job().await["status"], "done");
+    store
+        .update(|data| {
+            data.tuning.heat_guard = true;
+            Ok(())
+        })
+        .unwrap();
+    state.tuning.set_temperature_reader(Arc::new(Vec::new));
+
     // A cancelled job stops and puts Ares back too.
     let started: serde_json::Value = post(
         "tuning/jobs",
@@ -1507,6 +1548,65 @@ async fn tuning_probes_candidates_and_puts_ares_back() {
     assert_eq!(job["status"], "cancelled", "{job}");
     assert_eq!(job["candidates"][2]["status"], "skipped", "{job}");
     assert!(state.supervisor.state().pid.is_some());
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undoing_an_apply_goes_back_to_the_build_that_ran_it() {
+    let (store, home) = applied_store();
+    let program = fake_variant(&home, "one");
+    store
+        .update(|data| {
+            data.ares.binary = program.clone();
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    let mcp = easy_ares::mcp::McpServer::new(easy_ares::mcp::Target {
+        base: base.clone(),
+        token: None,
+    });
+    state.supervisor.start().await.expect("start fake Ares");
+    let first = state.builds.active_id().unwrap();
+
+    // An apply on the first build, then a switch to a second one.
+    store
+        .update(|data| {
+            data.configs[0]
+                .options
+                .insert("context".into(), serde_json::json!(16384));
+            Ok(())
+        })
+        .unwrap();
+    let (error, applied) = mcp_tool(&mcp, "apply", serde_json::json!({})).await;
+    assert!(!error, "{applied}");
+    std::fs::rename(fake_variant(&home, "two"), &program).unwrap();
+    let done = switch_build(&client, &base, "source").await;
+    assert_eq!(done["status"], "done", "{done}");
+    let second = state.builds.active_id().unwrap();
+    assert_ne!(first, second);
+
+    // Undoing the apply restarts Ares on the first build again.
+    let (error, undone) = mcp_tool(&mcp, "undo_apply", serde_json::json!({})).await;
+    assert!(!error, "{undone}");
+    assert_eq!(state.builds.active_id(), Some(first.clone()), "{undone}");
+    assert!(
+        undone["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&first),
+        "{undone}"
+    );
+    let pid = state.supervisor.state().pid.unwrap();
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
+        state.builds.binary_path(&first)
+    );
 
     state.supervisor.stop().await.unwrap();
     server.abort();

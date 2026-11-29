@@ -875,7 +875,8 @@ works, and where it differs from section 12:
   that fills `fill` of the context (default 25 %, within one request's
   share), built from varied text and counted with Ares' `/tokenize`, with a
   128-token reply. `runs` is `cold` (nothing from the prompt cache) or
-  `cold_warm` (default; the same prompt again, from the cache). Each run
+  `cold_warm` (default; then the conversation's next turn: the cold prompt,
+  its reply and a new question, from the cache). Each run
   keeps the time to the first token, the read and write rates, the cached
   tokens and the draft acceptance. The prompt cache of a run is in the
   job's folder. One run of each kind per candidate; the median of three and
@@ -887,8 +888,13 @@ works, and where it differs from section 12:
 - Jobs are kept in `<state>/tuning/<job>.json`. A job Easy-Ares did not see
   finish is `interrupted` at the next start; the supervised Ares starts as
   usual then.
+- The heat safeguard (section 12.8): Settings → Tuning turns it on or off
+  (on by default) and sets the limit (85 °C by default, 50 to 100). While a
+  job runs, the GPU temperature is read every 2 s; at the limit the job
+  stops its current load (status `stopped`), skips the rest, says which GPU
+  reached what, and puts Ares back. Turning it off is dashboard-only.
 - Not in this phase: the estimate-driven candidate list (the caller gives
-  the candidates), thermal abort, and creating a tuned configuration.
+  the candidates) and creating a tuned configuration.
 
 Acceptance (covered by `tuning_probes_candidates_and_puts_ares_back`):
 
@@ -913,12 +919,27 @@ With the prompt filling 25 % of the context (same machine, 2026-11-29):
 | 90K, q8 | 13.9 s, 22,611 tokens | 1,625 tok/s | 0.19 s | 22,528 | 112 / 86 tok/s |
 | 90K, q6 (before K/V was taken out of tuning) | 14.2 s, 22,506 tokens | 1,590 tok/s | 4.3 s | 22,400 | 107 / 76 tok/s |
 
-Two of the three warm runs took 4 to 5 s for about 100 new tokens although
-the cache gave the rest; the cause is not known yet, and it is what a warm
-run is there to show. Repeating the cold request word for word made the
-warm reply identical, so the drafters guessed all of it (257 tok/s, 100 %
-accepted); the two runs now end with different questions that do not copy
-from the text. Writing speed still depends on what is written.
+Two of those warm runs took 4 to 5 s for about 100 new tokens. Ares' log
+said why: "16128 from the cache, 7936 of them replayed". The 27B keeps a
+recurrent state besides K and V, and Ares can only resume it from a
+checkpoint: at the end of a prompt, at message boundaries, and inside a
+long message only every 8192 tokens (Ares `sequence-state.md`). That warm
+run kept the message and changed its last sentence, so the shared prefix
+ended inside a message and Ares replayed from the last 8192 checkpoint. A
+chat does not do that: its next turn adds a message after the whole
+previous one. The warm run is now that second turn (the cold prompt, the
+reply, a new question), and records `replayed_tokens`:
+
+| Candidate | Cold: first token | Warm: first token | Cached | Replayed |
+|---|---|---|---|---|
+| 64K, q8 | 9.9 s, 16,293 tokens | 0.13 s | 16,420 | 0 |
+| 90K, q8 | 13.9 s, 22,306 tokens | 0.15 s | 22,433 | 0 |
+| 90K, q6 set on the configuration | 14.2 s, 22,483 tokens | 0.13 s | 22,610 | 0 |
+
+Repeating the cold request word for word made the warm reply identical, so
+the drafters guessed all of it (257 tok/s, 100 % accepted); the runs end
+with different questions that do not copy from the text. Writing speed
+still depends on what is written.
 
 ### Phase 4 — Performance search + profiles
 

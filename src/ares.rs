@@ -130,14 +130,14 @@ impl AresClient {
         Ok(())
     }
 
-    /// One fixed generation for measuring speed: `temperature 0`, a reply of
-    /// exactly `max_tokens` (`ignore_eos`). `cache_prompt` decides whether
+    /// One fixed generation for measuring speed: the chat `messages`,
+    /// `temperature 0`, a reply of exactly `max_tokens` (`ignore_eos`). `cache_prompt` decides whether
     /// the prompt may start from, and is kept in, the prompt cache. Returns
     /// Ares' reply, whose `timings` hold the token counts and rates.
     pub async fn benchmark(
         &self,
         model: &str,
-        prompt: &str,
+        messages: &Value,
         max_tokens: u32,
         cache_prompt: bool,
     ) -> Result<Value> {
@@ -145,7 +145,7 @@ impl AresClient {
             .post("/v1/chat/completions")
             .json(&serde_json::json!({
                 "model": model,
-                "messages": [{ "role": "user", "content": prompt }],
+                "messages": messages,
                 "max_tokens": max_tokens,
                 "temperature": 0,
                 "ignore_eos": true,

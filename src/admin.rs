@@ -861,10 +861,12 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
                 Ok(())
             })?;
             if let Some(preset) = previous_preset
-                && let Err(error) =
-                    state
-                        .history
-                        .record_apply(preset, previous_applied, old_active.clone())
+                && let Err(error) = state.history.record_apply(
+                    preset,
+                    previous_applied,
+                    old_active.clone(),
+                    state.builds.active_id(),
+                )
             {
                 tracing::warn!("keeping the previous apply for undo: {error:#}");
             }
@@ -921,6 +923,9 @@ struct SettingsPayload {
     ui: UiSettings,
     ares: AresSettings,
     models: ModelSettings,
+    /// Left out: kept as it is.
+    #[serde(default)]
+    tuning: Option<crate::store::TuningSettings>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -955,6 +960,7 @@ fn settings_view(data: &crate::store::FileData) -> Value {
         "ui": data.ui,
         "ares": data.ares,
         "models": data.models,
+        "tuning": data.tuning,
         "pending": data.pending(),
         "applied_at": data.applied.as_ref().map(|a| a.at),
     })
@@ -1016,6 +1022,14 @@ async fn put_settings(
     if payload.ares.binary.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "Ares binary is required");
     }
+    if let Some(tuning) = &payload.tuning
+        && !(50..=100).contains(&tuning.max_gpu_temp)
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "max_gpu_temp is the GPU temperature that stops a tuning job, from 50 to 100 °C",
+        );
+    }
     let old = state.store.snapshot();
     let new_admin_token = match payload.server.admin_token.as_deref() {
         Some("") | Some("••••••••") | None => old.server.admin_token.clone(),
@@ -1055,6 +1069,9 @@ async fn put_settings(
         data.ui = payload.ui.clone();
         data.ares = payload.ares.clone();
         data.models = payload.models.clone();
+        if let Some(tuning) = &payload.tuning {
+            data.tuning = tuning.clone();
+        }
         Ok(())
     }) {
         Ok(()) => Json(json!({
@@ -1683,7 +1700,42 @@ async fn restore_applied(State(state): State<AppState>, Path(id): Path<u64>) -> 
     tokio::spawn(async move {
         let before = state2.store.snapshot();
         let current_preset = std::fs::read_to_string(&state2.store.paths.preset).ok();
+        // Go back to the build that ran it too, when it is still kept and
+        // enabled; the restart of the apply then runs it.
+        let build_before = state2.builds.active_id();
+        let mut build_note = String::new();
+        if let Some(build) = snapshot.build.as_deref()
+            && build_before.as_deref() != Some(build)
+        {
+            match state2.builds.get(build) {
+                Some(record) if record.enabled => {
+                    if let Err(error) = state2.builds.set_active(build) {
+                        tracing::warn!("switching back to build {build}: {error:#}");
+                    } else {
+                        build_note = format!(" on {}", record.name());
+                    }
+                }
+                Some(record) => {
+                    build_note = format!(
+                        "; {} that ran it is disabled, so Ares stays on the current build",
+                        record.name()
+                    );
+                }
+                None => {
+                    build_note = format!(
+                        "; build {build} that ran it is no longer kept, so Ares stays on the current build"
+                    );
+                }
+            }
+        }
         let result = state2.supervisor.apply(&snapshot.preset).await;
+        if result.is_err()
+            && let Some(build) = &build_before
+            && state2.builds.active_id().as_deref() != Some(build.as_str())
+        {
+            // The apply rolled back; so does the build.
+            let _ = state2.builds.set_active(build);
+        }
         match result {
             Ok(()) => {
                 let _ = state2.store.update(|data| {
@@ -1697,6 +1749,7 @@ async fn restore_applied(State(state): State<AppState>, Path(id): Path<u64>) -> 
                         preset,
                         before.applied.clone(),
                         before.active.clone(),
+                        build_before.clone(),
                     )
                 {
                     tracing::warn!("keeping the undone apply: {error:#}");
@@ -1705,7 +1758,7 @@ async fn restore_applied(State(state): State<AppState>, Path(id): Path<u64>) -> 
                 state2.update_operation(
                     &operation2,
                     "done",
-                    &format!("earlier configuration restored; Ares restarted{note}"),
+                    &format!("earlier configuration restored; Ares restarted{build_note}{note}"),
                     None,
                 );
                 state2

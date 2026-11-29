@@ -466,7 +466,7 @@ fn tools() -> &'static [ToolSpec] {
         ToolSpec {
             name: "update_settings",
             title: "Update settings",
-            description: "Change server-wide settings in the ui, ares and models sections; nested objects are merged. Access, security and executable settings (the server section, Ares binary, working directory, extra arguments, environment, listen address, allowed hosts, CORS and prompt logging) are refused here and must be changed in the dashboard.",
+            description: "Change server-wide settings in the ui, ares, models and tuning sections; nested objects are merged. tuning.max_gpu_temp (50 to 100 °C) is the GPU temperature that stops a tuning job; turning the heat safeguard (tuning.heat_guard) off is dashboard-only. Access, security and executable settings (the server section, Ares binary, working directory, extra arguments, environment, listen address, allowed hosts, CORS and prompt logging) are refused here and must be changed in the dashboard.",
             effect: Write,
             input: || {
                 object(
@@ -746,6 +746,8 @@ fn merge(target: &mut Value, patch: &Value) {
 /// Easy-Ares or Ares, what gets executed, and whether prompts are logged.
 const PROTECTED_SETTINGS: &[&str] = &[
     "/ares/binary",
+    // A safety limit on the hardware: switched in the dashboard only.
+    "/tuning/heat_guard",
     "/ares/working_dir",
     "/ares/extra_args",
     "/ares/env",
@@ -1160,7 +1162,7 @@ impl McpServer {
         }
         let before = self.client.get("/settings").await?;
         let mut after = before.clone();
-        for section in ["ui", "ares", "models"] {
+        for section in ["ui", "ares", "models", "tuning"] {
             match args.get(section) {
                 None | Some(Value::Null) => {}
                 Some(patch @ Value::Object(_)) => merge(&mut after[section], patch),
@@ -1187,6 +1189,7 @@ impl McpServer {
             "ui": after["ui"],
             "ares": after["ares"],
             "models": after["models"],
+            "tuning": after["tuning"],
         });
         self.client.put("/settings", body).await
     }
