@@ -183,6 +183,23 @@ async fn gateway_and_supervisor_work_against_the_fake_ares() {
         .unwrap();
     assert_eq!(created.status(), reqwest::StatusCode::CREATED);
 
+    // The option check runs `ares --help`; it must answer, not hang on a
+    // binary that would otherwise start serving.
+    let check: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/options/check"))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .expect("options check answered")
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        check.get("error").is_none(),
+        "options check failed: {check}"
+    );
+    assert!(check["flags_seen"].as_u64().unwrap_or(0) > 0, "{check}");
+
     state.supervisor.stop().await.expect("stop fake Ares");
     server.abort();
 }

@@ -44,11 +44,32 @@ struct App {
     generated_tokens: Arc<AtomicU64>,
 }
 
+const HELP: &str = "\
+ares: fake inference server for Easy-Ares tests
+
+USAGE:
+    ares --models-preset <FILE> [OPTIONS]
+
+OPTIONS:
+    -h, --help                 Print this help
+    -V, --version              Print the version, the commit and the date of the
+                               build: ares <version> (<commit>, <date>)
+        --models-preset <FILE> Serve several models from a preset file
+        --host <ADDR>          Address to listen on [default: 127.0.0.1]
+        --port <PORT>          Port to listen on [default: 18000]
+";
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ares 0.0.1-fake (easy-ares test fixture, 2026-01-01)");
+        return;
+    }
+    // Answer --help and exit, in the layout real Ares uses, instead of
+    // starting a server.
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{HELP}");
         return;
     }
     let mut port = 18000u16;

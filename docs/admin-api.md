@@ -317,6 +317,9 @@ The dashboard renders this catalog without a second copy in JavaScript.
 Compares the catalog with `ares --help` for the configured binary and reports
 flags that are missing from the catalog or absent from this Ares build.
 
+The probe has an 8-second deadline; a binary that does not finish in time is
+killed and the response is `{ "error": "..." }`, like any other probe failure.
+
 ## Model discovery and files
 
 ### `GET /models/scan`

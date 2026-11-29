@@ -84,7 +84,8 @@ It serves:
 It reads model sections from the preset file. Metrics are static-ish counters
 that increase on chat requests.
 
-Like Ares, it exits with code 2 when a section names a model file that does
+It answers `--version` and `--help` in the Ares format and exits, instead of
+starting a server. Like Ares, it exits with code 2 when a section names a model file that does
 not exist. A section with `fake-unhealthy = true` makes `/health` return 503,
 which exercises the startup timeout.
 

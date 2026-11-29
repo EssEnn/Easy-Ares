@@ -169,24 +169,53 @@ pub struct VersionInfo {
 
 use serde::Serialize;
 
-/// Run `<binary> --version` and return what it says.
-pub async fn validate_binary(binary: &str, working_dir: &str) -> Result<VersionInfo> {
+/// How long `ares --version` and `ares --help` may run before the child is
+/// killed.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Run `<binary> <arg>` with stdin closed and a deadline. The child is killed
+/// when the deadline passes: a binary that ignores the argument and starts
+/// serving must not keep running, or keep a blocking thread, in the
+/// background.
+async fn probe(
+    binary: &str,
+    working_dir: &str,
+    arg: &str,
+    timeout: Duration,
+) -> Result<(std::path::PathBuf, std::process::Output)> {
     let resolved = crate::util::which(binary)
         .ok_or_else(|| anyhow::anyhow!("binary not found or not executable: {binary}"))?;
     let mut command = tokio::process::Command::new(&resolved);
-    command.arg("--version").stdin(std::process::Stdio::null());
+    command
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
     if !working_dir.trim().is_empty() {
         command.current_dir(working_dir);
     }
-    let output = tokio::time::timeout(Duration::from_secs(8), command.output())
-        .await
-        .context("timed out running ares --version")?
-        .context("running ares --version")?;
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let output = match tokio::time::timeout(timeout, command.output()).await {
+        Ok(result) => result.with_context(|| format!("running {} {arg}", resolved.display()))?,
+        Err(_) => anyhow::bail!(
+            "{} {arg} did not finish within {} s and was stopped; is this an Ares binary?",
+            resolved.display(),
+            timeout.as_secs_f32()
+        ),
+    };
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        anyhow::bail!("ares --version exited with {}: {err}", output.status);
+        anyhow::bail!(
+            "{} {arg} exited with {}: {err}",
+            resolved.display(),
+            output.status
+        );
     }
+    Ok((resolved, output))
+}
+
+/// Run `<binary> --version` and return what it says.
+pub async fn validate_binary(binary: &str, working_dir: &str) -> Result<VersionInfo> {
+    let (resolved, output) = probe(binary, working_dir, "--version", PROBE_TIMEOUT).await?;
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let version = raw
         .split_whitespace()
         .nth(1)
@@ -197,6 +226,12 @@ pub async fn validate_binary(binary: &str, working_dir: &str) -> Result<VersionI
         version,
         raw,
     })
+}
+
+/// Run `<binary> --help` and return its text.
+pub async fn help_text(binary: &str, working_dir: &str, timeout: Duration) -> Result<String> {
+    let (_, output) = probe(binary, working_dir, "--help", timeout).await?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub fn detect_binaries(data: &FileData) -> Vec<String> {
@@ -238,4 +273,49 @@ pub fn detect_binaries(data: &FileData) -> Vec<String> {
     candidates.sort();
     candidates.dedup();
     candidates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A binary that ignores `--help` and keeps running must be killed at the
+    /// deadline, not left behind.
+    #[tokio::test]
+    async fn help_probe_times_out_and_kills_the_child() {
+        let dir =
+            std::env::temp_dir().join(format!("easy-ares-probe-{}", crate::util::random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let script = dir.join("hang");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = std::time::Instant::now();
+        let error = help_text(&script.to_string_lossy(), "", Duration::from_millis(500))
+            .await
+            .expect_err("a hanging --help must time out");
+        assert!(
+            format!("{error:#}").contains("did not finish"),
+            "unexpected error: {error:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let proc_dir = std::path::Path::new("/proc").join(pid.trim());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while proc_dir.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!proc_dir.exists(), "the timed-out child was left running");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

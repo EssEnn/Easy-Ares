@@ -985,30 +985,23 @@ async fn get_options() -> Response {
 
 async fn check_options(State(state): State<AppState>) -> Response {
     let data = state.store.snapshot();
-    let binary = data.ares.binary.clone();
-    let working = data.ares.working_dir.clone();
-    let result = tokio::task::spawn_blocking(move || check_options_blocking(&binary, &working))
-        .await
-        .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+    let result = match crate::ares::help_text(
+        &data.ares.binary,
+        &data.ares.working_dir,
+        crate::ares::PROBE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(text) => flag_coverage(&text),
+        Err(error) => json!({ "error": format!("{error:#}") }),
+    };
     Json(result).into_response()
 }
 
-fn check_options_blocking(binary: &str, working_dir: &str) -> Value {
-    let Some(path) = which(binary) else {
-        return json!({ "error": format!("binary not found: {binary}") });
-    };
-    let mut command = std::process::Command::new(path);
-    command.arg("--help");
-    if !working_dir.trim().is_empty() {
-        command.current_dir(working_dir);
-    }
-    let output = match command.output() {
-        Ok(output) => output,
-        Err(error) => return json!({ "error": error.to_string() }),
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
+/// Compare the flags in an `ares --help` text with the option catalog.
+fn flag_coverage(help: &str) -> Value {
     let mut seen = std::collections::BTreeSet::new();
-    for token in text.split_whitespace() {
+    for token in help.split_whitespace() {
         let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
         if token.starts_with("--") && token.len() > 2 {
             seen.insert(token.to_owned());

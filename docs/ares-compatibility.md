@@ -80,7 +80,8 @@ includes, for every option:
 - choices, secret flag, advanced flag
 - restart impact
 
-`GET /_easy/api/v1/options/check` runs `ares --help` and reports:
+`GET /_easy/api/v1/options/check` runs `ares --help` (killed after 8 s, like
+`ares --version`) and reports:
 
 - flags in Ares that are missing from the catalog
 - catalog flags absent from the installed build

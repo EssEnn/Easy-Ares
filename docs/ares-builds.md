@@ -98,11 +98,10 @@ For a binary at a path:
    optional.
 3. Run `<binary> --help` and keep the raw text.
 
-Both probes run with stdin closed and an 8-second timeout, killing the child
-on expiry, like the existing `validate_binary`. (Current behavior:
-`GET /options/check` runs `--help` with no timeout. A binary that ignores
-`--help` and starts serving — today's fake Ares does exactly that — blocks a
-worker thread forever. Phase A fixes both.)
+Both probes go through the existing `ares::probe` helper (current behavior):
+stdin closed, an 8-second deadline (`ares::PROBE_TIMEOUT`), and the child
+killed when the deadline passes, so a binary that ignores the argument and
+starts serving is not left running.
 
 The commit alone is not an identity: two builds of the same commit with local
 edits, or with different build flags, report the same commit but differ in
