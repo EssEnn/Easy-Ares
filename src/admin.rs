@@ -992,31 +992,10 @@ async fn check_options(State(state): State<AppState>) -> Response {
     )
     .await
     {
-        Ok(text) => flag_coverage(&text),
+        Ok(text) => options::flag_coverage(&text, preset::MANAGED_FLAGS),
         Err(error) => json!({ "error": format!("{error:#}") }),
     };
     Json(result).into_response()
-}
-
-/// Compare the flags in an `ares --help` text with the option catalog.
-fn flag_coverage(help: &str) -> Value {
-    let mut seen = std::collections::BTreeSet::new();
-    for token in help.split_whitespace() {
-        let token = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
-        if token.starts_with("--") && token.len() > 2 {
-            seen.insert(token.to_owned());
-        }
-    }
-    let catalog: std::collections::BTreeSet<String> =
-        options::OPTIONS.iter().map(|o| o.flag.to_owned()).collect();
-    let missing: Vec<_> = seen.difference(&catalog).cloned().collect();
-    let absent: Vec<_> = catalog.difference(&seen).cloned().collect();
-    json!({
-        "flags_seen": seen.len(),
-        "catalog": catalog.len(),
-        "missing_from_catalog": missing,
-        "not_in_this_build": absent,
-    })
 }
 
 async fn scan_models(State(state): State<AppState>) -> Response {

@@ -314,8 +314,25 @@ The dashboard renders this catalog without a second copy in JavaScript.
 
 ### `GET /options/check`
 
-Compares the catalog with `ares --help` for the configured binary and reports
-flags that are missing from the catalog or absent from this Ares build.
+Compares the catalog with `ares --help` for the configured binary:
+
+```json
+{
+  "flags_seen": 72,
+  "catalog": 67,
+  "missing_from_catalog": [],
+  "not_in_this_build": [],
+  "handled_by_easy_ares": ["--config", "--help", "--models-preset", "--version"]
+}
+```
+
+- `missing_from_catalog`: Ares flags the dashboard cannot set. The off form
+  `--no-x` of a catalogued switch `--x` is not counted.
+- `not_in_this_build`: catalogued flags this build does not list. Preset keys
+  (`aliases`, `load-on-startup`, `idle-unload`) and Easy-Ares additions
+  (`exclusive-vram`) are not Ares flags and are never compared.
+- `handled_by_easy_ares`: flags Easy-Ares sets itself (`--models-preset`, ...)
+  or never uses (`--help`, `--version`, `--config`).
 
 The probe has an 8-second deadline; a binary that does not finish in time is
 killed and the response is `{ "error": "..." }`, like any other probe failure.

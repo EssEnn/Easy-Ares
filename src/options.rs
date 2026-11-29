@@ -1080,9 +1080,109 @@ pub fn valid_size(text: &str) -> bool {
     )
 }
 
+/// Ares flags that are not options a configuration could set: they print
+/// information, or name a file of options that Easy-Ares never uses.
+const NOT_OPTIONS: &[&str] = &["--help", "--version", "--config"];
+
+/// Compare the flags in an `ares --help` text with the catalog.
+///
+/// Only catalog entries that Ares receives as a `--flag` are compared: preset
+/// keys such as `aliases` and Easy-Ares additions such as `exclusive-vram` are
+/// not Ares flags. A `--no-x` flag is the off form of the switch `--x`.
+/// `managed` lists the flags Easy-Ares sets itself; seen but uncatalogued,
+/// they are reported as handled rather than missing.
+pub fn flag_coverage(help: &str, managed: &[&str]) -> serde_json::Value {
+    use std::collections::BTreeSet;
+
+    let seen: BTreeSet<String> = help
+        .split_whitespace()
+        .map(|token| token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+        .filter(|token| token.starts_with("--") && token.len() > 2)
+        .map(str::to_owned)
+        .collect();
+    let catalog: BTreeSet<String> = OPTIONS
+        .iter()
+        .filter(|o| o.scope != Scope::Easy && o.flag.starts_with("--"))
+        .map(|o| o.flag.to_owned())
+        .collect();
+    let handled = |flag: &str| NOT_OPTIONS.contains(&flag) || managed.contains(&flag);
+    let negation_of_catalogued = |flag: &str| {
+        flag.strip_prefix("--no-")
+            .is_some_and(|rest| catalog.contains(&format!("--{rest}")))
+    };
+
+    let missing: Vec<&String> = seen
+        .iter()
+        .filter(|f| !catalog.contains(*f) && !handled(f) && !negation_of_catalogued(f))
+        .collect();
+    let handled_by_easy_ares: Vec<&String> = seen
+        .iter()
+        .filter(|f| !catalog.contains(*f) && handled(f))
+        .collect();
+    let absent: Vec<&String> = catalog.difference(&seen).collect();
+    serde_json::json!({
+        "flags_seen": seen.len(),
+        "catalog": catalog.len(),
+        "missing_from_catalog": missing,
+        "not_in_this_build": absent,
+        "handled_by_easy_ares": handled_by_easy_ares,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lines in the layout of Ares `0a8ffef`'s --help.
+    const HELP_SAMPLE: &str = "\
+OPTIONS:
+        --config <FILE>        A file of options
+    -h, --help                 Print this help
+    -V, --version              Print the version
+        --models-preset <FILE> Serve several models from a preset file
+        --context <TOKENS>     Tokens of sequence state
+        --reasoning-preserve, --no-reasoning-preserve
+                               Whether the thinking of earlier turns stays
+        --brand-new <N>        An option the catalog does not know yet
+";
+
+    #[test]
+    fn flag_coverage_ignores_negations_meta_flags_and_non_flag_keys() {
+        let report = flag_coverage(HELP_SAMPLE, &["--models-preset"]);
+        let list = |key: &str| -> Vec<String> {
+            report[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        // Only a genuinely unknown option is missing: not the off form of a
+        // catalogued switch, not --help/--version/--config, not a managed flag.
+        assert_eq!(list("missing_from_catalog"), ["--brand-new"]);
+        assert_eq!(
+            list("handled_by_easy_ares"),
+            ["--config", "--help", "--models-preset", "--version"]
+        );
+
+        // Preset keys and Easy-Ares additions are never reported as absent.
+        let absent = list("not_in_this_build");
+        for key in [
+            "aliases",
+            "load-on-startup",
+            "idle-unload",
+            "exclusive-vram",
+        ] {
+            assert!(!absent.iter().any(|f| f == key), "{key} reported absent");
+        }
+        assert!(absent.iter().all(|f| f.starts_with("--")));
+        assert!(
+            !absent
+                .iter()
+                .any(|f| f == "--context" || f == "--reasoning-preserve")
+        );
+    }
 
     #[test]
     fn every_key_is_unique() {

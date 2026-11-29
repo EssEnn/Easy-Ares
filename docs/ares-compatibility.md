@@ -85,6 +85,10 @@ includes, for every option:
 
 - flags in Ares that are missing from the catalog
 - catalog flags absent from the installed build
+- flags Easy-Ares manages itself or never uses
+
+Only catalog entries passed to Ares as `--flags` are compared, and `--no-x` is
+treated as the off form of the switch `--x`.
 
 Unknown future options can still be added through the dashboard's advanced
 table; they are validated generically and passed through to Ares.
