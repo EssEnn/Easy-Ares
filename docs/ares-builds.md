@@ -1,9 +1,11 @@
 # Ares builds, capabilities and config compatibility
 
-> **Status: proposed, not implemented.** This document is the plan for making
-> Easy-Ares aware of *which* Ares build it runs. The current code does not
-> contain the modules, endpoints or UI described here. Statements about
-> existing behavior are marked as such; everything else is planned work.
+> **Status: Phase A done; Phases B to D proposed.** This document is the plan
+> for making Easy-Ares aware of *which* Ares build it runs. Phase A (build
+> identity and the options a build accepts) is implemented in
+> `src/capabilities.rs`; section 17 says what it covers. The build store,
+> switching, config compatibility and pinning (Phases B to D) are planned,
+> and their defaults in section 3 are still to confirm with the owner.
 
 All admin routes in this document are under `/_easy/api/v1`.
 

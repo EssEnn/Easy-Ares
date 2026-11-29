@@ -117,6 +117,8 @@ the model's MTP drafter and draft vocabulary, its own image projector, the
 shared prompt cache, Flash-Next's RAM budget, the request queue and the
 reply length. Sampling and chat settings stay at Ares' defaults.
 
+![Recommended settings with their reasons](assets/recommended.jpg)
+
 - Each such field is marked **recommended**, or **changed** once you edit
   it, and says why it was recommended.
 - **Reset** on a field goes back to its recommended value.

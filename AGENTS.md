@@ -56,8 +56,8 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/web.rs` | Embedded dashboard assets |
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
-| `docs/auto-tune.md` | Proposed hardware-safe defaults, autofill, undo and auto-tune |
-| `docs/ares-builds.md` | Proposed Ares build identity, per-build capabilities, config compatibility, build store |
+| `docs/auto-tune.md` | Auto-tune plan: safe defaults and undo (done), tuning jobs and profiles (next) |
+| `docs/ares-builds.md` | Ares builds: identity and capabilities (done), build store and compatibility (proposed) |
 | `docs/handoff.md` | Current state and known issues for the next agent |
 | `docs/` | Architecture, configuration, API, compatibility, development |
 
@@ -203,9 +203,11 @@ Update the relevant file when behavior changes:
 If a change makes an older statement false, delete it rather than adding a
 contradictory note.
 
-## Next feature: auto-tune and safe defaults
+## Next feature: auto-tune jobs (Phase 3)
 
-`docs/auto-tune.md` is the agreed specification. Locked decisions:
+`docs/auto-tune.md` is the agreed specification. Phases 1 (recommended
+settings, autofill, reset) and 2 (undo) are done; Phase 3 (tuning jobs) is
+next, and its section 17 lists what to build on. Locked decisions:
 
 - default objective `balanced`
 - tuning may stop Ares; downtime is accepted

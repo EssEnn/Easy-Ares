@@ -115,9 +115,13 @@ tests use it for builds without an option.
 
 ## Next feature
 
-Before starting the hardware/auto-tune work, read:
+Auto-tune Phases 1 and 2 are done; Phase 3 (tuning jobs) is next. Before
+starting it, read:
 
-- [auto-tune.md](auto-tune.md) — complete specification and phased plan
+- [auto-tune.md](auto-tune.md) — specification and phased plan; section 17
+  says what exists and what is left
+- [research/memory-measurements.md](research/memory-measurements.md) — how
+  the real loads were measured, the method a tuning job automates
 - [handoff.md](handoff.md) — current state, known issues and file map
 
 The locked rules are also in `AGENTS.md`. Do not add Python probes or a Node

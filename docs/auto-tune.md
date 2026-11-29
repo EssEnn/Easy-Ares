@@ -1,9 +1,10 @@
 # Auto-tune and hardware-safe defaults
 
-> **Status: proposed, not implemented.** This document is the implementation
-> plan and handoff specification for the next agent. The current code does not
-> contain the modules, endpoints or UI described here. All statements about
-> existing behavior are marked as such; everything else is planned work.
+> **Status: Phases 1 and 2 done, Phase 3 next.** Hardware detection,
+> recommended settings with autofill and reset (Phase 1) and undo for drafts,
+> saves, deletes and applies (Phase 2) are implemented; section 17 says where.
+> Tuning jobs (Phase 3) and the performance search with measured profiles
+> (Phase 4) are planned. Sections that describe them are planned work.
 
 All admin routes in this document are under `/_easy/api/v1`.
 
@@ -94,7 +95,7 @@ Assumption that must remain true unless the owner changes it:
 
 ## 6. New code structure
 
-Proposed modules:
+Modules (hardware, recommend and history exist; the rest are planned):
 
 ```text
 src/hardware.rs       detection + hardware fingerprint + capability probe
@@ -846,12 +847,39 @@ Acceptance:
 
 ### Phase 3 — Tuning infrastructure
 
+**Status: next.** What Phases 1 and 2 and the calibration leave in place for
+it:
+
+- `memory::estimate` reproduces the 22 measured loads in
+  [memory-measurements.md](research/memory-measurements.md), so a probe
+  verifies a candidate rather than discovers it. A candidate the estimate
+  says will not load is skipped, except one load just past the boundary to
+  confirm it.
+- `memory::LoadRecorder` already reads Ares' load plan from its log
+  (weights, K/V, slots, expert tiers); "log-plan parsing" is reusing it on
+  the tuning Ares' output, not a new parser.
+- `src/history.rs` gives the restore point: snapshot the applied preset with
+  `record_apply` before the job, so a crash mid-job is recoverable with
+  **Undo last apply**.
+- `src/recommend.rs` is the base candidate; `src/capabilities.rs` removes
+  options the build lacks from every candidate.
+
+Lessons from the manual probes, to build in:
+
+- Read load status from the tuning Ares' own `/v1/models` (or Easy-Ares'
+  `/stats` models), never from the public `/v1/models`: that lists
+  favorites only, and a probe waiting on it waited out its timeout on every
+  load.
+- Flash-Next fills its expert tiers during the first replies; time speed
+  only after they settle (the measurements drop the first reply).
+
 Deliver:
 
 - `src/tuning.rs`, job state machine, maintenance mode
-- temporary preset/port, load probing, log-plan parsing
-- report storage, SSE progress, cancel
-- automatic restore/rollback
+- temporary preset/port, load probing with `LoadRecorder`
+- report storage, SSE progress on `/events` (no new stream; see the
+  connection limit in `handoff.md`), cancel
+- automatic restore/rollback through the apply flow
 
 Acceptance:
 
@@ -866,8 +894,11 @@ Acceptance:
 Deliver:
 
 - context search, KV/parallel/drafter grid
+- Flash-Next RAM budget search: generation speed follows how many experts
+  stay off the SSD (19.1 tok/s at `ram 41G` against 21.5 at `50G`)
 - benchmark requests and median statistics
-- measured profile cache
+- measured profile cache (`memory::Profiles` already keeps the last load per
+  model; the profile adds speed and the fingerprint)
 - tuned config creation, comparison and apply
 - CLI and MCP later
 
@@ -940,11 +971,11 @@ Before starting:
 
 Implementation order:
 
-1. hardware detection and `GET /hardware`
-2. expand GGUF metadata
-3. recommendation engine + `/configs/recommend`
-4. autofill/reset UI
-5. revisions/trash/undo
+1. ~~hardware detection and `GET /hardware`~~ (done)
+2. expand GGUF metadata (partly: what `memory::ModelFacts` reads)
+3. ~~recommendation engine + `/configs/recommend`~~ (done)
+4. ~~autofill/reset UI~~ (done)
+5. ~~revisions/trash/undo~~ (done)
 6. tuning job + maintenance mode
 7. search/benchmark/profiles
 8. tuned config creation and comparison

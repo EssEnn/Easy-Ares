@@ -2,7 +2,7 @@
 
 | Document | Read it for |
 |---|---|
-| [Dashboard guide](dashboard.md) | How to use the Overview, Configurations, Settings and Logs pages |
+| [Dashboard guide](dashboard.md) | How to use the Overview, Configurations, Settings and Logs pages, recommended settings and undo |
 | [Architecture](architecture.md) | Components, data flow, supervisor, apply/rollback, statistics |
 | [Configuration](configuration.md) | Settings and per-model configuration fields |
 | [Admin API](admin-api.md) | Routes, auth, SSE, operations |
@@ -12,8 +12,8 @@
 | [Memory measurements](research/memory-measurements.md) | Real loads of the 27B and Flash-Next by K/V format, context, parallel requests and RAM |
 | [Ares compatibility](ares-compatibility.md) | Exactly what Easy-Ares depends on and how to adapt it |
 | [Development](development.md) | Build, test, fake Ares, manual testing, debugging |
-| [Auto-tune and safe defaults](auto-tune.md) | Proposed hardware detection, autofill, undo and tuning design |
-| [Ares builds and compatibility](ares-builds.md) | Proposed build detection, per-build options, config compatibility and kept builds |
+| [Auto-tune and safe defaults](auto-tune.md) | Hardware detection, recommended settings and undo (done); tuning jobs (planned) |
+| [Ares builds and compatibility](ares-builds.md) | Build detection and per-build options (done); config compatibility and kept builds (proposed) |
 | [Handoff](handoff.md) | Current implementation state, known issues, next feature |
 | [Agent notes](../AGENTS.md) | Rules and extension points for coding agents |
 

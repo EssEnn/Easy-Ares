@@ -311,28 +311,25 @@ Ares is experimental. The repository is arranged so upstream changes are local:
 The option catalog drives the dashboard, so adding a normal option does not
 require a second copy in JavaScript.
 
-## Planned: hardware-aware defaults and auto-tune
+## Planned: auto-tune jobs
 
-The next feature, specified in [auto-tune.md](auto-tune.md), adds:
+Hardware detection, recommended settings and undo are built (sections above).
+Still planned in [auto-tune.md](auto-tune.md):
 
-- a hardware detection module (GPUs, CPU, RAM, storage, Ares capabilities)
-- expanded GGUF metadata for memory estimation
-- a recommendation engine that autofills runtime/memory fields for new configs
-- config revisions, trash, and undo at draft/save/delete/apply levels
-- a tuning job that stops Ares, loads candidate settings, measures real
-  memory and speed, and creates a new tuned config
-- a measured profile cache keyed by hardware/model/Ares fingerprint
+- a tuning job that stops Ares, loads candidate settings on a temporary
+  preset and port, measures real memory and speed, restores the original
+  Ares and creates a new tuned config (Phase 3, then the search in Phase 4)
+- a measured profile cache keyed by hardware, model and Ares build
 
 It does not tune sampling or chat behavior, and it never enables
-`expert-prune`. The current code does not yet contain these modules.
+`expert-prune`.
 
-## Planned: Ares builds and capabilities
+## Planned: kept Ares builds
 
-[ares-builds.md](ares-builds.md) proposes identifying each Ares binary by
-hash, parsing its `--help` into a capability record that filters the option
-catalog, checking configs against new builds, and keeping a copy of every build
-that has loaded a config so Ares can be switched back with rollback. None of
-this is implemented yet.
+Build identity and per-build options are built. [ares-builds.md](ares-builds.md)
+proposes keeping a copy of every build that has loaded a config, switching
+between them with rollback, and checking configs against a new build
+(Phases B to D).
 
 ## Known trade-offs
 

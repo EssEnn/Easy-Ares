@@ -42,6 +42,16 @@ How to use every page is in the [dashboard guide](docs/dashboard.md).
   configuration needs, what it is for, whether Ares can load it and the largest
   context that fits, calibrated by what Ares measured at its last load. See
   [docs/memory.md](docs/memory.md).
+- **Recommended settings** — a new configuration starts from what suits this
+  machine (GPU, RAM, drive, Ares build): K/V format, the most context that
+  fits, drafter, image projector, prompt cache and, for Flash-Next, the RAM
+  budget. Each field says why, and resets to it. Sampling and chat settings
+  are never touched.
+- **Undo** — undo and redo while editing, the last 20 saved versions of
+  each configuration, a 30-day trash for deleted ones, and undo of the last
+  5 applies.
+- **Knows its Ares build** — reads the options the installed Ares accepts
+  from `ares --help`, hides the rest and refuses them before stopping Ares.
 - **MCP server** — `easy-ares mcp` lets an AI agent check status, edit
   configurations and apply them over stdio. Access and executable settings stay
   dashboard-only. See [docs/mcp.md](docs/mcp.md).
@@ -255,22 +265,28 @@ See `AGENTS.md` and `docs/development.md`.
 - [Research: memory measurements](docs/research/memory-measurements.md)
 - [Ares compatibility](docs/ares-compatibility.md)
 - [Development](docs/development.md)
-- [Auto-tune and safe defaults — proposed](docs/auto-tune.md)
-- [Ares builds and config compatibility — proposed](docs/ares-builds.md)
+- [Auto-tune and safe defaults — Phases 1–2 done, tuning planned](docs/auto-tune.md)
+- [Ares builds and config compatibility — Phase A done, rest proposed](docs/ares-builds.md)
 - [Handoff](docs/handoff.md)
 - [Agent notes](AGENTS.md)
 
 ## Roadmap
 
-- Ares build detection: show only the options the installed build accepts,
-  flag configs that a new build breaks, and keep proven builds to switch back to
-- Hardware-aware safe defaults and autofill
-- Config revisions, trash and undo
-- Auto-tune jobs for context and throughput
+Done: build detection (per-build options), hardware-aware recommended
+settings with autofill and reset, and undo for edits, saves, deletes and
+applies.
+
+Next:
+
+- Auto-tune jobs: load candidate settings, measure memory and speed, and
+  create a tuned configuration ([docs/auto-tune.md](docs/auto-tune.md),
+  Phases 3 and 4)
+- Kept Ares builds: keep every build that loaded a config, switch back with
+  rollback, flag configs a new build breaks
+  ([docs/ares-builds.md](docs/ares-builds.md), Phases B to D)
 - More detailed request/stream statistics
 - Native packaging and a systemd unit
 
-The next feature is specified in [docs/auto-tune.md](docs/auto-tune.md).
 Current state and handoff notes are in [docs/handoff.md](docs/handoff.md).
 
 ## License

@@ -226,8 +226,12 @@ Server options are edited in Settings and are never hidden.
 ## Resetting
 
 - A field's **Reset** button removes the value, leaving Ares' own default.
-- Deleting a configuration removes it from the draft immediately; the running
-  preset keeps it until the next apply.
+- Deleting a configuration moves it to the trash (`state/trash.json`) for 30
+  days; the running preset keeps it until the next apply.
+- Every save keeps a revision in `state/config-history.jsonl` (20 per
+  configuration), and every apply keeps the preset it replaced in
+  `state/applied-history.json` (the last 5). None of these are in the
+  settings file.
 - The settings file can be exported/imported through the API. Treat it as a
   secret because it contains tokens and API keys.
 

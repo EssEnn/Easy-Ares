@@ -1,6 +1,6 @@
 # Handoff
 
-> Written 2026-11-28 for the next agent picking up Easy-Ares.
+> Updated 2026-11-29 for the next agent picking up Easy-Ares.
 
 ## Current state
 
@@ -17,6 +17,13 @@ Easy-Ares has a working Rust MVP:
 - admin API + SSE
 - tokenless localhost admin, token-required remote admin
 - Rust fake-Ares test binary
+- live VRAM/RAM estimate per configuration, calibrated on 22 real loads of
+  the 27B and Flash-Next (`docs/research/memory-measurements.md`)
+- Ares build identity and the options it accepts (`ares --help`)
+- hardware detection and recommended runtime settings with autofill, markers
+  and reset
+- undo: draft undo/redo, saved revisions, trash, earlier applies
+- MCP server (`easy-ares mcp`)
 - documentation and CI
 
 Repository:
@@ -25,8 +32,8 @@ Repository:
 https://github.com/EssEnn/Easy-Ares
 ```
 
-The latest implementation commit is `8bed034` (`Make apply rollback safe and
-surface preload failures`). Later commits are documentation only.
+The latest implementation commit is `089b870` (`Undo for saves, deletes and
+applies (auto-tune Phase 2)`).
 
 CI passes on `main`: format, clippy, tests, release build.
 
@@ -40,10 +47,12 @@ This is environment-specific; do not encode it into the application.
 - Ares is managed on `127.0.0.1:18000`
 - Ares binary: `/home/mo/ares/target/release/ares`
 - Ares version at handoff: `0.0.1 (0a8ffef, 2026-11-28)`
-- Active config: `qwen38-27b`
-- Model: `Qwen3.8-27B-UD-IQ3_XXS.gguf`
-- Context: `90112`
-- Model status: loaded (verify before relying on it)
+- Configurations: `qwen38-27b` (`Qwen3.8-27B-UD-IQ3_XXS.gguf`, context
+  90112, `ram 16G`) and `qwen38-flash-next` (Flash-Next UD-IQ4_XS in
+  `~/Strata-data/models`, context 131072, `ram 50G`); both favorites
+- Flash-Next's MTP drafter is in `~/Strata-data/mtp`; `~/Strata-data` is a
+  model folder in Settings
+- Model status: the 27B was loaded last (verify before relying on it)
 - Global VRAM cap: `14.8G`
 - OpenCode has a local provider `easy-ares/qwen38-27b` pointing at
   `http://127.0.0.1:8080/v1`
@@ -67,6 +76,10 @@ or documentation. It is local user data.
 | Admin API/SSE/auth | `src/admin.rs` |
 | MCP server | `src/mcp.rs` |
 | Memory estimate | `src/memory.rs` |
+| Ares build capabilities | `src/capabilities.rs` |
+| Hardware detection | `src/hardware.rs` |
+| Recommended settings | `src/recommend.rs` |
+| Revisions, trash, earlier applies | `src/history.rs` |
 | Stats | `src/stats.rs` |
 | GGUF scanner | `src/gguf.rs` |
 | Embedded assets | `src/web.rs`, `web/` |
@@ -79,7 +92,6 @@ or documentation. It is local user data.
   and 2, recommended settings and undo, are done; see `docs/auto-tune.md`)
 - kept Ares builds, switching between them and config compatibility
   (`docs/ares-builds.md` Phases B to D; Phase A is done)
-- config revisions/trash/undo
 - request-level detailed tracing
 - TUI
 - chat playground
@@ -114,8 +126,10 @@ background task. Tests and UI must poll the operation or the SSE stream.
 
 ### Ares status is not readiness
 
-`/health` answers before a model is loaded in preset mode. Wait for a model's
-`/v1/models` status to become `loaded` when testing model loads.
+`/health` answers before a model is loaded in preset mode. Wait for the
+model's status in Ares' own `/v1/models`, or in Easy-Ares' `/stats` models,
+to become `loaded`. Easy-Ares' public `/v1/models` lists favorites only, so
+a probe that waits on it for a non-favorite never sees the load finish.
 
 ### Tokenless localhost relies on peer address
 
@@ -181,23 +195,20 @@ http://127.0.0.1:8080
 
 ## Next feature
 
-`docs/auto-tune.md` is the complete handoff plan. Phase 1 (hardware detection,
-recommended settings, autofill, markers and reset) and Phase 2 (undo:
-revisions, trash, applied history) are done; Phase 3 (tuning infrastructure)
-is next. The plan covers:
-
-- hardware-aware safe defaults
-- autofill + reset
-- config revisions, trash and undo
-- auto-tune jobs
-- measured profiles
-- tuned config creation
+`docs/auto-tune.md` is the plan. Phase 1 (hardware detection, recommended
+settings, autofill, markers and reset) and Phase 2 (undo: revisions, trash,
+applied history) are done. **Phase 3 (tuning infrastructure) is next**; its
+section 17 lists what already exists to build on (the calibrated estimate,
+`LoadRecorder`, apply snapshots, capability filtering) and the lessons from
+the manual probes. Phase 4 adds the performance search and measured
+profiles. `docs/research/memory-measurements.md` is both the method and the
+test oracle for the estimate.
 
 Read it before touching the config UI or store.
 
 `docs/ares-builds.md` Phase A is done: `src/capabilities.rs` identifies the
 installed build and its options, the dashboard and the save, apply and start
-paths use them. Auto-tune Phase 1 can build on it. Phases B to D (a store of
+paths use them. Phases B to D (a store of
 proven builds, switching, config compatibility) need the owner to confirm
 the proposed defaults in its section 3 first. The plan contains locked
 decisions; do not re-litigate them without the owner.
@@ -214,8 +225,10 @@ decisions; do not re-litigate them without the owner.
 | `docs/admin-api.md` | Current admin API |
 | `docs/ares-compatibility.md` | Ares assumptions and drift handling |
 | `docs/development.md` | Build/test/debug workflow |
-| `docs/auto-tune.md` | Proposed next feature |
-| `docs/ares-builds.md` | Proposed Ares build and compatibility design |
+| `docs/auto-tune.md` | Auto-tune plan: Phases 1–2 done, Phase 3 next |
+| `docs/ares-builds.md` | Ares builds: Phase A done, B to D proposed |
+| `docs/memory.md` | How the memory estimate works |
+| `docs/research/memory-measurements.md` | Real loads behind the estimate |
 | `docs/handoff.md` | This file |
 
 ## Rules for the next agent
