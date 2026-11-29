@@ -116,7 +116,9 @@ machine: the most context that fits with 512 MiB to spare (with K and V in
 q8, or in the format you set),
 the model's MTP drafter and draft vocabulary, its own image projector, the
 shared prompt cache, Flash-Next's RAM budget, the request queue and the
-reply length. Sampling and chat settings stay at Ares' defaults.
+reply length (a quarter of the context). Sampling comes from the model's
+first [sampling template](#sampling-templates) when it has one; chat settings
+stay at Ares' defaults.
 
 ![Recommended settings with their reasons](assets/recommended.jpg)
 
@@ -137,6 +139,23 @@ reply length. Sampling and chat settings stay at Ares' defaults.
 **This machine** (above the starting points) shows what the recommendation
 worked from: the GPU, CPU, RAM, the drive the prompt cache is on and the
 Ares build. **Read again** after changing hardware or Ares.
+
+### Sampling templates
+
+For models whose makers publish recommended settings, **Sampling templates**
+(above the settings) offers them as buttons. The Qwen3.8 27B has two:
+
+| Template | Thinking | temperature | top-p | top-k | min-p | presence penalty | repeat penalty |
+|---|---|---|---|---|---|---|---|
+| **Thinking** | on | 1.0 | 0.95 | 20 | 0.0 | 0.0 | 1.0 |
+| **Instruct (non-thinking)** | off | 0.7 | 0.80 | 20 | 0.0 | 1.5 | 1.0 |
+
+- The template the settings match is marked **in use**.
+- Pressing one fills in its values; **Undo** puts the previous ones back,
+  and nothing is saved until you press **Save draft**.
+- A new configuration starts from the first template (Thinking for the 27B).
+- Templates set sampling and thinking only, and tuning never changes them.
+  Models without known recommendations show no templates.
 
 ### Starting points
 

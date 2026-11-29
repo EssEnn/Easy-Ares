@@ -35,6 +35,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/configs/estimate", post(estimate_draft))
         .route("/configs/recommend", post(recommend_config))
+        .route("/sampling/templates", get(sampling_templates))
         .route("/configs/{id}/history", get(config_history))
         .route("/configs/{id}/history/{revision}", get(config_revision))
         .route("/configs/{id}/undo", post(undo_config))
@@ -2177,4 +2178,29 @@ async fn cancel_tuning_job(State(state): State<AppState>, Path(id): Path<String>
     } else {
         json_error(StatusCode::CONFLICT, "that job is not running")
     }
+}
+
+// ---------------------------------------------------------------------------
+// Sampling templates
+
+#[derive(Deserialize)]
+struct TemplatesQuery {
+    model: String,
+}
+
+/// The built-in sampling templates for a model file; the first is the
+/// default for a new configuration.
+async fn sampling_templates(
+    State(state): State<AppState>,
+    Query(query): Query<TemplatesQuery>,
+) -> Response {
+    let data = state.store.snapshot();
+    let base = (!data.ares.working_dir.trim().is_empty())
+        .then(|| std::path::PathBuf::from(&data.ares.working_dir));
+    let model = expand_path(&query.model, base.as_deref());
+    let templates =
+        tokio::task::spawn_blocking(move || crate::sampling::templates_for_path(&model))
+            .await
+            .unwrap_or_default();
+    Json(json!({ "templates": templates })).into_response()
 }

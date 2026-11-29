@@ -951,6 +951,7 @@ function configEditorHtml(config) {
       </span>
     </div>
     <div id="recommend-notes">${recommendNotesHtml()}</div>
+    <div id="sampling-templates">${samplingTemplatesHtml()}</div>
     <div class="card">
       <h2>Identity</h2>
       <div class="form-grid">
@@ -1542,6 +1543,16 @@ async function applyRecommendation({ ask }) {
   }
   draft.options = { ...(draft.options || {}), ...(rec.options || {}) };
   draft.recommended = rec.keep;
+  // A new configuration starts from the model's first sampling template
+  // (the makers' recommended settings), where it sets nothing itself.
+  if (!ask && state.configIsNew) {
+    const templates = await templatesFor(draft.model);
+    if (templates[0]) {
+      for (const [key, value] of templates[0].options) {
+        if (draft.options[key] === undefined || draft.options[key] === '') draft.options[key] = value;
+      }
+    }
+  }
   state.configDraft = draft;
   state.recommendInfo = { id: draft.id, warnings: rec.warnings || [], omitted: rec.omitted || {}, suggestions: rec.suggestions || [], confidence: rec.confidence };
   renderConfigs();
@@ -2175,6 +2186,7 @@ async function loadApplied() {
 }
 
 function bindHistoryPanels() {
+  loadSamplingTemplates();
   $('#history-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadConfigHistory(); });
   $('#trash-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadTrash(); });
   $('#applied-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadApplied(); });
@@ -2895,3 +2907,70 @@ function tuningBannerHtml(job) {
 document.addEventListener('click', (event) => {
   if (event.target?.id === 'banner-cancel-tuning') cancelTuning();
 });
+
+// ---------------------------------------------------------------------------
+// Sampling templates: the makers' recommended settings per mode
+
+const templateCache = new Map();
+
+async function templatesFor(model) {
+  if (!model) return [];
+  if (!templateCache.has(model)) {
+    try {
+      const { templates } = await api(`/_easy/api/v1/sampling/templates?model=${encodeURIComponent(model)}`);
+      templateCache.set(model, templates || []);
+    } catch {
+      return [];
+    }
+  }
+  return templateCache.get(model);
+}
+
+async function loadSamplingTemplates() {
+  const model = state.configDraft?.model;
+  const list = await templatesFor(model);
+  if (state.configDraft?.model !== model) return;
+  state.samplingTemplates = { model, list };
+  const box = $('#sampling-templates');
+  if (box) {
+    box.innerHTML = samplingTemplatesHtml();
+    bindSamplingTemplates();
+  }
+}
+
+function templateInUse(template) {
+  const options = { ...(state.configDraft?.options || {}), ...collectOptions() };
+  return template.options.every(([key, value]) => sameValue(options[key], value));
+}
+
+function samplingTemplatesHtml() {
+  const info = state.samplingTemplates;
+  if (!info || info.model !== state.configDraft?.model || !info.list.length) return '';
+  return `<div class="card sampling-templates">
+    <div class="section-label"><h3>Sampling templates</h3><span class="muted small">${esc(info.list[0].source)}</span></div>
+    <div class="tier-cards">${info.list.map((t) => {
+      const used = templateInUse(t);
+      const values = t.options.map(([k, v]) => `${k} ${v}`).join(' · ');
+      return `<button type="button" class="tier${used ? ' on' : ''}" data-template="${esc(t.id)}" aria-pressed="${used}" title="${esc(values)}">
+        <strong>${esc(t.name)}</strong>${used ? ' <span class="tag rec">in use</span>' : ''}
+        <span class="muted small">${esc(t.summary)}</span>
+        <span class="muted small mono">${esc(values)}</span>
+      </button>`;
+    }).join('')}</div>
+  </div>`;
+}
+
+function bindSamplingTemplates() {
+  $$('[data-template]').forEach((b) => b.addEventListener('click', () => applyTemplate(b.dataset.template)));
+}
+
+function applyTemplate(id) {
+  const template = state.samplingTemplates?.list.find((t) => t.id === id);
+  if (!template || !state.configDraft) return;
+  draftCheckpoint();
+  const draft = { ...state.configDraft, ...collectConfig() };
+  draft.options = { ...(draft.options || {}), ...Object.fromEntries(template.options) };
+  state.configDraft = draft;
+  renderConfigs();
+  toast(`${template.name} settings filled in. Save draft to keep them.`, 'info', { label: 'Undo', run: draftUndo });
+}

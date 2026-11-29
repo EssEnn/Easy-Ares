@@ -704,6 +704,32 @@ async fn recommendations_read_only_and_are_kept_as_metadata() {
     let preview = easy_ares::preset::render_preset_for_ares(&store.snapshot()).unwrap();
     assert!(!preview.contains("recommended") && !preview.contains("room to spare"));
 
+    // Sampling templates: the 27B's two, matched by its name; none for a
+    // model Easy-Ares knows nothing about.
+    let qwen = home.join("Qwen3.8-27B-UD-IQ3_XXS.gguf");
+    std::fs::write(&qwen, b"GGUF").unwrap();
+    let (error, templates) = mcp_tool(
+        &mcp,
+        "sampling_templates",
+        serde_json::json!({ "model": qwen.to_string_lossy() }),
+    )
+    .await;
+    assert!(!error, "{templates}");
+    let names: Vec<&str> = templates["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["thinking", "instruct"], "{templates}");
+    let (_, none) = mcp_tool(
+        &mcp,
+        "sampling_templates",
+        serde_json::json!({ "model": model }),
+    )
+    .await;
+    assert_eq!(none["templates"], serde_json::json!([]));
+
     server.abort();
     let _ = std::fs::remove_dir_all(home);
 }

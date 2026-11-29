@@ -529,11 +529,21 @@ Only runtime options are recommended (`context`, `parallel`, `drafters`,
 `cache-size`, `ram` for Flash-Next, `queue`, `max-tokens`, and `kv` only as
 the default q8); never sampling, chat or `expert-prune`. The request may
 carry `kv`, the K/V format set on the configuration: it is kept as the
-user's choice (listed in `omitted`) and the context is sized for it. Fewer
+user's choice (left out of `options`, without a note) and the context is sized for it. Fewer
 K/V bits are never chosen, because they change how the model answers;
 `suggestions` says what they would hold. Options the installed build does not take
 are moved to `omitted`. `keep` is what a configuration stores as
 `recommended` (see Configurations) so the dashboard can mark its fields.
+
+## Sampling templates
+
+### `GET /sampling/templates?model=/path/to/model.gguf`
+
+`templates`: the built-in templates for that model file, matched by the name
+in its metadata or its file name; the first is the default for a new
+configuration. Each has `id`, `name`, `summary`, `source` and `options`, a
+list of `[key, value]` pairs of sampling and thinking options to put in a
+configuration. Empty for a model without known recommendations.
 
 ## History, undo and trash
 

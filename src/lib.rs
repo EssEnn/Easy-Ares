@@ -12,6 +12,7 @@ pub mod memory;
 pub mod options;
 pub mod preset;
 pub mod recommend;
+pub mod sampling;
 pub mod state;
 pub mod stats;
 pub mod store;

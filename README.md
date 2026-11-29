@@ -50,6 +50,9 @@ How to use every page is in the [dashboard guide](docs/dashboard.md).
 - **Test loads** — load a configuration with other context, K/V or parallel
   settings on the real Ares and see what each took and how fast it ran;
   Ares is put back afterwards.
+- **Sampling templates** — the settings a model's makers recommend per mode,
+  one click each (Thinking and Instruct for the Qwen3.8 27B); a new
+  configuration starts from the first.
 - **Undo** — undo and redo while editing, the last 20 saved versions of
   each configuration, a 30-day trash for deleted ones, and undo of the last
   5 applies.

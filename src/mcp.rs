@@ -575,6 +575,18 @@ fn tools() -> &'static [ToolSpec] {
             },
         },
         ToolSpec {
+            name: "sampling_templates",
+            title: "Sampling templates",
+            description: "The built-in sampling templates for a model file: the settings its makers recommend per mode (for the Qwen3.8 27B, Thinking and Instruct), each a set of sampling and thinking options to put in a configuration with update_config. The first is the default for a new configuration. Empty when none is known for the model.",
+            effect: Read,
+            input: || {
+                object(
+                    json!({ "model": { "type": "string", "description": "The model file path, as in a configuration." } }),
+                    &["model"],
+                )
+            },
+        },
+        ToolSpec {
             name: "start_tuning",
             title: "Start a tuning job",
             description: "Load candidate runtime settings of a configuration on a real Ares, one after another, and measure each: load time, what Ares planned and took, the time to the first token reading a prompt that fills part of the context (cold, and warm from the prompt cache), and the writing speed. Stops Ares while it runs (clients get 503) and puts it back afterwards; set allow_downtime to true to confirm. Candidates are option overrides (null removes one) and may only change runtime settings such as context, parallel, drafters, ram or cache-size, never the K/V format (kv), which changes how the model answers. A candidate that does not fit gets a suggestion of what fewer K/V bits would hold, for the user to decide. Returns the job id at once; follow it with tuning_job.",
@@ -940,6 +952,17 @@ impl McpServer {
             "applied_history" => client.get("/applied/history").await,
             "undo_apply" => self.undo_apply(args).await,
             "list_builds" => client.get("/ares/builds").await,
+            "sampling_templates" => match args.get("model").and_then(Value::as_str) {
+                Some(model) if !model.trim().is_empty() => {
+                    client
+                        .get(&format!(
+                            "/sampling/templates?model={}",
+                            crate::ares::url_encode(model)
+                        ))
+                        .await
+                }
+                _ => Err("model must be a model file path".into()),
+            },
             "start_tuning" => {
                 client
                     .post("/tuning/jobs", Value::Object(args.clone()))

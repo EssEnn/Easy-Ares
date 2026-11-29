@@ -488,12 +488,9 @@ pub fn recommend_facts(
         }
     }
     if let Some((kv, context, reason)) = chosen {
-        if inputs.kv.is_some() {
-            omitted.insert(
-                "kv".into(),
-                format!("Your choice ({kv}): the context is sized for it. Easy-Ares never changes the K/V format, because it changes how the model answers."),
-            );
-        } else {
+        // A K/V format the user set is theirs: left as it is, without a note;
+        // the context reason already names it.
+        if inputs.kv.is_none() {
             plan.set(
                 "kv",
                 json!(kv),
@@ -502,12 +499,12 @@ pub fn recommend_facts(
         }
         if context >= 4096 {
             plan.set("context", json!(context), reason);
-            let max_tokens = (context / 4).min(32_768) / 1024 * 1024;
+            let max_tokens = (context / 4) / 1024 * 1024;
             plan.set(
                 "max-tokens",
                 json!(max_tokens),
                 format!(
-                    "A reply may take a quarter of the context, at most 32,768 tokens, so the prompt keeps room: {}.",
+                    "A reply may take a quarter of the context, so the prompt keeps the rest: {}.",
                     tokens(max_tokens)
                 ),
             );
@@ -759,7 +756,10 @@ mod tests {
         // for it.
         let plan = plan_with_kv(16 * 1024, None, Some("q6"));
         assert!(!plan.options.contains_key("kv"));
-        assert!(plan.omitted["kv"].contains("Your choice"));
+        assert!(
+            !plan.omitted.contains_key("kv"),
+            "no note for the user's own choice"
+        );
         assert!(plan.options["context"].as_u64().unwrap() > q8);
         assert!(plan.suggestions.iter().all(|s| !s.contains("q6 about")));
         // Even a card too small for q8 is not switched to fewer bits.

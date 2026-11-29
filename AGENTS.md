@@ -47,6 +47,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/tuning.rs` | Tuning jobs: load candidates on a real Ares, measure, put Ares back |
 | `src/hardware.rs` | GPUs, CPU, RAM, storage and the Ares build for recommendations; hardware fingerprint |
 | `src/recommend.rs` | Safe runtime settings per model and machine, with reasons; never sampling or chat |
+| `src/sampling.rs` | Built-in sampling templates per model (its makers' recommended settings per mode) |
 | `src/history.rs` | Saved revisions, trash and earlier applies, for undo |
 | `src/supervisor.rs` | Child process lifecycle, health, logs, restart, apply/rollback |
 | `src/gateway.rs` | Public proxy, `/v1/models`, API-key enforcement |
@@ -224,7 +225,8 @@ next. A tuning job never writes the applied preset; keep it that way. Locked dec
 - tune only runtime/memory/performance, never sampling/chat behavior
 - never tune or pick the K/V format: q8 or what the user set; fewer bits are
   only suggested
-- new configs autofill hardware-safe defaults
+- new configs autofill hardware-safe defaults, and sampling from the model's
+  first built-in template (`src/sampling.rs`)
 - reset and undo are required at draft, saved-revision, delete and apply levels
 
 Do not add Python for probing, benchmarking or scripting. The fake Ares and

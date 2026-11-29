@@ -47,15 +47,16 @@ These were agreed with the project owner and must be preserved.
 | New-config defaults | Autofilled, editable, clearly marked |
 | Reset | Per field and whole runtime section |
 | Undo | Drafts, saved revisions, deletes, last apply |
-| Autofill source of sampling | Ares defaults |
+| Autofill source of sampling | The model's first built-in sampling template (its makers' recommended settings, `src/sampling.rs`), else Ares defaults (owner, 2026-11-29) |
 | Copy behavior | Copies everything, including sampling/chat settings |
 | Tuning base behavior | Copies everything, but only tunes runtime fields |
 
 Assumption that must remain true unless the owner changes it:
 
-- **Autofill from scratch leaves sampling and chat settings at Ares
-  defaults. Copying from an existing config copies everything. Tuning only
-  changes runtime/memory/performance fields.**
+- **Autofill from scratch takes sampling from the model's first built-in
+  template (Ares defaults when there is none) and leaves chat settings at
+  Ares defaults. Copying from an existing config copies everything. Tuning
+  only changes runtime/memory/performance fields.**
 
 ## 3. Goals
 
