@@ -193,6 +193,18 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
     if let Some(error) = api_key_error(&state, &headers) {
         return error;
     }
+    if state.tuning.busy() {
+        let mut response = openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tuning",
+            "Easy-Ares is tuning a model configuration; Ares is back when the job finishes",
+        );
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("60"),
+        );
+        return response;
+    }
     let data = state.store.snapshot();
     let client = AresClient::from_settings(&data);
     let upstream_base = client.base().to_owned();

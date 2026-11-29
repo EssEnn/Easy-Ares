@@ -12,7 +12,7 @@
 | [Memory measurements](research/memory-measurements.md) | Real loads of the 27B and Flash-Next by K/V format, context, parallel requests and RAM |
 | [Ares compatibility](ares-compatibility.md) | Exactly what Easy-Ares depends on and how to adapt it |
 | [Development](development.md) | Build, test, fake Ares, manual testing, debugging |
-| [Auto-tune and safe defaults](auto-tune.md) | Hardware detection, recommended settings and undo (done); tuning jobs (planned) |
+| [Auto-tune and safe defaults](auto-tune.md) | Hardware detection, recommended settings, undo and tuning jobs (done); search and profiles (planned) |
 | [Ares builds and compatibility](ares-builds.md) | Build detection, per-build options and kept builds (done); config compatibility (proposed) |
 | [Handoff](handoff.md) | Current implementation state, known issues, next feature |
 | [Agent notes](../AGENTS.md) | Rules and extension points for coding agents |

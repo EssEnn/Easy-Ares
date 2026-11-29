@@ -25,6 +25,8 @@ Easy-Ares has a working Rust MVP:
 - hardware detection and recommended runtime settings with autofill, markers
   and reset
 - undo: draft undo/redo, saved revisions, trash, earlier applies
+- tuning jobs (test loads): candidates loaded on a real Ares, measured, Ares
+  put back
 - MCP server (`easy-ares mcp`)
 - documentation and CI
 
@@ -83,6 +85,7 @@ or documentation. It is local user data.
 | Hardware detection | `src/hardware.rs` |
 | Recommended settings | `src/recommend.rs` |
 | Revisions, trash, earlier applies | `src/history.rs` |
+| Tuning jobs | `src/tuning.rs` |
 | Stats | `src/stats.rs` |
 | GGUF scanner | `src/gguf.rs` |
 | Embedded assets | `src/web.rs`, `web/` |
@@ -91,8 +94,8 @@ or documentation. It is local user data.
 
 ## What is deliberately not implemented
 
-- auto-tune Phases 3 and 4: tuning jobs and measured profiles (Phases 1
-  and 2, recommended settings and undo, are done; see `docs/auto-tune.md`)
+- auto-tune Phase 4: candidate search, ranking, measured profiles and tuned
+  configs (Phases 1 to 3 are done; see `docs/auto-tune.md`)
 - config compatibility across Ares builds and pinning (`docs/ares-builds.md`
   Phases C and D; Phases A and B are done)
 - request-level detailed tracing
@@ -200,11 +203,9 @@ http://127.0.0.1:8080
 
 `docs/auto-tune.md` is the plan. Phase 1 (hardware detection, recommended
 settings, autofill, markers and reset) and Phase 2 (undo: revisions, trash,
-applied history) are done. **Phase 3 (tuning infrastructure) is next**; its
-section 17 lists what already exists to build on (the calibrated estimate,
-`LoadRecorder`, apply snapshots, capability filtering) and the lessons from
-the manual probes. Phase 4 adds the performance search and measured
-profiles. `docs/research/memory-measurements.md` is both the method and the
+applied history) are done. Phase 3 (tuning jobs, `src/tuning.rs`) is done too. **Phase 4 (candidate
+search, ranking, measured profiles, tuned configs) is next**; section 17
+says what Phase 3 left for it. `docs/research/memory-measurements.md` is both the method and the
 test oracle for the estimate.
 
 Read it before touching the config UI or store.
@@ -228,7 +229,7 @@ decisions; do not re-litigate them without the owner.
 | `docs/admin-api.md` | Current admin API |
 | `docs/ares-compatibility.md` | Ares assumptions and drift handling |
 | `docs/development.md` | Build/test/debug workflow |
-| `docs/auto-tune.md` | Auto-tune plan: Phases 1–2 done, Phase 3 next |
+| `docs/auto-tune.md` | Auto-tune plan: Phases 1–3 done, Phase 4 next |
 | `docs/ares-builds.md` | Ares builds: Phases A and B done, C and D proposed |
 | `docs/memory.md` | How the memory estimate works |
 | `docs/research/memory-measurements.md` | Real loads behind the estimate |

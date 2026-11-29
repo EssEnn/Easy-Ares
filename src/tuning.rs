@@ -1,0 +1,1055 @@
+//! Tuning jobs (`docs/auto-tune.md` section 12, Phase 3): load candidate
+//! settings of one configuration on a real Ares, measure what each takes and
+//! how fast it runs, and put Ares back as it was.
+//!
+//! A job stops the supervised Ares, answers public requests with 503 while
+//! it runs, and starts its own Ares per candidate on a free port with a
+//! one-model preset in `<state>/tuning/<job>/`. The applied preset is never
+//! touched, so putting Ares back is starting it again. Jobs are kept in
+//! `<state>/tuning/<job>.json`; a job that Easy-Ares did not see finish
+//! (it was stopped or crashed) is marked `interrupted` at the next start.
+//!
+//! The candidates come from the caller. Searching for them and ranking the
+//! results is Phase 4.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::watch;
+
+use crate::ares::AresClient;
+use crate::memory::{LoadRecorder, MeasuredLoad};
+use crate::state::AppState;
+use crate::store::Config;
+use crate::util::now_secs;
+
+pub const MAX_CANDIDATES: usize = 12;
+pub const DEFAULT_LOAD_TIMEOUT: u64 = 900;
+const LOG_TAIL: usize = 40;
+/// The fixed benchmark: a short reply, so speed is measured, not stamina.
+const BENCH_TOKENS: u32 = 128;
+/// The questions after the test text. They differ, so the warm reply is not
+/// the cold one again (the drafters would guess all of it), and neither asks
+/// to copy from the text, so the writing speed is not a copying speed.
+const COLD_QUESTION: &str =
+    "\n\nSet the notes aside. Write a short story about a lighthouse keeper.";
+const WARM_QUESTION: &str = "\n\nSet the notes aside. Explain how a bicycle gear works.";
+/// The share of a candidate's context the benchmark prompt fills by default.
+pub const DEFAULT_FILL: f64 = 0.25;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct JobRequest {
+    pub base_config_id: String,
+    /// Option overrides per candidate; `null` removes an option. None: the
+    /// base configuration as it is.
+    #[serde(default)]
+    pub candidates: Vec<BTreeMap<String, Value>>,
+    #[serde(default = "yes")]
+    pub benchmark: bool,
+    /// Tuning stops Ares; the caller must say that is fine.
+    #[serde(default)]
+    pub allow_downtime: bool,
+    #[serde(default)]
+    pub load_timeout_seconds: Option<u64>,
+    /// The share of each candidate's context the benchmark prompt fills.
+    #[serde(default)]
+    pub fill: Option<f64>,
+    /// `cold`, or `cold_warm` (the default): the same prompt again, read from
+    /// the prompt cache.
+    #[serde(default)]
+    pub runs: Option<Runs>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Runs {
+    Cold,
+    #[default]
+    ColdWarm,
+}
+
+/// One timed reply of the benchmark.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BenchRun {
+    /// `cold`: nothing from the prompt cache; `warm`: the same prompt again.
+    pub kind: String,
+    pub prompt_tokens: Option<u64>,
+    /// Prompt tokens the prompt cache gave (`timings.cache_n`).
+    pub cached_tokens: Option<u64>,
+    /// From the request reaching the engine to the first token.
+    pub prompt_seconds: Option<f64>,
+    /// Prompt tokens computed per second (cached ones excluded).
+    pub prompt_tps: Option<f64>,
+    pub decode_tps: Option<f64>,
+    pub generated: Option<u64>,
+    pub drafts_accepted: Option<f64>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Candidate {
+    pub n: usize,
+    pub options: BTreeMap<String, Value>,
+    /// pending, starting, loading, benchmarking, done, failed, skipped
+    pub status: String,
+    pub load_seconds: Option<f64>,
+    /// What Ares logged about its plan and memory while loading.
+    pub measured: Option<MeasuredLoad>,
+    pub decode_tps: Option<f64>,
+    pub prompt_tps: Option<f64>,
+    pub drafts_accepted: Option<f64>,
+    /// The timed replies: cold, then warm when asked for.
+    #[serde(default)]
+    pub runs: Vec<BenchRun>,
+    pub error: Option<String>,
+    pub log_tail: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    /// running, done, failed, cancelled, interrupted
+    pub status: String,
+    /// What the job is doing now, in words.
+    pub stage: String,
+    pub base_config_id: String,
+    pub build: Option<String>,
+    pub benchmark: bool,
+    /// The share of the context the benchmark prompt fills.
+    #[serde(default)]
+    pub fill: f64,
+    #[serde(default)]
+    pub runs: Runs,
+    pub created_at: u64,
+    pub ended_at: Option<u64>,
+    pub ares_was_running: bool,
+    pub candidates: Vec<Candidate>,
+    /// How Ares was put back.
+    pub restore: Option<String>,
+    /// What the user could choose that the job does not, such as fewer K/V
+    /// bits for a context that did not fit.
+    #[serde(default)]
+    pub suggestions: Vec<String>,
+    pub error: Option<String>,
+}
+
+impl Job {
+    fn finished(&self) -> bool {
+        !matches!(self.status.as_str(), "running")
+    }
+}
+
+pub struct Tuning {
+    dir: PathBuf,
+    maintenance: AtomicBool,
+    jobs: Mutex<BTreeMap<String, Job>>,
+    cancel: Mutex<Option<(String, watch::Sender<bool>)>>,
+}
+
+impl Tuning {
+    pub fn open(state_dir: &Path) -> Self {
+        let dir = state_dir.join("tuning");
+        let mut jobs = BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(mut job) = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Job>(&t).ok())
+                else {
+                    continue;
+                };
+                if !job.finished() {
+                    job.status = "interrupted".into();
+                    job.stage = "Easy-Ares stopped while this job ran".into();
+                    job.ended_at.get_or_insert(now_secs());
+                    let _ = save_job(&dir, &job);
+                }
+                jobs.insert(job.id.clone(), job);
+            }
+        }
+        Self {
+            dir,
+            maintenance: AtomicBool::new(false),
+            jobs: Mutex::new(jobs),
+            cancel: Mutex::new(None),
+        }
+    }
+
+    /// True while a job has Ares; the gateway answers 503 and the admin
+    /// routes that start or restart Ares refuse.
+    pub fn busy(&self) -> bool {
+        self.maintenance.load(Ordering::SeqCst)
+    }
+
+    pub fn running(&self) -> Option<Job> {
+        let id = self
+            .cancel
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(id, _)| id.clone())?;
+        self.job(&id)
+    }
+
+    pub fn job(&self, id: &str) -> Option<Job> {
+        self.jobs.lock().unwrap().get(id).cloned()
+    }
+
+    /// Jobs, newest first.
+    pub fn jobs(&self) -> Vec<Job> {
+        let mut list: Vec<Job> = self.jobs.lock().unwrap().values().cloned().collect();
+        list.sort_by_key(|j| std::cmp::Reverse((j.created_at, j.id.clone())));
+        list
+    }
+
+    pub fn cancel(&self, id: &str) -> bool {
+        match self.cancel.lock().unwrap().as_ref() {
+            Some((running, tx)) if running == id => tx.send(true).is_ok(),
+            _ => false,
+        }
+    }
+
+    fn put(&self, state: &AppState, job: &Job) {
+        self.jobs
+            .lock()
+            .unwrap()
+            .insert(job.id.clone(), job.clone());
+        if let Err(error) = save_job(&self.dir, job) {
+            tracing::warn!("saving tuning job {}: {error:#}", job.id);
+        }
+        state
+            .events
+            .send("tuning", serde_json::to_value(job).unwrap_or_default());
+    }
+}
+
+fn save_job(dir: &Path, job: &Job) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    crate::util::atomic_write(
+        &dir.join(format!("{}.json", job.id)),
+        serde_json::to_string_pretty(job)?.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// The base configuration with a candidate's overrides.
+fn candidate_config(base: &Config, overrides: &BTreeMap<String, Value>) -> Config {
+    let mut config = base.clone();
+    for (key, value) in overrides {
+        if value.is_null() {
+            config.options.remove(key);
+        } else {
+            config.options.insert(key.clone(), value.clone());
+        }
+    }
+    config.load_on_startup = true;
+    config
+}
+
+/// Checks a request and starts the job; everything that can be refused is
+/// refused here, before Ares is stopped.
+pub async fn start(state: &AppState, request: JobRequest) -> Result<String> {
+    if !request.allow_downtime {
+        anyhow::bail!("tuning stops Ares while it runs; send allow_downtime: true to confirm");
+    }
+    if let Some(fill) = request.fill
+        && !(0.01..=0.9).contains(&fill)
+    {
+        anyhow::bail!("fill is the share of the context the test prompt fills, from 0.01 to 0.9");
+    }
+    if state.tuning.busy() || state.tuning.running().is_some() {
+        anyhow::bail!("a tuning job is already running");
+    }
+    let data = state.store.snapshot();
+    let base = data
+        .config(&request.base_config_id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("config '{}' does not exist", request.base_config_id))?;
+    if request.candidates.len() > MAX_CANDIDATES {
+        anyhow::bail!("at most {MAX_CANDIDATES} candidates per job");
+    }
+    let candidates = if request.candidates.is_empty() {
+        vec![BTreeMap::new()]
+    } else {
+        request.candidates.clone()
+    };
+    let build = crate::capabilities::probe(
+        &state.builds.current_binary(&data.ares.binary),
+        &data.ares.working_dir,
+        &state.store.paths.state_dir,
+    )
+    .await
+    .ok();
+    for (n, overrides) in candidates.iter().enumerate() {
+        for key in overrides.keys() {
+            // Tuning changes how a model runs, never what it says. The K/V
+            // format changes the answers too: it is the user's to set.
+            if key == "kv" {
+                anyhow::bail!(
+                    "candidate {}: tuning never changes the K/V format (kv), because it changes how the model answers; set Context precision on the configuration instead",
+                    n + 1
+                );
+            }
+            if !crate::recommend::RUNTIME_KEYS.contains(&key.as_str()) {
+                anyhow::bail!(
+                    "candidate {}: '{key}' is not a runtime setting tuning may change",
+                    n + 1
+                );
+            }
+        }
+        let config = candidate_config(&base, overrides);
+        config
+            .validate(&data, true)
+            .with_context(|| format!("candidate {}", n + 1))?;
+        if let Some(build) = &build {
+            crate::capabilities::check_config(&config, build)
+                .with_context(|| format!("candidate {}", n + 1))?;
+        }
+    }
+
+    let id = format!(
+        "tune-{}",
+        crate::util::operation_id().trim_start_matches("op-")
+    );
+    let process = state.supervisor.state();
+    let job = Job {
+        id: id.clone(),
+        status: "running".into(),
+        stage: "starting".into(),
+        base_config_id: base.id.clone(),
+        build: build.as_ref().map(|b| b.identity.label()),
+        benchmark: request.benchmark,
+        fill: request.fill.unwrap_or(DEFAULT_FILL),
+        runs: request.runs.unwrap_or_default(),
+        created_at: now_secs(),
+        ares_was_running: process.desired || process.pid.is_some(),
+        candidates: candidates
+            .iter()
+            .enumerate()
+            .map(|(n, options)| Candidate {
+                n: n + 1,
+                options: options.clone(),
+                status: "pending".into(),
+                ..Candidate::default()
+            })
+            .collect(),
+        ..Job::default()
+    };
+    let (tx, rx) = watch::channel(false);
+    *state.tuning.cancel.lock().unwrap() = Some((id.clone(), tx));
+    state.tuning.maintenance.store(true, Ordering::SeqCst);
+    state.tuning.put(state, &job);
+
+    let state = state.clone();
+    let timeout = request
+        .load_timeout_seconds
+        .unwrap_or(DEFAULT_LOAD_TIMEOUT)
+        .clamp(30, 3600);
+    tokio::spawn(async move {
+        run(&state, job, base, candidates, rx, timeout).await;
+    });
+    Ok(id)
+}
+
+async fn run(
+    state: &AppState,
+    mut job: Job,
+    base: Config,
+    candidates: Vec<BTreeMap<String, Value>>,
+    mut cancel: watch::Receiver<bool>,
+    load_timeout: u64,
+) {
+    job.stage = "stopping Ares".into();
+    state.tuning.put(state, &job);
+    let mut failure: Option<String> = None;
+    if let Err(error) = state.supervisor.stop().await {
+        failure = Some(format!("could not stop Ares: {error:#}"));
+    }
+
+    if failure.is_none() {
+        for (index, overrides) in candidates.iter().enumerate() {
+            if *cancel.borrow() {
+                break;
+            }
+            job.stage = format!("candidate {} of {}", index + 1, candidates.len());
+            job.candidates[index].status = "starting".into();
+            state.tuning.put(state, &job);
+            let config = candidate_config(&base, overrides);
+            let result = probe(state, &mut job, index, &config, &mut cancel, load_timeout).await;
+            let candidate = &mut job.candidates[index];
+            match result {
+                Ok(()) => candidate.status = "done".into(),
+                Err(error) if *cancel.borrow() => {
+                    candidate.status = "cancelled".into();
+                    candidate.error = Some(format!("{error:#}"));
+                }
+                Err(error) => {
+                    candidate.status = "failed".into();
+                    candidate.error = Some(format!("{error:#}"));
+                }
+            }
+            state.tuning.put(state, &job);
+        }
+    }
+    let base_kv = base
+        .options
+        .get("kv")
+        .and_then(Value::as_str)
+        .unwrap_or("q8")
+        .to_owned();
+    for candidate in &job.candidates {
+        if let Some(text) = candidate
+            .error
+            .as_deref()
+            .and_then(|e| fewer_bits_suggestion(e, &base_kv))
+            && !job.suggestions.contains(&text)
+        {
+            job.suggestions.push(text);
+        }
+    }
+    let cancelled = *cancel.borrow();
+    for candidate in &mut job.candidates {
+        if candidate.status == "pending" {
+            candidate.status = "skipped".into();
+        }
+    }
+
+    // Put Ares back as it was: the applied preset was never touched.
+    job.stage = "putting Ares back".into();
+    state.tuning.put(state, &job);
+    state.tuning.maintenance.store(false, Ordering::SeqCst);
+    job.restore = Some(if job.ares_was_running {
+        match state.supervisor.start().await {
+            Ok(()) => "Ares runs the applied configurations again".into(),
+            Err(error) => {
+                let message = format!("Ares did not start again: {error:#}");
+                failure.get_or_insert(message.clone());
+                message
+            }
+        }
+    } else {
+        "Ares was stopped before the job and stays stopped".into()
+    });
+    job.status = if failure.is_some() {
+        "failed"
+    } else if cancelled {
+        "cancelled"
+    } else {
+        "done"
+    }
+    .into();
+    job.error = failure;
+    job.stage = match job.status.as_str() {
+        "done" => "finished",
+        "cancelled" => "cancelled",
+        _ => "failed",
+    }
+    .into();
+    job.ended_at = Some(now_secs());
+    *state.tuning.cancel.lock().unwrap() = None;
+    state.tuning.put(state, &job);
+    let _ = std::fs::remove_dir_all(state.tuning.dir.join(&job.id));
+}
+
+/// Starts Ares with one candidate, waits for the model to load, measures
+/// it, and stops Ares again.
+async fn probe(
+    state: &AppState,
+    job: &mut Job,
+    index: usize,
+    config: &Config,
+    cancel: &mut watch::Receiver<bool>,
+    load_timeout: u64,
+) -> Result<()> {
+    let mut data = state.store.snapshot();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .context("finding a free port for the tuning Ares")?
+        .port();
+    let address = format!("127.0.0.1:{port}");
+    data.ares.internal_listen = address.clone();
+    data.ares.log.file = String::new();
+    data.ares.log.text = false;
+    // Test prompts go to a prompt cache of the job's own, not the user's.
+    let mut config = config.clone();
+    config.options.insert(
+        "cache".into(),
+        json!(
+            state
+                .tuning
+                .dir
+                .join(&job.id)
+                .join("cache")
+                .to_string_lossy()
+        ),
+    );
+    data.configs = vec![config.clone()];
+    data.active = Some(config.id.clone());
+    let dir = state.tuning.dir.join(&job.id);
+    std::fs::create_dir_all(&dir)?;
+    let preset = dir.join("preset.ini");
+    crate::preset::write_preset(&preset, &data)?;
+    let args = crate::preset::build_args(&data, &preset, crate::preset::active_vram(&data))?;
+    let saved: Vec<String> = data.configs.iter().map(|c| c.id.clone()).collect();
+    let (binary, _) = state
+        .builds
+        .run_binary(
+            &data.ares.binary,
+            &data.ares.working_dir,
+            &state.store.paths.state_dir,
+            &saved,
+        )
+        .await?;
+    let build = crate::capabilities::probe(
+        &binary.to_string_lossy(),
+        &data.ares.working_dir,
+        &state.store.paths.state_dir,
+    )
+    .await?;
+    crate::capabilities::check_args(&args, &build)?;
+
+    let started = Instant::now();
+    let mut child = crate::supervisor::ares_command(&binary, &args, &data)
+        .spawn()
+        .context("starting the tuning Ares")?;
+    let pid = child.id().context("the tuning Ares has no pid")?;
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    for stream in [
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let tx = line_tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(line_tx);
+    let client = AresClient::from_settings(&data).at(&address);
+    let mut recorder = LoadRecorder::default();
+    let mut exited: Option<String> = None;
+    job.candidates[index].status = "loading".into();
+    state.tuning.put(state, job);
+
+    let deadline = started + Duration::from_secs(load_timeout);
+    let outcome: Result<()> = loop {
+        while let Ok(line) = line_rx.try_recv() {
+            take_line(&mut job.candidates[index], &mut recorder, state, line);
+        }
+        if *cancel.borrow() {
+            break Err(anyhow::anyhow!("cancelled"));
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            exited = Some(format!("Ares exited with {status}"));
+            break Err(anyhow::anyhow!(
+                "Ares exited with {status} before the model loaded"
+            ));
+        }
+        if Instant::now() >= deadline {
+            break Err(anyhow::anyhow!(
+                "the model did not load within {load_timeout} s"
+            ));
+        }
+        match model_status(&client, &config.id).await {
+            Some((status, _)) if status == "loaded" => break Ok(()),
+            Some((status, reason)) if status == "failed" => {
+                break Err(anyhow::anyhow!(
+                    "the model failed to load{}",
+                    reason.map(|r| format!(": {r}")).unwrap_or_default()
+                ));
+            }
+            Some((status, _)) if status == "unloaded" => {
+                let _ = client.load(&config.id).await;
+            }
+            _ => {}
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            _ = cancel.changed() => {}
+        }
+    };
+    if outcome.is_ok() {
+        job.candidates[index].load_seconds = Some(started.elapsed().as_secs_f64());
+        // The plan lines come just before Ares reports the model loaded.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        while let Ok(line) = line_rx.try_recv() {
+            take_line(&mut job.candidates[index], &mut recorder, state, line);
+        }
+        state.tuning.put(state, job);
+    }
+    let outcome = match outcome {
+        Ok(()) if job.benchmark && !*cancel.borrow() => {
+            job.candidates[index].status = "benchmarking".into();
+            state.tuning.put(state, job);
+            let plan = BenchPlan {
+                context: config_number(&config, "context"),
+                parallel: config_number(&config, "parallel").unwrap_or(1).max(1),
+                fill: job.fill,
+                runs: job.runs,
+                tag: format!("{}-{}", job.id, index + 1),
+            };
+            benchmark(&client, &config.id, &plan, &mut job.candidates[index]).await
+        }
+        other => other,
+    };
+
+    if exited.is_none() {
+        stop_child(&mut child, pid, data.ares.graceful_stop_seconds).await;
+    }
+    while let Ok(line) = line_rx.try_recv() {
+        take_line(&mut job.candidates[index], &mut recorder, state, line);
+    }
+    outcome
+}
+
+fn take_line(
+    candidate: &mut Candidate,
+    recorder: &mut LoadRecorder,
+    state: &AppState,
+    line: String,
+) {
+    if let Some(load) = recorder.observe(&line) {
+        state.memory.record(load.clone());
+        candidate.measured = Some(load);
+    }
+    candidate.log_tail.push(line);
+    let excess = candidate.log_tail.len().saturating_sub(LOG_TAIL);
+    candidate.log_tail.drain(..excess);
+}
+
+async fn model_status(client: &AresClient, id: &str) -> Option<(String, Option<String>)> {
+    let models = client.models().await.ok()?;
+    let model = models
+        .get("data")?
+        .as_array()?
+        .iter()
+        .find(|m| m.get("id").and_then(Value::as_str) == Some(id))?;
+    let status = model.get("status")?;
+    Some((
+        status.get("value")?.as_str()?.to_owned(),
+        status
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    ))
+}
+
+/// What the benchmark of one candidate is asked to do.
+struct BenchPlan {
+    context: Option<u64>,
+    parallel: u64,
+    fill: f64,
+    runs: Runs,
+    /// Unique per candidate, so a cold prompt never starts from the cache.
+    tag: String,
+}
+
+fn config_number(config: &Config, key: &str) -> Option<u64> {
+    let value = config.options.get(key)?;
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// How many prompt tokens the benchmark aims for: `fill` of the context,
+/// within what one request may hold (the context is shared by the parallel
+/// requests) and leaving room for the reply.
+fn prompt_target(context: u64, parallel: u64, fill: f64) -> u64 {
+    let per_request = context / parallel.max(1);
+    let room = per_request.saturating_sub(u64::from(BENCH_TOKENS) + 512);
+    ((context as f64 * fill) as u64).min(room).max(64)
+}
+
+/// Text that reads like prose but does not repeat, so neither the prompt
+/// cache nor the drafters get it for free. The same `seed` and `words` give
+/// the same text.
+fn filler_text(seed: u64, words: usize) -> String {
+    const WORDS: &[&str] = &[
+        "river",
+        "engine",
+        "quiet",
+        "harbor",
+        "signal",
+        "garden",
+        "copper",
+        "winter",
+        "market",
+        "lantern",
+        "bridge",
+        "orbit",
+        "meadow",
+        "circuit",
+        "valley",
+        "thunder",
+        "canvas",
+        "pilot",
+        "marble",
+        "forest",
+        "beacon",
+        "anchor",
+        "silver",
+        "planet",
+        "harvest",
+        "crystal",
+        "ladder",
+        "compass",
+        "village",
+        "glacier",
+        "festival",
+        "library",
+        "window",
+        "mountain",
+        "rocket",
+        "shadow",
+        "ocean",
+        "theory",
+        "kitchen",
+        "journey",
+        "machine",
+        "season",
+        "railway",
+        "island",
+        "pattern",
+        "measure",
+        "station",
+        "letter",
+        "canyon",
+        "weather",
+        "gentle",
+        "bright",
+        "narrow",
+        "ancient",
+        "rapid",
+        "hollow",
+        "golden",
+        "distant",
+        "steady",
+        "careful",
+        "sudden",
+        "patient",
+        "humble",
+        "curious",
+        "silent",
+        "eager",
+        "brave",
+        "carries",
+        "follows",
+        "gathers",
+        "measures",
+        "repairs",
+        "watches",
+        "explains",
+        "builds",
+        "crosses",
+        "shelters",
+        "records",
+        "balances",
+        "travels",
+        "borrows",
+        "remembers",
+        "the",
+        "a",
+        "of",
+        "near",
+        "beyond",
+        "under",
+        "with",
+        "through",
+        "after",
+        "before",
+        "and",
+    ];
+    let mut state = seed | 1;
+    let mut next = || {
+        // xorshift64: deterministic and cheap.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut out = String::with_capacity(words * 8);
+    let mut sentence = 0;
+    for i in 0..words {
+        let word = WORDS[(next() % WORDS.len() as u64) as usize];
+        if sentence == 0 {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.extend(first.to_uppercase());
+                out.push_str(chars.as_str());
+            }
+        } else {
+            out.push_str(word);
+        }
+        sentence += 1;
+        if sentence >= 8 + (next() % 10) as usize || i + 1 == words {
+            out.push_str(if next() % 5 == 0 { ".\n" } else { ". " });
+            sentence = 0;
+        } else {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+fn tag_seed(tag: &str) -> u64 {
+    tag.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// A prompt of about `target` tokens for `model`, counted by Ares itself.
+async fn build_prompt(
+    client: &AresClient,
+    model: &str,
+    tag: &str,
+    target: u64,
+) -> Result<(String, u64)> {
+    // Counted with the cold question, which is about as long as the warm one.
+    let ask = |text: String| format!("{text}{COLD_QUESTION}");
+    let head = format!("Test {tag}. Notes for later:\n\n");
+    let seed = tag_seed(tag);
+    let base = client
+        .count_prompt_tokens(model, &ask(head.clone()))
+        .await?;
+    let sample = 2000usize;
+    let per_word = (client
+        .count_prompt_tokens(model, &ask(format!("{head}{}", filler_text(seed, sample))))
+        .await?
+        .saturating_sub(base) as f64
+        / sample as f64)
+        .max(0.1);
+    let mut words = ((target.saturating_sub(base)) as f64 / per_word) as usize;
+    let mut text = String::new();
+    let mut tokens = 0;
+    for _ in 0..3 {
+        text = format!("{head}{}", filler_text(seed, words.max(1)));
+        tokens = client
+            .count_prompt_tokens(model, &ask(text.clone()))
+            .await?;
+        let off = tokens as f64 / target as f64;
+        if (0.97..=1.03).contains(&off) {
+            break;
+        }
+        words = ((words as f64) / off) as usize;
+    }
+    Ok((text, tokens))
+}
+
+fn bench_run(kind: &str, reply: &Value) -> BenchRun {
+    let timings = reply.get("timings").cloned().unwrap_or(json!({}));
+    let number = |key: &str| timings.get(key).and_then(Value::as_f64);
+    let drafts = match (number("draft_n"), number("draft_n_accepted")) {
+        (Some(proposed), Some(accepted)) if proposed > 0.0 => Some(accepted / proposed),
+        _ => None,
+    };
+    let cached = number("cache_n").map(|n| n as u64);
+    BenchRun {
+        kind: kind.into(),
+        prompt_tokens: reply
+            .pointer("/usage/prompt_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| number("prompt_n").map(|n| n as u64 + cached.unwrap_or(0))),
+        cached_tokens: cached,
+        prompt_seconds: number("prompt_ms").map(|ms| ms / 1000.0),
+        prompt_tps: number("prompt_per_second"),
+        decode_tps: number("predicted_per_second"),
+        generated: number("predicted_n").map(|n| n as u64),
+        drafts_accepted: drafts,
+    }
+}
+
+/// A short warm-up reply (one-time setup is not timed), then a reply to a
+/// prompt that fills `plan.fill` of the context, read from nothing in the
+/// prompt cache (cold), then, when asked, the same prompt again (warm).
+async fn benchmark(
+    client: &AresClient,
+    id: &str,
+    plan: &BenchPlan,
+    candidate: &mut Candidate,
+) -> Result<()> {
+    client
+        .benchmark(id, "Say hello.", 16, false)
+        .await
+        .context("warm-up reply")?;
+    let context = plan
+        .context
+        .or_else(|| candidate.measured.as_ref().and_then(|m| m.context))
+        .unwrap_or(8192);
+    let target = prompt_target(context, plan.parallel, plan.fill);
+    // The same text before both questions: the warm run reads it from the
+    // prompt cache and only its question is new.
+    let (text, _) = build_prompt(client, id, &plan.tag, target)
+        .await
+        .context("building the test prompt")?;
+    let prompt = format!("{text}{COLD_QUESTION}");
+    let warm = plan.runs == Runs::ColdWarm;
+    let cold = client
+        .benchmark(id, &prompt, BENCH_TOKENS, warm)
+        .await
+        .context("cold reply")?;
+    let cold = bench_run("cold", &cold);
+    candidate.decode_tps = cold.decode_tps;
+    candidate.prompt_tps = cold.prompt_tps;
+    candidate.drafts_accepted = cold.drafts_accepted;
+    candidate.runs.push(cold);
+    if warm {
+        let reply = client
+            .benchmark(id, &format!("{text}{WARM_QUESTION}"), BENCH_TOKENS, true)
+            .await
+            .context("warm reply")?;
+        candidate.runs.push(bench_run("warm", &reply));
+    }
+    Ok(())
+}
+
+async fn stop_child(child: &mut tokio::process::Child, pid: u32, grace: u64) {
+    let _ = crate::supervisor::signal(pid, libc::SIGTERM);
+    let waited = tokio::time::timeout(Duration::from_secs(grace.max(2)), child.wait()).await;
+    if waited.is_err() {
+        let _ = crate::supervisor::signal(pid, libc::SIGKILL);
+        let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_candidate_overrides_and_removes_options_of_the_base() {
+        let mut base = Config {
+            id: "chat".into(),
+            ..Config::default()
+        };
+        base.options.insert("context".into(), json!(32768));
+        base.options.insert("kv".into(), json!("q8"));
+        base.options.insert("temperature".into(), json!(0.7));
+        let overrides: BTreeMap<String, Value> = [
+            ("context".to_string(), json!(65536)),
+            ("kv".to_string(), Value::Null),
+        ]
+        .into_iter()
+        .collect();
+        let config = candidate_config(&base, &overrides);
+        assert_eq!(config.options["context"], 65536);
+        assert!(!config.options.contains_key("kv"));
+        assert_eq!(
+            config.options["temperature"], 0.7,
+            "sampling stays as it was"
+        );
+        assert!(config.load_on_startup);
+    }
+
+    #[test]
+    fn unfinished_jobs_are_interrupted_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = Job {
+            id: "tune-1".into(),
+            status: "running".into(),
+            created_at: 1,
+            ..Job::default()
+        };
+        save_job(&dir.path().join("tuning"), &job).unwrap();
+        let tuning = Tuning::open(dir.path());
+        let job = tuning.job("tune-1").unwrap();
+        assert_eq!(job.status, "interrupted");
+        assert!(job.ended_at.is_some());
+        assert!(!tuning.busy());
+    }
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+
+    #[test]
+    fn the_prompt_target_fills_the_context_within_one_request() {
+        assert_eq!(prompt_target(90112, 1, 0.25), 22528);
+        // Two parallel requests share the context: one may hold half.
+        assert_eq!(prompt_target(8192, 2, 0.9), 4096 - 128 - 512);
+        assert_eq!(prompt_target(1000, 1, 0.01), 64);
+    }
+
+    #[test]
+    fn filler_text_is_fixed_by_its_seed_and_does_not_repeat() {
+        let a = filler_text(7, 500);
+        assert_eq!(a, filler_text(7, 500));
+        assert_ne!(a, filler_text(8, 500));
+        assert_eq!(a.split_whitespace().count(), 500);
+        let lines: Vec<&str> = a.split(". ").collect();
+        let unique: std::collections::BTreeSet<&str> = lines.iter().copied().collect();
+        assert!(unique.len() * 10 >= lines.len() * 9, "sentences repeat");
+    }
+}
+
+/// When Ares says a context does not fit and how much does ("the devices
+/// hold about N tokens"), what fewer K/V bits would hold instead. Only a
+/// suggestion: the K/V format changes how the model answers.
+pub fn fewer_bits_suggestion(error: &str, kv: &str) -> Option<String> {
+    let (_, rest) = error.split_once("hold about ")?;
+    let held: u64 = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    let now = crate::memory::kv_element_bytes(kv);
+    let options: Vec<String> = ["q6", "q4"]
+        .into_iter()
+        .filter(|f| crate::memory::kv_element_bytes(f) < now)
+        .map(|f| {
+            let n = (held as f64 * now / crate::memory::kv_element_bytes(f)) as u64 / 1024 * 1024;
+            format!("{f} about {} tokens", crate::recommend::tokens(n))
+        })
+        .collect();
+    (!options.is_empty()).then(|| {
+        format!(
+            "Ares holds about {} tokens of context in {kv} here. With K and V in fewer bits: {} (roughly). Fewer bits change how the model answers, so tuning never chooses them; set Context precision yourself if you want the longer context.",
+            crate::recommend::tokens(held),
+            options.join(", ")
+        )
+    })
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    #[test]
+    fn a_context_that_does_not_fit_suggests_fewer_bits_from_ares_own_figure() {
+        let error = "the model failed to load: --context 262144: the devices hold about 96128 tokens of context for 1 sequence with this plan";
+        let text = super::fewer_bits_suggestion(error, "q8").unwrap();
+        assert!(text.contains("about 96,128 tokens"), "{text}");
+        assert!(
+            text.contains("q6 about 121,856") && text.contains("q4 about 171,008"),
+            "{text}"
+        );
+        assert!(super::fewer_bits_suggestion(error, "q4").is_none());
+        assert!(super::fewer_bits_suggestion("Ares exited", "q8").is_none());
+    }
+}

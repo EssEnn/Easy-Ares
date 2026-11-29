@@ -44,6 +44,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/ares.rs` | Small, tolerant HTTP client for Ares + binary detection/validation |
 | `src/capabilities.rs` | Ares build identity (SHA-256, version) and the options it accepts, parsed from `ares --help` |
 | `src/builds.rs` | Stored Ares builds: the copy Ares runs, proven builds, retention, switching |
+| `src/tuning.rs` | Tuning jobs: load candidates on a real Ares, measure, put Ares back |
 | `src/hardware.rs` | GPUs, CPU, RAM, storage and the Ares build for recommendations; hardware fingerprint |
 | `src/recommend.rs` | Safe runtime settings per model and machine, with reasons; never sampling or chat |
 | `src/history.rs` | Saved revisions, trash and earlier applies, for undo |
@@ -57,7 +58,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/web.rs` | Embedded dashboard assets |
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
-| `docs/auto-tune.md` | Auto-tune plan: safe defaults and undo (done), tuning jobs and profiles (next) |
+| `docs/auto-tune.md` | Auto-tune plan: safe defaults, undo and tuning jobs (done), search and profiles (next) |
 | `docs/ares-builds.md` | Ares builds: identity, capabilities and the build store (done), config compatibility (proposed) |
 | `docs/handoff.md` | Current state and known issues for the next agent |
 | `docs/` | Architecture, configuration, API, compatibility, development |
@@ -184,6 +185,8 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - an Ares build without some options (a copy of the fake with a marker
   appended): the dashboard marks them, save and apply refuse them before Ares
   is stopped, a start with an unsupported server flag is refused
+- tuning jobs: a good and a failing candidate, 503 and refused restarts
+  while a job runs, cancel, and Ares put back afterwards
 - the build store: Ares runs from a stored copy, a rebuild at the program
   path is reported and used only after a switch, a build that fails to start
   stays selected (no rollback) and switching back restarts Ares
@@ -207,17 +210,20 @@ Update the relevant file when behavior changes:
 If a change makes an older statement false, delete it rather than adding a
 contradictory note.
 
-## Next feature: auto-tune jobs (Phase 3)
+## Next feature: auto-tune search (Phase 4)
 
 `docs/auto-tune.md` is the agreed specification. Phases 1 (recommended
-settings, autofill, reset) and 2 (undo) are done; Phase 3 (tuning jobs) is
-next, and its section 17 lists what to build on. Locked decisions:
+settings, autofill, reset), 2 (undo) and 3 (tuning jobs, `src/tuning.rs`)
+are done; Phase 4 (candidate search, ranking, profiles, tuned configs) is
+next. A tuning job never writes the applied preset; keep it that way. Locked decisions:
 
 - default objective `balanced`
 - tuning may stop Ares; downtime is accepted
 - tuning creates a new config, never overwrites the source
 - any known config can be a tuning base or a copy source
 - tune only runtime/memory/performance, never sampling/chat behavior
+- never tune or pick the K/V format: q8 or what the user set; fewer bits are
+  only suggested
 - new configs autofill hardware-safe defaults
 - reset and undo are required at draft, saved-revision, delete and apply levels
 

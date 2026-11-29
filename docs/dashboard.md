@@ -112,13 +112,18 @@ Changing only the name or the favorite never restarts Ares.
 ### Recommended settings
 
 **New configuration** fills the runtime settings with what suits this
-machine: the K/V format, the most context that fits with 512 MiB to spare,
+machine: the most context that fits with 512 MiB to spare (with K and V in
+q8, or in the format you set),
 the model's MTP drafter and draft vocabulary, its own image projector, the
 shared prompt cache, Flash-Next's RAM budget, the request queue and the
 reply length. Sampling and chat settings stay at Ares' defaults.
 
 ![Recommended settings with their reasons](assets/recommended.jpg)
 
+- **Context precision** (the K/V format) is q8 unless you choose another:
+  fewer bits fit more context but change how the model answers, so Easy-Ares
+  never picks them. When they would give a much longer context, a note says
+  how much, for you to decide.
 - Each such field is marked **recommended**, or **changed** once you edit
   it, and says why it was recommended.
 - **Reset** on a field goes back to its recommended value.
@@ -221,6 +226,31 @@ estimate. How the numbers are worked out is in [memory.md](memory.md).
   apply** (also in the message after an apply) restarts Ares with the one
   before, with the same rollback as an apply; your saved configurations
   stay as they are.
+
+### Test loads
+
+**Test loads** (below History) loads the saved configuration on Ares with
+other settings and measures each: how long it took to load, how much VRAM
+Ares took, and how fast a short reply was written and read.
+
+- Fill in **Context lengths** and **Parallel requests** (comma-separated);
+  every combination is tried, at most 12. Leave them empty to test the
+  configuration as saved. The K/V format is never varied: it stays as the
+  configuration sets it. When a context does not fit, a note says what
+  fewer K/V bits would hold.
+- **Measure speed** sends a prompt that fills **Prompt fill** of the
+  context (25 % by default) and a 128-token reply. **Cold** reads the whole
+  prompt; **Cold and warm** then sends the same prompt again, so it comes
+  from the prompt cache. The table shows the time to the first token of
+  each, the reading rate, the share the cache gave and the writing speed.
+  Test prompts never go into your prompt cache.
+- Ares stops serving while the test runs: clients get "503, try again"
+  and a banner on every page says so, with **Cancel**. Afterwards Ares is
+  started again with your applied configurations. Nothing you saved
+  changes.
+- A combination that does not load is marked **failed** with Ares' reason,
+  and the test goes on with the next.
+- Each load also corrects the memory estimate for this model.
 
 ### Saving and applying
 

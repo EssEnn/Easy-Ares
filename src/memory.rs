@@ -414,7 +414,7 @@ impl Inputs {
 /// Flash-Next): q8 1.033 (34.3 MiB per 1000 tokens on the 27B), q6 0.813
 /// (27.0), q4 0.578 (19.2; Flash-Next the same), f16 2.0 on Flash-Next (the
 /// 27B logged 63.6 MiB, 4 % less). q7 and q5 lie between, by the bits.
-fn kv_element_bytes(format: &str) -> f64 {
+pub fn kv_element_bytes(format: &str) -> f64 {
     match format {
         "f16" => 2.0,
         "q8" => 1.0331,

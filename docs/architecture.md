@@ -322,15 +322,22 @@ Ares is experimental. The repository is arranged so upstream changes are local:
 The option catalog drives the dashboard, so adding a normal option does not
 require a second copy in JavaScript.
 
-## Planned: auto-tune jobs
+## Tuning jobs (`src/tuning.rs`)
 
-Hardware detection, recommended settings and undo are built (sections above).
-Still planned in [auto-tune.md](auto-tune.md):
+A job stops the supervised Ares and sets a maintenance flag (the gateway
+answers 503; admin routes that start Ares answer 409). Per candidate it
+starts its own Ares from the active stored build on a free port with a
+one-model preset in `state/tuning/<job>/`, feeds its log to a
+`LoadRecorder`, waits for the model on that Ares' `/v1/models`, times two
+short replies and stops it by pid. The applied preset is never written, so
+restoring is starting the supervised Ares again. Jobs are saved to
+`state/tuning/<job>.json` after every step and sent as `tuning` events.
 
-- a tuning job that stops Ares, loads candidate settings on a temporary
-  preset and port, measures real memory and speed, restores the original
-  Ares and creates a new tuned config (Phase 3, then the search in Phase 4)
-- a measured profile cache keyed by hardware, model and Ares build
+## Planned: auto-tune search
+
+Still planned in [auto-tune.md](auto-tune.md) Phase 4: choosing the
+candidates from the estimate, ranking them, a measured profile cache keyed
+by hardware, model and Ares build, and creating a tuned config.
 
 It does not tune sampling or chat behavior, and it never enables
 `expert-prune`.

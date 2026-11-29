@@ -524,10 +524,14 @@ Ares is not touched.
 }
 ```
 
-Only runtime options are recommended (`context`, `kv`, `parallel`,
-`drafters`, `draft-vocab`, `mmproj`, `mmproj-weights`, `image-max-tokens`,
-`cache`, `cache-size`, `ram` for Flash-Next, `queue`, `max-tokens`); never
-sampling, chat or `expert-prune`. Options the installed build does not take
+Only runtime options are recommended (`context`, `parallel`, `drafters`,
+`draft-vocab`, `mmproj`, `mmproj-weights`, `image-max-tokens`, `cache`,
+`cache-size`, `ram` for Flash-Next, `queue`, `max-tokens`, and `kv` only as
+the default q8); never sampling, chat or `expert-prune`. The request may
+carry `kv`, the K/V format set on the configuration: it is kept as the
+user's choice (listed in `omitted`) and the context is sized for it. Fewer
+K/V bits are never chosen, because they change how the model answers;
+`suggestions` says what they would hold. Options the installed build does not take
 are moved to `omitted`. `keep` is what a configuration stores as
 `recommended` (see Configurations) so the dashboard can mark its fields.
 
@@ -552,19 +556,67 @@ Kept in the state folder (`config-history.jsonl`, `trash.json`,
 Configuration saves take an optional `action` (edit, reset, recommended) for
 the history label.
 
-## Planned: tuning endpoints (not implemented)
+## Tuning jobs
 
-```text
-POST /configs                       # optional base_config_id / use_recommended
-POST /tuning/jobs
-GET  /tuning/jobs
-GET  /tuning/jobs/{id}
-POST /tuning/jobs/{id}/cancel
-GET  /profiles
+A job loads candidate runtime settings of one configuration on a real Ares,
+one after another, measures each and puts Ares back. See
+[auto-tune.md](auto-tune.md) section 17, Phase 3.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/tuning/jobs` | starts a job (202 `{"job_id"}`); 400 for a refused request, 409 while one runs |
+| `GET` | `/tuning/jobs` | `jobs` (newest first) and `running` |
+| `GET` | `/tuning/jobs/{id}` | one job |
+| `POST` | `/tuning/jobs/{id}/cancel` | stops after the current step and puts Ares back |
+
+Request:
+
+```json
+{
+  "base_config_id": "qwen38-27b",
+  "candidates": [{ "context": 65536 }, { "context": 98304, "kv": "q6" }],
+  "benchmark": true,
+  "fill": 0.25,
+  "runs": "cold_warm",
+  "allow_downtime": true,
+  "load_timeout_seconds": 900
+}
 ```
 
-The full request/response shapes and the job state machine are in
-[auto-tune.md](auto-tune.md).
+`allow_downtime` must be `true`. Candidates are option overrides (`null`
+removes one), at most 12, limited to runtime settings (`context`,
+`parallel`, `drafters`, `draft-vocab`, `mmproj`, `mmproj-weights`,
+`image-max-tokens`, `cache`, `cache-size`, `ram`, `queue`, `max-tokens`). No
+candidates: the configuration as saved.
+`kv` is refused: the K/V format changes how the model answers, so it stays
+as the configuration sets it. When a candidate does not fit, the job's
+`suggestions` say what fewer K/V bits would hold, from Ares' own figure.
+
+With `benchmark`, each loaded candidate gets a short untimed warm-up reply,
+then a prompt that fills `fill` of its context (0.01 to 0.9, default 0.25;
+at most what one request may hold when the context is shared by parallel
+requests), counted with Ares' `/tokenize`, answered with 128 tokens. `runs`
+`cold` reads that prompt with nothing from the prompt cache; `cold_warm`
+(the default) then sends it again so it comes from the prompt cache. The
+prompt cache of a tuning run is in the job's own folder, never the
+configuration's.
+
+A job has `status` (`running`, `done`, `failed`, `cancelled`,
+`interrupted`), `stage`, `build`, `ares_was_running`, `restore` and `error`,
+and per candidate `status` (`pending`, `starting`, `loading`,
+`benchmarking`, `done`, `failed`, `cancelled`, `skipped`), `load_seconds`,
+`measured` (Ares' load plan, as in `/memory/measured`), `runs` (per run:
+`kind` cold or warm, `prompt_tokens`, `cached_tokens`, `prompt_seconds` to
+the first token, `prompt_tps` for the tokens read, `decode_tps`, `generated`,
+`drafts_accepted`), `decode_tps`, `prompt_tps` and `drafts_accepted` of the
+cold run, `error` and `log_tail`. Every change is sent
+as a `tuning` SSE event, and `GET /status` has `tuning` while one runs.
+
+While a job runs, the public API answers `503` with `Retry-After: 60`, and
+apply, start, stop, restart, load, activate, switch build and undo apply
+answer 409.
+
+Still planned (Phase 4): `GET /profiles` and creating a tuned configuration from a job.
 
 ## MCP server
 

@@ -104,6 +104,9 @@ them.
 | `stop_ares` / `restart_ares` | `POST /ares/stop`, `/restart` | destructive |
 | `list_builds` | `GET /ares/builds` | read |
 | `switch_build` `{id}` | `POST /ares/builds/{id}/activate` + `GET /operations/{id}` | destructive |
+| `start_tuning` `{base_config_id, candidates, benchmark, fill, runs, allow_downtime, load_timeout_seconds}` | `POST /tuning/jobs` | destructive |
+| `tuning_job` `{id}` | `GET /tuning/jobs/{id}`, or `/tuning/jobs` without an id | read |
+| `cancel_tuning` `{id}` | `POST /tuning/jobs/{id}/cancel` | write |
 
 Details:
 

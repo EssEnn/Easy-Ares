@@ -42,6 +42,8 @@ struct App {
     requests: Arc<AtomicU64>,
     prompt_tokens: Arc<AtomicU64>,
     generated_tokens: Arc<AtomicU64>,
+    /// Prompts kept in the prompt cache, by their text.
+    cached: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// The help of Ares `0a8ffef`, so the capability parser and the option checks
@@ -182,6 +184,7 @@ async fn main() {
         requests: Arc::new(AtomicU64::new(42)),
         prompt_tokens: Arc::new(AtomicU64::new(12_345)),
         generated_tokens: Arc::new(AtomicU64::new(6_789)),
+        cached: Arc::default(),
     };
     let router = Router::new()
         .route("/health", get(health))
@@ -191,6 +194,7 @@ async fn main() {
         .route("/models/load", post(load))
         .route("/models/unload", post(unload))
         .route("/v1/chat/completions", post(chat))
+        .route("/tokenize", post(tokenize))
         .with_state(app);
     let address: SocketAddr = format!("{host}:{port}")
         .parse()
@@ -306,7 +310,13 @@ async fn list_models(State(app): State<App>) -> Json<Value> {
                 "created": 1_760_000_000u64,
                 "context_length": model.context_length,
                 "aliases": model.aliases,
-                "status": { "value": if model.loaded { "loaded" } else { "unloaded" } },
+                // A context over 1M tokens fails to load, like a real model that
+                // does not fit; the tuning tests use it for a failed candidate.
+                "status": if model.context_length > 1_048_576 {
+                    json!({ "value": "failed", "reason": "the context does not fit in VRAM" })
+                } else {
+                    json!({ "value": if model.loaded { "loaded" } else { "unloaded" } })
+                },
                 "defaults": {
                     "temperature": model.options.get("temperature").and_then(|v| v.parse::<f64>().ok()),
                 },
@@ -384,6 +394,31 @@ async fn unload(State(app): State<App>, Json(body): Json<Value>) -> Json<Value> 
 }
 
 async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    // A prompt seen before with cache_prompt comes from the prompt cache.
+    let text = prompt_text(&body);
+    let prompt_n = token_count(&text);
+    let use_cache = body.get("cache_prompt").and_then(Value::as_bool) != Some(false);
+    // Like a prompt cache, the longest start shared with an earlier prompt.
+    let shared = if use_cache {
+        app.cached
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|seen| {
+                seen.bytes()
+                    .zip(text.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let cache_n = ((shared / 4) as u64).min(prompt_n - 1);
+    if use_cache {
+        app.cached.lock().unwrap().insert(text);
+    }
     app.requests.fetch_add(1, Ordering::Relaxed);
     app.prompt_tokens.fetch_add(5, Ordering::Relaxed);
     app.generated_tokens.fetch_add(4, Ordering::Relaxed);
@@ -410,7 +445,39 @@ async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
             "message": { "role": "assistant", "content": "hello from fake ares" },
             "finish_reason": "stop"
         }],
-        "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+        "usage": { "prompt_tokens": prompt_n, "completion_tokens": 4, "total_tokens": prompt_n + 4 },
+        "timings": { "prompt_n": prompt_n - cache_n, "cache_n": cache_n,
+                     "prompt_ms": (prompt_n - cache_n) as f64, "prompt_per_second": 1000.0,
+                     "predicted_n": 4, "predicted_ms": 100.0, "predicted_per_second": 40.0 }
     }))
     .into_response()
+}
+
+/// The text of a chat request's messages.
+fn prompt_text(body: &Value) -> String {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(|m| m.get("content").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .or_else(|| {
+            body.get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
+
+/// About four characters a token, plus a chat template of 10.
+fn token_count(text: &str) -> u64 {
+    text.len().div_ceil(4) as u64 + 10
+}
+
+async fn tokenize(Json(body): Json<Value>) -> Json<Value> {
+    let n = token_count(&prompt_text(&body));
+    Json(json!({ "tokens": (0..n).collect::<Vec<u64>>() }))
 }

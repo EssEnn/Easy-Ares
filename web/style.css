@@ -483,3 +483,8 @@ html[data-density="compact"] .topbar { padding-top: 14px; padding-bottom: 8px; }
 .toast { display: flex; align-items: center; gap: 12px; }
 .toast-action { margin-left: auto; }
 .draft-undo { display: inline-flex; gap: 6px; }
+
+/* Test loads */
+.tuning-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 14px 0 6px; }
+.tuning-table td { vertical-align: top; }
+#start-tuning { margin-top: 10px; }

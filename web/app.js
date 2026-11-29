@@ -268,6 +268,9 @@ async function refreshAll() {
   try {
     state.bootstrap = await fetch('/_easy/api/v1/bootstrap').then((r) => r.json());
     state.status = await api('/_easy/api/v1/status');
+    if (state.status.tuning && state.tuningJob?.status !== 'running') {
+      state.tuningJob = { ...state.status.tuning, status: 'running', candidates: [] };
+    }
     updateSideStatus();
     if (state.page === '/' && state.stats) render();
   } catch (error) {
@@ -303,6 +306,8 @@ function updateSideStatus() {
         ${!state.bootstrap.has_configs ? ' Create your first <a href="/configs" data-link>configuration</a>.' : ''}
         ${!state.bootstrap.has_applied ? ' Then press <em>Apply &amp; restart</em>.' : ''}
       </div>`;
+    } else if (state.tuningJob?.status === 'running') {
+      banner.innerHTML = tuningBannerHtml(state.tuningJob);
     } else if (state.newBuild && state.newBuild.id !== state.dismissedBuild) {
       banner.innerHTML = newBuildBannerHtml(state.newBuild);
     } else {
@@ -380,6 +385,16 @@ function connectEvents() {
       if (state.status) state.status.process = event.data;
       updateSideStatus();
       if (state.page === '/') renderOverviewLive();
+    } else if (event.kind === 'tuning') {
+      const was = state.tuningJob?.status;
+      state.tuningJob = event.data;
+      if (was === 'running' && event.data.status !== 'running') {
+        const ok = event.data.status === 'done';
+        toast(`Test loads ${event.data.status}${event.data.error ? `: ${event.data.error}` : ''}`, ok ? 'success' : 'error');
+        refreshAll();
+      }
+      updateSideStatus();
+      renderTuning();
     } else if (event.kind === 'builds') {
       if (event.data.new_build) { state.newBuild = event.data.new_build; updateSideStatus(); }
       if (state.page === '/settings') loadBuilds();
@@ -979,6 +994,7 @@ function configEditorHtml(config) {
         <div id="history-list" class="history-list"><p class="muted small">Open to load.</p></div>
       </details>
     </div>
+    ${tuningCardHtml()}
     <div class="savebar">
       <span class="draft-undo">
         <button type="button" id="draft-undo" class="small ghost" title="Undo the last change to this draft (Ctrl+Z)" disabled>Undo</button>
@@ -1507,7 +1523,10 @@ async function applyRecommendation({ ask }) {
   if (note) note.innerHTML = '<p class="muted small">Working out recommended settings for this machine…</p>';
   let rec;
   try {
-    rec = await api('/_easy/api/v1/configs/recommend', { method: 'POST', body: { model: draft.model } });
+    // A K/V format set by hand is the user's choice: the recommendation keeps it.
+    const kv = draft.options?.kv;
+    const ownKv = kv && kv !== recommendedOptions().kv ? kv : undefined;
+    rec = await api('/_easy/api/v1/configs/recommend', { method: 'POST', body: { model: draft.model, kv: ownKv } });
   } catch (error) {
     if (note) note.innerHTML = '';
     toast(error.message, 'error');
@@ -1524,7 +1543,7 @@ async function applyRecommendation({ ask }) {
   draft.options = { ...(draft.options || {}), ...(rec.options || {}) };
   draft.recommended = rec.keep;
   state.configDraft = draft;
-  state.recommendInfo = { id: draft.id, warnings: rec.warnings || [], omitted: rec.omitted || {}, confidence: rec.confidence };
+  state.recommendInfo = { id: draft.id, warnings: rec.warnings || [], omitted: rec.omitted || {}, suggestions: rec.suggestions || [], confidence: rec.confidence };
   renderConfigs();
   if (ask && !changes.length) toast('The runtime settings already match the recommendation.');
 }
@@ -1546,9 +1565,11 @@ function recommendNotesHtml() {
   const info = state.recommendInfo;
   if (!info || info.id !== state.configDraft?.id) return '';
   const omitted = Object.entries(info.omitted || {});
-  if (!info.warnings.length && !omitted.length) return '';
+  const suggestions = info.suggestions || [];
+  if (!info.warnings.length && !omitted.length && !suggestions.length) return '';
   return `<div class="banner warn recommend-notes">
     <div>${info.warnings.map((w) => `<p>${esc(w)}</p>`).join('')}
+    ${suggestions.map((s) => `<p class="small"><strong>Your choice:</strong> ${esc(s)}</p>`).join('')}
     ${omitted.length ? `<p class="small">Not recommended: ${omitted.map(([key, why]) => `<strong>${esc(key)}</strong> (${esc(why)})`).join('; ')}</p>` : ''}</div>
   </div>`;
 }
@@ -2022,7 +2043,7 @@ function changedKeys(a, b) {
   return out;
 }
 
-async function loadHistory() {
+async function loadConfigHistory() {
   const box = $('#history-list');
   const id = state.configDraft?.id;
   if (!box || !id || state.configIsNew) {
@@ -2154,9 +2175,11 @@ async function loadApplied() {
 }
 
 function bindHistoryPanels() {
-  $('#history-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadHistory(); });
+  $('#history-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadConfigHistory(); });
   $('#trash-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadTrash(); });
   $('#applied-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadApplied(); });
+  $('#tuning-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadTuning(); });
+  $('#start-tuning')?.addEventListener('click', startTuning);
   $('#draft-undo')?.addEventListener('click', draftUndo);
   $('#draft-redo')?.addEventListener('click', draftRedo);
 }
@@ -2726,3 +2749,149 @@ async function deleteBuild(id, force = false) {
     toast(error.message, 'error');
   }
 }
+
+// ---------------------------------------------------------------------------
+// Tuning jobs: test loads of a configuration with other runtime settings
+
+function tuningCardHtml() {
+  return `<div class="card">
+      <details id="tuning-card">
+        <summary><strong>Test loads</strong> <span class="muted small">load the saved configuration on Ares with other settings, and measure memory and speed</span></summary>
+        <p class="muted small">Each combination below is loaded on Ares in turn; Ares stops serving while this runs and is put back afterwards. The K/V format stays as the configuration sets it: fewer bits change how the model answers, so it is yours to choose. Leave both empty to test the configuration as saved. At most 12 combinations.</p>
+        <div class="form-grid">
+          ${field('Context lengths', '<input id="tune-contexts" placeholder="as saved, e.g. 65536, 98304">', 'Tokens of context to try, separated by commas.', '')}
+          ${field('Parallel requests', '<input id="tune-parallel" placeholder="as saved, e.g. 1, 2">', 'Numbers of parallel requests to try.', '')}
+          ${field('Measure speed', '<label class="check"><input id="tune-bench" type="checkbox" checked> Time replies on each load</label>', 'A prompt that fills part of the context, then a 128-token reply.', '')}
+          ${field('Prompt fill', '<div class="input-row"><input id="tune-fill" type="number" min="1" max="90" step="1" value="25"><span class="muted">% of the context</span></div>', 'How much of each context the test prompt fills, so reading a long prompt is timed too.', 'Within what one request may hold: with parallel requests the context is shared.')}
+          ${field('Runs', '<select id="tune-runs"><option value="cold_warm" selected>Cold and warm</option><option value="cold">Cold only</option></select>', 'Cold reads the whole prompt; warm sends it again so it comes from the prompt cache.', '')}
+        </div>
+        <button type="button" id="start-tuning" class="primary">Start test loads</button>
+        <div id="tuning-results"></div>
+      </details>
+    </div>`;
+}
+
+function listInput(id, parse) {
+  return ($(id)?.value || '').split(',').map((s) => s.trim()).filter(Boolean).map(parse);
+}
+
+function tuningCandidates() {
+  const contexts = listInput('#tune-contexts', (s) => Number(s.replace(/[_\s]/g, '')));
+  const parallels = listInput('#tune-parallel', Number);
+  if ([...contexts, ...parallels].some((n) => !Number.isInteger(n) || n <= 0)) {
+    throw new Error('Context lengths and parallel requests must be whole numbers.');
+  }
+  let candidates = [{}];
+  const expand = (key, values) => {
+    if (!values.length) return;
+    candidates = candidates.flatMap((c) => values.map((v) => ({ ...c, [key]: v })));
+  };
+  expand('context', contexts);
+  expand('parallel', parallels);
+  if (candidates.length > 12) throw new Error(`That is ${candidates.length} combinations; at most 12 per run.`);
+  return candidates.length === 1 && !Object.keys(candidates[0]).length ? [] : candidates;
+}
+
+async function startTuning() {
+  const id = state.configDraft?.id;
+  if (!id || state.configIsNew) { toast('Save the configuration first.', 'error'); return; }
+  let candidates;
+  try { candidates = tuningCandidates(); } catch (error) { toast(error.message, 'error'); return; }
+  const count = Math.max(1, candidates.length);
+  if (!confirm(`Load "${id}" ${count === 1 ? 'once' : `${count} times`} to measure it? Ares stops serving while this runs (clients get "503, try again") and is put back afterwards. Each load can take a minute or more.`)) return;
+  try {
+    const { job_id: job } = await api('/_easy/api/v1/tuning/jobs', {
+      method: 'POST',
+      body: {
+        base_config_id: id,
+        candidates,
+        benchmark: $('#tune-bench')?.checked !== false,
+        fill: Math.min(90, Math.max(1, Number($('#tune-fill')?.value) || 25)) / 100,
+        runs: $('#tune-runs')?.value || 'cold_warm',
+        allow_downtime: true,
+      },
+    });
+    state.tuningJob = { id: job, status: 'running', stage: 'starting', base_config_id: id, candidates: [] };
+    renderTuning();
+    updateSideStatus();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function cancelTuning() {
+  const job = state.tuningJob;
+  if (!job) return;
+  try {
+    await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(job.id)}/cancel`, { method: 'POST', body: {} });
+    toast('Stopping after the current step; Ares is then put back.');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+function candidateLabel(c) {
+  const parts = Object.entries(c.options || {}).map(([k, v]) => `${k} ${v === null ? 'default' : v}`);
+  return parts.length ? parts.join(' · ') : 'as saved';
+}
+
+function tuningRowsHtml(job) {
+  return (job.candidates || []).map((c) => {
+    const m = c.measured || {};
+    const cold = (c.runs || []).find((r) => r.kind === 'cold') || {};
+    const warm = (c.runs || []).find((r) => r.kind === 'warm');
+    const secs = (s) => (s === undefined || s === null ? '' : `${s < 10 ? s.toFixed(1) : Math.round(s)} s`);
+    const speed = c.decode_tps ? `${c.decode_tps.toFixed(1)} tok/s` : '';
+    const coldCell = cold.prompt_tokens
+      ? `${secs(cold.prompt_seconds)} <span class="muted small">${Number(cold.prompt_tokens).toLocaleString()} tokens${cold.prompt_tps ? ` at ${Math.round(cold.prompt_tps)} tok/s` : ''}</span>`
+      : '';
+    const warmCell = warm
+      ? `${secs(warm.prompt_seconds)}${warm.prompt_tokens ? ` <span class="muted small">${Math.round((100 * (warm.cached_tokens || 0)) / warm.prompt_tokens)} % cached</span>` : ''}`
+      : '';
+    return `<tr>
+      <td>${c.n}</td><td>${esc(candidateLabel(c))}</td>
+      <td><span class="status ${c.status === 'done' ? 'loaded' : c.status === 'failed' ? 'failed' : ''}">${esc(c.status)}</span></td>
+      <td>${c.load_seconds ? `${c.load_seconds.toFixed(0)} s` : ''}</td>
+      <td>${m.taken ? esc(bytes(m.taken)) : ''}</td>
+      <td>${coldCell}</td><td>${warmCell}</td><td>${esc(speed)}</td>
+      <td class="small">${c.error ? esc(c.error) : c.drafts_accepted ? `drafts ${Math.round(c.drafts_accepted * 100)} % accepted` : ''}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderTuning() {
+  const box = $('#tuning-results');
+  const job = state.tuningJob;
+  if (!box) return;
+  if (!job || job.base_config_id !== state.configDraft?.id) { box.innerHTML = ''; return; }
+  const running = job.status === 'running';
+  box.innerHTML = `<div class="tuning-head">
+      <strong>${running ? 'Running' : esc(job.status)}</strong> <span class="muted small">${esc(job.stage || '')}${job.build ? ` · ${esc(job.build)}` : ''}</span>
+      ${running ? '<button type="button" id="cancel-tuning" class="small ghost danger">Cancel</button>' : ''}
+    </div>
+    ${(job.candidates || []).length ? `<div class="table-wrap"><table class="tuning-table">
+      <thead><tr><th>#</th><th>Settings</th><th>Result</th><th>Load</th><th>VRAM Ares took</th><th title="Time to the first token reading the whole prompt">First token, cold</th><th title="The same prompt again, from the prompt cache">First token, warm</th><th>Writing</th><th></th></tr></thead>
+      <tbody>${tuningRowsHtml(job)}</tbody></table></div>` : ''}
+    ${(job.suggestions || []).map((s) => `<p class="small"><strong>Your choice:</strong> ${esc(s)}</p>`).join('')}
+    ${job.restore ? `<p class="muted small">${esc(job.restore)}${job.error ? '' : '.'}</p>` : ''}
+    ${job.error ? `<p class="error small">${esc(job.error)}</p>` : ''}`;
+  $('#cancel-tuning')?.addEventListener('click', cancelTuning);
+}
+
+async function loadTuning() {
+  const id = state.configDraft?.id;
+  if (!id) return;
+  try {
+    const { jobs } = await api('/_easy/api/v1/tuning/jobs');
+    const latest = jobs.find((j) => j.base_config_id === id);
+    if (latest && (!state.tuningJob || state.tuningJob.base_config_id !== id || state.tuningJob.status !== 'running')) state.tuningJob = latest;
+    renderTuning();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+function tuningBannerHtml(job) {
+  return `<div class="banner warn">
+    <span><strong>Testing loads of ${esc(job.base_config_id)}:</strong> ${esc(job.stage || 'running')}. Clients get "503, try again" until it finishes; Ares is then put back.</span>
+    <button type="button" class="small ghost" id="banner-cancel-tuning">Cancel</button>
+  </div>`;
+}
+
+document.addEventListener('click', (event) => {
+  if (event.target?.id === 'banner-cancel-tuning') cancelTuning();
+});

@@ -575,6 +575,50 @@ fn tools() -> &'static [ToolSpec] {
             },
         },
         ToolSpec {
+            name: "start_tuning",
+            title: "Start a tuning job",
+            description: "Load candidate runtime settings of a configuration on a real Ares, one after another, and measure each: load time, what Ares planned and took, the time to the first token reading a prompt that fills part of the context (cold, and warm from the prompt cache), and the writing speed. Stops Ares while it runs (clients get 503) and puts it back afterwards; set allow_downtime to true to confirm. Candidates are option overrides (null removes one) and may only change runtime settings such as context, parallel, drafters, ram or cache-size, never the K/V format (kv), which changes how the model answers. A candidate that does not fit gets a suggestion of what fewer K/V bits would hold, for the user to decide. Returns the job id at once; follow it with tuning_job.",
+            effect: Destructive,
+            input: || {
+                object(
+                    json!({
+                        "base_config_id": { "type": "string", "description": "The configuration to tune." },
+                        "candidates": { "type": "array", "items": { "type": "object" }, "description": "Up to 12 option overrides, e.g. [{\"context\": 65536}, {\"context\": 98304, \"parallel\": 2}]. Never kv: the K/V format changes how the model answers and stays as the configuration sets it. Empty: the configuration as it is." },
+                        "benchmark": { "type": "boolean", "description": "Time replies on each candidate (default true): a prompt filling part of the context, then a 128-token reply." },
+                        "fill": { "type": "number", "description": "Share of each candidate's context the test prompt fills, 0.01 to 0.9 (default 0.25)." },
+                        "runs": { "type": "string", "enum": ["cold", "cold_warm"], "description": "cold: the prompt read in full; cold_warm (default): then the same prompt again from the prompt cache." },
+                        "allow_downtime": { "type": "boolean", "description": "Must be true: Ares is stopped while the job runs." },
+                        "load_timeout_seconds": { "type": "integer", "description": "Longest wait for one load (default 900)." }
+                    }),
+                    &["base_config_id", "allow_downtime"],
+                )
+            },
+        },
+        ToolSpec {
+            name: "tuning_job",
+            title: "Tuning job",
+            description: "One tuning job with each candidate's status, load time, measured memory, speed and error, or with no id the list of jobs and the one running.",
+            effect: Read,
+            input: || {
+                object(
+                    json!({ "id": { "type": "string", "description": "A job id from start_tuning; leave out for the list." } }),
+                    &[],
+                )
+            },
+        },
+        ToolSpec {
+            name: "cancel_tuning",
+            title: "Cancel a tuning job",
+            description: "Stop a running tuning job after its current step; Ares is put back as it was.",
+            effect: Write,
+            input: || {
+                object(
+                    json!({ "id": { "type": "string", "description": "The running job's id." } }),
+                    &["id"],
+                )
+            },
+        },
+        ToolSpec {
             name: "start_ares",
             title: "Start Ares",
             description: "Start Ares with the applied preset.",
@@ -896,6 +940,26 @@ impl McpServer {
             "applied_history" => client.get("/applied/history").await,
             "undo_apply" => self.undo_apply(args).await,
             "list_builds" => client.get("/ares/builds").await,
+            "start_tuning" => {
+                client
+                    .post("/tuning/jobs", Value::Object(args.clone()))
+                    .await
+            }
+            "tuning_job" => match args.get("id").and_then(Value::as_str) {
+                Some(id) if crate::util::valid_id(id) => {
+                    client.get(&format!("/tuning/jobs/{id}")).await
+                }
+                Some(_) => Err("id must be a job id from start_tuning".into()),
+                None => client.get("/tuning/jobs").await,
+            },
+            "cancel_tuning" => match args.get("id").and_then(Value::as_str) {
+                Some(id) if crate::util::valid_id(id) => {
+                    client
+                        .post(&format!("/tuning/jobs/{id}/cancel"), json!({}))
+                        .await
+                }
+                _ => Err("id must be the running job's id".into()),
+            },
             "switch_build" => self.switch_build(args).await,
             "start_ares" => client.post("/ares/start", json!({})).await,
             "stop_ares" => client.post("/ares/stop", json!({})).await,

@@ -1,10 +1,11 @@
 # Auto-tune and hardware-safe defaults
 
-> **Status: Phases 1 and 2 done, Phase 3 next.** Hardware detection,
-> recommended settings with autofill and reset (Phase 1) and undo for drafts,
-> saves, deletes and applies (Phase 2) are implemented; section 17 says where.
-> Tuning jobs (Phase 3) and the performance search with measured profiles
-> (Phase 4) are planned. Sections that describe them are planned work.
+> **Status: Phases 1 to 3 done, Phase 4 next.** Hardware detection,
+> recommended settings with autofill and reset (Phase 1), undo for drafts,
+> saves, deletes and applies (Phase 2) and tuning jobs that load candidates
+> on a real Ares and put it back (Phase 3) are implemented; section 17 says
+> where. The candidate search, ranking, measured profiles and tuned
+> configurations (Phase 4) are planned.
 
 All admin routes in this document are under `/_easy/api/v1`.
 
@@ -42,6 +43,7 @@ These were agreed with the project owner and must be preserved.
 | Tuning scope | Runtime, memory, placement, cache, performance |
 | Sampling / chat template | **Not tuned** |
 | `expert-prune` | **Never** enabled automatically; it changes model output |
+| K/V format (`kv`) | **Never** tuned or chosen: q8 (the default) or what the user set. Fewer bits change how the model answers; they are only suggested, with the context they would hold (owner, 2026-11-29) |
 | New-config defaults | Autofilled, editable, clearly marked |
 | Reset | Per field and whole runtime section |
 | Undo | Drafts, saved revisions, deletes, last apply |
@@ -485,9 +487,7 @@ POST /applied/{id}/restore
   "model": "/models/Qwen3.8-27B-UD-IQ3_XXS.gguf",
   "objective": "balanced",
   "max_context": 131072,
-  "allowed_kv": ["q8", "q6", "q5"],
   "allow_drafters": true,
-  "allow_lower_kv": false,
   "max_vram": "14.8G",
   "max_ram": "40G",
   "time_budget_seconds": 900,
@@ -552,7 +552,8 @@ Order:
    - estimated safe context
    - 75%, 50%, 32k, 16k
    - binary search the boundary
-3. KV: q8 first; q6/q5 only with permission and a max-context objective
+3. KV: never varied (section 2); a context that does not fit gets a
+   suggestion of what fewer bits would hold
 4. parallel: 1, then 2, then 4 when memory allows
 5. drafters: `mtp` vs `none`
 6. batch/ubatch/window: small grid after a safe candidate
@@ -847,47 +848,76 @@ Acceptance:
 
 ### Phase 3 — Tuning infrastructure
 
-**Status: next.** What Phases 1 and 2 and the calibration leave in place for
-it:
+**Status: done (2026-11-29).** `src/tuning.rs`, the routes
+`/tuning/jobs`, `/tuning/jobs/{id}`, `/tuning/jobs/{id}/cancel`, `tuning`
+SSE events, the MCP tools `start_tuning`, `tuning_job` and
+`cancel_tuning`, and **Test loads** on the Configurations page. How it
+works, and where it differs from section 12:
 
-- `memory::estimate` reproduces the 22 measured loads in
-  [memory-measurements.md](research/memory-measurements.md), so a probe
-  verifies a candidate rather than discovers it. A candidate the estimate
-  says will not load is skipped, except one load just past the boundary to
-  confirm it.
-- `memory::LoadRecorder` already reads Ares' load plan from its log
-  (weights, K/V, slots, expert tiers); "log-plan parsing" is reusing it on
-  the tuning Ares' output, not a new parser.
-- `src/history.rs` gives the restore point: snapshot the applied preset with
-  `record_apply` before the job, so a crash mid-job is recoverable with
-  **Undo last apply**.
-- `src/recommend.rs` is the base candidate; `src/capabilities.rs` removes
-  options the build lacks from every candidate.
+- A job takes a base configuration and up to 12 candidates: option
+  overrides limited to `recommend::RUNTIME_KEYS` without `kv` (never
+  sampling, chat or the K/V format, section 2). A candidate that does not
+  fit gets a suggestion of what fewer K/V bits would hold, from the number
+  Ares gives in its error.
+  Everything that can be refused (downtime not confirmed, a key that is not
+  a runtime setting, an option the build lacks, an invalid value) is refused
+  before Ares is stopped.
+- It stops the supervised Ares, answers public requests with `503` and
+  `Retry-After: 60`, and refuses apply, start, restart, load, activate,
+  switch build and undo apply with 409.
+- Each candidate runs on its own Ares from the active stored build, on a
+  free port with a one-model preset in `<state>/tuning/<job>/` (no log file,
+  no prompt logging). `LoadRecorder` reads the plan from its log; the result
+  also goes into the measured-load profiles that correct the estimate. The
+  status is read from that Ares' own `/v1/models`.
+- With `benchmark` (default on): an untimed warm-up reply, then a prompt
+  that fills `fill` of the context (default 25 %, within one request's
+  share), built from varied text and counted with Ares' `/tokenize`, with a
+  128-token reply. `runs` is `cold` (nothing from the prompt cache) or
+  `cold_warm` (default; the same prompt again, from the cache). Each run
+  keeps the time to the first token, the read and write rates, the cached
+  tokens and the draft acceptance. The prompt cache of a run is in the
+  job's folder. One run of each kind per candidate; the median of three and
+  the concurrency benchmark are Phase 4.
+- The applied preset is never touched, so putting Ares back is starting the
+  supervised Ares again (only if it was running). No apply snapshot is
+  needed. A failed candidate is recorded and the job goes on; cancel stops
+  after the current step.
+- Jobs are kept in `<state>/tuning/<job>.json`. A job Easy-Ares did not see
+  finish is `interrupted` at the next start; the supervised Ares starts as
+  usual then.
+- Not in this phase: the estimate-driven candidate list (the caller gives
+  the candidates), thermal abort, and creating a tuned configuration.
 
-Lessons from the manual probes, to build in:
-
-- Read load status from the tuning Ares' own `/v1/models` (or Easy-Ares'
-  `/stats` models), never from the public `/v1/models`: that lists
-  favorites only, and a probe waiting on it waited out its timeout on every
-  load.
-- Flash-Next fills its expert tiers during the first replies; time speed
-  only after they settle (the measurements drop the first reply).
-
-Deliver:
-
-- `src/tuning.rs`, job state machine, maintenance mode
-- temporary preset/port, load probing with `LoadRecorder`
-- report storage, SSE progress on `/events` (no new stream; see the
-  connection limit in `handoff.md`), cancel
-- automatic restore/rollback through the apply flow
-
-Acceptance:
+Acceptance (covered by `tuning_probes_candidates_and_puts_ares_back`):
 
 - successful job restores original Ares
 - failed candidate does not abort the whole job
 - cancellation restores original Ares
-- crash during tuning leaves a recoverable state
-- fake-Ares e2e tests cover success, failure, cancel, rollback
+- an unfinished job is marked interrupted at the next start (unit test)
+- clients get 503 and Ares cannot be restarted while a job runs
+
+Checked on real Ares `0a8ffef` (2026-11-29), 27B IQ3_XXS at the 14.8G
+limit: 64K and 90,112 tokens loaded in 9 to 12 s (model file in the page
+cache) and wrote 95.7 tok/s with MTP (49 % of drafts accepted); 256K
+failed with Ares' own reason (about 96,128 tokens fit), and Ares was put
+back. That first version timed reading on a prompt of about 20 tokens
+(344 tok/s, meaningless); the benchmark now fills a share of the context.
+
+With the prompt filling 25 % of the context (same machine, 2026-11-29):
+
+| Candidate | Cold: first token | Reading | Warm: first token | Cached | Writing cold / warm |
+|---|---|---|---|---|---|
+| 64K, q8 | 9.6 s, 16,256 tokens | 1,691 tok/s | 5.0 s | 16,128 | 113 / 92 tok/s |
+| 90K, q8 | 13.9 s, 22,611 tokens | 1,625 tok/s | 0.19 s | 22,528 | 112 / 86 tok/s |
+| 90K, q6 (before K/V was taken out of tuning) | 14.2 s, 22,506 tokens | 1,590 tok/s | 4.3 s | 22,400 | 107 / 76 tok/s |
+
+Two of the three warm runs took 4 to 5 s for about 100 new tokens although
+the cache gave the rest; the cause is not known yet, and it is what a warm
+run is there to show. Repeating the cold request word for word made the
+warm reply identical, so the drafters guessed all of it (257 tok/s, 100 %
+accepted); the two runs now end with different questions that do not copy
+from the text. Writing speed still depends on what is written.
 
 ### Phase 4 — Performance search + profiles
 
@@ -976,7 +1006,7 @@ Implementation order:
 3. ~~recommendation engine + `/configs/recommend`~~ (done)
 4. ~~autofill/reset UI~~ (done)
 5. ~~revisions/trash/undo~~ (done)
-6. tuning job + maintenance mode
+6. ~~tuning job + maintenance mode~~ (done)
 7. search/benchmark/profiles
 8. tuned config creation and comparison
 9. CLI/MCP

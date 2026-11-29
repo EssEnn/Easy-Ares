@@ -78,6 +78,10 @@ pub struct Recommendation {
     /// `measured` when the estimate rests on a load Ares measured.
     pub confidence: String,
     pub warnings: Vec<String>,
+    /// What the user could choose that Easy-Ares does not, such as fewer K/V
+    /// bits for more context.
+    #[serde(default)]
+    pub suggestions: Vec<String>,
     pub hardware: String,
 }
 
@@ -106,13 +110,24 @@ pub struct Inputs<'a> {
     pub cache_dir: String,
     /// Ares' draft-vocabulary files (`<ares>/docs/user/draft-vocab`).
     pub draft_vocab_dir: Option<PathBuf>,
+    /// The K/V format set on the configuration: the user's choice, kept.
+    /// None: q8.
+    pub kv: Option<String>,
+}
+
+/// Bits of a K/V format, for comparing them.
+fn kv_bits(format: &str) -> u32 {
+    match format {
+        "f16" => 16,
+        other => other.trim_start_matches('q').parse().unwrap_or(8),
+    }
 }
 
 fn gib(bytes: u64) -> String {
     memory::gib(bytes)
 }
 
-fn tokens(n: u64) -> String {
+pub(crate) fn tokens(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -393,6 +408,9 @@ pub fn recommend_facts(
     let estimate_with = |options: &BTreeMap<String, Value>| {
         memory::estimate_facts(model, facts, options, inputs.base, inputs.env)
     };
+    // The K/V format changes how the model answers, so it is never tuned:
+    // the one set on the configuration (the user's choice), else q8.
+    let kv: &str = inputs.kv.as_deref().unwrap_or("q8");
     let mut chosen: Option<(&str, u64, String)> = None;
     // What the model takes before context, and what Ares may plan, from the
     // last format tried: for the warning when nothing fits.
@@ -410,7 +428,7 @@ pub fn recommend_facts(
         );
     } else if moe {
         let mut trial = plan.options.clone();
-        trial.insert("kv".into(), json!("q8"));
+        trial.insert("kv".into(), json!(kv));
         let e = estimate_with(&trial);
         let limit = e
             .context
@@ -419,7 +437,7 @@ pub fn recommend_facts(
             .unwrap_or(facts.trained_context);
         let context = facts.trained_context.min(131_072).min(limit) / 1024 * 1024;
         chosen = Some((
-            "q8",
+            kv,
             context,
             format!(
                 "Flash-Next keeps the first pages of K and V in VRAM and the rest in RAM, so RAM sets the length; {} tokens leaves the expert tier most of the RAM budget.",
@@ -427,54 +445,61 @@ pub fn recommend_facts(
             ),
         ));
     } else {
-        for kv in ["q8", "q6", "q4"] {
-            let mut trial = plan.options.clone();
-            trial.insert("kv".into(), json!(kv));
-            let e = estimate_with(&trial);
-            let Some(context) = safe_context(&e) else {
-                continue;
-            };
-            let per_1000 = e.context.as_ref().map_or(0, |c| c.per_1000_tokens);
-            let fixed = e
-                .vram
+        let mut trial = plan.options.clone();
+        trial.insert("kv".into(), json!(kv));
+        let e = estimate_with(&trial);
+        let per_1000 = e.context.as_ref().map_or(0, |c| c.per_1000_tokens);
+        let fixed = e
+            .vram
+            .as_ref()
+            .map_or(0, |v| v.used)
+            .saturating_sub(per_1000 * e.context.as_ref().map_or(0, |c| c.used) / 1000);
+        fixed_and_budget = e.vram.as_ref().and_then(|v| v.budget).map(|b| (fixed, b));
+        let context = safe_context(&e).unwrap_or(0);
+        let reason = format!(
+            "The most context that fits with 512 MiB to spare: {} of model and buffers plus {} per 1000 tokens in {kv}{}.",
+            gib(fixed),
+            gib(per_1000),
+            e.vram
                 .as_ref()
-                .map_or(0, |v| v.used)
-                .saturating_sub(per_1000 * e.context.as_ref().map_or(0, |c| c.used) / 1000);
-            fixed_and_budget = e.vram.as_ref().and_then(|v| v.budget).map(|b| (fixed, b));
-            let reason = format!(
-                "The most context that fits with 512 MiB to spare: {} of model and buffers plus {} per 1000 tokens in {kv}{}.",
-                gib(e
-                    .vram
-                    .as_ref()
-                    .map_or(0, |v| v.used)
-                    .saturating_sub(per_1000 * e.context.as_ref().map_or(0, |c| c.used) / 1000)),
-                gib(per_1000),
-                e.vram
-                    .as_ref()
-                    .and_then(|v| v.budget)
-                    .map(|b| format!(", under the {} Ares may plan", gib(b)))
-                    .unwrap_or_default()
-            );
-            let enough = context >= 32_768 || kv == "q4";
-            if chosen.as_ref().is_none_or(|(_, best, _)| context > *best) {
-                chosen = Some((kv, context, reason));
-            }
-            if enough {
-                break;
-            }
+                .and_then(|v| v.budget)
+                .map(|b| format!(", under the {} Ares may plan", gib(b)))
+                .unwrap_or_default()
+        );
+        chosen = Some((kv, context, reason));
+        // Fewer bits would hold more context, but they change how the model
+        // answers: that stays the user's choice. Say what it would give.
+        let fewer: Vec<String> = ["q6", "q4"]
+            .into_iter()
+            .filter(|f| kv_bits(f) < kv_bits(kv))
+            .filter_map(|f| {
+                let mut trial = plan.options.clone();
+                trial.insert("kv".into(), json!(f));
+                let more = safe_context(&estimate_with(&trial))?.min(facts.trained_context);
+                (more >= context + 4096).then(|| format!("{f} about {} tokens", tokens(more)))
+            })
+            .collect();
+        if !fewer.is_empty() && context < facts.trained_context {
+            rec.suggestions.push(format!(
+                "More context fits with K and V in fewer bits: {} (against {} in {kv}). Fewer bits change how the model answers, so Easy-Ares does not choose them; set Context precision yourself if you want the longer context.",
+                fewer.join(", "),
+                tokens(context)
+            ));
         }
     }
     if let Some((kv, context, reason)) = chosen {
-        plan.set(
-            "kv",
-            json!(kv),
-            match kv {
-                "q8" => "q8 keeps the context almost exact at half the memory of f16.".into(),
-                _ => format!(
-                    "q8 leaves less than 32K tokens of context on this card; {kv} stores it in fewer bits, with a small loss of accuracy."
-                ),
-            },
-        );
+        if inputs.kv.is_some() {
+            omitted.insert(
+                "kv".into(),
+                format!("Your choice ({kv}): the context is sized for it. Easy-Ares never changes the K/V format, because it changes how the model answers."),
+            );
+        } else {
+            plan.set(
+                "kv",
+                json!(kv),
+                "q8, the default: it keeps the context almost exact at half the memory of f16. Fewer bits fit more context but change how the model answers, so that is yours to choose.".into(),
+            );
+        }
         if context >= 4096 {
             plan.set("context", json!(context), reason);
             let max_tokens = (context / 4).min(32_768) / 1024 * 1024;
@@ -489,11 +514,11 @@ pub fn recommend_facts(
         } else {
             rec.warnings.push(match fixed_and_budget {
                 Some((fixed, budget)) => format!(
-                    "This model is too large for this card: before any context it takes about {} of the {} Ares may plan, so even with the context in q4 less than 4,096 tokens fit with 512 MiB to spare. Use a smaller quantization, or raise the VRAM limit in Settings.",
+                    "This model is too large for this card: before any context it takes about {} of the {} Ares may plan, so with the context in {kv} less than 4,096 tokens fit with 512 MiB to spare. Use a smaller quantization, or raise the VRAM limit in Settings.",
                     gib(fixed),
                     gib(budget)
                 ),
-                None => "This model is too large for this card: less than 4,096 tokens of context fit even in q4.".into(),
+                None => format!("This model is too large for this card: less than 4,096 tokens of context fit in {kv}."),
             });
         }
     }
@@ -606,6 +631,10 @@ mod tests {
     }
 
     fn plan_for(vram_mib: u64, build: Option<&Build>) -> Recommendation {
+        plan_with_kv(vram_mib, build, None)
+    }
+
+    fn plan_with_kv(vram_mib: u64, build: Option<&Build>, kv: Option<&str>) -> Recommendation {
         let reading = memory::GpuReading {
             index: 0,
             name: "test card".into(),
@@ -660,6 +689,7 @@ mod tests {
             base: None,
             cache_dir: "~/.cache/ares-prompts".into(),
             draft_vocab_dir: None,
+            kv: kv.map(str::to_owned),
         };
         let model = Path::new("/m/Qwen3.8-27B-UD-IQ3_XXS.gguf");
         recommend_facts(model, &qwen27b(), &inputs, Recommendation::default())
@@ -710,6 +740,31 @@ mod tests {
             );
         }
         assert_eq!(mid.options["drafters"], json!(["mtp"]));
+    }
+
+    #[test]
+    fn the_kv_format_is_q8_or_the_users_and_fewer_bits_are_only_suggested() {
+        // No choice: q8, with a suggestion of what fewer bits would give.
+        let plan = plan_for(16 * 1024, None);
+        assert_eq!(plan.options["kv"], "q8");
+        let q8 = plan.options["context"].as_u64().unwrap();
+        assert!(
+            plan.suggestions
+                .iter()
+                .any(|s| s.contains("q6") && s.contains("q4")),
+            "{:?}",
+            plan.suggestions
+        );
+        // The user chose q6: kept, not marked as recommended, context sized
+        // for it.
+        let plan = plan_with_kv(16 * 1024, None, Some("q6"));
+        assert!(!plan.options.contains_key("kv"));
+        assert!(plan.omitted["kv"].contains("Your choice"));
+        assert!(plan.options["context"].as_u64().unwrap() > q8);
+        assert!(plan.suggestions.iter().all(|s| !s.contains("q6 about")));
+        // Even a card too small for q8 is not switched to fewer bits.
+        let small = plan_for(12 * 1024, None);
+        assert_eq!(small.options.get("kv"), Some(&json!("q8")));
     }
 
     #[test]

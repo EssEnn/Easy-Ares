@@ -117,8 +117,8 @@ started, like a build that fails at startup.
 
 ## Next feature
 
-Auto-tune Phases 1 and 2 are done; Phase 3 (tuning jobs) is next. Before
-starting it, read:
+Auto-tune Phases 1 to 3 are done; Phase 4 (candidate search, ranking,
+profiles) is next. Before starting it, read:
 
 - [auto-tune.md](auto-tune.md) — specification and phased plan; section 17
   says what exists and what is left

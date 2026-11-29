@@ -130,6 +130,75 @@ impl AresClient {
         Ok(())
     }
 
+    /// One fixed generation for measuring speed: `temperature 0`, a reply of
+    /// exactly `max_tokens` (`ignore_eos`). `cache_prompt` decides whether
+    /// the prompt may start from, and is kept in, the prompt cache. Returns
+    /// Ares' reply, whose `timings` hold the token counts and rates.
+    pub async fn benchmark(
+        &self,
+        model: &str,
+        prompt: &str,
+        max_tokens: u32,
+        cache_prompt: bool,
+    ) -> Result<Value> {
+        let response = self
+            .post("/v1/chat/completions")
+            .json(&serde_json::json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": prompt }],
+                "max_tokens": max_tokens,
+                "temperature": 0,
+                "ignore_eos": true,
+                "cache_prompt": cache_prompt,
+                "stream": false,
+            }))
+            .timeout(Duration::from_secs(1800))
+            .send()
+            .await
+            .context("calling Ares /v1/chat/completions")?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            anyhow::bail!("Ares /v1/chat/completions returned {status}: {text}");
+        }
+        serde_json::from_str(&text).context("reading the Ares reply")
+    }
+
+    /// How many tokens a one-message chat prompt is for `model`, with its
+    /// chat template (Ares' `/tokenize` with `messages`).
+    pub async fn count_prompt_tokens(&self, model: &str, prompt: &str) -> Result<u64> {
+        let response = self
+            .post("/tokenize")
+            .json(&serde_json::json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": prompt }],
+            }))
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .context("calling Ares /tokenize")?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            anyhow::bail!("Ares /tokenize returned {status}: {text}");
+        }
+        let value: Value = serde_json::from_str(&text).context("reading Ares /tokenize")?;
+        value
+            .get("tokens")
+            .and_then(Value::as_array)
+            .map(|t| t.len() as u64)
+            .context("Ares /tokenize answered without tokens")
+    }
+
+    /// A client for an Ares on another address, such as a tuning run.
+    pub fn at(&self, address: &str) -> Self {
+        Self {
+            http: self.http.clone(),
+            base: format!("http://{address}"),
+            api_key: self.api_key.clone(),
+        }
+    }
+
     pub async fn unload(&self, model: &str) -> Result<()> {
         let response = self
             .post("/models/unload")

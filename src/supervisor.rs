@@ -320,36 +320,7 @@ impl Supervisor {
             format!("starting {} {}", binary.display(), args.join(" ")),
         );
 
-        let mut command = tokio::process::Command::new(&binary);
-        command
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        command.env_remove("ARES_LISTEN_FD");
-        command.env_remove("ARES_CONFIG");
-        command.env_remove("ARES_MODELS_PRESET");
-        if !data.ares.log.level.trim().is_empty() {
-            command.env("RUST_LOG", data.ares.log.level.trim());
-        }
-        for (key, value) in &data.ares.env {
-            command.env(key, value);
-        }
-        if !data.ares.working_dir.trim().is_empty() {
-            command.current_dir(&data.ares.working_dir);
-        }
-        #[cfg(unix)]
-        unsafe {
-            command.pre_exec(|| {
-                // A new session makes the whole Ares tree one process group,
-                // and the parent-death signal keeps it from surviving a
-                // crashed Easy-Ares.
-                libc::setsid();
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            });
-        }
-
+        let mut command = ares_command(&binary, &args, &data);
         let mut child = command.spawn().context("spawning Ares")?;
         let pid = child.id();
         self.inner.builds.run_started(&build_id);
@@ -550,6 +521,46 @@ impl Supervisor {
     }
 }
 
+/// The Ares command with the environment Easy-Ares gives it, its output
+/// piped, in a session of its own that dies with Easy-Ares. Used for the
+/// supervised Ares and for tuning runs.
+pub(crate) fn ares_command(
+    binary: &std::path::Path,
+    args: &[String],
+    data: &crate::store::FileData,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    command.env_remove("ARES_LISTEN_FD");
+    command.env_remove("ARES_CONFIG");
+    command.env_remove("ARES_MODELS_PRESET");
+    if !data.ares.log.level.trim().is_empty() {
+        command.env("RUST_LOG", data.ares.log.level.trim());
+    }
+    for (key, value) in &data.ares.env {
+        command.env(key, value);
+    }
+    if !data.ares.working_dir.trim().is_empty() {
+        command.current_dir(&data.ares.working_dir);
+    }
+    #[cfg(unix)]
+    unsafe {
+        command.pre_exec(|| {
+            // A new session makes the whole Ares tree one process group,
+            // and the parent-death signal keeps it from surviving a
+            // crashed Easy-Ares.
+            libc::setsid();
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    command
+}
+
 async fn wait_exit(sup: &Supervisor, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < deadline {
@@ -561,7 +572,7 @@ async fn wait_exit(sup: &Supervisor, timeout: Duration) -> bool {
     sup.state().pid.is_none()
 }
 
-fn signal(pid: u32, sig: i32) -> std::io::Result<()> {
+pub(crate) fn signal(pid: u32, sig: i32) -> std::io::Result<()> {
     let result = unsafe { libc::kill(-(pid as i32), sig) };
     if result == 0 {
         return Ok(());

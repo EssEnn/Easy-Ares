@@ -16,6 +16,7 @@ pub mod state;
 pub mod stats;
 pub mod store;
 pub mod supervisor;
+pub mod tuning;
 pub mod util;
 pub mod web;
 

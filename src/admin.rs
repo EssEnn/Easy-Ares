@@ -74,6 +74,9 @@ pub fn router() -> Router<AppState> {
         .route("/ares/stop", post(stop_ares))
         .route("/ares/restart", post(restart_ares))
         .route("/ares/builds", get(list_builds))
+        .route("/tuning/jobs", get(list_tuning_jobs).post(start_tuning_job))
+        .route("/tuning/jobs/{id}", get(get_tuning_job))
+        .route("/tuning/jobs/{id}/cancel", post(cancel_tuning_job))
         .route("/ares/builds/{id}", put(edit_build).delete(delete_build))
         .route("/ares/builds/{id}/activate", post(activate_build))
         .route("/doctor", get(doctor))
@@ -210,6 +213,7 @@ async fn status(State(state): State<AppState>) -> Response {
         "process": state.supervisor.state(),
         "active": data.active,
         "pending": data.pending(),
+        "tuning": state.tuning.running().map(|j| json!({ "id": j.id, "stage": j.stage, "base_config_id": j.base_config_id })),
         "configs": data.configs.len(),
         "favorites": data.configs.iter().filter(|c| c.favorite).count(),
         "applied_at": data.applied.as_ref().map(|a| a.at),
@@ -610,6 +614,9 @@ async fn activate_config(
     Path(id): Path<String>,
     Json(request): Json<ActivateRequest>,
 ) -> Response {
+    if let Some(busy) = tuning_busy(&state) {
+        return busy;
+    }
     let data = state.store.snapshot();
     let Some(config) = data.config(&id) else {
         return json_error(StatusCode::NOT_FOUND, "config not found");
@@ -670,6 +677,9 @@ async fn activate_config(
 }
 
 async fn load_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if let Some(busy) = tuning_busy(&state) {
+        return busy;
+    }
     let data = state.store.snapshot();
     if !data.applied_contains(&id) {
         return json_error(StatusCode::CONFLICT, "apply the configuration first");
@@ -756,6 +766,9 @@ struct ApplyRequest {
 }
 
 async fn apply(State(state): State<AppState>, Json(request): Json<ApplyRequest>) -> Response {
+    if let Some(busy) = tuning_busy(&state) {
+        return busy;
+    }
     let operation = state.start_operation("apply", request.config_id.clone());
     let state2 = state.clone();
     let operation2 = operation.clone();
@@ -1328,6 +1341,9 @@ async fn validate_ares(Json(request): Json<ValidateRequest>) -> Response {
 }
 
 async fn start_ares(State(state): State<AppState>) -> Response {
+    if let Some(busy) = tuning_busy(&state) {
+        return busy;
+    }
     match state.supervisor.start().await {
         Ok(()) => {
             Json(json!({ "success": true, "process": state.supervisor.state() })).into_response()
@@ -1337,6 +1353,9 @@ async fn start_ares(State(state): State<AppState>) -> Response {
 }
 
 async fn stop_ares(State(state): State<AppState>) -> Response {
+    if let Some(busy) = tuning_busy(&state) {
+        return busy;
+    }
     match state.supervisor.stop().await {
         Ok(()) => {
             Json(json!({ "success": true, "process": state.supervisor.state() })).into_response()
@@ -1346,6 +1365,9 @@ async fn stop_ares(State(state): State<AppState>) -> Response {
 }
 
 async fn restart_ares(State(state): State<AppState>) -> Response {
+    if let Some(busy) = tuning_busy(&state) {
+        return busy;
+    }
     match state.supervisor.restart().await {
         Ok(()) => {
             Json(json!({ "success": true, "process": state.supervisor.state() })).into_response()
@@ -1648,6 +1670,9 @@ async fn applied_history(State(state): State<AppState>) -> Response {
 /// (stop, install, start, roll back on failure). The saved configurations
 /// are left as they are; they show as not applied when they differ.
 async fn restore_applied(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
+    if let Some(busy) = tuning_busy(&state) {
+        return busy;
+    }
     let Some(snapshot) = state.history.apply_snapshot(id) else {
         return json_error(StatusCode::NOT_FOUND, "no such earlier apply");
     };
@@ -1735,6 +1760,9 @@ async fn refresh_hardware(State(state): State<AppState>) -> Response {
 #[derive(Debug, Deserialize)]
 struct RecommendRequest {
     model: String,
+    /// The K/V format set on the configuration, kept as the user's choice.
+    #[serde(default)]
+    kv: Option<String>,
 }
 
 /// Ares' draft-vocabulary files, beside its source tree:
@@ -1790,6 +1818,7 @@ async fn recommend_config(
             base: base.as_deref(),
             cache_dir,
             draft_vocab_dir: vocab,
+            kv: request.kv.clone().filter(|k| !k.trim().is_empty()),
         };
         let recommendation = crate::recommend::recommend(&model, &inputs);
         let kept = recommendation.keep();
@@ -2007,6 +2036,9 @@ async fn delete_build(
 /// the applied configurations or server settings use is refused before Ares
 /// is stopped; a build that then fails to start is not rolled back.
 async fn activate_build(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if let Some(busy) = tuning_busy(&state) {
+        return busy;
+    }
     let operation = state.start_operation("switch-build", None);
     let state2 = state.clone();
     let operation2 = operation.clone();
@@ -2090,4 +2122,59 @@ async fn do_switch_build(state: &AppState, target: &str) -> anyhow::Result<Strin
         )
     })?;
     Ok(format!("Switched to {name}"))
+}
+
+// ---------------------------------------------------------------------------
+// Tuning jobs (docs/auto-tune.md section 12, Phase 3)
+
+/// While a tuning job has Ares, nothing else may start or restart it.
+fn tuning_busy(state: &AppState) -> Option<Response> {
+    state.tuning.busy().then(|| {
+        json_error(
+            StatusCode::CONFLICT,
+            "a tuning job is using Ares; wait for it or cancel it first",
+        )
+    })
+}
+
+async fn start_tuning_job(
+    State(state): State<AppState>,
+    Json(request): Json<crate::tuning::JobRequest>,
+) -> Response {
+    match crate::tuning::start(&state, request).await {
+        Ok(id) => (StatusCode::ACCEPTED, Json(json!({ "job_id": id }))).into_response(),
+        Err(error) => {
+            let message = format!("{error:#}");
+            let code = if message.contains("already running") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_error(code, &message)
+        }
+    }
+}
+
+async fn list_tuning_jobs(State(state): State<AppState>) -> Response {
+    Json(json!({
+        "jobs": state.tuning.jobs(),
+        "running": state.tuning.running().map(|j| j.id),
+    }))
+    .into_response()
+}
+
+async fn get_tuning_job(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.tuning.job(&id) {
+        Some(job) => Json(job).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "tuning job not found"),
+    }
+}
+
+async fn cancel_tuning_job(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if state.tuning.cancel(&id) {
+        Json(json!({ "success": true, "note": "the job stops after the current step and puts Ares back" }))
+            .into_response()
+    } else {
+        json_error(StatusCode::CONFLICT, "that job is not running")
+    }
 }

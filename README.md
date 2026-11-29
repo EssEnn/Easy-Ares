@@ -47,6 +47,9 @@ How to use every page is in the [dashboard guide](docs/dashboard.md).
   fits, drafter, image projector, prompt cache and, for Flash-Next, the RAM
   budget. Each field says why, and resets to it. Sampling and chat settings
   are never touched.
+- **Test loads** — load a configuration with other context, K/V or parallel
+  settings on the real Ares and see what each took and how fast it ran;
+  Ares is put back afterwards.
 - **Undo** — undo and redo while editing, the last 20 saved versions of
   each configuration, a 30-day trash for deleted ones, and undo of the last
   5 applies.
@@ -267,7 +270,7 @@ See `AGENTS.md` and `docs/development.md`.
 - [Research: memory measurements](docs/research/memory-measurements.md)
 - [Ares compatibility](docs/ares-compatibility.md)
 - [Development](docs/development.md)
-- [Auto-tune and safe defaults — Phases 1–2 done, tuning planned](docs/auto-tune.md)
+- [Auto-tune and safe defaults — Phases 1–3 done, search planned](docs/auto-tune.md)
 - [Ares builds and config compatibility — Phases A–B done, rest proposed](docs/ares-builds.md)
 - [Handoff](docs/handoff.md)
 - [Agent notes](AGENTS.md)
@@ -275,14 +278,14 @@ See `AGENTS.md` and `docs/development.md`.
 ## Roadmap
 
 Done: build detection (per-build options), kept Ares builds with
-switching, hardware-aware recommended settings with autofill and reset, and
-undo for edits, saves, deletes and applies.
+switching, hardware-aware recommended settings with autofill and reset, undo for edits, saves, deletes and
+applies, and tuning jobs (test loads).
 
 Next:
 
-- Auto-tune jobs: load candidate settings, measure memory and speed, and
+- Auto-tune search: choose candidates from the estimate, rank them and
   create a tuned configuration ([docs/auto-tune.md](docs/auto-tune.md),
-  Phases 3 and 4)
+  Phase 4)
 - Config compatibility across builds: flag configs a new build breaks and
   offer migrations ([docs/ares-builds.md](docs/ares-builds.md), Phases C
   and D)
