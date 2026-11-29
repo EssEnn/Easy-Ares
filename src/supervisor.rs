@@ -134,7 +134,14 @@ impl Supervisor {
 
     pub async fn start(&self) -> Result<()> {
         let _guard = self.inner.op.lock().await;
+        self.reset_crashes();
         self.start_locked().await
+    }
+
+    /// A start someone asked for begins a new count of unexpected exits, so a
+    /// limit reached earlier does not keep the next crash from restarting.
+    fn reset_crashes(&self) {
+        self.set_state(|state| state.restarts = 0);
     }
 
     pub async fn stop(&self) -> Result<()> {
@@ -144,6 +151,7 @@ impl Supervisor {
 
     pub async fn restart(&self) -> Result<()> {
         let _guard = self.inner.op.lock().await;
+        self.reset_crashes();
         self.stop_locked().await?;
         self.start_locked().await
     }
@@ -154,6 +162,7 @@ impl Supervisor {
     /// start it again.
     pub async fn apply(&self, new_preset: &str) -> Result<()> {
         let _guard = self.inner.op.lock().await;
+        self.reset_crashes();
         let paths = &self.inner.store.paths;
         let old = std::fs::read_to_string(&paths.preset).ok();
 
@@ -320,12 +329,13 @@ impl Supervisor {
                 let exit = child.wait().await;
                 let code = exit.as_ref().ok().and_then(|s| s.code());
                 let success = exit.as_ref().map(|s| s.success()).unwrap_or(false);
-                let (desired, stopping, restarts, auto_restart, max_restarts) = {
+                let (desired, stopping, was_running, started_at, auto_restart, max_restarts) = {
                     let state = sup.inner.state.read().unwrap();
                     (
                         state.desired,
                         state.status == "stopping",
-                        state.restarts,
+                        state.status == "running",
+                        state.started_at,
                         sup.inner.store.snapshot().ares.auto_restart,
                         sup.inner.store.snapshot().ares.max_restarts,
                     )
@@ -340,21 +350,24 @@ impl Supervisor {
                         if stopping { " (stop requested)" } else { "" }
                     ))
                 };
+                let ran_secs = started_at.map_or(0, |at| now_secs().saturating_sub(at));
+                let mut crashes = 0;
                 sup.set_state(|state| {
                     state.pid = None;
                     state.last_exit = code;
                     state.status = if stopping { "stopped" } else { "failed" }.into();
                     state.last_error = error.clone();
                     if !stopping && desired {
-                        state.restarts = state.restarts.saturating_add(1);
+                        state.restarts = crashes_after_exit(state.restarts, ran_secs, was_running);
                     }
+                    crashes = state.restarts;
                 });
                 sup.append_log(
                     "easy-ares",
                     error.clone().unwrap_or_else(|| "Ares stopped".into()),
                 );
-                if desired && !stopping && auto_restart && restarts < max_restarts {
-                    let delay = Duration::from_secs(1u64 << restarts.min(5));
+                if desired && !stopping && auto_restart && crashes <= max_restarts {
+                    let delay = Duration::from_secs(1u64 << crashes.saturating_sub(1).min(5));
                     tokio::time::sleep(delay).await;
                     // Auto-restart is driven by the supervisor's watchdog task,
                     // not by this monitor: the monitor has already moved the
@@ -494,5 +507,35 @@ fn signal(pid: u32, sig: i32) -> std::io::Result<()> {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
+    }
+}
+
+/// A run that stayed up this long counts as recovered: its crash starts the
+/// count, and the back-off, again from one.
+const STABLE_RUN_SECS: u64 = 300;
+
+/// The number of unexpected exits in a row after one more, given how long the
+/// run that just ended lasted and whether it had become healthy.
+fn crashes_after_exit(previous: u32, ran_secs: u64, was_running: bool) -> u32 {
+    if was_running && ran_secs >= STABLE_RUN_SECS {
+        1
+    } else {
+        previous.saturating_add(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stable_run_starts_the_crash_count_again() {
+        // Crashes during or soon after a start add up.
+        assert_eq!(crashes_after_exit(0, 3, false), 1);
+        assert_eq!(crashes_after_exit(4, 20, true), 5);
+        assert_eq!(crashes_after_exit(9, STABLE_RUN_SECS, false), 10);
+        // A healthy run of five minutes or more counts as recovered.
+        assert_eq!(crashes_after_exit(9, STABLE_RUN_SECS, true), 1);
+        assert_eq!(crashes_after_exit(u32::MAX, 10, true), u32::MAX);
     }
 }

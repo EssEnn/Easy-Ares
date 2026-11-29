@@ -423,6 +423,71 @@ async fn apply_installs_a_missing_preset_even_when_nothing_changed() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+async fn wait_for(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while !done() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_restarts_stop_at_the_limit_and_a_manual_start_counts_again() {
+    let (store, home) = fake_store(false);
+    store
+        .update(|data| {
+            data.ares.auto_restart = true;
+            data.ares.max_restarts = 1;
+            Ok(())
+        })
+        .unwrap();
+    // Every run of the fake crashes shortly after it reports healthy.
+    let model = home.join("model.gguf");
+    std::fs::write(
+        &store.paths.preset,
+        format!(
+            "[test-model]\nmodel = {}\nfake-crash-after = 1200\n",
+            model.display()
+        ),
+    )
+    .unwrap();
+    let state = AppState::new(store.clone());
+    let sup = state.supervisor.clone();
+
+    sup.start().await.expect("start fake Ares");
+    let first = sup.state().pid;
+    // One crash is within the limit and is restarted; the second is not.
+    wait_for("the crash restart", 20, || {
+        let s = sup.state();
+        s.restarts == 1 && s.pid.is_some() && s.pid != first
+    })
+    .await;
+    wait_for("the limit", 20, || {
+        let s = sup.state();
+        s.restarts == 2 && s.pid.is_none()
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(sup.state().pid.is_none(), "restarted past the limit");
+    assert_eq!(sup.state().status, "failed");
+
+    // Starting it by hand begins a new count, so its crash restarts again.
+    sup.start().await.expect("manual start");
+    assert_eq!(sup.state().restarts, 0);
+    let manual = sup.state().pid;
+    wait_for("a restart after the manual start", 20, || {
+        let s = sup.state();
+        s.restarts == 1 && s.pid.is_some() && s.pid != manual
+    })
+    .await;
+
+    sup.stop().await.unwrap();
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// Calls one MCP tool and returns `(is_error, parsed text)`.
 async fn mcp_tool(
     server: &easy_ares::mcp::McpServer,

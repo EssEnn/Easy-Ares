@@ -39,7 +39,7 @@ extra_args = []
 startup_timeout_seconds = 30
 graceful_stop_seconds = 60
 auto_restart = true
-max_restarts = 10                 # unexpected exits since Easy-Ares started; not reset
+max_restarts = 10                 # unexpected exits in a row; reset after 5 healthy minutes or a manual start
 preload_active = true
 start_on_launch = true
 

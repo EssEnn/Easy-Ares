@@ -109,6 +109,18 @@ async fn main() {
     let unhealthy = models
         .iter()
         .any(|m| m.options.get("fake-unhealthy").is_some_and(|v| v == "true"));
+    // `fake-crash-after = <ms>` makes the process exit with code 1 that long
+    // after it starts, which exercises the crash-restart path.
+    if let Some(ms) = models
+        .iter()
+        .find_map(|m| m.options.get("fake-crash-after")?.parse::<u64>().ok())
+    {
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            eprintln!("fake-ares: crashing on purpose");
+            std::process::exit(1);
+        });
+    }
     if models.is_empty() {
         models.push(Model {
             id: "fake".into(),

@@ -126,7 +126,9 @@ Details:
 - starts Ares in its own session (`setsid`) and sets a parent-death signal
 - captures stdout/stderr into a bounded ring buffer and a broadcast stream
 - waits for `/health` until the startup timeout
-- marks unexpected exits failed and restarts with exponential backoff
+- marks unexpected exits failed and restarts with exponential backoff, up to
+  `max_restarts` exits in a row; a run that stayed healthy for five minutes,
+  or a start, restart or apply by hand, starts the count again
 - stops with `SIGTERM`, waits for the graceful timeout, signals again, then
   sends `SIGKILL`
 - auto-restart is driven by a dedicated watchdog task, not the child monitor
