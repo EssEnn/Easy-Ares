@@ -143,13 +143,13 @@ the log stream on the Logs page, and closes both after 15 seconds in the
 background. Six tabs shown side by side at once would still use them all.
 Do not add another always-open stream; carry new live data on `/events`.
 
-### Apply shortcut with a missing preset
+### Apply shortcut
 
-`do_apply` skips the restart when the rendered preset's hash matches the
-last applied one. If `state/preset.ini` is missing (for example a settings
-file copied to a new data directory), the shortcut then fails to start Ares
-with "no applied configuration". `force: true` works around it; the
-shortcut should also check the preset file on disk.
+`do_apply` skips the restart only when the rendered preset matches both the
+last applied hash and `state/preset.ini` on disk. Without the second check a
+missing preset file (settings copied to a new data directory) made Apply
+fail with "no applied configuration"; the e2e test
+`apply_installs_a_missing_preset_even_when_nothing_changed` covers it.
 
 ## How to run and verify
 

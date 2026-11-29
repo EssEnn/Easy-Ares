@@ -741,7 +741,12 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
     }
     let preset_text = preset::render_preset_for_ares(&data)?;
     let hash = preset::preset_hash(&preset_text);
-    let already = data.applied.as_ref().is_some_and(|a| a.preset_hash == hash);
+    // Skipping the restart is only safe when Ares' preset file on disk is this
+    // preset too. Without it (settings copied to a new data directory, or the
+    // file removed) Ares cannot start, so take the full apply.
+    let installed = std::fs::read_to_string(&state.store.paths.preset)
+        .is_ok_and(|text| preset::preset_hash(&text) == hash);
+    let already = installed && data.applied.as_ref().is_some_and(|a| a.preset_hash == hash);
     if already && !request.force {
         state.store.update(|data| {
             data.applied = Some(crate::store::Applied {

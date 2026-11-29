@@ -57,6 +57,7 @@ cargo test --all-features
 
 The same file also tests the apply rollback paths: Ares rejecting the new
 preset, a startup timeout, and a failed first apply with nothing to restore.
+It also checks that an unchanged apply still installs a missing preset file.
 
 It does not need a GPU.
 

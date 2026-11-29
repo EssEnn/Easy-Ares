@@ -394,6 +394,35 @@ async fn failed_first_apply_leaves_no_preset_behind() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_installs_a_missing_preset_even_when_nothing_changed() {
+    let (store, home) = fake_store(false);
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let mcp = easy_ares::mcp::McpServer::new(easy_ares::mcp::Target { base, token: None });
+
+    let (error, first) = mcp_tool(&mcp, "apply", serde_json::json!({})).await;
+    assert!(!error, "{first}");
+    assert_eq!(first["status"], "done", "{first}");
+    state.supervisor.stop().await.unwrap();
+
+    // The same configurations, but Ares' preset file is gone, as when the
+    // settings file is copied to a new data directory.
+    std::fs::remove_file(&store.paths.preset).unwrap();
+    let (error, second) = mcp_tool(&mcp, "apply", serde_json::json!({})).await;
+    assert!(!error, "{second}");
+    assert_eq!(second["status"], "done", "{second}");
+    assert!(
+        store.paths.preset.exists(),
+        "the preset was not written again"
+    );
+    assert_eq!(state.supervisor.state().status, "running");
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// Calls one MCP tool and returns `(is_error, parsed text)`.
 async fn mcp_tool(
     server: &easy_ares::mcp::McpServer,
