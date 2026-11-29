@@ -79,6 +79,11 @@ Ares is experimental. Keep its surface isolated.
    control, default, summary, help, choices, restart behavior).
    Configuration options are advanced (hidden by default) unless wrapped in
    `basic!`; keep `basic!` for settings most users change.
+   The dashboard shows the text as written: `summary` is one plain sentence
+   under the label, `help` (when to change it, units, limits) and `default`
+   go in the tooltip. Follow the rules at the top of `OPTIONS` and the Ares
+   option reference, not the clipped style of `ares --help`; a test checks
+   the summary shape.
 2. If it has a non-trivial type, extend `options::validate_value`.
 3. Add preset rendering if it is special (paths, repeated `chat-var`, list
    joining, JSON).

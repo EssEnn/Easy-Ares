@@ -296,11 +296,11 @@ Returns every catalogued Ares option with:
 {
   "key": "context",
   "flag": "--context",
-  "label": "Context",
-  "group": "Sequence state",
+  "label": "Context length",
+  "group": "Context and parallel requests",
   "scope": "model",
   "control": "number",
-  "default": "model or free VRAM",
+  "default": "the model's own, as far as VRAM allows",
   "summary": "...",
   "help": "...",
   "choices": [],
@@ -309,6 +309,9 @@ Returns every catalogued Ares option with:
   "restart": "model load"
 }
 ```
+
+The response also has `groups`, the display order, and `group_notes`, a one-line
+explanation per group that the dashboard shows under its heading.
 
 `advanced` is true for every configuration option not marked as an everyday
 setting; the dashboard hides those unless asked. Server options are never

@@ -979,6 +979,7 @@ async fn get_options() -> Response {
     Json(json!({
         "options": options::OPTIONS,
         "groups": options::group_order(),
+        "group_notes": options::group_notes(),
     }))
     .into_response()
 }

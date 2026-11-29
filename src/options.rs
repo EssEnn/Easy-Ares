@@ -116,6 +116,12 @@ macro_rules! basic {
     };
 }
 
+// Text rules for this table, which the dashboard shows as written:
+// - label: a short name in plain words.
+// - summary: one sentence on what the setting does, shown under the label.
+// - help: when to change it, units, limits and side effects, in the tooltip.
+// - default: what Ares does when the setting is left empty, in plain words.
+// Facts follow the Ares option reference (`docs/user/options.md` in Ares).
 pub static OPTIONS: &[OptionSpec] = &[
     // Identity and preset-only keys.
     basic!(opt!(
@@ -126,8 +132,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         Preset,
         Path,
         "required",
-        "The GGUF model file to serve; any part of a split model.",
-        "The GGUF model file served under this configuration. A split model may name any of its parts."
+        "The GGUF model file this configuration serves.",
+        "For a model split into several files, choose any one of its parts."
     )),
     opt!(
         "aliases",
@@ -137,8 +143,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         Preset,
         List,
         "none",
-        "More model ids this configuration answers to.",
-        "More ids requests may use, separated by commas. Ares lists them on the model."
+        "Other names clients can use to request this model.",
+        "Separate names with commas, for example default, qwen. A name may not be used by another configuration."
     ),
     opt!(
         "load-on-startup",
@@ -147,200 +153,205 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Identity",
         Preset,
         Toggle,
-        "false",
-        "Load this model when Ares starts instead of at its first request.",
-        "When enabled, Ares begins loading this model as soon as the server starts."
+        "off",
+        "Load the model as soon as Ares starts, instead of at its first request.",
+        "Saves the first request from waiting for the load, which can take tens of seconds, at the cost of holding memory from the start."
     ),
     opt!(
         "idle-unload",
         "idle-unload",
-        "Idle unload",
+        "Unload when idle",
         "Identity",
         Preset,
         Text,
         "never",
-        "How long the model stays loaded without a request.",
-        "Seconds, a number with s, m or h (90s, 30m, 2h), or never. Only one model may be the implicit active one."
+        "Unload the model after it has gone this long without a request.",
+        "Seconds, or a number with s, m or h (90s, 30m, 2h), or never. Unloading frees the model's memory for other models; the next request loads it again."
     ),
-    // Placement.
+    // GPU placement.
     opt!(
         "devices",
         "--devices",
-        "CUDA devices",
-        "Placement",
+        "GPUs",
+        "GPU placement",
         Model,
         List,
-        "all devices",
-        "CUDA devices to use, by the driver's index.",
-        "A comma-separated list such as 0,1. A GPU class the build does not run is skipped."
+        "all GPUs",
+        "Which GPUs to use, by the driver's index as nvidia-smi shows it.",
+        "A comma-separated list such as 0,1. A GPU this Ares build cannot run on is skipped."
     ),
     select!(
         "split",
         "--split",
-        "Split",
-        "Placement",
+        "Multi-GPU split",
+        "GPU placement",
         Model,
-        "auto",
-        "How the model is divided between devices.",
-        "single: one device holds the model. tensor: every device holds a slice of every block. layer: every device holds a range of blocks.",
+        "Ares decides",
+        "How the model is spread across several GPUs.",
+        "single: one GPU holds the whole model. tensor: each GPU holds a slice of every layer. layer: each GPU holds a range of layers. By default Ares uses one GPU when the model and its context fit, and otherwise splits it.",
         ["", "single", "tensor", "layer"]
     ),
     opt!(
         "shares",
         "--shares",
-        "Device shares",
-        "Placement",
+        "GPU shares",
+        "GPU placement",
         Model,
         List,
         "by memory bandwidth",
-        "Each device's share of the weights under a split.",
-        "For example 0.625,0.375. Refused for Qwen3.8 Flash-Next, whose split is measured at load."
+        "How much of the model each GPU takes when it is split.",
+        "Fractions in GPU order, for example 0.625,0.375. By default each GPU's share follows its memory bandwidth, reduced where its memory is too small. Not accepted for Qwen3.8 Flash-Next, which measures its own split at load."
     ),
-    // Sequence state.
+    // Context and parallel requests.
     basic!(opt!(
         "context",
         "--context",
-        "Context",
-        "Sequence state",
+        "Context length",
+        "Context and parallel requests",
         Model,
         Number,
-        "model or free VRAM",
-        "Tokens of sequence state for all sequences together.",
-        "One request holds at most this or the model's own context. For a dense model the load fails if the devices cannot hold it."
+        "the model's own, as far as VRAM allows",
+        "Total tokens of context, shared by all parallel requests.",
+        "One request can use at most this, or the model's own limit if that is smaller. For a dense model such as the 27B the context must fit in VRAM or the load fails; Flash-Next keeps what does not fit in RAM."
     )),
     basic!(opt!(
         "parallel",
         "--parallel",
-        "Parallel sequences",
-        "Sequence state",
+        "Parallel requests",
+        "Context and parallel requests",
         Model,
         Number,
         "4",
-        "Sequences that run at once; further requests wait.",
-        "Each sequence takes VRAM for its recurrent state. Flash-Next supports at most 8."
+        "How many requests run at the same time; further requests wait.",
+        "Each one needs extra VRAM for its state, so fewer leaves more room for context. 1 suits a single user. At least 1; Flash-Next allows at most 8."
     )),
     basic!(select!(
         "kv",
         "--kv",
-        "K/V format",
-        "Sequence state",
+        "Context precision",
+        "Context and parallel requests",
         Model,
         "q8",
-        "Storage format of K and V.",
-        "f16, q8, q7, q6, q5 or q4, or two names K,V such as q8,f16. Fewer bits leave room for more context.",
+        "How precisely the context (the K/V cache) is stored.",
+        "f16 is exact. q8 down to q4 use fewer bits, so more context fits in the same memory, with a small loss of accuracy at each step down.",
         ["", "f16", "q8", "q7", "q6", "q5", "q4"]
     )),
-    // Memory.
+    // Memory and prompt cache.
     basic!(opt!(
         "ram",
         "--ram",
-        "Model RAM budget",
-        "Memory",
+        "RAM budget",
+        "Memory and prompt cache",
         Model,
         Size,
-        "all machine RAM",
-        "This model's share of the server RAM limit.",
-        "The engine's total RAM limit is a server setting; this value is the model's part of it. The prompt cache and experts without a VRAM slot live here."
+        "what other models leave",
+        "This model's share of the RAM limit in Settings.",
+        "A size such as 16G or 512M. RAM holds the experts of a mixture-of-experts model that do not fit in VRAM, and the prompt cache in memory. Without a value the model takes whatever the other loaded models leave."
     )),
     basic!(opt!(
         "cache",
         "--cache",
-        "Prompt cache directory",
-        "Memory",
+        "Prompt cache folder",
+        "Memory and prompt cache",
         Model,
         Path,
-        "none",
-        "Directory where Ares keeps computed prompt state.",
-        "K and V and recurrent checkpoints are written here so a prompt can resume after an unload or restart. The directory may be shared by models."
+        "none (nothing is saved)",
+        "A folder where Ares saves processed prompts so they can be reused.",
+        "Lets a long conversation continue without being processed again after it left memory, after the model was unloaded, or after Ares restarted. Prompts of 2048 tokens or more are saved. Several models can share one folder."
     )),
     opt!(
         "cache-size",
         "--cache-size",
-        "Prompt cache limit",
-        "Memory",
+        "Prompt cache size",
+        "Memory and prompt cache",
         Model,
         Size,
         "32G",
-        "The most the prompt-cache directory may take.",
-        "At least 1G. What was used least recently goes first."
+        "The most disk space the prompt cache folder may use.",
+        "At least 1G. When it is full, the least recently used prompts are removed first."
     ),
-    opt!(
-        "exclusive_vram",
-        "exclusive-vram",
-        "Exclusive VRAM cap",
-        "Memory",
-        Easy,
-        Size,
-        "inherit",
-        "Restart Ares with this VRAM cap when this config is active.",
-        "Ares accepts --vram only for the whole server, not per model. Setting this makes the config an exclusive profile: activating it unloads other models and restarts Ares with the cap. Leave empty to inherit the server cap."
-    ),
-    // Drafts and steps.
+    // Ares has only a server-wide --vram, so this takes effect by restarting
+    // Ares when the configuration is activated.
+    OptionSpec {
+        restart: "Ares restart",
+        ..opt!(
+            "exclusive_vram",
+            "exclusive-vram",
+            "Exclusive VRAM limit",
+            "Memory and prompt cache",
+            Easy,
+            Size,
+            "none (server limit)",
+            "Run this configuration on its own, with its own VRAM limit.",
+            "Ares has one VRAM limit for the whole server. With a value here, activating this configuration unloads every other model and restarts Ares with this limit. Leave it empty to use the limit in Settings."
+        )
+    },
+    // Speculative decoding and batching.
     basic!(opt!(
         "drafters",
         "--drafters",
         "Drafters",
-        "Drafts and steps",
+        "Speculative decoding and batching",
         Model,
         List,
-        "model dependent",
-        "Speculative drafters, separated by commas.",
-        "mtp (the model's MTP block), none, or a drafter file (MTP or DFlash2, told apart by architecture). The n-gram drafter joins them, never alone."
+        "Ares decides",
+        "Draft models that guess ahead so replies are generated faster.",
+        "mtp uses the MTP block built into the model file; a file name uses a separate drafter (MTP or DFlash2); none turns drafting off. Separate several with commas. A cheap n-gram drafter always runs alongside them. By default the 27B uses its MTP block if it has one, and Flash-Next drafts only with a drafter named here."
     )),
     opt!(
         "draft-vocab",
         "--draft-vocab",
         "Draft vocabulary",
-        "Drafts and steps",
+        "Speculative decoding and batching",
         Model,
         Path,
         "all tokens",
-        "Token ids the model drafters may propose.",
-        "A file with one token id per line. A shorter list makes a draft cheaper. Only with a model drafter."
+        "Limits which tokens the drafters may propose.",
+        "A file with one token id per line. A shorter list makes each draft cheaper. Only used with an MTP or DFlash drafter."
     ),
     opt!(
         "batch-size",
         "--batch-size",
-        "Batch size",
-        "Drafts and steps",
+        "Prompt batch size",
+        "Speculative decoding and batching",
         Model,
         Number,
-        "auto",
-        "Most rows of prompt in one step while a prompt is read alone.",
-        "Above ubatch-size only for Flash-Next, whose expert slots lend the room. At least 8."
+        "Ares decides",
+        "The most prompt tokens processed in one step when no other request is running.",
+        "At least 8. Only mixture-of-experts models such as Flash-Next can go above the micro-batch size; for the 27B it equals the micro-batch size."
     ),
     opt!(
         "ubatch-size",
         "--ubatch-size",
         "Micro-batch size",
-        "Drafts and steps",
+        "Speculative decoding and batching",
         Model,
         Number,
-        "512 / auto",
-        "Most rows of a step in the memory the model keeps for good.",
-        "Also the size of a prompt piece while another request waits. At least 8."
+        "Ares decides",
+        "The most tokens in one step of the model's fixed working memory.",
+        "Also the size of each piece of a prompt while another request is waiting. At least 8. The 27B uses 512; Flash-Next sizes it from GPU memory."
     ),
     opt!(
         "window",
         "--window",
         "Draft window",
-        "Drafts and steps",
+        "Speculative decoding and batching",
         Model,
         Number,
-        "8 / 4",
-        "Most rows of one sequence's window: newest token plus drafts.",
-        "The rows take VRAM (about 5 MiB a row for the 27B, for every sequence). Flash-Next takes at most 8."
+        "8 (27B), 4 (Flash-Next)",
+        "The most tokens checked per request in one step: the new token plus its drafts.",
+        "Each extra token costs VRAM for every parallel request (about 5 MiB for the 27B). At least 2; Flash-Next allows at most 8. Only used with a model drafter."
     ),
     opt!(
         "expert-prune",
         "--expert-prune",
         "Expert pruning",
-        "Drafts and steps",
+        "Speculative decoding and batching",
         Model,
         Text,
         "off",
-        "What to do with a Flash-Next expert that only the SSD holds.",
-        "skip, router or similar:RANK, e.g. similar:8. Changes the output. Off by default."
+        "Flash-Next only: avoid waiting for experts that only the SSD holds.",
+        "A rule and a rank such as similar:8. skip leaves such an expert out, router uses the next-best expert already in memory, and similar uses the most similar one in memory, from that rank of pick onward. Faster, but it changes the output."
     ),
     // Images.
     basic!(opt!(
@@ -350,88 +361,88 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Images",
         Model,
         Path,
-        "none",
-        "The mmproj GGUF projector the model reads images through.",
-        "Without it images are refused. Images arrive as data URLs; remote URLs are not fetched."
+        "none (no images)",
+        "The mmproj GGUF file that lets the model read images.",
+        "Without it, requests that contain images are refused. Images must be sent inline as data URLs; Ares does not download image links."
     )),
     select!(
         "mmproj-weights",
         "--mmproj-weights",
-        "Projector weights",
+        "Projector location",
         "Images",
         Model,
         "ram",
-        "Where the projector's weights stay between images.",
-        "ram: page-locked inside the RAM limit, uploaded for every new image. vram: about 0.9 GiB that the context gives up.",
+        "Keep the image projector in RAM or in VRAM between images.",
+        "ram uses no VRAM, but the projector is uploaded again for every new image. vram makes images faster but takes about 0.9 GiB of VRAM away from the context.",
         ["", "ram", "vram"]
     ),
     opt!(
         "image-max-tokens",
         "--image-max-tokens",
-        "Max image tokens",
+        "Tokens per image",
         "Images",
         Model,
         Number,
         "4096",
-        "The most tokens one image becomes.",
-        "8 to 4096. A larger image is shrunk to fit."
+        "The most tokens a single image is turned into.",
+        "From 8 to 4096. A larger image is scaled down to fit. Fewer tokens use less context and less VRAM (about 340 MiB at 4096)."
     ),
-    // Prompts.
+    // Chat template.
     opt!(
         "chat-var",
         "--chat-var",
-        "Chat template variables",
-        "Prompts",
+        "Template variables",
+        "Chat template",
         Model,
         ChatVar,
         "none",
-        "Variables for the model's chat template.",
-        "One NAME=VALUE per line, e.g. add_vision_id=true. May be given several times; the last value of a name wins."
+        "Values passed to the model's chat template.",
+        "One NAME=VALUE per line, for example add_vision_id=true. A value that reads as JSON is passed as JSON. If a name repeats, the last value wins."
     ),
     opt!(
         "chat-template-file",
         "--chat-template-file",
-        "Chat template file",
-        "Prompts",
+        "Custom template",
+        "Chat template",
         Model,
         Path,
-        "model's template",
-        "A Jinja chat template that replaces the model file's.",
-        "Used for every conversation served by this model."
+        "the model's own",
+        "A Jinja chat template file to use instead of the one in the model file.",
+        "Used for every conversation with this model."
     ),
-    // Scheduling.
+    // Request queue.
     opt!(
         "queue",
         "--queue",
         "Queue limit",
-        "Scheduling",
+        "Request queue",
         Model,
         Number,
-        "unlimited",
-        "The most requests that may wait while parallel sequences run.",
-        "One more is refused with 503 and Retry-After, unless a better-priority request displaces a waiting one."
+        "no limit",
+        "The most requests that may wait while all parallel slots are busy.",
+        "A request beyond the limit is refused with 503 and a Retry-After header, unless it has a higher priority than one still waiting, which is then refused instead."
     ),
     opt!(
         "generation-floor",
         "--generation-floor",
-        "Generation floor",
-        "Scheduling",
+        "Reply speed floor",
+        "Request queue",
         Model,
         Number,
         "20",
-        "Tokens/s every generating request keeps while a prompt is read beside it.",
-        "0 reads prompts at once. A prompt gets the rest of the device time, and at least half."
+        "Tokens per second that replies in progress keep while a new prompt is read.",
+        "Keeps streaming replies moving when a long prompt arrives. The new prompt gets the rest of the GPU time, and at least half of it. 0 reads new prompts first, at full speed."
     ),
     opt!(
         "watchdog",
         "--watchdog",
-        "Watchdog",
-        "Scheduling",
+        "Stuck-step watchdog",
+        "Request queue",
         Model,
         Number,
         "600",
-        "Longest one step may take before the engine is considered stuck.",
-        "On a stuck step the model is taken down and its requests end with the reason. 0 disables the watchdog."
+        "Seconds one step may take before Ares treats the model as stuck.",
+        "When a step takes longer, the requests in progress fail with 503 and the reason, and Ares reloads the model in place. 0 turns the watchdog off."
     ),
     // Thinking.
     basic!(select!(
@@ -442,18 +453,18 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         "auto",
         "Whether the model thinks before it answers.",
-        "on, off, or auto to leave it to the chat template.",
+        "on or off forces it; auto leaves it to the chat template.",
         ["", "on", "off", "auto"]
     )),
     select!(
         "reasoning-format",
         "--reasoning-format",
-        "Thinking format",
+        "Thinking output",
         "Thinking",
         Model,
         "auto",
-        "Where the thinking is returned.",
-        "auto: reasoning_content, in streamed deltas too. none: the thinking stays in content.",
+        "Where the model's thinking appears in a response.",
+        "auto puts it in a separate reasoning_content field, also when streaming. none leaves it in the reply text, tags included.",
         ["", "auto", "none"]
     ),
     opt!(
@@ -464,19 +475,41 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         Text,
         "default",
-        "A reasoning level the chat template knows.",
-        "For example low or medium; default leaves it to the template."
+        "How hard the model thinks, for chat templates that offer levels.",
+        "A level the template knows, such as low or medium. default leaves it to the template."
     ),
     opt!(
         "reasoning-preserve",
         "--reasoning-preserve",
-        "Preserve thinking",
+        "Keep earlier thinking",
         "Thinking",
         Model,
         Toggle,
-        "true",
-        "Keep the thinking of earlier turns in the prompt.",
-        "Must stay on for a conversation to continue from the prompt cache."
+        "on",
+        "Keep the thinking of earlier turns in the conversation.",
+        "Leave this on: a conversation can continue from the prompt cache only if its earlier thinking is kept."
+    ),
+    opt!(
+        "reasoning-budget-tokens",
+        "--reasoning-budget-tokens",
+        "Thinking budget",
+        "Thinking",
+        Model,
+        Number,
+        "no limit",
+        "The most tokens the model may spend thinking in one reply.",
+        "When the budget runs out, Ares writes the budget message, ends the thinking, and the model answers."
+    ),
+    opt!(
+        "reasoning-budget-message",
+        "--reasoning-budget-message",
+        "Budget message",
+        "Thinking",
+        Model,
+        Text,
+        "none",
+        "Text inserted when the thinking budget runs out.",
+        "Only used with a thinking budget."
     ),
     // Sampling defaults.
     basic!(opt!(
@@ -487,8 +520,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         Float,
         "0",
-        "Sampling temperature; 0 picks the most probable token.",
-        "A request's own temperature overrides this default."
+        "How random replies are; 0 always picks the most likely token.",
+        "0 or more. Higher values give more varied, less predictable text."
     )),
     basic!(opt!(
         "top-k",
@@ -497,9 +530,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Number,
-        "0",
-        "Keep the N most probable tokens; 0 means all.",
-        "A request's own top_k overrides this default."
+        "0 (all)",
+        "Only consider the K most likely tokens.",
+        "A number of tokens; 0 considers all of them."
     )),
     basic!(opt!(
         "top-p",
@@ -508,9 +541,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Float,
-        "1",
-        "Keep the most probable tokens that hold P of the probability.",
-        "Above 0 and at most 1."
+        "1 (all)",
+        "Only consider the most likely tokens that together reach probability P.",
+        "Above 0 and at most 1; 1 considers all tokens."
     )),
     basic!(opt!(
         "min-p",
@@ -519,9 +552,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Float,
-        "0",
-        "Drop tokens less than P times as probable as the best.",
-        "From 0 to 1."
+        "0 (off)",
+        "Drop tokens less than P times as likely as the most likely one.",
+        "From 0 to 1; 0 keeps all tokens."
     )),
     opt!(
         "typical-p",
@@ -530,9 +563,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Float,
-        "1",
-        "Locally typical sampling; 1 is off.",
-        "Above 0 and at most 1."
+        "1 (off)",
+        "Locally typical sampling: prefer tokens about as surprising as average.",
+        "Above 0 and at most 1; 1 turns it off."
     ),
     opt!(
         "top-n-sigma",
@@ -541,9 +574,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Float,
-        "0",
-        "Keep tokens within N standard deviations of the best logit.",
-        "0 or less disables it."
+        "0 (off)",
+        "Only keep tokens within N standard deviations of the most likely one.",
+        "0 or less turns it off."
     ),
     opt!(
         "xtc-probability",
@@ -552,9 +585,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Float,
-        "0",
-        "Chance that the most probable tokens are removed by XTC.",
-        "0 disables XTC; from 0 to 1."
+        "0 (off)",
+        "XTC: the chance of removing the most likely tokens, for more varied text.",
+        "From 0 to 1; 0 turns XTC off."
     ),
     opt!(
         "xtc-threshold",
@@ -564,7 +597,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         Float,
         "0.1",
-        "Probability from which a token counts as one of the most probable for XTC.",
+        "XTC: the probability above which a token counts as a top choice.",
         "From 0 to 1."
     ),
     opt!(
@@ -574,9 +607,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Float,
-        "0",
-        "Temperature movement around the base temperature with entropy.",
-        "0 disables it."
+        "0 (off)",
+        "Let the temperature move up or down by this much, depending on how sure the model is.",
+        "The temperature varies around the base temperature with the entropy of the next-token choice. 0 turns it off."
     ),
     opt!(
         "dynatemp-exponent",
@@ -586,8 +619,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         Float,
         "1",
-        "Exponent of the dynamic-temperature movement.",
-        "From 0."
+        "How strongly the model's certainty moves the dynamic temperature.",
+        "0 or more."
     ),
     opt!(
         "repeat-penalty",
@@ -596,9 +629,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Float,
-        "1",
-        "Lowers logits of tokens in the recent window by this factor.",
-        "Above 0; 1 is off."
+        "1 (off)",
+        "Make recently used tokens less likely, by this factor.",
+        "Above 0; 1 turns it off. Looks at the tokens in the penalty window."
     ),
     basic!(opt!(
         "presence-penalty",
@@ -607,9 +640,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Float,
-        "0",
-        "Subtracted once from logits of tokens already present.",
-        "From -2 to 2."
+        "0 (off)",
+        "Make a token less likely once it has appeared at all.",
+        "From -2 to 2. Positive values push the model toward new words; looks at the tokens in the penalty window."
     )),
     opt!(
         "frequency-penalty",
@@ -618,9 +651,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Float,
-        "0",
-        "Subtracted from logits for every occurrence of a token.",
-        "From -2 to 2."
+        "0 (off)",
+        "Make a token less likely each time it appears again.",
+        "From -2 to 2. Positive values reduce word-for-word repetition; looks at the tokens in the penalty window."
     ),
     opt!(
         "repeat-last-n",
@@ -630,19 +663,19 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         Number,
         "64",
-        "How many recent tokens the repeat penalties look at.",
-        "0 to 1024; 0 turns the penalties off."
+        "How many recent tokens the repeat, presence and frequency penalties look at.",
+        "From 0 to 1024; 0 turns these three penalties off."
     ),
     opt!(
         "dry-multiplier",
         "--dry-multiplier",
-        "DRY multiplier",
+        "DRY strength",
         "Sampling defaults",
         Model,
         Float,
-        "0",
-        "Strength of the DRY repetition penalty.",
-        "0 disables DRY."
+        "0 (off)",
+        "DRY discourages repeating earlier phrases; this sets how strongly.",
+        "0 or more; 0 turns DRY off."
     ),
     opt!(
         "dry-base",
@@ -652,8 +685,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         Float,
         "1.75",
-        "Base the DRY penalty grows by with the repeat length.",
-        "From 0."
+        "How quickly the DRY penalty grows with the length of a repeat.",
+        "0 or more."
     ),
     opt!(
         "dry-allowed-length",
@@ -663,7 +696,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         Number,
         "2",
-        "Longest repeat DRY lets pass.",
+        "Repeats up to this many tokens long are not penalized by DRY.",
         "Up to 1024."
     ),
     opt!(
@@ -674,7 +707,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         Number,
         "64",
-        "How many recent tokens DRY looks back on.",
+        "How many recent tokens DRY searches for repeats.",
         "Up to 1024."
     ),
     opt!(
@@ -685,7 +718,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         Json,
         "[\"\\n\", \":\", \"\\\"\", \"*\"]",
-        "Strings a DRY repeat does not reach across.",
+        "Strings that end a repeat, so DRY does not count across them.",
         "A JSON array of strings."
     ),
     select!(
@@ -694,32 +727,32 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Mirostat",
         "Sampling defaults",
         Model,
-        "0",
-        "Mirostat in place of the other samplers.",
-        "0 off, 1 or 2.",
+        "off",
+        "Use Mirostat instead of the other samplers, to keep the text's surprise steady.",
+        "0 turns it off; 1 is Mirostat, 2 is Mirostat 2.0.",
         ["", "0", "1", "2"]
     ),
     opt!(
         "mirostat-tau",
         "--mirostat-tau",
-        "Mirostat tau",
+        "Mirostat target",
         "Sampling defaults",
         Model,
         Float,
         "5",
-        "Mirostat's target surprise.",
+        "Mirostat's target surprise; lower values give more focused text.",
         "Above 0."
     ),
     opt!(
         "mirostat-eta",
         "--mirostat-eta",
-        "Mirostat eta",
+        "Mirostat rate",
         "Sampling defaults",
         Model,
         Float,
         "0.1",
-        "Mirostat's rate.",
-        "From 0."
+        "How quickly Mirostat adjusts toward its target.",
+        "0 or more."
     ),
     opt!(
         "samplers",
@@ -728,9 +761,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Text,
-        "penalties,dry,...",
-        "The samplers that apply and their order.",
-        "Names separated by commas. penalties and dry first and once each, at most 16 others."
+        "penalties,dry,top_n_sigma,top_k,typ_p,top_p,min_p,xtc,temperature",
+        "Which samplers run, and in what order.",
+        "Names separated by commas. penalties and dry come first, once each, followed by at most 16 others."
     ),
     opt!(
         "seed",
@@ -739,78 +772,56 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Number,
-        "random per request",
-        "Seed for requests that name none.",
-        "A request asks for its own draw with seed -1."
-    ),
-    opt!(
-        "reasoning-budget-tokens",
-        "--reasoning-budget-tokens",
-        "Thinking budget",
-        "Sampling defaults",
-        Model,
-        Number,
-        "none",
-        "Most tokens a reply's thinking may take.",
-        "When spent, the budget message and the end of thinking are written, then the answer."
-    ),
-    opt!(
-        "reasoning-budget-message",
-        "--reasoning-budget-message",
-        "Budget message",
-        "Sampling defaults",
-        Model,
-        Text,
-        "none",
-        "Text written before the end of thinking when its budget is spent.",
-        "Only with reasoning-budget-tokens."
+        "a new one per request",
+        "A fixed random seed for requests that do not set one.",
+        "With a fixed seed the same prompt gives the same reply. A request can still ask for a random one with seed -1."
     ),
     // Reply length.
     basic!(opt!(
         "max-tokens",
         "--max-tokens",
-        "Max reply tokens",
+        "Default reply limit",
         "Reply length",
         Model,
         Number,
         "none",
-        "Default limit of tokens for a request that names none.",
-        "At least 1. A request's own max_tokens overrides it."
+        "The most tokens in a reply when the request sets no limit.",
+        "At least 1. A request's own max_tokens overrides it. Without either, a reply ends when the model stops or the context is full."
     )),
     opt!(
         "max-tokens-limit",
         "--max-tokens-limit",
-        "Max reply limit",
+        "Hard reply limit",
         "Reply length",
         Model,
         Number,
         "none",
-        "The most tokens any reply may have.",
-        "A request that asks for more gets this limit; a request that names none gets max-tokens or this."
+        "The most tokens any reply may have, even if the request asks for more.",
+        "A request that asks for more is capped, and the response header x-ares-max-tokens-limit says so. A request with no limit gets the default reply limit, or this. Must not be below the default reply limit."
     ),
-    // Server-wide options. These are shown in Settings, and read-only on the
-    // config page.
+    // Server-wide options. They are edited in Settings and shown read-only on
+    // the configuration page.
     opt!(
         "host",
         "--host",
-        "Listen host",
+        "Ares address",
         "Server",
         Server,
         Text,
         "127.0.0.1",
-        "Address Ares listens on.",
-        "Easy-Ares binds Ares to loopback by default and proxies the public API."
+        "The address Ares listens on.",
+        "Easy-Ares keeps Ares on a private loopback address and serves the public API itself."
     ),
     opt!(
         "port",
         "--port",
-        "Listen port",
+        "Ares port",
         "Server",
         Server,
         Number,
         "8000",
-        "Port Ares listens on.",
-        "Easy-Ares chooses an internal port and proxies to it."
+        "The port Ares listens on.",
+        "Easy-Ares chooses Ares' internal port and forwards requests to it."
     ),
     opt!(
         "timeout",
@@ -820,8 +831,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         Server,
         Number,
         "600",
-        "How long a client may take to send a request.",
-        "A reply the engine takes long for is never cut."
+        "Seconds a client may take to send a request or to receive each part of a reply.",
+        "After that the connection is closed. A slow reply from the model never triggers it."
     ),
     secret!(opt!(
         "api-key",
@@ -831,8 +842,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         Server,
         Text,
         "none",
-        "Keys a request must carry, separated by commas.",
-        "Easy-Ares uses its own client key and injects it upstream."
+        "Keys a request must carry to use Ares.",
+        "Easy-Ares sets this from its own public API key and adds the key to the requests it forwards."
     )),
     opt!(
         "api-key-file",
@@ -842,19 +853,19 @@ pub static OPTIONS: &[OptionSpec] = &[
         Server,
         Path,
         "none",
-        "More keys, one per line.",
-        "Lines beginning with # are comments."
+        "A file of more API keys, one per line.",
+        "Lines that begin with # are comments."
     ),
     opt!(
         "allowed-hosts",
         "--allowed-hosts",
-        "Allowed hosts",
+        "Allowed host names",
         "Server",
         Server,
         Text,
-        "local only",
-        "Host header names Ares answers to besides local ones.",
-        "A comma-separated list, or * for any name."
+        "local names only",
+        "Extra host names Ares answers to, besides its local ones.",
+        "Comma-separated, or * for any name. The check protects a local Ares from web pages that point their own domain at it."
     ),
     opt!(
         "cors-origins",
@@ -864,8 +875,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         Server,
         Text,
         "none",
-        "Origins whose web pages may call Ares from a browser.",
-        "A comma-separated list, or * for any origin."
+        "Websites whose pages may call Ares from a browser.",
+        "Comma-separated origins such as https://chat.example.org, or * for any."
     ),
     select!(
         "log-format",
@@ -874,8 +885,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Server",
         Server,
         "text",
-        "Log format for the Ares process.",
-        "text for people, json for collectors.",
+        "The format of the Ares log.",
+        "text is for reading; json gives one JSON object per line, for log collectors.",
         ["", "text", "json"]
     ),
     opt!(
@@ -885,31 +896,31 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Server",
         Server,
         Path,
-        "stderr",
-        "Append Ares logs to this file.",
-        "Easy-Ares also captures the log for the dashboard."
+        "none",
+        "Also append the Ares log to this file.",
+        "Easy-Ares captures the log for the Logs page either way."
     ),
     opt!(
         "log-text",
         "--log-text",
-        "Log prompt text",
+        "Log prompts and replies",
         "Server",
         Server,
         Toggle,
-        "false",
-        "Include prompts and replies in the Ares log.",
-        "Off by default for privacy."
+        "off",
+        "Write every prompt and reply into the Ares log.",
+        "Off by default for privacy. Turn it on only to debug."
     ),
     opt!(
         "vram",
         "--vram",
-        "VRAM cap",
+        "VRAM limit",
         "Server",
         Server,
         Size,
-        "no cap",
-        "The most VRAM Ares may hold on a device, all models together.",
-        "One size for every device (10G), or per device (0:10G,1:11G). A config may override this with an exclusive cap."
+        "no limit",
+        "The most VRAM Ares may use on each GPU, for all models together.",
+        "One size for every GPU (10G) or one per GPU (0:10G,1:11G). Without a limit, Ares leaves some memory free on a GPU that drives a display or that other programs use. A configuration can set an exclusive limit instead."
     ),
 ];
 
@@ -917,21 +928,63 @@ pub fn find(key: &str) -> Option<&'static OptionSpec> {
     OPTIONS.iter().find(|o| o.key == key)
 }
 
-pub fn group_order() -> &'static [&'static str] {
-    &[
-        "Identity",
-        "Placement",
-        "Sequence state",
-        "Memory",
-        "Drafts and steps",
+/// Groups in display order, each with a one-line note the dashboard shows
+/// under the group's heading.
+pub static GROUPS: &[(&str, &str)] = &[
+    ("Identity", ""),
+    (
+        "GPU placement",
+        "Which GPUs hold the model. Left empty, Ares decides from the GPUs and the model, and its log says how.",
+    ),
+    (
+        "Context and parallel requests",
+        "How much conversation the model can hold and how many requests run at once. These decide most of the VRAM the model uses.",
+    ),
+    (
+        "Memory and prompt cache",
+        "This model's RAM, and a cache on disk that lets long conversations resume without being processed again.",
+    ),
+    (
+        "Speculative decoding and batching",
+        "Drafting guesses ahead to make replies faster; batch sizes trade memory for prompt speed. Ares picks values that suit the model when these are empty.",
+    ),
+    (
         "Images",
-        "Prompts",
-        "Scheduling",
+        "Image input. It needs the model's mmproj projector file.",
+    ),
+    (
+        "Chat template",
+        "How conversations are formatted for the model.",
+    ),
+    (
+        "Request queue",
+        "What happens when more requests arrive than can run at once.",
+    ),
+    (
         "Thinking",
+        "For models that think before they answer. A request can override each of these for itself.",
+    ),
+    (
         "Sampling defaults",
-        "Reply length",
+        "Used when a request does not set the field itself; a request's own value always wins. With none of these set, Ares always picks the most likely token.",
+    ),
+    ("Reply length", "Limits on how long a reply may be."),
+    (
         "Server",
-    ]
+        "Shared by every configuration. Change these in Settings.",
+    ),
+];
+
+pub fn group_order() -> Vec<&'static str> {
+    GROUPS.iter().map(|(name, _)| *name).collect()
+}
+
+pub fn group_notes() -> std::collections::BTreeMap<&'static str, &'static str> {
+    GROUPS
+        .iter()
+        .filter(|(_, note)| !note.is_empty())
+        .copied()
+        .collect()
 }
 
 pub fn model_options() -> impl Iterator<Item = &'static OptionSpec> {
@@ -1223,6 +1276,33 @@ OPTIONS:
         );
         // Server options are edited in Settings and never hidden.
         assert!(server_options().all(|o| !o.advanced));
+    }
+
+    #[test]
+    fn every_option_is_described_for_the_dashboard() {
+        let groups = group_order();
+        for option in OPTIONS {
+            let key = option.key;
+            assert!(!option.label.is_empty(), "{key}: no label");
+            assert!(!option.default.is_empty(), "{key}: no default");
+            assert!(!option.help.is_empty(), "{key}: no help");
+            // The summary is shown under the label: one short sentence.
+            let summary = option.summary;
+            assert!(summary.ends_with('.'), "{key}: summary is not a sentence");
+            assert!(
+                summary.len() <= 100,
+                "{key}: summary is {} characters; move detail to help",
+                summary.len()
+            );
+            assert_ne!(summary, option.help, "{key}: help repeats the summary");
+            assert!(groups.contains(&option.group), "{key}: unknown group");
+        }
+        for (group, note) in GROUPS {
+            assert!(
+                *group == "Identity" || note.ends_with('.'),
+                "{group}: missing note"
+            );
+        }
     }
 
     #[test]

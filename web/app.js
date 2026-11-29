@@ -204,7 +204,7 @@ function setActiveNav() {
   $$('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === state.page));
   const titles = {
     '/': ['Overview', 'Live state of Ares, the active configuration and your GPUs'],
-    '/configs': ['Configurations', 'Every Ares model option, per configuration'],
+    '/configs': ['Configurations', 'Each configuration is one model with its own settings'],
     '/settings': ['Settings', 'Easy-Ares and shared Ares server settings'],
     '/logs': ['Logs', 'Ares and Easy-Ares process output'],
     '/setup': ['Setup', 'Get Ares running'],
@@ -590,6 +590,7 @@ async function loadConfigs() {
   state.configPending = configs.pending;
   state.options = options.options || [];
   state.groups = options.groups || [];
+  state.groupNotes = options.group_notes || {};
   state.models = models.models || [];
   state.settings = settings;
 }
@@ -641,7 +642,7 @@ function renderConfigs() {
         <button id="new-config" class="primary">New configuration</button>
         ${config ? `<button id="duplicate-config" class="ghost">Duplicate</button><button id="delete-config" class="danger">Delete</button>` : ''}
       </div>
-      <div class="muted small">${state.configs.length} configurations · ${state.configs.filter((c) => c.favorite).length} favorites · ${state.configPending ? 'changes pending apply' : 'applied'}</div>
+      <div class="muted small">${plural(state.configs.length, 'configuration')} · ${plural(state.configs.filter((c) => c.favorite).length, 'favorite')} · ${state.configPending ? 'changes not applied yet' : 'all applied'}</div>
     </div>
     ${config ? configEditorHtml(config) : emptyConfigHtml()}
   `;
@@ -673,15 +674,15 @@ function configEditorHtml(config) {
           <h2>${esc(config.name || config.id)} ${config.favorite ? '<span class="star">★</span>' : ''}</h2>
           <div class="muted small">
             <code>${esc(config.id)}</code> · ${esc(config.model)}
-            ${config.applied ? '<span class="status loaded">applied</span>' : '<span class="status failed">pending apply</span>'}
+            ${config.applied ? '<span class="status loaded">applied</span>' : '<span class="status failed">not applied</span>'}
             ${config.active ? '<span class="status running">active</span>' : ''}
           </div>
         </div>
         <div class="actions">
-          <button id="save-config" class="primary">Save draft</button>
-          <button id="favorite-config" class="ghost">${config.favorite ? '★ Unfavorite' : '☆ Favorite'}</button>
-          <button id="activate-config" class="ghost">Activate</button>
-          <button id="apply-config" class="primary">Apply &amp; restart</button>
+          <button id="save-config" class="primary" title="Save your changes. Ares keeps using the applied version until you apply.">Save draft</button>
+          <button id="favorite-config" class="ghost" title="Favorites are the models clients see in /v1/models. Takes effect at once, without a restart.">${config.favorite ? '★ Unfavorite' : '☆ Favorite'}</button>
+          <button id="activate-config" class="ghost" title="Make this the active model and load it now.">Activate</button>
+          <button id="apply-config" class="primary" title="Save, then restart Ares with the saved configurations. Ares is unavailable for a moment.">Apply &amp; restart</button>
         </div>
       </div>
       <div id="config-message"></div>
@@ -694,21 +695,21 @@ function configEditorHtml(config) {
     <div class="card">
       <h2>Identity</h2>
       <div class="form-grid">
-        ${field('Config id', `<input id="cfg-id" value="${esc(config.id)}" ${state.configIsNew ? '' : 'readonly'}>`, 'Stable id requests use; letters, digits, dot, dash and underscore.', 'model load')}
-        ${field('Display name', `<input id="cfg-name" value="${esc(config.name)}">`, 'A human name for the dashboard. Not sent to Ares.', 'immediate')}
-        ${field('Model file', `<input id="cfg-model" list="model-paths" value="${esc(config.model)}"><datalist id="model-paths">${state.models.map((m) => `<option value="${esc(m.path)}">${esc(m.name)}</option>`).join('')}</datalist>`, 'GGUF model file. Any part of a split model is accepted.', 'model load')}
-        ${field('Favorite', `<label class="check"><input id="cfg-favorite" type="checkbox" ${config.favorite ? 'checked' : ''}> List in /v1/models</label>`, 'Favorites are the only configurations exposed by the public /v1/models endpoint.', 'immediate')}
-        ${field('Aliases', `<input id="cfg-aliases" value="${esc((config.aliases || []).join(', '))}">`, 'Comma-separated extra model ids. Requests may use any alias.', 'model load', identityClass('aliases', config))}
-        ${field('Load on startup', `<select id="cfg-load-on-startup"><option value="false" ${!config.load_on_startup ? 'selected' : ''}>No</option><option value="true" ${config.load_on_startup ? 'selected' : ''}>Yes</option></select>`, 'Ask Ares to load this model when the server starts.', 'model load', identityClass('load-on-startup', config))}
-        ${field('Idle unload', `<input id="cfg-idle-unload" value="${esc(config.idle_unload || 'never')}">`, 'How long the model stays loaded without requests: never, 30m, 2h, or seconds.', 'model load', identityClass('idle-unload', config))}
-        ${field('Exclusive VRAM cap', `<input id="cfg-exclusive-vram" value="${esc(config.exclusive_vram || '')}" placeholder="inherit server cap">`, 'Ares accepts VRAM caps only for the whole server. Setting this makes the config exclusive: activating it unloads other models and restarts Ares with this cap.', 'Ares restart', identityClass('exclusive_vram', config))}
+        ${field('Config id', `<input id="cfg-id" value="${esc(config.id)}" ${state.configIsNew ? '' : 'readonly'}>`, 'The model name clients send in their requests.', 'Letters, digits, ".", "_" and "-". It cannot be changed once the configuration is created; duplicate the configuration to get a new id.')}
+        ${field('Display name', `<input id="cfg-name" value="${esc(config.name)}">`, 'A name for this dashboard only; clients never see it.', 'Takes effect when you save.')}
+        ${specField('model', `<input id="cfg-model" list="model-paths" value="${esc(config.model)}"><datalist id="model-paths">${state.models.map((m) => `<option value="${esc(m.path)}">${esc(m.name)}</option>`).join('')}</datalist>`)}
+        ${field('Favorite', `<label class="check"><input id="cfg-favorite" type="checkbox" ${config.favorite ? 'checked' : ''}> Offer to clients</label>`, 'Favorites are the models clients see in /v1/models, once applied.', 'Only favorite configurations are listed in the public /v1/models. Takes effect when you save, without restarting Ares.')}
+        ${specField('aliases', `<input id="cfg-aliases" value="${esc((config.aliases || []).join(', '))}" placeholder="none">`, identityClass('aliases', config))}
+        ${specField('load-on-startup', `<select id="cfg-load-on-startup"><option value="false" ${!config.load_on_startup ? 'selected' : ''}>No</option><option value="true" ${config.load_on_startup ? 'selected' : ''}>Yes</option></select>`, identityClass('load-on-startup', config))}
+        ${specField('idle-unload', `<input id="cfg-idle-unload" value="${esc(config.idle_unload || 'never')}">`, identityClass('idle-unload', config))}
+        ${specField('exclusive_vram', `<input id="cfg-exclusive-vram" value="${esc(config.exclusive_vram || '')}" placeholder="none (server limit)">`, identityClass('exclusive_vram', config))}
       </div>
     </div>
     <div id="options-root">${optionsHtml(config)}</div>
     </div>
     <div class="card">
       <details>
-        <summary><strong>Shared server settings</strong> <span class="muted small">read-only here; edit in Settings</span></summary>
+        <summary><strong>Shared server settings</strong> <span class="muted small">shared by every configuration; change them in Settings</span></summary>
         <div class="form-grid readonly-grid">
           ${serverOptionsHtml()}
         </div>
@@ -716,25 +717,64 @@ function configEditorHtml(config) {
     </div>
     <div class="card">
       <details>
-        <summary><strong>Effective preset and command line</strong></summary>
-        <pre id="effective-preview" class="preview">Press “Preview” to render the section.</pre>
+        <summary><strong>What Ares receives</strong> <span class="muted small">the preset section and command line</span></summary>
+        <pre id="effective-preview" class="preview">Press Preview to see what Ares gets for the saved version of this configuration.</pre>
         <button id="preview-config" class="ghost">Preview</button>
       </details>
     </div>
     <div class="savebar">
-      <span id="dirty-note" class="muted small">Changes are saved as a draft. Apply restarts Ares once.</span>
+      <span id="dirty-note" class="muted small">Save keeps your changes as a draft. Apply &amp; restart makes Ares use them.</span>
       <button id="save-config-bottom" class="primary">Save draft</button>
     </div>`;
 }
 
-function field(label, control, summary = '', restart = '', extraClass = '') {
+// How the catalog's `restart` values, and the Settings page's equivalents,
+// read on the page.
+const TAKES_EFFECT = {
+  immediate: 'right away',
+  'model load': 'after Apply, when the model loads again',
+  'Ares restart': 'when Ares restarts',
+  'Easy-Ares': 'when you save',
+  'Easy-Ares restart': 'after Easy-Ares restarts',
+};
+
+function takesEffect(tag) {
+  return TAKES_EFFECT[tag] ? `Takes effect ${TAKES_EFFECT[tag]}.` : '';
+}
+
+function plural(count, word) {
+  return `${count} ${word}${count === 1 ? '' : 's'}`;
+}
+
+// The "?" tooltip. It uses data-tip, not title, so the browser does not show
+// its own tooltip on top of the styled one.
+function helpIcon(text) {
+  if (!text) return '';
+  return `<span class="help" data-tip="${esc(text)}" aria-label="${esc(text)}" role="note" tabindex="0">?</span>`;
+}
+
+// The summary is shown under the label; the tooltip adds the details. `tip`
+// may also be a restart tag such as 'Ares restart'.
+function field(label, control, summary = '', tip = '', extraClass = '') {
+  const details = takesEffect(tip) || tip;
   return `<div class="field ${extraClass}">
-    <span class="field-label">${esc(label)}
-      <span class="help" title="${esc(summary)}${restart ? `\n\nEffect: ${esc(restart)}` : ''}" tabindex="0">?</span>
-    </span>
+    <span class="field-label">${esc(label)} ${helpIcon(details)}</span>
     ${control}
     ${summary ? `<span class="hint">${esc(summary)}</span>` : ''}
   </div>`;
+}
+
+function specTip(spec) {
+  const facts = [];
+  if (spec.default) facts.push(`Default: ${spec.default}`);
+  if (takesEffect(spec.restart)) facts.push(takesEffect(spec.restart));
+  return [spec.help, facts.join('\n')].filter(Boolean).join('\n\n');
+}
+
+// A field whose label and text come from the option catalog.
+function specField(key, control, extraClass = '') {
+  const spec = state.options.find((s) => s.key === key) || { key, label: key };
+  return field(spec.label || key, control, spec.summary || '', specTip(spec), extraClass);
 }
 
 // Advanced settings are hidden unless "Show advanced settings" is on. One that
@@ -775,10 +815,10 @@ function advancedSummary(config) {
   const changed = advanced.filter((spec) => optionIsSet(config.options?.[spec.key])).length
     + ['aliases', 'load-on-startup', 'idle-unload', 'exclusive_vram']
       .filter((key) => isAdvanced(key) && identityIsSet(key, config)).length;
-  const base = `${advanced.length} advanced settings`;
-  if (state.showAdvanced) return `${base} shown.`;
-  if (!changed) return `${base} hidden, all at Ares defaults.`;
-  return `${base} hidden at Ares defaults; ${changed} changed in this configuration ${changed === 1 ? 'is' : 'are'} shown.`;
+  const count = plural(advanced.length, 'advanced setting');
+  if (state.showAdvanced) return `Showing all ${count}. Empty ones use the Ares default.`;
+  if (!changed) return `${count} hidden; they use the Ares defaults.`;
+  return `${count} hidden; they use the Ares defaults, except the ${changed} this configuration sets, which ${changed === 1 ? 'stays' : 'stay'} visible.`;
 }
 
 function optionsHtml(config) {
@@ -796,13 +836,14 @@ function optionsHtml(config) {
     const advanced = items.length - basic;
     const advancedSet = items.filter((spec) => spec.advanced && optionIsSet(config.options?.[spec.key])).length;
     const onlyAdvanced = basic === 0 && advancedSet === 0;
-    const counts = [
-      basic ? `${basic} ${basic === 1 ? 'option' : 'options'}` : '',
-      advanced ? `${advanced} advanced` : '',
-    ].filter(Boolean).join(' · ');
+    const counts = advanced
+      ? `${plural(items.length, 'setting')} · ${advanced} advanced`
+      : plural(items.length, 'setting');
+    const note = state.groupNotes?.[group] || '';
     return `<div class="card option-group ${onlyAdvanced ? 'only-advanced' : ''}">
       <details open>
         <summary><h2>${esc(group)}</h2><span class="muted small">${esc(counts)}</span></summary>
+        ${note ? `<p class="group-note muted small">${esc(note)}</p>` : ''}
         <div class="option-list">
           ${items.map((spec) => optionRow(spec, config)).join('')}
         </div>
@@ -815,17 +856,16 @@ function optionRow(spec, config) {
   const value = config.options?.[spec.key];
   const present = optionIsSet(value);
   const displayValue = present ? value : '';
-  const tip = `${spec.summary}${spec.help && spec.help !== spec.summary ? `\n\n${spec.help}` : ''}\n\nDefault: ${spec.default}\nScope: ${spec.scope}${spec.restart ? `\nEffect: ${spec.restart}` : ''}`;
   let control = '';
   if (spec.control === 'toggle') {
     control = `<select data-option="${esc(spec.key)}" data-control="toggle">
-      <option value="" ${!present ? 'selected' : ''}>Ares default (${esc(spec.default)})</option>
+      <option value="" ${!present ? 'selected' : ''}>Default (${esc(spec.default)})</option>
       <option value="true" ${present && value === true ? 'selected' : ''}>On</option>
       <option value="false" ${present && value === false ? 'selected' : ''}>Off</option>
     </select>`;
   } else if (spec.control === 'select') {
     control = `<select data-option="${esc(spec.key)}" data-control="select">
-      <option value="" ${!present ? 'selected' : ''}>Ares default (${esc(spec.default)})</option>
+      <option value="" ${!present ? 'selected' : ''}>Default (${esc(spec.default)})</option>
       ${spec.choices.filter(Boolean).map((choice) => `<option value="${esc(choice)}" ${String(displayValue) === choice ? 'selected' : ''}>${esc(choice)}</option>`).join('')}
     </select>`;
   } else if (spec.control === 'number' || spec.control === 'float') {
@@ -844,14 +884,12 @@ function optionRow(spec, config) {
   const rowClass = spec.advanced ? `advanced${present ? ' set' : ''}` : '';
   return `<div class="option-row ${rowClass}" data-key="${esc(spec.key)}">
     <div class="option-label">
-      <span><strong>${esc(spec.label || spec.key)}</strong> <code>${esc(spec.key)}</code>
-        <span class="help" title="${esc(tip)}" tabindex="0">?</span>
-      </span>
-      <span class="muted small">${esc(spec.default)}</span>
+      <span><strong>${esc(spec.label || spec.key)}</strong> <code>${esc(spec.key)}</code> ${helpIcon(specTip(spec))}</span>
+      <span class="muted small">${esc(spec.summary || '')}</span>
     </div>
     <div class="option-control">
       ${control}
-      <button type="button" class="reset-option ghost small" data-reset="${esc(spec.key)}">Reset</button>
+      <button type="button" class="reset-option ghost small" data-reset="${esc(spec.key)}" title="Clear this setting so Ares uses its default">Reset</button>
     </div>
     ${spec.advanced ? '<span class="tag">advanced</span>' : ''}
     ${spec.restart === 'Ares restart' ? '<span class="tag warn">restart</span>' : ''}
@@ -878,7 +916,7 @@ function serverOptionsHtml() {
   return state.options
     .filter((spec) => spec.scope === 'server')
     .map((spec) => `<div class="readonly-field">
-      <span>${esc(spec.label)} <span class="help" title="${esc(spec.summary)}\n\nDefault: ${esc(spec.default)}" tabindex="0">?</span></span>
+      <span>${esc(spec.label)} ${helpIcon([spec.summary, spec.help, `Default: ${spec.default}`].filter(Boolean).join('\n\n'))}</span>
       <code>${esc(values[spec.key] ?? '')}</code>
     </div>`).join('');
 }
@@ -955,11 +993,12 @@ function bindConfigsPage() {
 function fillConfigEditor(config) {
   // Inputs are already populated by the template. Keep this hook for future
   // live validation and dirty-state tracking.
-  $$('#options-root input, #options-root select, #options-root textarea').forEach((input) => {
+  $$('#config-fields input, #config-fields select, #config-fields textarea').forEach((input) => {
+    if (input.id === 'show-advanced') return;
     input.addEventListener('input', () => {
       input.classList.add('changed');
       const note = $('#dirty-note');
-      if (note) note.textContent = 'Unsaved draft changes. Save before applying.';
+      if (note) note.textContent = 'You have unsaved changes.';
     });
   });
 }
@@ -1058,7 +1097,7 @@ async function activateConfig() {
 async function applyConfig(id) {
   try {
     const result = await api('/_easy/api/v1/apply', { method: 'POST', body: { config_id: id } });
-    toast(`Apply started (${result.operation_id})`);
+    toast('Applying: Ares is restarting…');
     pollOperation(result.operation_id);
   } catch (error) { toast(error.message, 'error'); }
 }
@@ -1092,7 +1131,7 @@ async function duplicateConfig() {
   try {
     const copy = await api(`/_easy/api/v1/configs/${encodeURIComponent(config.id)}/duplicate`, {
       method: 'POST',
-      body: { id, name: `${config.name} copy` },
+      body: { id, name: `${config.name} (copy)` },
     });
     state.selectedConfig = copy.id;
     state.configDraft = clone(copy);
@@ -1106,7 +1145,7 @@ async function duplicateConfig() {
 async function deleteConfig() {
   const config = state.configDraft;
   if (!config?.id) return;
-  if (!confirm(`Delete configuration “${config.name}”? The running preset keeps it until the next apply.`)) return;
+  if (!confirm(`Delete “${config.name}”? This cannot be undone. Ares keeps serving it until the next Apply.`)) return;
   try {
     await api(`/_easy/api/v1/configs/${encodeURIComponent(config.id)}`, { method: 'DELETE' });
     state.configDraft = null;
