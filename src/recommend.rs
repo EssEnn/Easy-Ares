@@ -481,7 +481,7 @@ pub fn recommend_facts(
             .collect();
         if !fewer.is_empty() && context < facts.trained_context {
             rec.suggestions.push(format!(
-                "More context fits with K and V in fewer bits: {} (against {} in {kv}). Fewer bits change how the model answers, so Easy-Ares does not choose them; set Context precision yourself if you want the longer context.",
+                "More context fits with K and V in fewer bits: {} (against {} in {kv}).",
                 fewer.join(", "),
                 tokens(context)
             ));

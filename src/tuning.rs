@@ -1031,7 +1031,7 @@ pub fn fewer_bits_suggestion(error: &str, kv: &str) -> Option<String> {
         .collect();
     (!options.is_empty()).then(|| {
         format!(
-            "Ares holds about {} tokens of context in {kv} here. With K and V in fewer bits: {} (roughly). Fewer bits change how the model answers, so tuning never chooses them; set Context precision yourself if you want the longer context.",
+            "Ares holds about {} tokens of context in {kv} here. With K and V in fewer bits: {} (roughly).",
             crate::recommend::tokens(held),
             options.join(", ")
         )
