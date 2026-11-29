@@ -347,3 +347,214 @@ async fn failed_first_apply_leaves_no_preset_behind() {
 
     let _ = std::fs::remove_dir_all(home);
 }
+
+/// Calls one MCP tool and returns `(is_error, parsed text)`.
+async fn mcp_tool(
+    server: &easy_ares::mcp::McpServer,
+    name: &str,
+    arguments: serde_json::Value,
+) -> (bool, serde_json::Value) {
+    let reply = server
+        .handle(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }))
+        .await
+        .expect("tools/call reply");
+    let result = &reply["result"];
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    let value = serde_json::from_str(text).unwrap_or(serde_json::Value::String(text.into()));
+    (result["isError"] == true, value)
+}
+
+/// Starts Easy-Ares on a free port against the fake Ares and returns its base URL.
+async fn serve_easy_ares(state: AppState) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = easy_ares::app(state);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    (base, server)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_tools_drive_the_admin_api() {
+    let (store, home) = fake_store(true);
+    let state = AppState::new(store.clone());
+    state.supervisor.start().await.expect("start fake Ares");
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let mcp = easy_ares::mcp::McpServer::new(easy_ares::mcp::Target {
+        base: base.clone(),
+        token: None,
+    });
+    let model = home.join("model.gguf").to_string_lossy().into_owned();
+
+    let (error, status) = mcp_tool(&mcp, "status", serde_json::json!({})).await;
+    assert!(!error, "{status}");
+    assert_eq!(status["process"]["status"], "running");
+
+    let (error, created) = mcp_tool(
+        &mcp,
+        "create_config",
+        serde_json::json!({ "id": "other", "name": "Other", "model": model,
+                            "options": { "context": 8192 } }),
+    )
+    .await;
+    assert!(!error, "{created}");
+
+    // Options merge key by key; null removes one.
+    let (error, updated) = mcp_tool(
+        &mcp,
+        "update_config",
+        serde_json::json!({ "id": "other", "favorite": true,
+                            "options": { "context": null, "temperature": 0.5 } }),
+    )
+    .await;
+    assert!(!error, "{updated}");
+    assert_eq!(
+        updated["options"],
+        serde_json::json!({ "temperature": 0.5 })
+    );
+    assert_eq!(updated["favorite"], true);
+    assert_eq!(updated["name"], "Other");
+
+    // Bad input comes back from the server as a tool error.
+    let (error, message) = mcp_tool(
+        &mcp,
+        "update_config",
+        serde_json::json!({ "id": "other", "options": { "parallel": "lots" } }),
+    )
+    .await;
+    assert!(error, "invalid option accepted: {message}");
+
+    // Access and executable settings are refused; ordinary ones change.
+    let (error, message) =
+        mcp_tool(&mcp, "update_settings", serde_json::json!({ "server": {} })).await;
+    assert!(error, "{message}");
+    let (error, message) = mcp_tool(
+        &mcp,
+        "update_settings",
+        serde_json::json!({ "ares": { "binary": "/bin/sh" } }),
+    )
+    .await;
+    assert!(
+        error && message.to_string().contains("/ares/binary"),
+        "{message}"
+    );
+    let (error, changed) = mcp_tool(
+        &mcp,
+        "update_settings",
+        serde_json::json!({ "ui": { "density": "compact" } }),
+    )
+    .await;
+    assert!(!error, "{changed}");
+    assert_eq!(store.snapshot().ui.density, "compact");
+    assert_eq!(
+        store.snapshot().ares.binary,
+        env!("CARGO_BIN_EXE_fake-ares"),
+        "a refused change leaked through"
+    );
+
+    let (error, options) = mcp_tool(
+        &mcp,
+        "list_options",
+        serde_json::json!({ "include_advanced": false }),
+    )
+    .await;
+    assert!(!error, "{options}");
+    let options = options["options"].as_array().unwrap();
+    assert!(options.iter().any(|o| o["key"] == "context"));
+    assert!(
+        options
+            .iter()
+            .all(|o| o["advanced"] == false && o["scope"] != "server" && o.get("help").is_none())
+    );
+
+    // Apply waits for the operation and installs the new configuration.
+    let (error, applied) =
+        mcp_tool(&mcp, "apply", serde_json::json!({ "config_id": "other" })).await;
+    assert!(!error, "{applied}");
+    assert_eq!(applied["status"], "done", "{applied}");
+    let (_, listed) = mcp_tool(&mcp, "list_configs", serde_json::json!({})).await;
+    let other = listed["configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "other")
+        .cloned()
+        .unwrap();
+    assert_eq!(other["applied"], true, "{listed}");
+    assert_eq!(listed["active"], "other");
+    assert!(read(&store.paths.preset).contains("[other]"));
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_stdio_binary_answers_a_client_session() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let (store, home) = fake_store(false);
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state).await;
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_easy-ares"))
+        .args(["--home", &home.to_string_lossy(), "mcp", "--url", &base])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn easy-ares mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let session = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_configs","arguments":{}}}"#,
+        "not json",
+    ];
+    for line in session {
+        stdin.write_all(line.as_bytes()).await.unwrap();
+        stdin.write_all(b"\n").await.unwrap();
+    }
+    drop(stdin);
+
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut replies = std::collections::BTreeMap::new();
+    let read_all = async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let reply: serde_json::Value =
+                serde_json::from_str(&line).expect("stdout is JSON-RPC only");
+            replies.insert(reply["id"].to_string(), reply);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), read_all)
+        .await
+        .expect("mcp exits when stdin closes");
+    assert!(child.wait().await.unwrap().success());
+
+    assert_eq!(replies.len(), 4, "{replies:?}");
+    assert_eq!(replies["1"]["result"]["serverInfo"]["name"], "easy-ares");
+    let tools = replies["2"]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "apply"));
+    assert_eq!(replies["3"]["result"]["isError"], false);
+    assert!(
+        replies["3"]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("test-model")
+    );
+    assert_eq!(replies["null"]["error"]["code"], -32700);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}

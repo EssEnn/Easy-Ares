@@ -32,7 +32,10 @@ and GPU statistics.
   acceptance, KV pages, MoE expert statistics, GPU utilization/VRAM/temperature/
   power, host memory and process state.
 - **Admin API + SSE** — the dashboard is only a client of the same API that
-  scripts and a future MCP server use.
+  scripts and the MCP server use.
+- **MCP server** — `easy-ares mcp` lets an AI agent check status, edit
+  configurations and apply them over stdio. Access and executable settings stay
+  dashboard-only. See [docs/mcp.md](docs/mcp.md).
 - **Tokenless on localhost** — local admin access needs no token by default.
   Remote access always requires the admin token.
 
@@ -198,6 +201,7 @@ easy-ares                 # serve the dashboard and gateway
 easy-ares serve
 easy-ares doctor          # binary, GPU, model directories, config checks
 easy-ares token           # print the admin token
+easy-ares mcp             # MCP server on stdio for AI agents
 ```
 
 ## Development and tests
@@ -223,6 +227,7 @@ See `AGENTS.md` and `docs/development.md`.
 - [Architecture](docs/architecture.md)
 - [Configuration](docs/configuration.md)
 - [Admin API](docs/admin-api.md)
+- [MCP server](docs/mcp.md)
 - [Ares compatibility](docs/ares-compatibility.md)
 - [Development](docs/development.md)
 - [Auto-tune and safe defaults — proposed](docs/auto-tune.md)
@@ -237,7 +242,6 @@ See `AGENTS.md` and `docs/development.md`.
 - Hardware-aware safe defaults and autofill
 - Config revisions, trash and undo
 - Auto-tune jobs for context and throughput
-- MCP server over stdio for agent control
 - More detailed request/stream statistics
 - Native packaging and a systemd unit
 

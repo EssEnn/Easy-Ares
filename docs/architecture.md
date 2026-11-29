@@ -196,7 +196,7 @@ Authentication middleware:
 5. an `Origin`, when present, must match `Host`
 
 The admin API is the integration surface for scripts, the dashboard and the
-future MCP server.
+MCP server (`src/mcp.rs`, see `docs/mcp.md`).
 
 ### Statistics (`src/stats.rs`)
 

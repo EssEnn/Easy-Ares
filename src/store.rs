@@ -324,6 +324,14 @@ impl Store {
         })
     }
 
+    /// Reads the settings file without taking the instance lock, for helpers
+    /// (`token`, `mcp`) that run beside a live server. Never write through it.
+    pub fn read_unlocked(paths: &Paths) -> Result<FileData> {
+        let text = std::fs::read_to_string(&paths.config_file)
+            .with_context(|| format!("reading {}", paths.config_file.display()))?;
+        toml::from_str(&text).with_context(|| format!("reading {}", paths.config_file.display()))
+    }
+
     pub fn snapshot(&self) -> FileData {
         self.inner.read().unwrap().clone()
     }

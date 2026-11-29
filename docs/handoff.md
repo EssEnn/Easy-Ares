@@ -65,6 +65,7 @@ or documentation. It is local user data.
 | Process supervisor | `src/supervisor.rs` |
 | Public gateway | `src/gateway.rs` |
 | Admin API/SSE/auth | `src/admin.rs` |
+| MCP server | `src/mcp.rs` |
 | Stats | `src/stats.rs` |
 | GGUF scanner | `src/gguf.rs` |
 | Embedded assets | `src/web.rs`, `web/` |
@@ -73,7 +74,6 @@ or documentation. It is local user data.
 
 ## What is deliberately not implemented
 
-- MCP server
 - auto-tune and hardware-safe defaults (this is the next feature; see
   `docs/auto-tune.md`)
 - Ares build detection, per-build options and kept builds (proposed in

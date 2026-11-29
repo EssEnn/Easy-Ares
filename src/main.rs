@@ -30,26 +30,48 @@ enum Command {
     Doctor,
     /// Print the admin token.
     Token,
+    /// Run an MCP server on stdin/stdout that controls a running Easy-Ares.
+    Mcp {
+        /// Easy-Ares base URL (defaults to the listen address in the settings).
+        #[arg(long, env = "EASY_ARES_URL")]
+        url: Option<String>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
+    // stdout carries the MCP protocol, so MCP logs go to stderr and stay quiet.
+    let mcp = matches!(cli.command, Some(Command::Mcp { .. }));
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(if mcp { "warn" } else { "info" }));
+    let logs = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false);
+    if mcp {
+        logs.with_writer(std::io::stderr).init();
+    } else {
+        logs.init();
+    }
 
     let paths = Paths::discover_from(cli.home.clone())?;
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => serve(paths).await,
         Command::Doctor => doctor(paths).await,
         Command::Token => {
-            let store = Store::open(paths)?;
-            println!("{}", store.snapshot().server.admin_token);
+            // A running server holds the store lock, so read the file directly
+            // when it exists; only a first run needs the store to create it.
+            let token = if paths.config_file.exists() {
+                Store::read_unlocked(&paths)?.server.admin_token
+            } else {
+                Store::open(paths)?.snapshot().server.admin_token
+            };
+            println!("{token}");
             Ok(())
+        }
+        Command::Mcp { url } => {
+            let target = easy_ares::mcp::resolve_target(&paths, url)?;
+            easy_ares::mcp::serve_stdio(easy_ares::mcp::McpServer::new(target)).await
         }
     }
 }

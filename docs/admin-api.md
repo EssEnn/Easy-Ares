@@ -6,8 +6,8 @@ Base path:
 /_easy/api/v1
 ```
 
-The dashboard is a client of this API. Scripts and a future MCP server use the
-same surface.
+The dashboard is a client of this API. Scripts and the MCP server
+(`easy-ares mcp`) use the same surface.
 
 ## Authentication
 
@@ -433,16 +433,7 @@ GET  /profiles
 The full request/response shapes and the job state machine are in
 [auto-tune.md](auto-tune.md).
 
-## Future MCP
+## MCP server
 
-The stable admin API is the intended transport for an MCP server. Planned tools:
-
-- status/stats/logs
-- list/get/create/update/duplicate/delete configurations
-- favorite/unfavorite
-- activate/load/unload
-- preview/apply
-- settings read/update (guarded)
-- restart Ares
-
-MCP is not part of the current release.
+`easy-ares mcp` is a client of this API for AI agents. See
+[mcp.md](mcp.md).

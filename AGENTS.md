@@ -45,6 +45,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/supervisor.rs` | Child process lifecycle, health, logs, restart, apply/rollback |
 | `src/gateway.rs` | Public proxy, `/v1/models`, API-key enforcement |
 | `src/admin.rs` | Admin API, auth middleware, SSE, apply operations, filesystem browser |
+| `src/mcp.rs` | `easy-ares mcp`: stdio MCP server, a client of the admin API |
 | `src/stats.rs` | Ares metrics parser, rates, GPU/host sampling, history |
 | `src/gguf.rs` | Minimal metadata reader and model scanner |
 | `src/web.rs` | Embedded dashboard assets |

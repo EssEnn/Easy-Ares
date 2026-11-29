@@ -3,6 +3,7 @@ pub mod ares;
 pub mod events;
 pub mod gateway;
 pub mod gguf;
+pub mod mcp;
 pub mod options;
 pub mod preset;
 pub mod state;

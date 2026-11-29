@@ -1,0 +1,131 @@
+# MCP server
+
+`easy-ares mcp` lets an AI agent (Claude Code, Claude Desktop or any other MCP
+client) inspect and control Easy-Ares. It speaks MCP over stdin/stdout and is
+a client of the [admin API](admin-api.md) of a running `easy-ares serve`.
+
+It never opens the store itself. Every change goes through the same handlers
+as the dashboard, so validation, the apply order and rollback are identical
+and the server stays the only writer.
+
+## Setup
+
+Easy-Ares must be running. Register the command with your client.
+
+Claude Code:
+
+```sh
+claude mcp add easy-ares -- easy-ares mcp
+```
+
+Any client that takes a JSON server list:
+
+```json
+{
+  "mcpServers": {
+    "easy-ares": { "command": "easy-ares", "args": ["mcp"] }
+  }
+}
+```
+
+Use the full path to the binary if it is not on `PATH`, and pass
+`--home <dir>` if you use a non-default data directory.
+
+## Connection and authentication
+
+| Source | Used for |
+|---|---|
+| `--url` / `EASY_ARES_URL` | base URL; default is `server.listen` from the settings file, with `0.0.0.0`/`::` mapped to loopback |
+| `EASY_ARES_ADMIN_TOKEN` | admin token, always sent when set |
+| settings file `admin_token` | sent only when the URL is loopback |
+
+The settings file is read without the instance lock, so it works beside a
+running server. The local token is never sent to an explicit remote `--url`;
+set `EASY_ARES_ADMIN_TOKEN` for a remote Easy-Ares. Mutating calls send
+`X-Easy-Ares-Request: 1` like the dashboard.
+
+stdout carries only protocol messages. Logs go to stderr at `warn` unless
+`RUST_LOG` says otherwise. The command exits when stdin closes.
+
+## Protocol
+
+- Newline-delimited JSON-RPC 2.0.
+- Protocol versions `2025-06-18`, `2025-03-26` and `2024-11-05`. An unknown
+  requested version gets the newest.
+- Capabilities: `tools` only. Methods: `initialize`, `ping`, `tools/list`,
+  `tools/call`. Notifications get no reply, and a request without an id never
+  runs a tool.
+- Requests run concurrently, so `ping` and `status` answer while `apply` is
+  waiting.
+- Tool results are JSON text. Admin API errors and invalid arguments are
+  returned as `isError: true` with the server's message; an unknown tool or
+  method is a JSON-RPC error.
+
+## Tools
+
+Annotations: read-only tools set `readOnlyHint`; tools that stop or restart
+Ares or delete data set `destructiveHint`, so clients can ask before running
+them.
+
+| Tool | Admin API | Effect |
+|---|---|---|
+| `status` | `GET /status` | read |
+| `stats` | `GET /stats` | read |
+| `logs` `{limit}` | `GET /logs` | read |
+| `doctor` | `GET /doctor` | read |
+| `list_configs` | `GET /configs` | read |
+| `get_config` `{id}` | `GET /configs/{id}` | read |
+| `get_effective_config` `{id}` | `GET /configs/{id}/effective` | read |
+| `list_options` `{scope, include_advanced, group, key}` | `GET /options` | read |
+| `check_options` | `GET /options/check` | read |
+| `scan_models` | `GET /models/scan` | read |
+| `preview_preset` | `GET /preset/preview` | read |
+| `get_operation` `{id}` | `GET /operations/{id}` | read |
+| `get_settings` | `GET /settings` | read |
+| `create_config` | `POST /configs` | draft |
+| `update_config` | `GET` + `PUT /configs/{id}` | draft |
+| `duplicate_config` `{id, new_id, name}` | `POST /configs/{id}/duplicate` | draft |
+| `set_favorite` `{id, favorite}` | `PUT /configs/{id}/favorite` | metadata |
+| `activate_config` `{id, unload_others}` | `POST /configs/{id}/activate` | loads a model |
+| `load_config` / `unload_config` `{id}` | `POST /configs/{id}/load`, `/unload` | loads or frees a model |
+| `update_settings` `{ui, ares, models}` | `GET` + `PUT /settings` | settings |
+| `apply` `{config_id, force, wait, timeout_seconds}` | `POST /apply` + `GET /operations/{id}` | destructive |
+| `delete_config` `{id}` | `DELETE /configs/{id}` | destructive |
+| `start_ares` | `POST /ares/start` | write |
+| `stop_ares` / `restart_ares` | `POST /ares/stop`, `/restart` | destructive |
+
+Details:
+
+- **`list_options`** defaults to the options a configuration may set and drops
+  the long `help` text; pass `key` for one option in full. `scope: "settings"`
+  lists server-wide options.
+- **`update_config`** changes only the fields given. `options` merge key by
+  key, and a `null` value removes that option so Ares uses its default.
+- **`apply`** waits for the operation (default 600 s) and returns it. A failed
+  apply is a tool error with the operation, including the restored-preset
+  message. With `wait: false` it returns the operation id.
+- Configuration and operation ids are checked against the id rules before
+  they go into a URL.
+
+## What an agent cannot change
+
+`update_settings` refuses, with the field names, any change to:
+
+- the whole `server` section: listen address, admin access, admin token,
+  public API key, filesystem browser, theme
+- `ares.binary`, `ares.working_dir`, `ares.extra_args`, `ares.env`: they
+  choose what gets executed
+- `ares.internal_listen`, `ares.server.allowed_hosts`,
+  `ares.server.cors_origins`: they decide who can reach Ares directly
+- `ares.log.text` and `ares.log.file`: prompt logging stays off unless the
+  user turns it on
+
+These stay dashboard-only. There is no tool to rotate the admin token or to
+browse the filesystem.
+
+## Testing
+
+`tests/e2e.rs` drives the tools against Easy-Ares and the fake Ares
+(`mcp_tools_drive_the_admin_api`) and runs the real binary over stdio
+(`mcp_stdio_binary_answers_a_client_session`). Unit tests in `src/mcp.rs`
+cover the protocol, schemas, id checks and the settings merge.
