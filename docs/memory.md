@@ -2,7 +2,10 @@
 
 The configuration editor shows, while you edit, how much VRAM and RAM the
 configuration needs on this machine, what the memory is for, and whether
-Ares can load it. The code is `src/memory.rs`.
+Ares can load it. The code is `src/memory.rs`. How to read the panel is in the
+[dashboard guide](dashboard.md#memory-fit).
+
+![The memory fit panel](assets/memory-fit.jpg)
 
 ## Where the numbers come from
 

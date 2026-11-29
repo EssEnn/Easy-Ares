@@ -1,0 +1,228 @@
+# Using the dashboard
+
+Easy-Ares serves its dashboard on the same address as the API, by default
+<http://127.0.0.1:8080>. It has four pages, listed in the sidebar:
+
+| Page | Use it to |
+|---|---|
+| **Overview** | See what Ares is serving, how fast, and how much memory it uses |
+| **Configurations** | Create and edit model configurations, check that they fit, apply them |
+| **Settings** | Choose the Ares program, the memory limits, access and appearance |
+| **Logs** | Read the live output of Ares and Easy-Ares |
+
+The card at the bottom of the sidebar always shows whether Ares is running,
+which configuration is active and the Ares build. The **◐** button beside the
+version switches the theme: system, light, dark.
+
+On this machine the dashboard needs no password. From another machine it asks
+for the admin token (`easy-ares token` prints it).
+
+## First run
+
+1. **Settings → Ares program.** Press **Detect** to find `ares` on `PATH` and in
+   the usual build folders, or type the path. **Validate** runs
+   `ares --version` to check it.
+2. **Settings → Model discovery.** List the folders that hold your GGUF files.
+3. **Settings → Memory limits.** Optional. Set a **VRAM limit** if you want to
+   keep some GPU memory for other programs, such as your desktop. Every
+   configuration's memory estimate uses this limit.
+4. Press **Save settings**.
+5. **Configurations → New configuration.** It starts from the model selected
+   in the **Model** list. Pick a [starting point](#starting-points), and check
+   that the [memory fit](#memory-fit) says **Fits**.
+6. Press **Apply & restart**. Easy-Ares writes the Ares preset, restarts Ares
+   and waits until it is healthy. If Ares does not start, the previous preset
+   is restored and the error is shown.
+7. Leave **Favorite** on to offer the configuration to clients: favorites are
+   the models in `GET /v1/models`.
+
+## Overview
+
+![Overview](assets/dashboard.jpg)
+
+**Now serving** names the active configuration and the settings that shape it:
+context, parallel requests, K/V format, drafters, RAM budget, the VRAM limit
+and whether images are on. Its buttons:
+
+| Button | Does |
+|---|---|
+| **Stop** / **Start** | Stops Ares, or starts it. Requests fail while it is stopped. |
+| **Restart Ares** | Stops Ares and starts it again with the same preset. |
+| **Unload** | Frees the model's memory; it loads again at the next request. |
+| **Edit configuration** | Opens the Configurations page. |
+
+The tiles below it:
+
+| Tile | Shows |
+|---|---|
+| **Generating** | Tokens written per second, and how many drafted tokens were accepted |
+| **Reading prompts** | Prompt tokens processed per second |
+| **First token** | Time from a request to its first token, over recent requests |
+| **Prompt reuse** | Share of prompt tokens taken from the prompt cache instead of being read again |
+| **Requests** | Requests running now, the parallel slots and requests per minute |
+
+**Tokens per second** charts generation (solid) and prompt reading (dashed).
+**This computer** splits each GPU's memory by owner (Ares, other programs, the
+driver, free) and shows GPU load, temperature, power and RAM. Ares' RAM
+includes its prompt cache, which Ares gives back when other programs need
+memory. **GPU busy** and **VRAM in use** chart the same GPU readings over time,
+and **Models in Ares** lists every model Ares knows with its live figures.
+
+The **1 min / 5 min / 30 min** switch beside the title sets how much history
+the charts show. The default comes from **Settings → Appearance → Chart
+history**. Charts start empty when the page is opened.
+
+A yellow banner appears when saved configuration changes are not applied yet;
+its **Apply & restart** applies them.
+
+## Configurations
+
+![Configurations](assets/configurations.jpg)
+
+### Choosing a configuration
+
+- **Model** narrows the **Configuration** list to the configurations of one
+  model file. **All models** shows every configuration.
+- **New configuration** (beside the title) starts a configuration for the
+  selected model, or the first model found when **All models** is selected;
+  change **Model file** to use another. It is not saved until you press
+  **Save draft** or **Apply & restart**.
+- **Filter settings** (beside the title) shows only the settings whose name,
+  description or Ares flag matches, for example `penalty` or `--kv`. Matching
+  advanced settings are shown too.
+
+The header names the configuration and shows its state: **applied** (Ares
+runs this version), **not applied** (saved changes Ares does not have yet),
+**active** (the configuration the dashboard loads first) and **favorite**.
+Below the name are its id (the model name clients send), the model file and
+its size.
+
+| Button | Does | Restarts Ares |
+|---|---|---|
+| **Duplicate** | Copies the configuration under a new id | No |
+| **Delete** | Deletes it; Ares keeps serving it until the next apply | No |
+| **☆ Favorite** | Adds it to, or removes it from, `/v1/models` at once | No |
+| **Activate** | Makes it the active configuration and loads its model now | Only with an exclusive VRAM limit |
+| **Save draft** | Saves your changes; Ares keeps the applied version | No |
+| **Apply & restart** | Saves, then restarts Ares with every saved configuration | Yes |
+
+Changing only the name or the favorite never restarts Ares.
+
+### Starting points
+
+![Starting points](assets/starting-points.jpg)
+
+**Chat** (32K tokens), **Coding** (128K) and **Long documents** (256K) set the
+context length. Each card says whether that length fits on this GPU with the
+rest of the configuration as it is now, or is longer than the model was
+trained for. **Custom** is selected when you set your own length.
+
+### Settings
+
+**Everyday** shows the settings most people change. **Everyday + advanced**
+shows all of them. An advanced setting that this configuration sets is always
+shown, so nothing hidden changes what Ares does. Empty fields use the Ares
+default, which the field shows in grey.
+
+![Context and parallel requests](assets/context.jpg)
+
+- Point at **?** for when to change a setting, its units and limits, its
+  default, when a change takes effect and its Ares flag.
+- **restart** marks settings that take effect only when Ares restarts.
+- **Reset** (shown when you point at a setting) clears it, so Ares uses its
+  default.
+- **Context length** has a slider and a number box. The yellow marker under
+  the slider shows the longest context that fits; the slider ends at the
+  model's trained length.
+- **Parallel requests** has **−** and **+** buttons. Each parallel request
+  costs VRAM for its state, so 1 suits a single user.
+- Settings with a few short choices, such as **Context precision**, show them
+  as buttons. **Default** uses the Ares default.
+
+At the bottom of the page, **Shared server settings** lists the server-wide
+values that every configuration uses (change them in Settings), and **What
+Ares receives** previews the preset section and command line for the saved
+version.
+
+### Memory fit
+
+![Memory fit](assets/memory-fit.jpg)
+
+The panel beside the settings estimates, while you type, how much VRAM and
+RAM the configuration needs and whether Ares can load it:
+
+- **Status:** **Fits**, **Fits, but tight** (less than 512 MiB to spare) or
+  **Won't load**, with how much is missing and what to change, for example
+  a shorter context or fewer K/V bits.
+- **Source:** **measured** means the estimate is calibrated by what Ares
+  logged the last time it loaded this file. **estimated** works from the model
+  file alone; **rough** marks a mixture-of-experts model, whose experts Ares
+  places wherever they fit.
+- **VRAM bar:** one colour per use (model weights, context, per-request
+  state, drafter, images, working buffers). The white line is what Ares may
+  use. The sentence under the bar says how that budget is made up: the VRAM
+  limit and where it is set (Settings, or this configuration's exclusive
+  limit), less what the engine holds and the 256 MiB Ares keeps free. It also
+  says when other programs leave less than the limit.
+- **Context fits up to N tokens here:** the longest context that fits.
+  **Use N** sets it.
+- **RAM bar:** the token table, the image projector, checkpoints on their way
+  to the prompt cache, and step buffers. The striped part is the prompt
+  cache, which takes what is left of the RAM budget.
+
+The estimate is a forecast; Ares plans for itself when it loads the model,
+and its log has the final word. Every load is recorded and corrects the next
+estimate. How the numbers are worked out is in [memory.md](memory.md).
+
+### Saving and applying
+
+Ares reads its configurations only when it starts. **Save draft** keeps your
+changes without touching Ares. **Apply & restart** saves them, stops Ares,
+installs the new preset, starts Ares and waits for it to be healthy; if it does
+not start, the previous preset is restored and the log tail is shown. Ares is
+unavailable for the few seconds this takes.
+
+## Settings
+
+![Settings](assets/settings.jpg)
+
+Settings holds what every configuration shares, and how Easy-Ares itself
+runs. Point at **?** beside a field for details and when a change takes
+effect.
+
+| Section | Contains |
+|---|---|
+| **Ares program** | The `ares` path, its working folder, extra arguments and environment |
+| **Memory limits** | The RAM and VRAM limits for Ares as a whole |
+| **Ares network** | The private address Easy-Ares uses for Ares, client timeout, CORS and host names |
+| **Logging** | Ares log level, format and file; prompts and replies are not logged unless you turn it on |
+| **Ares process** | Start with Easy-Ares, load the active model, timeouts and crash restarts |
+| **Easy-Ares address and access** | Public address, admin access, admin token, API key, folder browser |
+| **Model discovery** | Model folders, search depth, symbolic links, split models |
+| **Appearance** | Theme, default theme, density, chart history, animations |
+
+**Save settings** writes them to disk. When a change needs Ares to restart,
+the dashboard asks before restarting it.
+
+The **VRAM limit** is what the memory fit uses as the budget for every
+configuration without its own exclusive limit. On a GPU that also drives your
+display, a limit a little below the card's size keeps room for the desktop.
+
+## Logs
+
+The Logs page streams Ares and Easy-Ares output. **Filter** keeps the lines
+that contain the text or level you type, **Pause stream** stops new lines
+while you read, **Refresh** reloads the last 1000 lines and **Clear** empties
+the view.
+
+## Themes and smaller screens
+
+![Configurations in the light theme](assets/configurations-light.jpg)
+
+The dashboard follows your system's light or dark setting until you choose
+one with **◐** or **Settings → Appearance → Theme**; that choice is kept in
+this browser. **Density → Compact** fits more on screen, and **Turn off
+animations** stops transitions.
+
+On a narrow window or a phone the sidebar becomes a row of links at the top,
+the memory fit moves below the settings, and the page never scrolls sideways.

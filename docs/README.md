@@ -2,6 +2,7 @@
 
 | Document | Read it for |
 |---|---|
+| [Dashboard guide](dashboard.md) | How to use the Overview, Configurations, Settings and Logs pages |
 | [Architecture](architecture.md) | Components, data flow, supervisor, apply/rollback, statistics |
 | [Configuration](configuration.md) | Settings and per-model configuration fields |
 | [Admin API](admin-api.md) | Routes, auth, SSE, operations |

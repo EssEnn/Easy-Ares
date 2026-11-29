@@ -13,7 +13,11 @@ and GPU statistics.
 > Easy-Ares isolates the moving Ares surface behind a small adapter, but expect
 > changes.
 
-![Easy-Ares dashboard](docs/assets/dashboard.jpg)
+![Easy-Ares Overview: what Ares is serving, speed, and GPU and RAM use](docs/assets/dashboard.jpg)
+
+![Configuration editor with the live memory fit](docs/assets/configurations.jpg)
+
+How to use every page is in the [dashboard guide](docs/dashboard.md).
 
 ## What it does
 
@@ -28,9 +32,10 @@ and GPU statistics.
 - **Live gateway** — proxies `/v1/chat/completions`, `/v1/completions`,
   `/v1/messages`, `/v1/responses`, `/props`, `/tokenize`, `/models/*` and
   streaming responses without buffering.
-- **Live dashboard** — tokens/s, prompt throughput, TTFT, cache hit rate, draft
-  acceptance, KV pages, MoE expert statistics, GPU utilization/VRAM/temperature/
-  power, host memory and process state.
+- **Live dashboard** — what Ares is serving with its process controls,
+  generation and prompt speed, time to first token, prompt reuse, draft
+  acceptance, GPU memory split between Ares and other programs, GPU load,
+  temperature and power, and RAM. Light and dark themes; works on a phone.
 - **Admin API + SSE** — the dashboard is only a client of the same API that
   scripts and the MCP server use.
 - **Memory fit** — the configuration editor shows, live, how much VRAM and RAM a
@@ -66,15 +71,22 @@ cargo build --release
 
 Open <http://127.0.0.1:8080>.
 
-1. Open **Settings → Ares binary** and point at your `ares` executable.
-   **Detect** and **Validate** check `ares --version`.
-2. Open **Configurations**, choose a scanned GGUF model, and create a
-   configuration. Every Ares model option is listed with a tooltip, its default
-   and its restart behavior.
-3. Press **Apply & restart**. Easy-Ares writes a preset, starts Ares and waits
-   for `/health`.
-4. Mark configurations as favorites. They appear in `/v1/models` and can be
+1. Open **Settings → Ares program** and point at your `ares` executable.
+   **Detect** finds it; **Validate** checks `ares --version`. Add your model
+   folders under **Model discovery**, and optionally a **VRAM limit** under
+   **Memory limits**, then **Save settings**.
+2. Open **Configurations**, choose a model and press **New configuration**.
+   Pick a starting point (Chat, Coding or Long documents) and adjust the
+   settings; each has a tooltip with its default and when it takes effect.
+3. Check the **Memory fit** panel beside the settings: it shows the VRAM and
+   RAM the configuration needs, whether it fits, and the longest context
+   that does.
+4. Press **Apply & restart**. Easy-Ares writes a preset, starts Ares and waits
+   for `/health`, and rolls back if Ares does not start.
+5. Leave **Favorite** on. Favorites appear in `/v1/models` and can be
    selected by any OpenAI-compatible client.
+
+The [dashboard guide](docs/dashboard.md) walks through every page.
 
 ```sh
 curl http://127.0.0.1:8080/v1/models
@@ -230,6 +242,7 @@ See `AGENTS.md` and `docs/development.md`.
 
 ## Documentation
 
+- [Dashboard guide](docs/dashboard.md)
 - [Architecture](docs/architecture.md)
 - [Configuration](docs/configuration.md)
 - [Admin API](docs/admin-api.md)

@@ -181,6 +181,8 @@ the preset renderer, add a golden-style assertion.
 Update the relevant file when behavior changes:
 
 - `README.md` — user-facing quick start and capabilities
+- `docs/dashboard.md` — how to use each page; retake the screenshots in
+  `docs/assets/` when a page changes visibly
 - `docs/architecture.md` — component and data-flow changes
 - `docs/configuration.md` — settings/config fields
 - `docs/admin-api.md` — routes, auth, SSE shapes

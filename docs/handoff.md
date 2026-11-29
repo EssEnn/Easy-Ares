@@ -135,6 +135,14 @@ or SSE shutdown handling.
 Ares counters restart when a model loads. Rate calculations must treat a
 decrease as a reset, not a negative rate.
 
+### Two live streams per dashboard tab
+
+Every dashboard tab keeps two SSE connections open (`/events` and
+`/logs/stream`). Browsers allow six HTTP/1.1 connections per server, so a
+fourth open tab can stall while loading. Taking screenshots with headless
+Chromium hit this after three page loads in one tab. Opening the log stream
+only on the Logs page, or carrying logs on the events stream, would fix it.
+
 ## How to run and verify
 
 ```sh
@@ -187,6 +195,7 @@ decisions; do not re-litigate them without the owner.
 | File | Purpose |
 |---|---|
 | `README.md` | User overview and quick start |
+| `docs/dashboard.md` | How to use each dashboard page, with screenshots |
 | `AGENTS.md` | Rules and architecture for coding agents |
 | `docs/architecture.md` | Current implemented architecture |
 | `docs/configuration.md` | Current config/settings format |
