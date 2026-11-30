@@ -599,6 +599,10 @@ fn tools() -> &'static [ToolSpec] {
                         "benchmark": { "type": "boolean", "description": "Time replies on each candidate (default true): a prompt filling part of the context, then a 128-token reply." },
                         "fill": { "type": "number", "description": "Share of each candidate's context the test prompt fills, 0.01 to 0.9 (default 0.25)." },
                         "runs": { "type": "string", "enum": ["cold", "cold_warm"], "description": "cold: the prompt read in full; cold_warm (default): then the same prompt again from the prompt cache." },
+                        "search": { "type": "boolean", "description": "Let Easy-Ares choose the candidates instead of candidates: the longest context that loads (from the estimate, narrowed with the room Ares reports), then the drafter on and off; for Flash-Next the RAM budget. Never the K/V format or sampling." },
+                        "objective": { "type": "string", "enum": ["balanced", "context", "speed"], "description": "What the ranking (and a search) optimises: balanced (default; writing speed most, then reading, context, steadiness), context (longest), speed (fastest writing)." },
+                        "max_loads": { "type": "integer", "description": "Most loads of a search, 2 to 12 (default 8)." },
+                        "repeats": { "type": "integer", "description": "Times each candidate is timed, 1 to 5; medians are kept (default 3 for a search, else 1)." },
                         "allow_downtime": { "type": "boolean", "description": "Must be true: Ares is stopped while the job runs." },
                         "load_timeout_seconds": { "type": "integer", "description": "Longest wait for one load (default 900)." }
                     }),
@@ -615,6 +619,23 @@ fn tools() -> &'static [ToolSpec] {
                 object(
                     json!({ "id": { "type": "string", "description": "A job id from start_tuning; leave out for the list." } }),
                     &[],
+                )
+            },
+        },
+        ToolSpec {
+            name: "create_tuned_config",
+            title: "New configuration from a tuning result",
+            description: "Make a new configuration from a candidate of a finished tuning job (its winner when candidate is left out): a copy of the job's base with only that candidate's runtime settings changed. Sampling and chat stay the base's; it is not a favorite and not applied, and the base is not changed. Apply it with apply once you want Ares to serve it.",
+            effect: Write,
+            input: || {
+                object(
+                    json!({
+                        "job": { "type": "string", "description": "The tuning job id." },
+                        "candidate": { "type": "integer", "description": "The candidate number; the job's winner when left out." },
+                        "id": { "type": "string", "description": "The new configuration's id; <base>-tuned by default." },
+                        "name": { "type": "string", "description": "Its display name." }
+                    }),
+                    &["job"],
                 )
             },
         },
@@ -976,6 +997,16 @@ impl McpServer {
                 }
                 Some(_) => Err("id must be a job id from start_tuning".into()),
                 None => client.get("/tuning/jobs").await,
+            },
+            "create_tuned_config" => match args.get("job").and_then(Value::as_str) {
+                Some(job) if crate::util::valid_id(job) => {
+                    let mut body = args.clone();
+                    body.remove("job");
+                    client
+                        .post(&format!("/tuning/jobs/{job}/configs"), Value::Object(body))
+                        .await
+                }
+                _ => Err("job must be a tuning job id".into()),
             },
             "cancel_tuning" => match args.get("id").and_then(Value::as_str) {
                 Some(id) if crate::util::valid_id(id) => {

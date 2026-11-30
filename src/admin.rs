@@ -78,6 +78,7 @@ pub fn router() -> Router<AppState> {
         .route("/tuning/jobs", get(list_tuning_jobs).post(start_tuning_job))
         .route("/tuning/jobs/{id}", get(get_tuning_job))
         .route("/tuning/jobs/{id}/cancel", post(cancel_tuning_job))
+        .route("/tuning/jobs/{id}/configs", post(create_tuned_config))
         .route("/ares/builds/{id}", put(edit_build).delete(delete_build))
         .route("/ares/builds/{id}/activate", post(activate_build))
         .route("/doctor", get(doctor))
@@ -347,6 +348,7 @@ fn config_json(data: &crate::store::FileData, config: &Config) -> Value {
         "exclusive_vram": config.exclusive_vram,
         "options": config.options,
         "recommended": config.recommended,
+        "tuned": config.tuned,
         "created_at": config.created_at,
         "updated_at": config.updated_at,
         "applied": data.applied_contains(&config.id),
@@ -380,6 +382,8 @@ struct ConfigInput {
     options: std::collections::BTreeMap<String, Value>,
     #[serde(default)]
     recommended: Option<crate::recommend::Recommended>,
+    #[serde(default)]
+    tuned: Option<crate::store::TunedFrom>,
     /// How the history labels this save: edit (default), reset, recommended.
     #[serde(default)]
     action: Option<String>,
@@ -403,6 +407,7 @@ impl ConfigInput {
             exclusive_vram: self.exclusive_vram,
             options: self.options,
             recommended: self.recommended,
+            tuned: self.tuned,
             created_at: created_at.unwrap_or(now),
             updated_at: now,
         }
@@ -1790,7 +1795,7 @@ fn shared_cache_dir(data: &crate::store::FileData) -> String {
         .unwrap_or_else(|| "~/.cache/easy-ares/prompts".into())
 }
 
-async fn read_hardware(state: &AppState) -> crate::hardware::Hardware {
+pub(crate) async fn read_hardware(state: &AppState) -> crate::hardware::Hardware {
     let data = state.store.snapshot();
     let cache = expand_path(&shared_cache_dir(&data), None);
     crate::hardware::read(
@@ -1852,6 +1857,29 @@ async fn recommend_config(
     let server_ram_limit = crate::memory::parse_size(&data.ares.server.ram_limit);
     let models = data.models.clone();
     let cache_dir = shared_cache_dir(&data);
+    // What test loads measured for this model on this machine, with one
+    // request at a time and this K/V format, under the VRAM limit.
+    let measured_room = {
+        let mut probe = Config {
+            model: request.model.clone(),
+            ..Config::default()
+        };
+        probe.options.insert(
+            "kv".into(),
+            json!(
+                request
+                    .kv
+                    .clone()
+                    .filter(|k| !k.trim().is_empty())
+                    .unwrap_or_else(|| "q8".into())
+            ),
+        );
+        let key = crate::tuning::profile_key_for(&state, &hardware.fingerprint, &probe);
+        state.profiles.get(&key).and_then(|p| {
+            p.room()
+                .map(|room| (room, format!("test load job {}", p.job)))
+        })
+    };
     let vocab = draft_vocab_dir(&data.ares.binary);
     let result = tokio::task::spawn_blocking(move || {
         let scanned = crate::gguf::scan(&models);
@@ -1873,6 +1901,7 @@ async fn recommend_config(
             cache_dir,
             draft_vocab_dir: vocab,
             kv: request.kv.clone().filter(|k| !k.trim().is_empty()),
+            measured_room,
         };
         let recommendation = crate::recommend::recommend(&model, &inputs);
         let kept = recommendation.keep();
@@ -2256,4 +2285,118 @@ async fn sampling_templates(
             .await
             .unwrap_or_default();
     Json(json!({ "templates": templates })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct TunedConfigRequest {
+    /// The candidate to make it from; the job's winner when left out.
+    #[serde(default)]
+    candidate: Option<usize>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// A new configuration from a tuning result: the job's base as it was, with
+/// only the candidate's runtime settings changed. Sampling, chat and every
+/// other setting stay the base's. Never a favorite, never applied; the base
+/// is not changed.
+async fn create_tuned_config(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+    Json(request): Json<TunedConfigRequest>,
+) -> Response {
+    let Some(job) = state.tuning.job(&job_id) else {
+        return json_error(StatusCode::NOT_FOUND, "tuning job not found");
+    };
+    let Some(n) = request.candidate.or(job.winner) else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "nothing in this job loaded, so there is no result to make a configuration from",
+        );
+    };
+    let Some(candidate) = job.candidates.iter().find(|c| c.n == n) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            &format!("candidate {n} is not in this job"),
+        );
+    };
+    if candidate.status != "done" {
+        return json_error(
+            StatusCode::CONFLICT,
+            &format!(
+                "candidate {n} did not load; only a result that loaded can become a configuration"
+            ),
+        );
+    }
+    let data = state.store.snapshot();
+    let Some(base) = job
+        .base
+        .clone()
+        .or_else(|| data.config(&job.base_config_id).cloned())
+    else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "the job's base configuration is gone",
+        );
+    };
+    let id = match request
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_owned(),
+        None => {
+            let stem = format!("{}-tuned", base.id);
+            let mut id = stem.clone();
+            let mut k = 2;
+            while data.config(&id).is_some() {
+                id = format!("{stem}-{k}");
+                k += 1;
+            }
+            id
+        }
+    };
+    if data.config(&id).is_some() {
+        return json_error(
+            StatusCode::CONFLICT,
+            &format!("a configuration '{id}' exists already"),
+        );
+    }
+    let mut config = base.clone();
+    for (key, value) in &candidate.options {
+        if value.is_null() {
+            config.options.remove(key);
+        } else {
+            config.options.insert(key.clone(), value.clone());
+        }
+    }
+    config.id = id.clone();
+    config.name = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{} — tuned ({})", base.name, job.objective.label()));
+    config.favorite = false;
+    config.load_on_startup = false;
+    config.aliases = Vec::new();
+    config.recommended = None;
+    config.tuned = Some(crate::store::TunedFrom {
+        job: job.id.clone(),
+        candidate: n,
+        base_config_id: base.id.clone(),
+        objective: job.objective.label().into(),
+        at: now_secs(),
+        changed: candidate.options.clone(),
+    });
+    config.created_at = now_secs();
+    let response = put_config(&state, config, "tuned");
+    if response.status().is_success() {
+        state.tuning.note_created(&state, &job.id, &id);
+    }
+    response
 }

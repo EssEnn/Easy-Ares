@@ -1,11 +1,11 @@
 # Auto-tune and hardware-safe defaults
 
-> **Status: Phases 1 to 3 done, Phase 4 next.** Hardware detection,
-> recommended settings with autofill and reset (Phase 1), undo for drafts,
-> saves, deletes and applies (Phase 2) and tuning jobs that load candidates
-> on a real Ares and put it back (Phase 3) are implemented; section 17 says
-> where. The candidate search, ranking, measured profiles and tuned
-> configurations (Phase 4) are planned.
+> **Status: all four phases done.** Hardware detection, recommended
+> settings with autofill and reset (Phase 1), undo for drafts, saves,
+> deletes and applies (Phase 2), tuning jobs that load candidates on a real
+> Ares and put it back (Phase 3), and the search, ranking, measured
+> profiles and tuned configurations (Phase 4) are implemented; section 17
+> says where and what is left.
 
 All admin routes in this document are under `/_easy/api/v1`.
 
@@ -943,16 +943,56 @@ still depends on what is written.
 
 ### Phase 4 — Performance search + profiles
 
-Deliver:
+**Status: done (2026-11-30).** `src/search.rs`, `search: true` on
+`POST /tuning/jobs`, `POST /tuning/jobs/{id}/configs`, the MCP tools
+`start_tuning` (with `search`) and `create_tuned_config`, and **Find the best
+settings** under **Test loads and auto-tune** on the Configurations page.
 
-- context search, KV/parallel/drafter grid
-- Flash-Next RAM budget search: generation speed follows how many experts
-  stay off the SSD (19.1 tok/s at `ram 41G` against 21.5 at `50G`)
-- benchmark requests and median statistics
-- measured profile cache (`memory::Profiles` already keeps the last load per
-  model; the profile adds speed and the fingerprint)
-- tuned config creation, comparison and apply
-- CLI and MCP later
+- **Search.** The base as saved first, to compare with. For a dense model
+  (unless the goal is Fastest) the longest context that loads: the
+  estimate's limit first, then a step longer while it loads; on a failure
+  Ares' own figure ("the devices hold about N tokens") rounded down, which
+  is exact, so no halving is needed (halving only when Ares gives no
+  figure); at most 5 context loads. Then the drafter on and off at that
+  context (`drafters = ["none"]` and no `draft-vocab`, which Ares refuses
+  without the MTP drafter). For Flash-Next, whose context is in RAM: the
+  RAM budget that holds every expert (or the most Ares may take). Never
+  the K/V format or sampling (section 2). Limits: `max_loads` (default 8,
+  2 to 12) and a time budget (default 1800 s).
+- **Repeats and medians.** `repeats` (default 3 for a search, else 1) times
+  each candidate on a text of its own per repeat; `median` holds the middle
+  value of each figure per kind.
+- **Ranking** (`objective`): `balanced` 0.55 writing + 0.20 reading + 0.15
+  context + 0.10 steadiness (each against the best of the job), `context`
+  (longest, then writing), `speed` (writing, then reading). A failed load is
+  never ranked. `winner` and `verdict` say which and why.
+- **Tuned configuration.** From any candidate that loaded (the winner by
+  default): the job's base as it was, with only that candidate's settings
+  changed; id `<base>-tuned`, not a favorite, no aliases, not loaded at
+  startup, not applied; `tuned` records the job, candidate, objective and
+  what changed. The base is never changed.
+- **Measured profile** (`state/tuning-profiles.json`), keyed by machine
+  fingerprint (which includes the Ares build), model, K/V format, parallel
+  requests and VRAM limit: the longest context that loaded and Ares' own
+  figure of the room. A recommendation for the same key uses that room, less
+  the usual 512 MiB to spare, instead of the estimate, and says
+  `measured`.
+- Not done: parallel requests in a search (one-request timings cannot judge
+  them; a concurrency benchmark would be needed), and a CLI.
+
+Checked on real Ares (2026-11-30), 27B IQ3_XXS, q8, MTP, 14.8G limit:
+
+| # | Tried | Result | Cold first token / writing |
+|---|---|---|---|
+| 1 | as saved (90,112) | loaded, 13.5 GiB | 14.2 s / 110.2 tok/s |
+| 2 | the estimate's limit (109,568) | failed: room for 100,480 | |
+| 3 | Ares' figure rounded (100,352) | loaded, 13.9 GiB | 16.0 s / 106.7 tok/s |
+| 4 | #3 without the drafter (first version: drafter still on) | loaded | 103.7 tok/s |
+
+Balanced picked #3. The estimate was 9 % optimistic here; the next
+recommendation came from the measured room: 84,992 with 512 MiB to spare,
+marked measured. A Fastest search then showed what the drafter gives: 122.2
+tok/s with MTP against 44.1 without (13.5 against 13.0 GiB of VRAM).
 
 Acceptance:
 
@@ -1029,9 +1069,9 @@ Implementation order:
 4. ~~autofill/reset UI~~ (done)
 5. ~~revisions/trash/undo~~ (done)
 6. ~~tuning job + maintenance mode~~ (done)
-7. search/benchmark/profiles
-8. tuned config creation and comparison
-9. CLI/MCP
+7. ~~search/benchmark/profiles~~ (done)
+8. ~~tuned config creation and comparison~~ (done)
+9. CLI/MCP (MCP done; no CLI)
 
 Definition of done for this feature:
 

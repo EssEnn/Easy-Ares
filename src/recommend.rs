@@ -113,6 +113,9 @@ pub struct Inputs<'a> {
     /// The K/V format set on the configuration: the user's choice, kept.
     /// None: q8.
     pub kv: Option<String>,
+    /// The context room Ares reported in test loads of this model on this
+    /// machine (same K/V format, parallel requests and VRAM limit), and when.
+    pub measured_room: Option<(u64, String)>,
 }
 
 /// Bits of a K/V format, for comparing them.
@@ -411,6 +414,7 @@ pub fn recommend_facts(
     // The K/V format changes how the model answers, so it is never tuned:
     // the one set on the configuration (the user's choice), else q8.
     let kv: &str = inputs.kv.as_deref().unwrap_or("q8");
+    let mut measured_context = false;
     let mut chosen: Option<(&str, u64, String)> = None;
     // What the model takes before context, and what Ares may plan, from the
     // last format tried: for the warning when nothing fits.
@@ -455,8 +459,8 @@ pub fn recommend_facts(
             .map_or(0, |v| v.used)
             .saturating_sub(per_1000 * e.context.as_ref().map_or(0, |c| c.used) / 1000);
         fixed_and_budget = e.vram.as_ref().and_then(|v| v.budget).map(|b| (fixed, b));
-        let context = safe_context(&e).unwrap_or(0);
-        let reason = format!(
+        let mut context = safe_context(&e).unwrap_or(0);
+        let mut reason = format!(
             "The most context that fits with 512 MiB to spare: {} of model and buffers plus {} per 1000 tokens in {kv}{}.",
             gib(fixed),
             gib(per_1000),
@@ -466,6 +470,21 @@ pub fn recommend_facts(
                 .map(|b| format!(", under the {} Ares may plan", gib(b)))
                 .unwrap_or_default()
         );
+        // What test loads measured on this machine beats the estimate: the
+        // room Ares reported, less the same 512 MiB to spare.
+        if let Some((room, when)) = &inputs.measured_room {
+            let spare = (512 * MIB).checked_div(per_1000.max(1) / 1000).unwrap_or(0);
+            let measured = (room.saturating_sub(spare).min(facts.trained_context) / 1024) * 1024;
+            if measured >= 4096 {
+                context = measured;
+                reason = format!(
+                    "Measured on this machine: Ares has room for {} tokens with these settings ({when}); {} leaves 512 MiB to spare.",
+                    tokens(*room),
+                    tokens(measured)
+                );
+                measured_context = true;
+            }
+        }
         chosen = Some((kv, context, reason));
         // Fewer bits would hold more context, but they change how the model
         // answers: that stays the user's choice. Say what it would give.
@@ -547,7 +566,7 @@ pub fn recommend_facts(
         ram_budget: e.ram.as_ref().and_then(|r| r.budget),
         context: e.context.as_ref().map_or(0, |c| c.used),
     };
-    if e.source == "measured" {
+    if e.source == "measured" || measured_context {
         rec.confidence = "measured".into();
     }
     rec.options = plan.options;
@@ -687,6 +706,7 @@ mod tests {
             cache_dir: "~/.cache/ares-prompts".into(),
             draft_vocab_dir: None,
             kv: kv.map(str::to_owned),
+            measured_room: None,
         };
         let model = Path::new("/m/Qwen3.8-27B-UD-IQ3_XXS.gguf");
         recommend_facts(model, &qwen27b(), &inputs, Recommendation::default())

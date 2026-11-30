@@ -295,6 +295,10 @@ pub struct Config {
     /// them. Metadata only: never rendered into the preset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommended: Option<crate::recommend::Recommended>,
+    /// Where a tuned configuration came from: the job, the candidate and its
+    /// base. Metadata only: never rendered into the preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tuned: Option<TunedFrom>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -312,6 +316,7 @@ impl Default for Config {
             exclusive_vram: String::new(),
             options: BTreeMap::new(),
             recommended: None,
+            tuned: None,
             created_at: now_secs(),
             updated_at: now_secs(),
         }
@@ -645,4 +650,17 @@ mod tests {
         assert_eq!(reopened.snapshot().configs.len(), 1);
         assert!(reopened.snapshot().configs[0].favorite);
     }
+}
+
+/// What a tuned configuration was made from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TunedFrom {
+    pub job: String,
+    pub candidate: usize,
+    pub base_config_id: String,
+    pub objective: String,
+    pub at: u64,
+    /// The settings the job changed against the base.
+    pub changed: BTreeMap<String, Value>,
 }

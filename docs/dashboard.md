@@ -247,32 +247,55 @@ estimate. How the numbers are worked out is in [memory.md](memory.md).
   it when that build is still kept; your saved configurations
   stay as they are.
 
-### Test loads
+### Test loads and auto-tune
 
-**Test loads** (below History) loads the saved configuration on Ares with
-other settings and measures each: how long it took to load, how much VRAM
-Ares took, and how fast a short reply was written and read.
+**Test loads and auto-tune** (below History) loads the saved configuration
+on Ares with other settings and measures each: how long it took to load,
+how much VRAM Ares took, and how fast a reply was read and written. It has
+two modes:
 
-- Fill in **Context lengths** and **Parallel requests** (comma-separated);
-  every combination is tried, at most 12. Leave them empty to test the
-  configuration as saved. The K/V format is never varied: it stays as the
-  configuration sets it. When a context does not fit, a note says what
+- **Find the best settings** (auto-tune): Easy-Ares chooses what to try.
+  It starts with your settings as saved, then looks for the longest context
+  that loads (from the estimate, narrowed with the room Ares reports when a
+  context does not fit), then tries the drafter on and off; for Flash-Next
+  it tries the RAM budget that holds every expert. Pick a **Goal**:
+  **Balanced** (writing speed counts most, then reading speed, context and
+  steadiness), **Longest context** or **Fastest** (keeps your context).
+  **Most loads** limits how many settings it loads (8 by default, each a
+  minute or two).
+- **Try my list**: fill in **Context lengths** and **Parallel requests**
+  (comma-separated); every combination is tried, at most 12. Leave them
+  empty to test the configuration as saved.
+
+Both modes:
+
+- The K/V format and sampling are never varied: they stay as the
+  configuration sets them. When a context does not fit, a note says what
   fewer K/V bits would hold.
+- **Repeats** times each load more than once (3 by default when finding
+  the best settings) and the table shows the middle value.
 - **Measure speed** sends a prompt that fills **Prompt fill** of the
   context (25 % by default) and a 128-token reply. **Cold** reads the whole
   prompt; **Cold and warm** then sends the next turn of that conversation,
   as a chat would, so the prompt comes from the prompt cache. The table
   shows the time to the first token of each, the reading rate, the share
   the cache gave (and any tokens Ares had to compute again) and the
-  writing speed.
-  Test prompts never go into your prompt cache.
+  writing speed. Test prompts never go into your prompt cache.
+- When it finishes, the results are ranked for the goal: the best is
+  marked **best**, and a line says why it won and what came next.
+- **New configuration** on a result makes a new configuration from it:
+  your configuration with only that result's settings changed (sampling,
+  chat and everything else stay yours). It is not a favorite and not
+  applied; pick it in the **Configuration** list and press **Apply &
+  restart** to use it. Your configuration is not changed.
+- What was measured is kept: the next **Recommended settings** for this
+  model on this machine uses the room Ares reported instead of the
+  estimate, and says **measured**.
 - Ares stops serving while the test runs: clients get "503, try again"
   and a banner on every page says so, with **Cancel**. Afterwards Ares is
-  started again with your applied configurations. Nothing you saved
-  changes.
-- A combination that does not load is marked **failed** with Ares' reason,
-  and the test goes on with the next.
-- Each load also corrects the memory estimate for this model.
+  started again with your applied configurations.
+- A setting that does not load is marked **failed** with Ares' reason, and
+  the test goes on with the next.
 - With the **heat safeguard** on (Settings → Tuning), a test stops when the
   GPU reaches the temperature set there (85 °C by default) and puts Ares
   back; the results say which GPU reached what.

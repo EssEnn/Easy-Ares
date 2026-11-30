@@ -45,6 +45,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/capabilities.rs` | Ares build identity (SHA-256, version) and the options it accepts, parsed from `ares --help` |
 | `src/builds.rs` | Stored Ares builds: the copy Ares runs, proven builds, retention, switching |
 | `src/tuning.rs` | Tuning jobs: load candidates on a real Ares, measure, put Ares back |
+| `src/search.rs` | Auto-tune search: next candidate, medians, ranking, measured profiles |
 | `src/hardware.rs` | GPUs, CPU, RAM, storage and the Ares build for recommendations; hardware fingerprint |
 | `src/recommend.rs` | Safe runtime settings per model and machine, with reasons; never sampling or chat |
 | `src/sampling.rs` | Built-in sampling templates per model (its makers' recommended settings per mode) |
@@ -59,7 +60,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/web.rs` | Embedded dashboard assets |
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
-| `docs/auto-tune.md` | Auto-tune plan: safe defaults, undo and tuning jobs (done), search and profiles (next) |
+| `docs/auto-tune.md` | Auto-tune: safe defaults, undo, tuning jobs, search and profiles (done) |
 | `docs/ares-builds.md` | Ares builds: identity, capabilities and the build store (done), config compatibility (proposed) |
 | `docs/handoff.md` | Current state and known issues for the next agent |
 | `docs/` | Architecture, configuration, API, compatibility, development |
@@ -211,12 +212,11 @@ Update the relevant file when behavior changes:
 If a change makes an older statement false, delete it rather than adding a
 contradictory note.
 
-## Next feature: auto-tune search (Phase 4)
+## Auto-tune (done)
 
-`docs/auto-tune.md` is the agreed specification. Phases 1 (recommended
-settings, autofill, reset), 2 (undo) and 3 (tuning jobs, `src/tuning.rs`)
-are done; Phase 4 (candidate search, ranking, profiles, tuned configs) is
-next. A tuning job never writes the applied preset; keep it that way. Locked decisions:
+`docs/auto-tune.md` is the agreed specification; all four phases are
+done (`src/recommend.rs`, `src/history.rs`, `src/tuning.rs`,
+`src/search.rs`). What is left is listed in its section 17. A tuning job never writes the applied preset; keep it that way. Locked decisions:
 
 - default objective `balanced`
 - tuning may stop Ares; downtime is accepted

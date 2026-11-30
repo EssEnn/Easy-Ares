@@ -333,11 +333,17 @@ short replies and stops it by pid. The applied preset is never written, so
 restoring is starting the supervised Ares again. Jobs are saved to
 `state/tuning/<job>.json` after every step and sent as `tuning` events.
 
-## Planned: auto-tune search
+## Auto-tune search (`src/search.rs`)
 
-Still planned in [auto-tune.md](auto-tune.md) Phase 4: choosing the
-candidates from the estimate, ranking them, a measured profile cache keyed
-by hardware, model and Ares build, and creating a tuned config.
+With `search`, a job asks `Search::next` for each candidate after the last
+result: the base, then the context boundary (the estimate first, then
+Ares' own "hold about N tokens" figure), then the drafter on and off, or
+Flash-Next's RAM budget. At the end `rank` orders what loaded for the
+objective and names the winner; the longest context that loaded and Ares'
+figure go into the measured profiles (`state/tuning-profiles.json`), which
+`POST /configs/recommend` reads for the same machine, model, K/V format,
+parallel requests and VRAM limit. `POST /tuning/jobs/{id}/configs` copies
+the job's base with one candidate's settings into a new configuration.
 
 It does not tune sampling or chat behavior, and it never enables
 `expert-prune`.

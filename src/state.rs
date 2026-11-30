@@ -24,6 +24,7 @@ pub struct AppState {
     pub history: Arc<crate::history::History>,
     pub builds: Arc<crate::builds::Builds>,
     pub tuning: Arc<crate::tuning::Tuning>,
+    pub profiles: Arc<crate::search::Profiles>,
     pub operations: Arc<RwLock<HashMap<String, Operation>>>,
     pub started_at: u64,
     pub active_requests: Arc<AtomicU64>,
@@ -66,6 +67,7 @@ impl AppState {
         let history = Arc::new(crate::history::History::open(&store.paths.state_dir));
         spawn_build_watch(store.clone(), builds.clone(), events.clone());
         let tuning = Arc::new(crate::tuning::Tuning::open(&store.paths.state_dir));
+        let profiles = Arc::new(crate::search::Profiles::open(&store.paths.state_dir));
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             store,
@@ -76,6 +78,7 @@ impl AppState {
             history,
             builds,
             tuning,
+            profiles,
             operations: Arc::new(RwLock::new(HashMap::new())),
             started_at: now_secs(),
             active_requests: Arc::new(AtomicU64::new(0)),

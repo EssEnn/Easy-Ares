@@ -264,22 +264,22 @@ kv = "q8"
 context = "The most context that fits with 512 MiB to spare: ..."
 ```
 
-## Planned: tuning metadata (not implemented)
+## Tuned configurations
 
-The auto-tune design adds more UI-only metadata to a config, never rendered
-into the Ares preset:
+A configuration made from a tuning result keeps where it came from, as
+metadata never rendered into the Ares preset:
 
 ```toml
-[configs.tuning]
-source = "recommended"        # recommended | copy | auto-tune
-source_config = "qwen38-27b"
-source_revision = 4
+[configs.tuned]
+job = "tune-d3761deb34e1ebe3"
+candidate = 3
+base_config_id = "qwen38-27b"
 objective = "balanced"
-hardware_fingerprint = "..."
-ares_commit = "0a8ffef"
-measured = false
-created_at = 1795890934
+at = 1795992855
+
+[configs.tuned.changed]
+context = 100352
 ```
 
-The actual Ares values stay in `[configs.options]` and remain editable. See
-[auto-tune.md](auto-tune.md) for the full design.
+The Ares values are in `[configs.options]` as for any configuration and stay
+editable. Measured tuning results are kept in `state/tuning-profiles.json`.

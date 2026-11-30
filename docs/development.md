@@ -117,8 +117,9 @@ started, like a build that fails at startup.
 
 ## Next feature
 
-Auto-tune Phases 1 to 3 are done; Phase 4 (candidate search, ranking,
-profiles) is next. Before starting it, read:
+Auto-tune is done (all four phases). The next track is config
+compatibility across Ares builds (`ares-builds.md` Phases C and D). Before
+changing tuning, read:
 
 - [auto-tune.md](auto-tune.md) — specification and phased plan; section 17
   says what exists and what is left

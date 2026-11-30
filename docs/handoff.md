@@ -25,6 +25,9 @@ Easy-Ares has a working Rust MVP:
 - hardware detection and recommended runtime settings with autofill, markers
   and reset
 - undo: draft undo/redo, saved revisions, trash, earlier applies
+- auto-tune: a search for the longest context that loads and whether the
+  drafter pays, ranked for a goal, the best turned into a new configuration,
+  measured profiles used by later recommendations (`src/search.rs`)
 - tuning jobs (test loads): candidates loaded on a real Ares, cold and warm
   prefill and writing speed measured, Ares put back; a heat safeguard
   (Settings → Tuning) stops a job at a set GPU temperature
@@ -93,6 +96,7 @@ or documentation. It is local user data.
 | Recommended settings | `src/recommend.rs` |
 | Revisions, trash, earlier applies | `src/history.rs` |
 | Tuning jobs | `src/tuning.rs` |
+| Auto-tune search, ranking, profiles | `src/search.rs` |
 | Stats | `src/stats.rs` |
 | GGUF scanner | `src/gguf.rs` |
 | Embedded assets | `src/web.rs`, `web/` |
@@ -101,8 +105,9 @@ or documentation. It is local user data.
 
 ## What is deliberately not implemented
 
-- auto-tune Phase 4: candidate search, ranking, measured profiles and tuned
-  configs (Phases 1 to 3 are done; see `docs/auto-tune.md`)
+- auto-tune leftovers (`docs/auto-tune.md` section 17): parallel requests
+  in a search (needs a concurrency benchmark), a CLI, a route listing the
+  measured profiles
 - config compatibility across Ares builds and pinning (`docs/ares-builds.md`
   Phases C and D; Phases A and B are done)
 - request-level detailed tracing
@@ -223,11 +228,11 @@ http://127.0.0.1:8080
 
 ## Next feature
 
-`docs/auto-tune.md` is the plan. Phase 1 (hardware detection, recommended
-settings, autofill, markers and reset) and Phase 2 (undo: revisions, trash,
-applied history) are done. Phase 3 (tuning jobs, `src/tuning.rs`) is done too. **Phase 4 (candidate
-search, ranking, measured profiles, tuned configs) is next**; section 17
-says what Phase 3 left for it. `docs/research/memory-measurements.md` is both the method and the
+`docs/auto-tune.md` is done: Phase 1 (hardware detection, recommended
+settings, autofill, markers and reset), Phase 2 (undo), Phase 3 (tuning
+jobs, `src/tuning.rs`) and Phase 4 (search, ranking, measured profiles,
+tuned configs, `src/search.rs`). Its section 17 lists what is left. The
+next track is `docs/ares-builds.md` Phases C and D. `docs/research/memory-measurements.md` is both the method and the
 test oracle for the estimate.
 
 Read it before touching the config UI or store.
@@ -251,7 +256,7 @@ decisions; do not re-litigate them without the owner.
 | `docs/admin-api.md` | Current admin API |
 | `docs/ares-compatibility.md` | Ares assumptions and drift handling |
 | `docs/development.md` | Build/test/debug workflow |
-| `docs/auto-tune.md` | Auto-tune plan: Phases 1–3 done, Phase 4 next |
+| `docs/auto-tune.md` | Auto-tune: all four phases done |
 | `docs/ares-builds.md` | Ares builds: Phases A and B done, C and D proposed |
 | `docs/memory.md` | How the memory estimate works |
 | `docs/research/memory-measurements.md` | Real loads behind the estimate |

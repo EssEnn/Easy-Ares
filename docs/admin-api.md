@@ -579,6 +579,7 @@ one after another, measures each and puts Ares back. See
 | `GET` | `/tuning/jobs` | `jobs` (newest first) and `running` |
 | `GET` | `/tuning/jobs/{id}` | one job |
 | `POST` | `/tuning/jobs/{id}/cancel` | stops after the current step and puts Ares back |
+| `POST` | `/tuning/jobs/{id}/configs` | a new configuration from a candidate that loaded (`{"candidate": n, "id", "name"}`, all optional; the winner by default): the job's base with only that candidate's settings changed, not a favorite, no aliases, not applied; `tuned` records where it came from. 409 for a candidate that did not load or an id that exists |
 
 Request:
 
@@ -589,6 +590,10 @@ Request:
   "benchmark": true,
   "fill": 0.25,
   "runs": "cold_warm",
+  "search": false,
+  "objective": "balanced",
+  "max_loads": 8,
+  "repeats": 1,
   "allow_downtime": true,
   "load_timeout_seconds": 900
 }
@@ -599,6 +604,14 @@ removes one), at most 12, limited to runtime settings (`context`,
 `parallel`, `drafters`, `draft-vocab`, `mmproj`, `mmproj-weights`,
 `image-max-tokens`, `cache`, `cache-size`, `ram`, `queue`, `max-tokens`). No
 candidates: the configuration as saved.
+With `search: true` (and no `candidates`) Easy-Ares chooses the candidates:
+the base as saved, the longest context that loads (dense models, unless
+`objective` is `speed`), the drafter on and off, and Flash-Next's RAM
+budget; see [auto-tune.md](auto-tune.md) Phase 4. `objective` is `balanced`
+(default), `context` or `speed`; `max_loads` 2 to 12 (default 8);
+`repeats` 1 to 5 (default 3 for a search, else 1); `time_budget_seconds`
+(default 1800).
+
 `kv` is refused: the K/V format changes how the model answers, so it stays
 as the configuration sets it. When a candidate does not fit, the job's
 `suggestions` say what fewer K/V bits would hold, from Ares' own figure.
@@ -615,7 +628,10 @@ configuration's.
 
 A job has `status` (`running`, `done`, `failed`, `cancelled`, `stopped` by
 the heat safeguard, `interrupted`), `stage`, `build`, `ares_was_running`,
-`restore`, `error` and `suggestions`, and per candidate `status` (`pending`,
+`restore`, `error`, `suggestions`, `search`, `objective`, `repeats`, `base`
+(the base configuration as it was), `ranking` (best first: `n`, `score`,
+`context`, `decode_tps`, `prompt_tps`, `steadiness`), `winner`, `verdict`
+(why it won) and `created` (configurations made from it), and per candidate `status` (`pending`,
 `starting`, `loading`, `benchmarking`, `done`, `failed`, `cancelled`,
 `stopped`, `skipped`), `load_seconds`,
 `measured` (Ares' load plan, as in `/memory/measured`), `runs` (per run:
@@ -623,15 +639,16 @@ the heat safeguard, `interrupted`), `stage`, `build`, `ares_was_running`,
 (cached tokens Ares computed again to rebuild the model's running state),
 `prompt_seconds` to
 the first token, `prompt_tps` for the tokens read, `decode_tps`, `generated`,
-`drafts_accepted`), `decode_tps`, `prompt_tps` and `drafts_accepted` of the
-cold run, `error` and `log_tail`. Every change is sent
+`drafts_accepted`), `median` (the middle value per kind over the repeats),
+`purpose` (why a search tried it), `decode_tps`, `prompt_tps` and
+`drafts_accepted` of the cold median, `error` and `log_tail`. Every change is sent
 as a `tuning` SSE event, and `GET /status` has `tuning` while one runs.
 
 While a job runs, the public API answers `503` with `Retry-After: 60`, and
 apply, start, stop, restart, load, activate, switch build and undo apply
 answer 409.
 
-Still planned (Phase 4): `GET /profiles` and creating a tuned configuration from a job.
+Measured profiles are kept in `state/tuning-profiles.json` and used by `POST /configs/recommend` (its `confidence` is then `measured`); there is no route to list them yet.
 
 ## MCP server
 

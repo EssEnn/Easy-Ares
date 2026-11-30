@@ -2190,8 +2190,7 @@ function bindHistoryPanels() {
   $('#history-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadConfigHistory(); });
   $('#trash-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadTrash(); });
   $('#applied-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadApplied(); });
-  $('#tuning-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadTuning(); });
-  $('#start-tuning')?.addEventListener('click', startTuning);
+  bindTuningCard();
   $('#draft-undo')?.addEventListener('click', draftUndo);
   $('#draft-redo')?.addEventListener('click', draftRedo);
 }
@@ -2783,16 +2782,24 @@ async function deleteBuild(id, force = false) {
 function tuningCardHtml() {
   return `<div class="card">
       <details id="tuning-card">
-        <summary><strong>Test loads</strong> <span class="muted small">load the saved configuration on Ares with other settings, and measure memory and speed</span></summary>
-        <p class="muted small">Each combination below is loaded on Ares in turn; Ares stops serving while this runs and is put back afterwards. The K/V format stays as the configuration sets it: fewer bits change how the model answers, so it is yours to choose. Leave both empty to test the configuration as saved. At most 12 combinations.</p>
+        <summary><strong>Test loads and auto-tune</strong> <span class="muted small">load the saved configuration on Ares with other settings, measure memory and speed, and keep the best as a new configuration</span></summary>
+        <p class="muted small">Ares stops serving while this runs and is put back afterwards. The K/V format and sampling always stay as the configuration sets them.</p>
+        <div class="segmented" role="group" aria-label="What to try">
+          <button type="button" id="tune-mode-search" class="${state.tuneMode !== 'list' ? 'on' : ''}">Find the best settings</button>
+          <button type="button" id="tune-mode-list" class="${state.tuneMode === 'list' ? 'on' : ''}">Try my list</button>
+        </div>
         <div class="form-grid">
+          ${state.tuneMode === 'list' ? `
           ${field('Context lengths', '<input id="tune-contexts" placeholder="as saved, e.g. 65536, 98304">', 'Tokens of context to try, separated by commas.', '')}
-          ${field('Parallel requests', '<input id="tune-parallel" placeholder="as saved, e.g. 1, 2">', 'Numbers of parallel requests to try.', '')}
+          ${field('Parallel requests', '<input id="tune-parallel" placeholder="as saved, e.g. 1, 2">', 'Numbers of parallel requests to try.', '')}` : `
+          ${field('Goal', '<select id="tune-objective"><option value="balanced" selected>Balanced</option><option value="context">Longest context</option><option value="speed">Fastest</option></select>', 'What the best settings are best at.', 'Balanced weighs writing speed most, then reading speed, context and steadiness. Longest context finds the most context that loads. Fastest keeps the context and tries what makes replies quicker.')}
+          ${field('Most loads', '<input id="tune-loads" type="number" min="2" max="12" step="1" value="8">', 'How many settings it may load, each a minute or two.', 'It starts from the estimate and narrows the context with the room Ares reports, then tries the drafter on and off; on Flash-Next, the RAM budget.')}`}
+          ${field('Repeats', `<input id="tune-repeats" type="number" min="1" max="5" step="1" value="${state.tuneMode === 'list' ? 1 : 3}">`, 'Times each load is timed; the middle value counts.', '')}
           ${field('Measure speed', '<label class="check"><input id="tune-bench" type="checkbox" checked> Time replies on each load</label>', 'A prompt that fills part of the context, then a 128-token reply.', '')}
           ${field('Prompt fill', '<div class="input-row"><input id="tune-fill" type="number" min="1" max="90" step="1" value="25"><span class="muted">% of the context</span></div>', 'How much of each context the test prompt fills, so reading a long prompt is timed too.', 'Within what one request may hold: with parallel requests the context is shared.')}
-          ${field('Runs', '<select id="tune-runs"><option value="cold_warm" selected>Cold and warm</option><option value="cold">Cold only</option></select>', 'Cold reads the whole prompt; warm sends it again so it comes from the prompt cache.', '')}
+          ${field('Runs', '<select id="tune-runs"><option value="cold_warm" selected>Cold and warm</option><option value="cold">Cold only</option></select>', 'Cold reads the whole prompt; warm is the conversation\'s next turn, from the prompt cache.', '')}
         </div>
-        <button type="button" id="start-tuning" class="primary">Start test loads</button>
+        <button type="button" id="start-tuning" class="primary">${state.tuneMode === 'list' ? 'Start test loads' : 'Find the best settings'}</button>
         <div id="tuning-results"></div>
       </details>
     </div>`;
@@ -2822,22 +2829,28 @@ function tuningCandidates() {
 async function startTuning() {
   const id = state.configDraft?.id;
   if (!id || state.configIsNew) { toast('Save the configuration first.', 'error'); return; }
-  let candidates;
-  try { candidates = tuningCandidates(); } catch (error) { toast(error.message, 'error'); return; }
-  const count = Math.max(1, candidates.length);
-  if (!confirm(`Load "${id}" ${count === 1 ? 'once' : `${count} times`} to measure it? Ares stops serving while this runs (clients get "503, try again") and is put back afterwards. Each load can take a minute or more.`)) return;
+  const search = state.tuneMode !== 'list';
+  let candidates = [];
+  if (!search) {
+    try { candidates = tuningCandidates(); } catch (error) { toast(error.message, 'error'); return; }
+  }
+  const loads = search ? Math.min(12, Math.max(2, Number($('#tune-loads')?.value) || 8)) : Math.max(1, candidates.length);
+  const question = search
+    ? `Find the best settings for "${id}"? Easy-Ares loads it up to ${loads} times with settings it chooses. Ares stops serving while this runs (clients get "503, try again"), for about ${loads}–${loads * 2} minutes, and is put back afterwards. The best result can then become a new configuration; this one is not changed.`
+    : `Load "${id}" ${loads === 1 ? 'once' : `${loads} times`} to measure it? Ares stops serving while this runs (clients get "503, try again") and is put back afterwards. Each load can take a minute or more.`;
+  if (!confirm(question)) return;
+  const body = {
+    base_config_id: id,
+    benchmark: $('#tune-bench')?.checked !== false,
+    fill: Math.min(90, Math.max(1, Number($('#tune-fill')?.value) || 25)) / 100,
+    runs: $('#tune-runs')?.value || 'cold_warm',
+    repeats: Math.min(5, Math.max(1, Number($('#tune-repeats')?.value) || 1)),
+    allow_downtime: true,
+  };
+  if (search) Object.assign(body, { search: true, objective: $('#tune-objective')?.value || 'balanced', max_loads: loads });
+  else body.candidates = candidates;
   try {
-    const { job_id: job } = await api('/_easy/api/v1/tuning/jobs', {
-      method: 'POST',
-      body: {
-        base_config_id: id,
-        candidates,
-        benchmark: $('#tune-bench')?.checked !== false,
-        fill: Math.min(90, Math.max(1, Number($('#tune-fill')?.value) || 25)) / 100,
-        runs: $('#tune-runs')?.value || 'cold_warm',
-        allow_downtime: true,
-      },
-    });
+    const { job_id: job } = await api('/_easy/api/v1/tuning/jobs', { method: 'POST', body });
     state.tuningJob = { id: job, status: 'running', stage: 'starting', base_config_id: id, candidates: [] };
     renderTuning();
     updateSideStatus();
@@ -2859,10 +2872,12 @@ function candidateLabel(c) {
 }
 
 function tuningRowsHtml(job) {
+  const ranks = new Map((job.ranking || []).map((r, i) => [r.n, i + 1]));
   return (job.candidates || []).map((c) => {
     const m = c.measured || {};
-    const cold = (c.runs || []).find((r) => r.kind === 'cold') || {};
-    const warm = (c.runs || []).find((r) => r.kind === 'warm');
+    const pick = (kind) => (c.median || []).find((r) => r.kind === kind) || (c.runs || []).find((r) => r.kind === kind);
+    const cold = pick('cold') || {};
+    const warm = pick('warm');
     const secs = (s) => (s === undefined || s === null ? '' : `${s < 10 ? s.toFixed(1) : Math.round(s)} s`);
     const speed = c.decode_tps ? `${c.decode_tps.toFixed(1)} tok/s` : '';
     const coldCell = cold.prompt_tokens
@@ -2871,13 +2886,19 @@ function tuningRowsHtml(job) {
     const warmCell = warm
       ? `${secs(warm.prompt_seconds)}${warm.prompt_tokens ? ` <span class="muted small">${Math.round((100 * (warm.cached_tokens || 0)) / warm.prompt_tokens)} % cached${warm.replayed_tokens ? `, ${Number(warm.replayed_tokens).toLocaleString()} replayed` : ''}</span>` : ''}`
       : '';
-    return `<tr>
-      <td>${c.n}</td><td>${esc(candidateLabel(c))}</td>
+    const rank = ranks.get(c.n);
+    const winner = job.winner === c.n;
+    const made = c.status === 'done' && job.status !== 'running'
+      ? `<button type="button" class="small${winner ? ' primary' : ' ghost'}" data-tuned="${c.n}">New configuration</button>`
+      : '';
+    return `<tr${winner ? ' class="winner"' : ''}>
+      <td>${c.n}${rank ? `<br><span class="muted small">rank ${rank}</span>` : ''}</td>
+      <td>${esc(candidateLabel(c))}${winner ? ' <span class="tag rec">best</span>' : ''}${c.purpose ? `<br><span class="muted small">${esc(c.purpose)}</span>` : ''}</td>
       <td><span class="status ${c.status === 'done' ? 'loaded' : c.status === 'failed' ? 'failed' : ''}">${esc(c.status)}</span></td>
       <td>${c.load_seconds ? `${c.load_seconds.toFixed(0)} s` : ''}</td>
       <td>${m.taken ? esc(bytes(m.taken)) : ''}</td>
       <td>${coldCell}</td><td>${warmCell}</td><td>${esc(speed)}</td>
-      <td class="small">${c.error ? esc(c.error) : c.drafts_accepted ? `drafts ${Math.round(c.drafts_accepted * 100)} % accepted` : ''}</td>
+      <td class="small">${c.error ? esc(c.error) : c.drafts_accepted ? `drafts ${Math.round(c.drafts_accepted * 100)} % accepted` : ''}${made ? `<br>${made}` : ''}</td>
     </tr>`;
   }).join('');
 }
@@ -2888,17 +2909,53 @@ function renderTuning() {
   if (!box) return;
   if (!job || job.base_config_id !== state.configDraft?.id) { box.innerHTML = ''; return; }
   const running = job.status === 'running';
+  const goal = { balanced: 'balanced', context: 'longest context', speed: 'fastest' }[job.objective] || 'balanced';
   box.innerHTML = `<div class="tuning-head">
-      <strong>${running ? 'Running' : esc(job.status)}</strong> <span class="muted small">${esc(job.stage || '')}${job.build ? ` · ${esc(job.build)}` : ''}</span>
+      <strong>${running ? 'Running' : esc(job.status)}</strong> <span class="muted small">${job.search ? `finding the best settings, ${esc(goal)} · ` : ''}${esc(job.stage || '')}${job.build ? ` · ${esc(job.build)}` : ''}</span>
       ${running ? '<button type="button" id="cancel-tuning" class="small ghost danger">Cancel</button>' : ''}
     </div>
     ${(job.candidates || []).length ? `<div class="table-wrap"><table class="tuning-table">
-      <thead><tr><th>#</th><th>Settings</th><th>Result</th><th>Load</th><th>VRAM Ares took</th><th title="Time to the first token reading the whole prompt">First token, cold</th><th title="The same prompt again, from the prompt cache">First token, warm</th><th>Writing</th><th></th></tr></thead>
+      <thead><tr><th>#</th><th>Settings</th><th>Result</th><th>Load</th><th>VRAM Ares took</th><th title="Time to the first token reading the whole prompt (middle of the repeats)">First token, cold</th><th title="The conversation's next turn, from the prompt cache">First token, warm</th><th>Writing</th><th></th></tr></thead>
       <tbody>${tuningRowsHtml(job)}</tbody></table></div>` : ''}
+    ${job.verdict && !running ? `<p class="small"><strong>Best:</strong> ${esc(job.verdict)}</p>` : ''}
+    ${(job.created || []).length ? `<p class="small">Made from this run: ${job.created.map((id) => `<code>${esc(id)}</code>`).join(', ')}. Pick it in the Configuration list, then Apply &amp; restart to use it.</p>` : ''}
     ${(job.suggestions || []).map((s) => `<p class="small"><strong>Your choice:</strong> ${esc(s)}</p>`).join('')}
     ${job.restore ? `<p class="muted small">${esc(job.restore)}${job.error ? '' : '.'}</p>` : ''}
     ${job.error ? `<p class="error small">${esc(job.error)}</p>` : ''}`;
   $('#cancel-tuning')?.addEventListener('click', cancelTuning);
+  $$('[data-tuned]', box).forEach((b) => b.addEventListener('click', () => createTunedConfig(Number(b.dataset.tuned))));
+}
+
+async function createTunedConfig(n) {
+  const job = state.tuningJob;
+  if (!job) return;
+  try {
+    const config = await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(job.id)}/configs`, { method: 'POST', body: { candidate: n } });
+    toast(`Made "${config.id || 'the new configuration'}" from #${n}. It is not applied or a favorite yet.`, 'success');
+    await loadConfigs();
+    loadTuning();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+function bindTuneMode() {
+  const set = (mode) => {
+    state.tuneMode = mode;
+    const card = $('#tuning-card');
+    const open = card?.open;
+    if (card?.parentElement) card.parentElement.outerHTML = tuningCardHtml();
+    const fresh = $('#tuning-card');
+    if (fresh) fresh.open = open !== false;
+    bindTuningCard();
+    renderTuning();
+  };
+  $('#tune-mode-search')?.addEventListener('click', () => set('search'));
+  $('#tune-mode-list')?.addEventListener('click', () => set('list'));
+}
+
+function bindTuningCard() {
+  $('#tuning-card')?.addEventListener('toggle', (e) => { if (e.target.open) loadTuning(); });
+  $('#start-tuning')?.addEventListener('click', startTuning);
+  bindTuneMode();
 }
 
 async function loadTuning() {

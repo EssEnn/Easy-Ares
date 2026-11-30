@@ -66,6 +66,22 @@ pub struct JobRequest {
     /// the prompt cache.
     #[serde(default)]
     pub runs: Option<Runs>,
+    /// Let Easy-Ares choose the candidates (Phase 4) instead of `candidates`.
+    #[serde(default)]
+    pub search: bool,
+    /// What the ranking (and a search) optimises; balanced by default.
+    #[serde(default)]
+    pub objective: Option<crate::search::Objective>,
+    /// Most loads of a search (default 8, at most 12).
+    #[serde(default)]
+    pub max_loads: Option<usize>,
+    /// Timed repeats per candidate, medians kept (default 3 for a search,
+    /// 1 otherwise; 1 to 5).
+    #[serde(default)]
+    pub repeats: Option<u32>,
+    /// A search stops starting loads after this long (default 1800 s).
+    #[serde(default)]
+    pub time_budget_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -116,6 +132,12 @@ pub struct Candidate {
     /// The timed replies: cold, then warm when asked for.
     #[serde(default)]
     pub runs: Vec<BenchRun>,
+    /// The median of each kind over the repeats.
+    #[serde(default)]
+    pub median: Vec<BenchRun>,
+    /// Why a search tried it.
+    #[serde(default)]
+    pub purpose: String,
     pub error: Option<String>,
     pub log_tail: Vec<String>,
 }
@@ -135,6 +157,30 @@ pub struct Job {
     pub fill: f64,
     #[serde(default)]
     pub runs: Runs,
+    #[serde(default)]
+    pub search: bool,
+    #[serde(default)]
+    pub objective: crate::search::Objective,
+    #[serde(default = "one")]
+    pub repeats: u32,
+    /// The base configuration as it was when the job started; a tuned
+    /// configuration is made from it.
+    #[serde(default)]
+    pub base: Option<Config>,
+    /// The machine, for the measured profile.
+    #[serde(default)]
+    pub hardware: String,
+    /// The candidates that loaded, best first for the objective.
+    #[serde(default)]
+    pub ranking: Vec<crate::search::Rank>,
+    #[serde(default)]
+    pub winner: Option<usize>,
+    /// Why the winner won.
+    #[serde(default)]
+    pub verdict: String,
+    /// Configurations made from this job's candidates.
+    #[serde(default)]
+    pub created: Vec<String>,
     pub created_at: u64,
     pub ended_at: Option<u64>,
     pub ares_was_running: bool,
@@ -306,7 +352,22 @@ pub async fn start(state: &AppState, request: JobRequest) -> Result<String> {
     if request.candidates.len() > MAX_CANDIDATES {
         anyhow::bail!("at most {MAX_CANDIDATES} candidates per job");
     }
-    let candidates = if request.candidates.is_empty() {
+    if request.search && !request.candidates.is_empty() {
+        anyhow::bail!("a search chooses its own candidates; send either search or candidates");
+    }
+    if let Some(repeats) = request.repeats
+        && !(1..=5).contains(&repeats)
+    {
+        anyhow::bail!("repeats is how often each candidate is timed, from 1 to 5");
+    }
+    if let Some(loads) = request.max_loads
+        && !(2..=MAX_CANDIDATES).contains(&loads)
+    {
+        anyhow::bail!("max_loads is how many loads a search may make, from 2 to {MAX_CANDIDATES}");
+    }
+    let candidates = if request.search {
+        Vec::new()
+    } else if request.candidates.is_empty() {
         vec![BTreeMap::new()]
     } else {
         request.candidates.clone()
@@ -359,6 +420,13 @@ pub async fn start(state: &AppState, request: JobRequest) -> Result<String> {
         benchmark: request.benchmark,
         fill: request.fill.unwrap_or(DEFAULT_FILL),
         runs: request.runs.unwrap_or_default(),
+        search: request.search,
+        objective: request.objective.unwrap_or_default(),
+        repeats: request
+            .repeats
+            .unwrap_or(if request.search { 3 } else { 1 }),
+        base: Some(base.clone()),
+        hardware: crate::admin::read_hardware(state).await.fingerprint,
         created_at: now_secs(),
         ares_was_running: process.desired || process.pid.is_some(),
         candidates: candidates
@@ -383,8 +451,14 @@ pub async fn start(state: &AppState, request: JobRequest) -> Result<String> {
         .load_timeout_seconds
         .unwrap_or(DEFAULT_LOAD_TIMEOUT)
         .clamp(30, 3600);
+    let search = request.search.then(|| {
+        (
+            request.max_loads.unwrap_or(8),
+            request.time_budget_seconds.unwrap_or(1800).clamp(120, 7200),
+        )
+    });
     tokio::spawn(async move {
-        run(&state, job, base, candidates, rx, timeout).await;
+        run(&state, job, base, candidates, search, rx, timeout).await;
     });
     Ok(id)
 }
@@ -394,6 +468,7 @@ async fn run(
     mut job: Job,
     base: Config,
     candidates: Vec<BTreeMap<String, Value>>,
+    search: Option<(usize, u64)>,
     mut cancel: watch::Receiver<bool>,
     load_timeout: u64,
 ) {
@@ -433,15 +508,51 @@ async fn run(
         });
     }
 
+    // A search plans each next candidate from the results so far.
+    let mut planner = match search {
+        Some((max_loads, budget)) if failure.is_none() => {
+            job.stage = "reading the estimate".into();
+            state.tuning.put(state, &job);
+            Some(crate::search::Search::new(
+                job.objective,
+                base.clone(),
+                search_start(state, &base).await,
+                max_loads,
+                Instant::now() + Duration::from_secs(budget),
+            ))
+        }
+        _ => None,
+    };
+    let planned = candidates.len();
     if failure.is_none() {
-        for (index, overrides) in candidates.iter().enumerate() {
+        let mut index = 0;
+        loop {
             if *cancel.borrow() {
                 break;
             }
-            job.stage = format!("candidate {} of {}", index + 1, candidates.len());
+            if index >= job.candidates.len() {
+                let Some(planner) = planner.as_mut() else {
+                    break;
+                };
+                let Some((options, purpose)) = planner.next(&job.candidates) else {
+                    break;
+                };
+                job.candidates.push(Candidate {
+                    n: index + 1,
+                    options,
+                    purpose,
+                    status: "pending".into(),
+                    ..Candidate::default()
+                });
+            }
+            job.stage = match &planner {
+                Some(p) => format!("candidate {} of at most {}", index + 1, p.max_loads),
+                None => format!("candidate {} of {}", index + 1, planned),
+            };
             job.candidates[index].status = "starting".into();
             state.tuning.put(state, &job);
-            let config = candidate_config(&base, overrides);
+            let overrides = job.candidates[index].options.clone();
+            let config = candidate_config(&base, &overrides);
             let result = probe(state, &mut job, index, &config, &mut cancel, load_timeout).await;
             let candidate = &mut job.candidates[index];
             match result {
@@ -456,6 +567,7 @@ async fn run(
                 }
             }
             state.tuning.put(state, &job);
+            index += 1;
         }
     }
     let base_kv = base
@@ -474,6 +586,14 @@ async fn run(
             job.suggestions.push(text);
         }
     }
+    // Rank what loaded, and keep what was measured for recommendations.
+    if job.benchmark || job.search {
+        let (ranking, verdict) = crate::search::rank(&base, &job.candidates, job.objective);
+        job.winner = ranking.first().map(|r| r.n);
+        job.ranking = ranking;
+        job.verdict = verdict;
+    }
+    save_profile(state, &job, &base);
     watching.store(false, Ordering::SeqCst);
     let too_hot = too_hot.lock().unwrap().clone();
     let cancelled = *cancel.borrow();
@@ -679,6 +799,7 @@ async fn probe(
                 parallel: config_number(&config, "parallel").unwrap_or(1).max(1),
                 fill: job.fill,
                 runs: job.runs,
+                repeats: job.repeats,
                 tag: format!("{}-{}", job.id, index + 1),
             };
             benchmark(&client, &config.id, &plan, &mut job.candidates[index]).await
@@ -733,6 +854,7 @@ struct BenchPlan {
     parallel: u64,
     fill: f64,
     runs: Runs,
+    repeats: u32,
     /// Unique per candidate, so a cold prompt never starts from the cache.
     tag: String,
 }
@@ -980,34 +1102,46 @@ async fn benchmark(
         .or_else(|| candidate.measured.as_ref().and_then(|m| m.context))
         .unwrap_or(8192);
     let target = prompt_target(context, plan.parallel, plan.fill);
-    // The same text before both questions: the warm run reads it from the
-    // prompt cache and only its question is new.
-    let (text, _) = build_prompt(client, id, &plan.tag, target)
-        .await
-        .context("building the test prompt")?;
-    let prompt = format!("{text}{COLD_QUESTION}");
     let warm = plan.runs == Runs::ColdWarm;
-    let cold = client
-        .benchmark(id, &user_turn(&prompt), BENCH_TOKENS, warm)
-        .await
-        .context("cold reply")?;
-    let cold_reply = cold;
-    let cold = bench_run("cold", &cold_reply);
-    candidate.decode_tps = cold.decode_tps;
-    candidate.prompt_tps = cold.prompt_tps;
-    candidate.drafts_accepted = cold.drafts_accepted;
-    candidate.runs.push(cold);
-    if warm {
-        let reply = client
-            .benchmark(
-                id,
-                &next_turn(&prompt, &cold_reply, WARM_QUESTION),
-                BENCH_TOKENS,
-                true,
-            )
+    for repeat in 1..=plan.repeats.max(1) {
+        // A text of its own per repeat, so every cold run reads all of it.
+        let tag = if plan.repeats > 1 {
+            format!("{}-{repeat}", plan.tag)
+        } else {
+            plan.tag.clone()
+        };
+        // The same text before both questions: the warm run reads it from
+        // the prompt cache and only its question is new.
+        let (text, _) = build_prompt(client, id, &tag, target)
             .await
-            .context("warm reply")?;
-        candidate.runs.push(bench_run("warm", &reply));
+            .context("building the test prompt")?;
+        let prompt = format!("{text}{COLD_QUESTION}");
+        let cold_reply = client
+            .benchmark(id, &user_turn(&prompt), BENCH_TOKENS, warm)
+            .await
+            .context("cold reply")?;
+        candidate.runs.push(bench_run("cold", &cold_reply));
+        if warm {
+            let reply = client
+                .benchmark(
+                    id,
+                    &next_turn(&prompt, &cold_reply, WARM_QUESTION),
+                    BENCH_TOKENS,
+                    true,
+                )
+                .await
+                .context("warm reply")?;
+            candidate.runs.push(bench_run("warm", &reply));
+        }
+    }
+    candidate.median = ["cold", "warm"]
+        .into_iter()
+        .filter_map(|kind| crate::search::median_run(kind, &candidate.runs))
+        .collect();
+    if let Some(cold) = candidate.median.first() {
+        candidate.decode_tps = cold.decode_tps;
+        candidate.prompt_tps = cold.prompt_tps;
+        candidate.drafts_accepted = cold.drafts_accepted;
     }
     Ok(())
 }
@@ -1162,4 +1296,130 @@ fn next_turn(prompt: &str, reply: &Value, question: &str) -> Value {
         { "role": "assistant", "content": text("content"), "reasoning_content": text("reasoning_content") },
         { "role": "user", "content": question },
     ])
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// What a search starts from: the estimate's longest context for the base
+/// settings (Ares is stopped by now, so the GPU reading is the free card),
+/// and the model's facts.
+async fn search_start(state: &AppState, base: &Config) -> crate::search::Start {
+    let estimate = crate::admin::memory_estimate(
+        state,
+        crate::admin::EstimateRequest {
+            model: base.model.clone(),
+            options: base.options.clone(),
+            exclusive_vram: base.exclusive_vram.clone(),
+        },
+    )
+    .await;
+    let data = state.store.snapshot();
+    let dir =
+        (!data.ares.working_dir.trim().is_empty()).then(|| PathBuf::from(&data.ares.working_dir));
+    let model = crate::util::expand_path(&base.model, dir.as_deref());
+    let facts = tokio::task::spawn_blocking(move || crate::memory::model_facts(&model).ok())
+        .await
+        .ok()
+        .flatten();
+    let host = tokio::task::spawn_blocking(|| crate::memory::read_host(None))
+        .await
+        .unwrap_or_default();
+    const GIB: u64 = 1 << 30;
+    let context = estimate.context.as_ref();
+    crate::search::Start {
+        estimate_context: context.and_then(|c| c.max_fit),
+        trained: context
+            .map(|c| c.trained)
+            .or(facts.as_ref().map(|f| f.trained_context))
+            .unwrap_or(0),
+        moe: facts.as_ref().is_some_and(|f| f.is_moe()),
+        has_mtp: facts.as_ref().is_some_and(|f| f.mtp_bytes > 0),
+        moe_ram_need: facts
+            .as_ref()
+            .filter(|f| f.is_moe())
+            .map(|f| (f.expert_bytes + 3 * GIB).div_ceil(GIB) * GIB),
+        moe_ram_cap: (host.ram_total > 0)
+            .then(|| (host.ram_total - host.ram_total / 16) / GIB * GIB),
+    }
+}
+
+/// The measured-profile key for a configuration on this machine: model,
+/// K/V format, parallel requests and VRAM limit.
+pub fn profile_key_for(state: &AppState, hardware: &str, config: &Config) -> String {
+    let data = state.store.snapshot();
+    let dir =
+        (!data.ares.working_dir.trim().is_empty()).then(|| PathBuf::from(&data.ares.working_dir));
+    let model = crate::util::expand_path(&config.model, dir.as_deref());
+    let kv = config
+        .options
+        .get("kv")
+        .and_then(Value::as_str)
+        .unwrap_or("q8");
+    let parallel = config_number(config, "parallel").unwrap_or(1).max(1);
+    let cap = if config.exclusive_vram.trim().is_empty() {
+        data.ares.server.vram.clone()
+    } else {
+        config.exclusive_vram.clone()
+    };
+    crate::search::profile_key(hardware, &model.to_string_lossy(), kv, parallel, &cap)
+}
+
+/// Keeps the longest context that loaded and Ares' own figure of the room,
+/// from the candidates that changed only the context, so a later
+/// recommendation for this model on this machine uses what was measured.
+fn save_profile(state: &AppState, job: &Job, base: &Config) {
+    if job.hardware.is_empty() {
+        return;
+    }
+    let context_only = |c: &&Candidate| c.options.keys().all(|k| k == "context");
+    let loaded = job
+        .candidates
+        .iter()
+        .filter(|c| c.status == "done")
+        .filter(context_only)
+        .filter_map(|c| crate::search::context_of(base, &c.options))
+        .max();
+    let held = job
+        .candidates
+        .iter()
+        .filter(|c| c.status == "failed")
+        .filter(context_only)
+        .filter_map(|c| c.error.as_deref().and_then(crate::search::held_tokens))
+        .min();
+    if loaded.is_none() && held.is_none() {
+        return;
+    }
+    let key = profile_key_for(state, &job.hardware, base);
+    let mut profile = state.profiles.get(&key).unwrap_or_default();
+    if let Some(loaded) = loaded {
+        profile.loaded = Some(profile.loaded.map_or(loaded, |l| l.max(loaded)));
+    }
+    if held.is_some() {
+        // Ares' newest figure replaces an older one.
+        profile.held = held;
+    }
+    let winner = job
+        .winner
+        .and_then(|n| job.candidates.iter().find(|c| c.n == n));
+    if let Some(decode) = winner.and_then(|c| c.decode_tps) {
+        profile.decode_tps = Some(decode);
+    }
+    profile.at = now_secs();
+    profile.job = job.id.clone();
+    state.profiles.put(key, profile);
+}
+
+impl Tuning {
+    /// Notes a configuration made from one of a job's candidates.
+    pub fn note_created(&self, state: &AppState, job_id: &str, config_id: &str) {
+        let Some(mut job) = self.job(job_id) else {
+            return;
+        };
+        if !job.created.iter().any(|c| c == config_id) {
+            job.created.push(config_id.to_owned());
+        }
+        self.put(state, &job);
+    }
 }

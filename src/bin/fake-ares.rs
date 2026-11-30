@@ -313,7 +313,7 @@ async fn list_models(State(app): State<App>) -> Json<Value> {
                 // A context over 1M tokens fails to load, like a real model that
                 // does not fit; the tuning tests use it for a failed candidate.
                 "status": if model.context_length > 1_048_576 {
-                    json!({ "value": "failed", "reason": "the context does not fit in VRAM" })
+                    json!({ "value": "failed", "reason": format!("--context {}: the devices hold about 1048576 tokens of context for 1 sequence with this plan", model.context_length) })
                 } else {
                     json!({ "value": if model.loaded { "loaded" } else { "unloaded" } })
                 },

@@ -105,8 +105,9 @@ them.
 | `list_builds` | `GET /ares/builds` | read |
 | `switch_build` `{id}` | `POST /ares/builds/{id}/activate` + `GET /operations/{id}` | destructive |
 | `sampling_templates` `{model}` | `GET /sampling/templates` | read |
-| `start_tuning` `{base_config_id, candidates, benchmark, fill, runs, allow_downtime, load_timeout_seconds}` | `POST /tuning/jobs` | destructive |
+| `start_tuning` `{base_config_id, candidates or search, objective, max_loads, repeats, benchmark, fill, runs, allow_downtime, load_timeout_seconds}` | `POST /tuning/jobs` | destructive |
 | `tuning_job` `{id}` | `GET /tuning/jobs/{id}`, or `/tuning/jobs` without an id | read |
+| `create_tuned_config` `{job, candidate, id, name}` | `POST /tuning/jobs/{id}/configs` | write |
 | `cancel_tuning` `{id}` | `POST /tuning/jobs/{id}/cancel` | write |
 
 Details:

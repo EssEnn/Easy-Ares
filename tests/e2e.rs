@@ -1441,7 +1441,10 @@ async fn tuning_probes_candidates_and_puts_ares_back() {
     let bad = &job["candidates"][1];
     assert_eq!(bad["status"], "failed", "{bad}");
     assert!(
-        bad["error"].as_str().unwrap().contains("does not fit"),
+        bad["error"]
+            .as_str()
+            .unwrap()
+            .contains("hold about 1048576 tokens"),
         "{bad}"
     );
     assert!(job["restore"].as_str().unwrap().contains("again"), "{job}");
@@ -1607,6 +1610,130 @@ async fn undoing_an_apply_goes_back_to_the_build_that_ran_it() {
         std::fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
         state.builds.binary_path(&first)
     );
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_ranks_and_a_result_becomes_a_new_configuration() {
+    let (store, home) = applied_store();
+    store
+        .update(|data| {
+            let c = &mut data.configs[0];
+            c.options.insert("context".into(), serde_json::json!(8192));
+            c.options
+                .insert("temperature".into(), serde_json::json!(0.7));
+            c.aliases = vec!["chat".into()];
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    state.supervisor.start().await.expect("start fake Ares");
+    let post = |path: String, body: serde_json::Value| {
+        client
+            .post(format!("{base}/_easy/api/v1/{path}"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&body)
+            .send()
+    };
+
+    // A search: Easy-Ares chooses; on this fake model (no metadata) only the
+    // baseline is there to try, and it is ranked and named the winner.
+    let started: serde_json::Value = post(
+        "tuning/jobs".into(),
+        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
+                            "search": true, "objective": "balanced", "runs": "cold",
+                            "repeats": 2, "fill": 0.1 }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let job = tuning_job(&client, &base, started["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "done", "{job}");
+    assert_eq!(job["search"], true);
+    assert!(
+        job["candidates"][0]["purpose"]
+            .as_str()
+            .unwrap()
+            .contains("as saved"),
+        "{job}"
+    );
+    assert_eq!(
+        job["candidates"][0]["runs"].as_array().unwrap().len(),
+        2,
+        "two repeats"
+    );
+    assert_eq!(job["candidates"][0]["median"][0]["kind"], "cold");
+    assert_eq!(job["winner"], 1, "{job}");
+    assert!(job["verdict"].as_str().unwrap().contains("#1"));
+
+    // A list with a context that loads and one that does not: ranked, and the
+    // measured room is kept as a profile.
+    let started: serde_json::Value = post(
+        "tuning/jobs".into(),
+        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
+                            "objective": "context", "runs": "cold", "fill": 0.1,
+                            "candidates": [{ "context": 16384 }, { "context": 2000000 }] }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let id = started["job_id"].as_str().unwrap().to_owned();
+    let job = tuning_job(&client, &base, &id).await;
+    assert_eq!(job["winner"], 1, "{job}");
+    assert_eq!(
+        job["ranking"].as_array().unwrap().len(),
+        1,
+        "a failed load is not ranked"
+    );
+    let profiles = std::fs::read_to_string(home.join("state/tuning-profiles.json")).unwrap();
+    assert!(
+        profiles.contains("\"loaded\": 16384") && profiles.contains("\"held\": 1048576"),
+        "{profiles}"
+    );
+
+    // The winner becomes a new configuration: the base with only the tuned
+    // setting changed, never a favorite, no aliases, the base untouched.
+    let created = post(format!("tuning/jobs/{id}/configs"), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(
+        created.status().is_success(),
+        "{}",
+        created.text().await.unwrap()
+    );
+    let data = store.snapshot();
+    let tuned = data
+        .config("test-model-tuned")
+        .expect("the tuned configuration");
+    let original = data.config("test-model").unwrap();
+    assert_eq!(tuned.options["context"], 16384);
+    assert_eq!(
+        tuned.options["temperature"], 0.7,
+        "sampling stays the base's"
+    );
+    assert_eq!(original.options["context"], 8192, "the base is not changed");
+    assert!(!tuned.favorite && tuned.aliases.is_empty());
+    let from = tuned.tuned.as_ref().unwrap();
+    assert_eq!((from.job.as_str(), from.candidate), (id.as_str(), 1));
+    // A candidate that did not load cannot become one.
+    let refused = post(
+        format!("tuning/jobs/{id}/configs"),
+        serde_json::json!({ "candidate": 2 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.status(), 409);
+    let job = tuning_job(&client, &base, &id).await;
+    assert_eq!(job["created"], serde_json::json!(["test-model-tuned"]));
 
     state.supervisor.stop().await.unwrap();
     server.abort();

@@ -47,9 +47,10 @@ How to use every page is in the [dashboard guide](docs/dashboard.md).
   fits, drafter, image projector, prompt cache and, for Flash-Next, the RAM
   budget. Each field says why, and resets to it. Sampling and chat settings
   are never touched.
-- **Test loads** — load a configuration with other context, K/V or parallel
-  settings on the real Ares and see what each took and how fast it ran;
-  Ares is put back afterwards.
+- **Auto-tune** — finds the longest context that really loads and whether
+  the drafter pays, on the real Ares, times each setting cold and warm,
+  ranks them for your goal and turns the best into a new configuration;
+  later recommendations use what it measured. Ares is put back afterwards.
 - **Sampling templates** — the settings a model's makers recommend per mode,
   one click each (Thinking and Instruct for the Qwen3.8 27B); a new
   configuration starts from the first.
@@ -273,7 +274,7 @@ See `AGENTS.md` and `docs/development.md`.
 - [Research: memory measurements](docs/research/memory-measurements.md)
 - [Ares compatibility](docs/ares-compatibility.md)
 - [Development](docs/development.md)
-- [Auto-tune and safe defaults — Phases 1–3 done, search planned](docs/auto-tune.md)
+- [Auto-tune and safe defaults — done](docs/auto-tune.md)
 - [Ares builds and config compatibility — Phases A–B done, rest proposed](docs/ares-builds.md)
 - [Handoff](docs/handoff.md)
 - [Agent notes](AGENTS.md)
@@ -282,13 +283,11 @@ See `AGENTS.md` and `docs/development.md`.
 
 Done: build detection (per-build options), kept Ares builds with
 switching, hardware-aware recommended settings with autofill and reset, undo for edits, saves, deletes and
-applies, and tuning jobs (test loads).
+applies, and auto-tune (test loads, search, ranking, tuned configurations,
+measured profiles).
 
 Next:
 
-- Auto-tune search: choose candidates from the estimate, rank them and
-  create a tuned configuration ([docs/auto-tune.md](docs/auto-tune.md),
-  Phase 4)
 - Config compatibility across builds: flag configs a new build breaks and
   offer migrations ([docs/ares-builds.md](docs/ares-builds.md), Phases C
   and D)
