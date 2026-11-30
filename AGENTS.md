@@ -62,6 +62,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
 | `docs/auto-tune.md` | Auto-tune: safe defaults, undo, tuning jobs, search and profiles (done) |
 | `docs/ares-builds.md` | Ares builds: identity, capabilities and the build store (done), config compatibility (proposed) |
+| `docs/roadmap.md` | Status and the remaining work, in order |
 | `docs/handoff.md` | Current state and known issues for the next agent |
 | `docs/` | Architecture, configuration, API, compatibility, development |
 

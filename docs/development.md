@@ -115,11 +115,12 @@ started, like a build that fails at startup.
    - stopping Ares and pressing Start works
    - a deliberately invalid option makes apply fail and roll back
 
-## Next feature
+## What to work on
 
-Auto-tune is done (all four phases). The next track is config
-compatibility across Ares builds (`ares-builds.md` Phases C and D). Before
-changing tuning, read:
+[roadmap.md](roadmap.md) lists the remaining work in order; the next piece
+is config compatibility across Ares builds (`ares-builds.md` Phase C).
+[handoff.md](handoff.md) has the hands-on test setup with the real Ares.
+Before changing tuning, read:
 
 - [auto-tune.md](auto-tune.md) — specification and phased plan; section 17
   says what exists and what is left
@@ -204,5 +205,5 @@ The current development machine used:
 
 - Rust 1.100
 - an RTX 4080 (Ada, supported by Ares)
-- no Ares binary installed at the time of the first UI tests; the Rust fake
-  Ares was used instead
+- the real Ares `0a8ffef` for hands-on tests (see handoff.md); the Rust fake
+  Ares for the automated tests

@@ -98,17 +98,20 @@ Assumption that must remain true unless the owner changes it:
 
 ## 6. New code structure
 
-Modules (hardware, recommend and history exist; the rest are planned):
+Modules as built:
 
 ```text
-src/hardware.rs       detection + hardware fingerprint + capability probe
+src/hardware.rs       detection + hardware fingerprint (capabilities: src/capabilities.rs)
 src/recommend.rs      safe-default and recommendation engine
-src/tuning.rs         tuning job state machine, candidate search, benchmarks
+src/sampling.rs       built-in sampling templates per model
 src/history.rs        config revisions, trash, applied snapshots
-src/profile.rs        measured profile cache
-src/bench.rs          fixed benchmark requests and statistics
+src/tuning.rs         tuning jobs: maintenance, probe loads, benchmarks, heat safeguard
+src/search.rs         candidate search, medians, ranking, measured profiles
 web/                  UI additions only; no new framework
 ```
+
+The planned `src/profile.rs` and `src/bench.rs` became `src/search.rs`
+(profiles, ranking) and the benchmark in `src/tuning.rs`.
 
 Existing modules to extend:
 
@@ -411,7 +414,7 @@ Server-side snapshots:
 - history panel with diff and restore
 - “Undo last save” toast
 
-Proposed storage:
+Storage:
 
 ```text
 ~/.config/easy-ares/state/config-history.jsonl
@@ -472,6 +475,13 @@ POST /applied/{id}/restore
 ```
 
 ## 12. Auto-tune job
+
+> **As built** (section 17, Phases 3 and 4): the modes are the objectives
+> `balanced`, `context` and `speed` (`recommend` is `POST /configs/recommend`);
+> K/V is never varied (section 2), so `allowed_kv` and `allow_lower_kv` do not
+> exist; parallel requests are not searched; the benchmark fills a share of
+> the context and times cold and warm runs; the heat safeguard is set in
+> Settings → Tuning. The rest of this section is the original design.
 
 ### 12.1 Modes
 
@@ -620,6 +630,13 @@ Never rank a candidate that failed to load or that exceeded a safety limit.
 
 ## 13. Measured profile cache
 
+> **As built** (section 17, Phase 4): one file, `<state>/tuning-profiles.json`,
+> keyed by machine fingerprint (which includes the Ares build), model, K/V
+> format, parallel requests and VRAM limit; it keeps the longest context that
+> loaded, Ares' own figure of the room and the winner's writing speed.
+> Per-candidate speeds stay in the job reports. The rest of this section is
+> the original design.
+
 Location:
 
 ```text
@@ -669,6 +686,10 @@ notes = "RTX 4080, 14.8G cap, 90k context"
 The actual values remain in `[configs.options]`, explicit and editable.
 
 ## 15. API additions
+
+> **As built**: every route below exists except `GET /profiles`; tuning also
+> has `POST /tuning/jobs/{id}/configs`. [admin-api.md](admin-api.md) is the
+> reference for the shapes.
 
 ```text
 GET  /_easy/api/v1/hardware
@@ -754,6 +775,10 @@ token-remote rules.
 ```
 
 ## 16. UI
+
+> **As built**: the wizard is the **Test loads and auto-tune** panel on the
+> Configurations page (see [dashboard.md](dashboard.md)); trash and earlier
+> applies are panels there too.
 
 ### Configurations page
 

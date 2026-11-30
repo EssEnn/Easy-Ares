@@ -142,6 +142,8 @@ Ares build. **Read again** after changing hardware or Ares.
 
 ### Sampling templates
 
+![Sampling templates of the Qwen3.8 27B](assets/templates.jpg)
+
 For models whose makers publish recommended settings, **Sampling templates**
 (above the settings) offers them as buttons. The Qwen3.8 27B has two:
 
@@ -206,7 +208,8 @@ RAM the configuration needs and whether Ares can load it:
 - **Source:** **measured** means the estimate is calibrated by what Ares
   logged the last time it loaded this file. **estimated** works from the model
   file alone; **rough** marks a mixture-of-experts model (Flash-Next),
-  worked out from Ares' placement rules but not yet checked against a load.
+  worked out from Ares' placement rules and checked against real loads, but
+  not corrected by each new load as a dense model is.
 - **Flash-Next:** an **Experts** block shows how much of the experts sit
   in VRAM slots, in the RAM tier and are read from the SSD, and the n-gram
   table that is read from the SSD. **Fits, but tight** here means it loads
@@ -248,6 +251,8 @@ estimate. How the numbers are worked out is in [memory.md](memory.md).
   stay as they are.
 
 ### Test loads and auto-tune
+
+![A balanced search on the 27B: the saved context did not fit that day, Ares' figure did, and the drafter pays](assets/autotune.jpg)
 
 **Test loads and auto-tune** (below History) loads the saved configuration
 on Ares with other settings and measures each: how long it took to load,
@@ -329,14 +334,22 @@ effect.
 | **Tuning** | The heat safeguard for test loads: on or off, and the highest GPU temperature |
 | **Appearance** | Theme, default theme, density, chart history, animations |
 
+![Settings → Tuning](assets/settings-tuning.jpg)
+
 **Save settings** writes them to disk. When a change needs Ares to restart,
 the dashboard asks before restarting it.
 
 The **VRAM limit** is what the memory fit uses as the budget for every
 configuration without its own exclusive limit. On a GPU that also drives your
 display, a limit a little below the card's size keeps room for the desktop.
+Other programs' VRAM varies from day to day: a context that loads with no
+VRAM to spare can fail on another day (on the RTX 4080 the room for the
+27B moved by about 1,000 tokens as the desktop took 200 MiB more). That is
+why recommendations keep 512 MiB to spare.
 
 ### Ares builds
+
+![Settings → Ares builds](assets/builds.jpg)
 
 Ares runs from a copy of its program that Easy-Ares keeps, so rebuilding
 Ares in its folder does not change what runs. The first start stores the

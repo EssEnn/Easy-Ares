@@ -25,8 +25,10 @@ A measured load calibrates the formula part by part (the difference between
 what Ares took and what the formula gives for the same settings), so the
 estimate still moves as you change context, parallel requests, K/V format,
 drafters or the image settings. The panel says which source it rests on.
-Mixtures of experts (Flash-Next) are worked out differently and marked
-*rough* until checked against a Flash-Next load; see below.
+Mixtures of experts (Flash-Next) are worked out from Ares' placement rules
+instead, checked against eight real Flash-Next loads
+([research/memory-measurements.md](research/memory-measurements.md)) but not
+corrected by each new load, and marked *rough*; see below.
 
 ## Flash-Next (mixture of experts)
 

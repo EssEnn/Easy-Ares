@@ -2078,7 +2078,7 @@ fn estimate_moe(
 
     Estimate {
         source: "rough",
-        basis: "Worked out from the model file and Ares' placement rules for Flash-Next. It has not been checked against a Flash-Next load yet.".into(),
+        basis: "Worked out from the model file and Ares' placement rules for Flash-Next, checked against eight real Flash-Next loads (docs/research/memory-measurements.md). Unlike a dense model, it is not corrected by each new load.".into(),
         status,
         headline,
         model: Some(model_info),

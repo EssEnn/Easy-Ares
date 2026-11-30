@@ -95,8 +95,11 @@ Open <http://127.0.0.1:8080>.
    folders under **Model discovery**, and optionally a **VRAM limit** under
    **Memory limits**, then **Save settings**.
 2. Open **Configurations**, choose a model and press **New configuration**.
-   Pick a starting point (Chat, Coding or Long documents) and adjust the
-   settings; each has a tooltip with its default and when it takes effect.
+   It starts with settings recommended for this machine (each says why) and
+   the model's sampling template when it has one, such as Thinking for the
+   Qwen3.8 27B. Pick a starting point (Chat, Coding or Long documents) or
+   adjust the settings; each has a tooltip with its default and when it
+   takes effect.
 3. Check the **Memory fit** panel beside the settings: it shows the VRAM and
    RAM the configuration needs, whether it fits, and the longest context
    that does.
@@ -104,6 +107,10 @@ Open <http://127.0.0.1:8080>.
    for `/health`, and rolls back if Ares does not start.
 5. Leave **Favorite** on. Favorites appear in `/v1/models` and can be
    selected by any OpenAI-compatible client.
+6. Optional: under **Test loads and auto-tune**, press **Find the best
+   settings**. Easy-Ares loads the configuration on Ares with settings it
+   chooses, measures memory and speed, ranks them and offers the best as a
+   new configuration.
 
 The [dashboard guide](docs/dashboard.md) walks through every page.
 
@@ -228,10 +235,15 @@ By default:
 ~/.config/easy-ares/state/config-history.jsonl    saved versions of each configuration (last 20)
 ~/.config/easy-ares/state/trash.json              deleted configurations (30 days)
 ~/.config/easy-ares/state/applied-history.json    presets of the last 5 applies
+~/.config/easy-ares/state/capabilities/         the options each Ares build accepts
+~/.config/easy-ares/state/tuning/               tuning job reports
+~/.config/easy-ares/state/tuning-profiles.json   what tuning measured, used by recommendations
+~/.local/share/easy-ares/builds/                 kept Ares builds; Ares runs from here
 ~/.config/easy-ares/logs/            reserved for on-disk logs
 ```
 
-Set `EASY_ARES_HOME` or pass `--home` to use another data directory.
+Set `EASY_ARES_HOME` or pass `--home` to use another data directory (the
+builds are then kept in `<home>/builds`).
 
 ## Commands
 
@@ -276,15 +288,17 @@ See `AGENTS.md` and `docs/development.md`.
 - [Development](docs/development.md)
 - [Auto-tune and safe defaults — done](docs/auto-tune.md)
 - [Ares builds and config compatibility — Phases A–B done, rest proposed](docs/ares-builds.md)
+- [Roadmap](docs/roadmap.md)
 - [Handoff](docs/handoff.md)
 - [Agent notes](AGENTS.md)
 
 ## Roadmap
 
 Done: build detection (per-build options), kept Ares builds with
-switching, hardware-aware recommended settings with autofill and reset, undo for edits, saves, deletes and
-applies, and auto-tune (test loads, search, ranking, tuned configurations,
-measured profiles).
+switching, hardware-aware recommended settings with autofill and reset,
+sampling templates, undo for edits, saves, deletes and applies, and
+auto-tune (test loads, search, ranking, tuned configurations, measured
+profiles).
 
 Next:
 
@@ -294,7 +308,8 @@ Next:
 - More detailed request/stream statistics
 - Native packaging and a systemd unit
 
-Current state and handoff notes are in [docs/handoff.md](docs/handoff.md).
+The full list of remaining work is in [docs/roadmap.md](docs/roadmap.md);
+to take the project over, start with [docs/handoff.md](docs/handoff.md).
 
 ## License
 

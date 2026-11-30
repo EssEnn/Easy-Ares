@@ -14,7 +14,8 @@
 | [Development](development.md) | Build, test, fake Ares, manual testing, debugging |
 | [Auto-tune and safe defaults](auto-tune.md) | Hardware detection, recommended settings, undo, tuning jobs, search and measured profiles (done) |
 | [Ares builds and compatibility](ares-builds.md) | Build detection, per-build options and kept builds (done); config compatibility (proposed) |
-| [Handoff](handoff.md) | Current implementation state, known issues, next feature |
+| [Roadmap](roadmap.md) | What is built, what is left in order, and where each piece is designed |
+| [Handoff](handoff.md) | Start here to take over: rules, build, test, code map, sharp edges |
 | [Agent notes](../AGENTS.md) | Rules and extension points for coding agents |
 
 Start with the [README](../README.md) if you only want to run it.

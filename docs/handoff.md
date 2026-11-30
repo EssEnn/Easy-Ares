@@ -1,204 +1,75 @@
 # Handoff
 
-> Updated 2026-11-29 for the next agent picking up Easy-Ares.
+> Updated 2026-11-30 for the next agent or developer picking up Easy-Ares.
+> `git log` names the latest commit; CI (format, clippy, tests, release
+> build) passes on `main`.
 
-## Current state
+## Start here
 
-Easy-Ares has a working Rust MVP:
+Read in this order (about half an hour):
 
-- supervisor for a child Ares process
-- configuration store with per-model options
-- deterministic Ares preset rendering
-- staged apply with automatic rollback
-- OpenAI/Anthropic-compatible gateway with streaming passthrough
-- favorites exposed through `/v1/models`
-- live statistics from Ares metrics, `nvidia-smi` and `sysinfo`
-- embedded dashboard with model/config editing, settings, logs and theme
-- admin API + SSE
-- tokenless localhost admin, token-required remote admin
-- Rust fake-Ares test binary
-- live VRAM/RAM estimate per configuration, calibrated on 22 real loads of
-  the 27B and Flash-Next (`docs/research/memory-measurements.md`)
-- Ares build identity and the options it accepts (`ares --help`)
-- a build store: Ares runs from a stored copy, new builds are reported, the
-  user switches (no rollback), the last builds are kept
-- hardware detection and recommended runtime settings with autofill, markers
-  and reset
-- undo: draft undo/redo, saved revisions, trash, earlier applies
-- auto-tune: a search for the longest context that loads and whether the
-  drafter pays, ranked for a goal, the best turned into a new configuration,
-  measured profiles used by later recommendations (`src/search.rs`)
-- tuning jobs (test loads): candidates loaded on a real Ares, cold and warm
-  prefill and writing speed measured, Ares put back; a heat safeguard
-  (Settings → Tuning) stops a job at a set GPU temperature
-- built-in sampling templates per model (`src/sampling.rs`; Thinking and
-  Instruct for the Qwen3.8 27B); a new configuration starts from the first
-- the K/V format is never tuned or chosen: q8 or what the user set; fewer
-  bits are only suggested
-- MCP server (`easy-ares mcp`)
-- documentation and CI
+1. [README.md](../README.md): what Easy-Ares is and how a user runs it.
+2. [AGENTS.md](../AGENTS.md): the rules that are not negotiable.
+3. This file: how to build, run, test and change it safely.
+4. [roadmap.md](roadmap.md): what is done and what is next, in order.
+5. For the piece you take on: its design ([ares-builds.md](ares-builds.md)
+   for the next one) and [architecture.md](architecture.md).
 
-Repository:
+## What it is, and where it stands
 
-```text
-https://github.com/EssEnn/Easy-Ares
-```
+Easy-Ares is a Rust control plane for the experimental
+[Ares](https://github.com/prometheion/ares) inference server: it owns the
+public port, runs Ares as a child process from a kept copy of its build,
+renders Ares presets from named configurations, applies them with rollback,
+proxies the OpenAI/Anthropic APIs, serves a dashboard, an admin API and an
+MCP server, estimates memory per configuration, recommends settings for the
+machine, keeps undo history, and tunes configurations by loading them on the
+real Ares.
 
-`git log` names the latest commit. This note was last brought up to date
-with the heat safeguard, build labels, undo of an apply restoring its
-build, and the warm run as a conversation's next turn.
+All of it is built and on `main`; see the table in
+[roadmap.md](roadmap.md). The next piece is **Ares builds Phase C** (config
+compatibility across builds); the roadmap says what it involves and what
+"done" means.
 
-CI passes on `main`: format, clippy, tests, release build.
+## Rules
 
-## Current runtime setup on the development machine
+From [AGENTS.md](../AGENTS.md) and the owner, in short:
 
-This is environment-specific; do not encode it into the application.
+- Rust backend; the dashboard (`web/`) is the only JavaScript; **no Python**
+  anywhere; no Node or npm build step.
+- Ares stays an external process; all Ares HTTP calls are in `src/ares.rs`,
+  preset rendering and flags in `src/preset.rs`, option metadata in
+  `src/options.rs`.
+- Configurations are self-contained; only favorites appear in `/v1/models`.
+- Never write a preset under a running Ares; use the staged apply.
+- Tuning and recommendations never change sampling, chat or the **K/V
+  format** (it is q8 or what the user set; fewer bits are only suggested).
+  Tuning never overwrites a configuration.
+- A failed Ares build switch is not rolled back (the owner's choice).
+- Check features by hand against the **real Ares**, not only the fake (see
+  "Testing by hand").
+- Commit, push and restart the owner's running Easy-Ares only when the owner
+  says so.
 
-- Easy-Ares is running on `127.0.0.1:8080`
-  (started detached from the repo with `./target/release/easy-ares`; output
-  goes to `~/.config/easy-ares/logs/easy-ares.out`)
-- Ares is managed on `127.0.0.1:18000`
-- Ares program: `/home/mo/ares/target/release/ares`; Ares runs from its
-  stored copy in `~/.local/share/easy-ares/builds/<id>/ares`
-- Ares version at handoff: `0.0.1 (0a8ffef, 2026-11-28)`
-- Configurations: `qwen38-27b` (`Qwen3.8-27B-UD-IQ3_XXS.gguf`, context
-  90112, `ram 16G`) and `qwen38-flash-next` (Flash-Next UD-IQ4_XS in
-  `~/Strata-data/models`, context 131072, `ram 50G`); both favorites
-- Flash-Next's MTP drafter is in `~/Strata-data/mtp`; `~/Strata-data` is a
-  model folder in Settings
-- Model status: the 27B was loaded last (verify before relying on it)
-- Global VRAM cap: `14.8G`
-- OpenCode has a local provider `easy-ares/qwen38-27b` pointing at
-  `http://127.0.0.1:8080/v1`
+Locked decisions: [auto-tune.md](auto-tune.md) §2 and
+[ares-builds.md](ares-builds.md) §3.
 
-Do not print the admin token from `~/.config/easy-ares/easy-ares.toml` in logs
-or documentation. It is local user data.
+## Build and run
 
-## What is already implemented
-
-| Area | File |
-|---|---|
-| CLI | `src/main.rs` |
-| Router composition | `src/lib.rs` |
-| State/operations | `src/state.rs` |
-| Config + settings store | `src/store.rs` |
-| Option catalog | `src/options.rs` |
-| Preset/CLI rendering | `src/preset.rs` |
-| Ares HTTP adapter | `src/ares.rs` |
-| Process supervisor | `src/supervisor.rs` |
-| Public gateway | `src/gateway.rs` |
-| Admin API/SSE/auth | `src/admin.rs` |
-| MCP server | `src/mcp.rs` |
-| Memory estimate | `src/memory.rs` |
-| Ares build capabilities | `src/capabilities.rs` |
-| Stored Ares builds | `src/builds.rs` |
-| Hardware detection | `src/hardware.rs` |
-| Recommended settings | `src/recommend.rs` |
-| Revisions, trash, earlier applies | `src/history.rs` |
-| Tuning jobs | `src/tuning.rs` |
-| Auto-tune search, ranking, profiles | `src/search.rs` |
-| Stats | `src/stats.rs` |
-| GGUF scanner | `src/gguf.rs` |
-| Embedded assets | `src/web.rs`, `web/` |
-| Fake Ares | `src/bin/fake-ares.rs` |
-| E2E test | `tests/e2e.rs` |
-
-## What is deliberately not implemented
-
-- auto-tune leftovers (`docs/auto-tune.md` section 17): parallel requests
-  in a search (needs a concurrency benchmark), a CLI, a route listing the
-  measured profiles
-- config compatibility across Ares builds and pinning (`docs/ares-builds.md`
-  Phases C and D; Phases A and B are done)
-- request-level detailed tracing
-- TUI
-- chat playground
-- multi-user accounts
-- packaging/systemd unit
-
-## Known issues and sharp edges
-
-### Ares binary capability drift
-
-During development, the configured Ares binary was an older commit (`29c277e`)
-that did not accept `--vram`. Easy-Ares started Ares with a global VRAM cap and
-Ares exited with code 2:
-
-```text
-error: unknown option '--vram'
-```
-
-The newer binary (`0a8ffef`) accepts it. Any feature that emits Ares flags must
-check `ares --help` first. The auto-tune/safe-default design requires this.
-
-### Preset changes restart Ares
-
-Ares reads the preset only at startup. Easy-Ares has no live reload. Do not try
-to update a running preset in place. Use the staged apply/rollback flow in
-`src/admin.rs::do_apply` and `src/supervisor.rs::apply`.
-
-### Apply is asynchronous
-
-`POST /apply` returns an operation id. The actual stop/start/rollback runs in a
-background task. Tests and UI must poll the operation or the SSE stream.
-
-### Ares status is not readiness
-
-`/health` answers before a model is loaded in preset mode. Wait for the
-model's status in Ares' own `/v1/models`, or in Easy-Ares' `/stats` models,
-to become `loaded`. Easy-Ares' public `/v1/models` lists favorites only, so
-a probe that waits on it for a non-favorite never sees the load finish.
-
-### Tokenless localhost relies on peer address
-
-Admin auth uses `ConnectInfo`, not `X-Forwarded-For`. A reverse proxy on
-localhost makes remote requests look local. Documented mitigation: set
-`admin_auth = "token"` behind a proxy.
-
-### Graceful shutdown
-
-The HTTP server uses a shutdown watch channel because SSE connections would
-otherwise keep graceful shutdown open forever. The supervisor is stopped after
-the server drains, with a 10-second cap. Do not remove the watch-channel logic
-or SSE shutdown handling.
-
-### Stats counters reset at load
-
-Ares counters restart when a model loads. Rate calculations must treat a
-decrease as a reset, not a negative rate.
-
-### Browser connection limit
-
-Browsers allow six HTTP/1.1 connections per server across all tabs, and each
-SSE stream holds one. A dashboard tab keeps only the events stream open, adds
-the log stream on the Logs page, and closes both after 15 seconds in the
-background. Six tabs shown side by side at once would still use them all.
-Do not add another always-open stream; carry new live data on `/events`.
-
-### Testing on this machine
-
-Run a second Easy-Ares with its own data folder for hands-on tests, so the
-live install and its settings stay untouched:
+Needs a recent Rust toolchain (the development machine has 1.100) on Linux.
+Running Ares needs an NVIDIA RTX 30/40 GPU and an Ares binary built from its
+repository; Easy-Ares never builds or downloads Ares.
 
 ```sh
-./target/release/easy-ares --home /tmp/easy-ares-test serve
+cargo build --release
+./target/release/easy-ares            # dashboard on http://127.0.0.1:8080
+./target/release/easy-ares --home /tmp/easy-ares-dev   # isolated data folder
 ```
 
-with `[server] listen = "127.0.0.1:8093"`, `[ares] internal_listen =
-"127.0.0.1:18093"` and `start_on_launch = false` in its `easy-ares.toml`,
-and the real Ares as its program. The GPU is shared: unload the live
-model first, or the test's loads fail for lack of VRAM. Stop processes
-by pid, never with `pkill -f` (it matches the shell that runs it).
+Then follow the README quick start (Settings → Ares program, model folders,
+Configurations → New configuration, Apply & restart).
 
-### Apply shortcut
-
-`do_apply` skips the restart only when the rendered preset matches both the
-last applied hash and `state/preset.ini` on disk. Without the second check a
-missing preset file (settings copied to a new data directory) made Apply
-fail with "no applied configuration"; the e2e test
-`apply_installs_a_missing_preset_even_when_nothing_changed` covers it.
-
-## How to run and verify
+## Checks before every commit
 
 ```sh
 cargo fmt --check
@@ -207,71 +78,193 @@ cargo test --all-features
 cargo build --release
 ```
 
-Fake Ares:
+`node --check web/app.js` catches a syntax error in the dashboard (Node is
+only used for that check here, never as a build step).
+
+## Code map
+
+| Area | File |
+|---|---|
+| CLI (`serve`, `doctor`, `token`, `mcp`, `model-info`) | `src/main.rs` |
+| Router | `src/lib.rs` |
+| Shared state, operations | `src/state.rs` |
+| Settings and configurations, persistence | `src/store.rs` |
+| Ares option catalog | `src/options.rs` |
+| Preset and command line | `src/preset.rs` |
+| Ares HTTP client, binary probes | `src/ares.rs` |
+| Ares process supervisor | `src/supervisor.rs` |
+| Public gateway | `src/gateway.rs` |
+| Admin API, auth, SSE, apply | `src/admin.rs` |
+| MCP server (client of the admin API) | `src/mcp.rs` |
+| Memory estimate, load recorder | `src/memory.rs` |
+| Statistics | `src/stats.rs` |
+| GGUF reader and model scan | `src/gguf.rs` |
+| Ares build identity and options | `src/capabilities.rs` |
+| Kept Ares builds, switching | `src/builds.rs` |
+| Hardware detection | `src/hardware.rs` |
+| Recommended settings | `src/recommend.rs` |
+| Sampling templates | `src/sampling.rs` |
+| Revisions, trash, earlier applies | `src/history.rs` |
+| Tuning jobs, benchmark, heat safeguard | `src/tuning.rs` |
+| Auto-tune search, ranking, measured profiles | `src/search.rs` |
+| Dashboard | `web/index.html`, `web/app.js`, `web/style.css` (embedded by `src/web.rs`) |
+| Fake Ares for tests | `src/bin/fake-ares.rs` |
+| End-to-end tests | `tests/e2e.rs` |
+
+The flows that matter most:
+
+- **Apply**: `admin::do_apply` → `supervisor::apply` (stop, write preset,
+  start, roll back on failure) → history snapshot.
+- **Start Ares**: `supervisor::start_locked` → `builds::run_binary` (stored
+  copy, hash checked) → capability check → spawn → wait for `/health`.
+- **Tuning job**: `tuning::start` (refuse what can be refused) → `run` (stop
+  Ares, maintenance 503, per candidate `probe` on its own Ares and port,
+  `benchmark`, `search::Search::next` for a search) → rank, profile, start
+  Ares again. The applied preset is never written.
+
+## Testing
+
+### Automated
+
+`cargo test --all-features` runs the unit tests and `tests/e2e.rs`, which
+drive Easy-Ares against the Rust fake Ares. What the fake can do, for
+writing a new test:
+
+| Trigger | Fake behaviour |
+|---|---|
+| A preset section naming a missing model file | exits like Ares at preset parse (rollback tests) |
+| `fake-unhealthy = true` in a section | `/health` never answers (startup timeout) |
+| `fake-crash-after = <ms>` | exits with code 1 after that long (crash restarts) |
+| `context` over 1,048,576 | load status `failed` with Ares' "hold about N tokens" text |
+| A copy of the binary with `FAKE-ARES-VARIANT:no-a,b` appended | another build whose `--help` lacks `--a` and `--b` |
+| … with `FAKE-ARES-VARIANT:broken` | answers `--version`/`--help`, exits when started |
+| `/tokenize`, `cache_prompt` | token counts and a prefix prompt cache, with `timings.cache_n` |
+
+### By hand, with the real Ares
+
+Use a second Easy-Ares with its own data folder, so the owner's install and
+settings stay untouched:
+
+```toml
+# /tmp/easy-ares-test/easy-ares.toml
+[server]
+listen = "127.0.0.1:8093"
+
+[ares]
+binary = "/home/mo/ares/target/release/ares"
+internal_listen = "127.0.0.1:18093"
+start_on_launch = false
+preload_active = false
+
+[ares.server]
+vram = "14.8G"
+```
 
 ```sh
-cargo run --features test-fixture --bin fake-ares -- \
-  --models-preset /tmp/preset.ini --port 18000
+./target/release/easy-ares --home /tmp/easy-ares-test serve
 ```
 
-Run Easy-Ares with isolated data:
+- Copy a configuration into it through the admin API, pointing its
+  `cache` at a folder of the test, and apply it.
+- The GPU is shared: unload the live model first
+  (`POST /_easy/api/v1/configs/<id>/unload` on port 8080), and stop the test
+  instance before loading the live model again. An idle test Ares still
+  holds about 240 MiB of VRAM, enough to stop the 27B at 90,112 tokens from
+  loading.
+- Stop processes by pid. Never use `pkill -f` or `pgrep -f`: they match the
+  shell that runs them.
+- Ares only runs `qwen35` and `qwen4exp` models; on the development machine
+  that means the 27B or Flash-Next for any load test.
 
-```sh
-EASY_ARES_HOME=/tmp/easy-ares-dev ./target/release/easy-ares
-```
+### Screenshots
 
-Dashboard:
+The images in `docs/assets/` are taken from the live dashboard with headless
+Chromium through the DevTools protocol (`Page.captureScreenshot`), at
+1440 px wide and a device scale of 1.5, with `/home/<user>/` replaced by `~/`
+in the page first. Retake the ones for a page whose look changed. One trap:
+Chromium puts its lock socket in `TMPDIR`; a long `TMPDIR` path makes it
+abort with "Socket path too long", so start it with a short `TMPDIR` such as
+`/tmp`.
 
-```text
-http://127.0.0.1:8080
-```
+## The development machine
 
-## Next feature
+This is the owner's setup; do not build any of it into the application.
 
-`docs/auto-tune.md` is done: Phase 1 (hardware detection, recommended
-settings, autofill, markers and reset), Phase 2 (undo), Phase 3 (tuning
-jobs, `src/tuning.rs`) and Phase 4 (search, ranking, measured profiles,
-tuned configs, `src/search.rs`). Its section 17 lists what is left. The
-next track is `docs/ares-builds.md` Phases C and D. `docs/research/memory-measurements.md` is both the method and the
-test oracle for the estimate.
+- Easy-Ares runs from the repository on `127.0.0.1:8080`, started detached:
 
-Read it before touching the config UI or store.
+  ```sh
+  setsid nohup ./target/release/easy-ares >> ~/.config/easy-ares/logs/easy-ares.out 2>&1 < /dev/null &
+  ```
 
-`docs/ares-builds.md` Phases A and B are done: `src/capabilities.rs` identifies the
-installed build and its options, the dashboard and the save, apply and start
-paths use them; `src/builds.rs` keeps the copies Ares runs from and switches
-between them. The owner's decisions are in its section 3. Phases C and D
-(config compatibility, pinning) are next on that track. The plan contains locked
-decisions; do not re-litigate them without the owner.
+  To restart it after a release build, find its pid with
+  `ps -eo pid,args | grep "target/release/easy-ares$"`, `kill` that pid,
+  wait for it to exit, and start it again as above. Ares restarts with it
+  and loads the active configuration.
+- Ares: program `/home/mo/ares/target/release/ares` (`0a8ffef`), run from the
+  kept copy in `~/.local/share/easy-ares/builds/7f4937ccfc16/`, on
+  `127.0.0.1:18000`, VRAM limit 14.8G, RTX 4080 16 GB, 62.6 GiB RAM.
+- Configurations: `qwen38-27b` (Qwen3.8-27B UD-IQ3_XXS, 90,112 tokens, q8,
+  MTP, `ram 16G`, active) and `qwen38-flash-next` (UD-IQ4_XS in
+  `~/Strata-data/models`, 131,072 tokens, `ram 50G`, its MTP drafter in
+  `~/Strata-data/mtp`). Both favorites.
+- **The 27B's 90,112 tokens are at the edge**: Ares' room for it is about
+  89,300 to 100,500 tokens depending on what else uses VRAM that day. If it
+  fails to load, lower its context (Recommended settings gives a value with
+  512 MiB to spare) or close other GPU programs.
+- OpenCode on that machine uses the provider `easy-ares/qwen38-27b`
+  (`http://127.0.0.1:8080/v1`), and Claude Code has Easy-Ares as an MCP
+  server (`easy-ares mcp`, user scope).
+- Never print or commit the admin token from
+  `~/.config/easy-ares/easy-ares.toml`.
+
+## Sharp edges
+
+- **Ares changes.** Options appear and disappear between Ares commits (an
+  older build lacked `--vram` and exited with code 2). Every flag Easy-Ares
+  emits is checked against the build's `--help` first
+  (`src/capabilities.rs`); keep it that way.
+- **Ares reads the preset only at startup.** No live reload; use the staged
+  apply.
+- **Apply is asynchronous.** `POST /apply` returns an operation id; poll it
+  or watch `/events`.
+- **`/health` is not readiness.** Wait for the model's status in Ares'
+  `/v1/models` (or Easy-Ares' `/stats`). Easy-Ares' public `/v1/models` lists
+  favorites only.
+- **Tokenless admin trusts the peer address.** Behind a reverse proxy set
+  `admin_auth = "token"`.
+- **Graceful shutdown** relies on a watch channel that ends SSE streams;
+  keep it.
+- **Ares counters reset at each load**; rates treat a decrease as a reset.
+- **Browsers allow six connections per server.** A dashboard tab holds one
+  SSE stream (`/events`), plus the log stream on the Logs page only. Put new
+  live data on `/events`.
+- **The apply shortcut** skips a restart only when the preset matches both
+  the last applied hash and `state/preset.ini` on disk.
+- **Writing speed depends on the text** (drafts are accepted more on some
+  replies); compare with 3 repeats or more.
+- **The 27B keeps a recurrent state**: Ares resumes a cached prompt only at
+  a checkpoint (end of a prompt, a message boundary, or every 8,192 tokens
+  inside a message). A prompt changed inside a message replays from the last
+  one; the tuning warm run is a conversation's next turn for that reason.
+- **The Flash-Next estimate** is from Ares' placement rules, checked against
+  eight loads, and not corrected by each new load (marked *rough*).
 
 ## Documentation map
 
 | File | Purpose |
 |---|---|
-| `README.md` | User overview and quick start |
-| `docs/dashboard.md` | How to use each dashboard page, with screenshots |
-| `AGENTS.md` | Rules and architecture for coding agents |
-| `docs/architecture.md` | Current implemented architecture |
-| `docs/configuration.md` | Current config/settings format |
-| `docs/admin-api.md` | Current admin API |
-| `docs/ares-compatibility.md` | Ares assumptions and drift handling |
-| `docs/development.md` | Build/test/debug workflow |
-| `docs/auto-tune.md` | Auto-tune: all four phases done |
-| `docs/ares-builds.md` | Ares builds: Phases A and B done, C and D proposed |
-| `docs/memory.md` | How the memory estimate works |
-| `docs/research/memory-measurements.md` | Real loads behind the estimate |
-| `docs/handoff.md` | This file |
-
-## Rules for the next agent
-
-- Rust backend; JS dashboard only; **no Python**.
-- No Node/npm build step.
-- Do not link Ares crates.
-- Keep model options per configuration; no hidden global model defaults.
-- Only favorites appear in public `/v1/models`.
-- Preserve the staged apply/rollback and security invariants.
-- Run the full checks before committing.
-- Never tune or pick the K/V format; never tune sampling or chat settings.
-- Check features by hand against the real Ares, not only the fake (see
-  "Testing on this machine").
-- Commit, push and restart only when the owner says so.
+| [README.md](../README.md) | What it is, quick start, data locations |
+| [AGENTS.md](../AGENTS.md) | Rules and extension points for coding agents |
+| [roadmap.md](roadmap.md) | Status and the remaining work, in order |
+| [dashboard.md](dashboard.md) | How to use every dashboard page, with screenshots |
+| [architecture.md](architecture.md) | Components and data flow |
+| [configuration.md](configuration.md) | The settings file and configuration fields |
+| [admin-api.md](admin-api.md) | Every admin route |
+| [mcp.md](mcp.md) | The MCP server and its tools |
+| [memory.md](memory.md) | How the memory estimate works |
+| [auto-tune.md](auto-tune.md) | Auto-tune design, decisions and what was built |
+| [ares-builds.md](ares-builds.md) | Ares build design, decisions, Phases A to D |
+| [ares-compatibility.md](ares-compatibility.md) | What Easy-Ares relies on in Ares |
+| [development.md](development.md) | Build, test and debug workflow |
+| [research/memory-measurements.md](research/memory-measurements.md) | The real loads behind the estimate |
+| [research/tuners-and-dashboards.md](research/tuners-and-dashboards.md) | How other tools tune and estimate |
