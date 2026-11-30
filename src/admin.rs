@@ -346,6 +346,7 @@ fn config_json(data: &crate::store::FileData, config: &Config) -> Value {
         "load_on_startup": config.load_on_startup,
         "idle_unload": config.idle_unload,
         "exclusive_vram": config.exclusive_vram,
+        "ares_build": config.ares_build,
         "options": config.options,
         "recommended": config.recommended,
         "tuned": config.tuned,
@@ -378,6 +379,10 @@ struct ConfigInput {
     idle_unload: String,
     #[serde(default)]
     exclusive_vram: String,
+    /// Left out: a new configuration takes the build Ares runs now, an edit
+    /// keeps its build. Empty: follow the build chosen in Settings.
+    #[serde(default)]
+    ares_build: Option<String>,
     #[serde(default)]
     options: std::collections::BTreeMap<String, Value>,
     #[serde(default)]
@@ -394,7 +399,7 @@ fn default_idle() -> String {
 }
 
 impl ConfigInput {
-    fn into_config(self, created_at: Option<u64>) -> Config {
+    fn into_config(self, created_at: Option<u64>, default_build: String) -> Config {
         let now = now_secs();
         Config {
             id: self.id,
@@ -405,6 +410,7 @@ impl ConfigInput {
             load_on_startup: self.load_on_startup,
             idle_unload: self.idle_unload,
             exclusive_vram: self.exclusive_vram,
+            ares_build: self.ares_build.unwrap_or(default_build),
             options: self.options,
             recommended: self.recommended,
             tuned: self.tuned,
@@ -415,7 +421,8 @@ impl ConfigInput {
 }
 
 async fn create_config(State(state): State<AppState>, Json(input): Json<ConfigInput>) -> Response {
-    let config = input.into_config(None);
+    // A new configuration stays on the build it was made on.
+    let config = input.into_config(None, state.builds.active_id().unwrap_or_default());
     let data = state.store.snapshot();
     if data.configs.iter().any(|c| c.id == config.id) {
         return json_error(StatusCode::CONFLICT, "config id already exists");
@@ -423,7 +430,10 @@ async fn create_config(State(state): State<AppState>, Json(input): Json<ConfigIn
     if let Err(error) = config.validate(&data, true) {
         return json_error(StatusCode::BAD_REQUEST, &error.to_string());
     }
-    if let Some(build) = current_build(&state).await
+    if let Err(error) = check_build_choice(&state, &config, None) {
+        return json_error(StatusCode::BAD_REQUEST, &error);
+    }
+    if let Some(build) = config_build(&state, &config).await
         && let Err(error) = crate::capabilities::check_config(&config, &build)
     {
         return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));
@@ -470,7 +480,7 @@ async fn update_config(
         return json_error(StatusCode::NOT_FOUND, "config not found");
     };
     let action = input.action.clone().unwrap_or_else(|| "edit".into());
-    let config = input.into_config(Some(existing.created_at));
+    let config = input.into_config(Some(existing.created_at), existing.ares_build.clone());
     // A configuration saved before history existed gets its current state as
     // the first revision, so this save can be undone.
     if state.history.revisions(&id).is_empty() {
@@ -479,7 +489,10 @@ async fn update_config(
     if let Err(error) = config.validate(&data, true) {
         return json_error(StatusCode::BAD_REQUEST, &error.to_string());
     }
-    if let Some(build) = current_build(&state).await
+    if let Err(error) = check_build_choice(&state, &config, Some(existing.ares_build.trim())) {
+        return json_error(StatusCode::BAD_REQUEST, &error);
+    }
+    if let Some(build) = config_build(&state, &config).await
         && let Err(error) = crate::capabilities::check_config(&config, &build)
     {
         return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));
@@ -641,13 +654,24 @@ async fn activate_config(
     }) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
-    if request.unload_others {
+    // A configuration on another build restarts Ares on that build.
+    let restarted = match follow_active_build(&state).await {
+        Ok(restarted) => restarted,
+        Err(error) => {
+            let _ = state.store.update(|data| {
+                data.active = old_active;
+                Ok(())
+            });
+            return json_error(StatusCode::BAD_GATEWAY, &format!("{error:#}"));
+        }
+    };
+    if request.unload_others && !restarted {
         let client = AresClient::from_settings(&data);
         for other in data.configs.iter().filter(|c| c.id != id) {
             let _ = client.unload(&other.id).await;
         }
     }
-    if exclusive {
+    if exclusive && !restarted {
         match state.supervisor.restart().await {
             Ok(()) => Json(json!({ "success": true, "restarted": true })).into_response(),
             Err(error) => {
@@ -670,7 +694,8 @@ async fn activate_config(
             return json_error(StatusCode::BAD_GATEWAY, &error.to_string());
         }
         match client.load(&id).await {
-            Ok(()) => Json(json!({ "success": true, "loading": true })).into_response(),
+            Ok(()) => Json(json!({ "success": true, "loading": true, "restarted": restarted }))
+                .into_response(),
             Err(error) => {
                 let _ = state.store.update(|data| {
                     data.active = old_active;
@@ -689,6 +714,9 @@ async fn load_config(State(state): State<AppState>, Path(id): Path<String>) -> R
     let data = state.store.snapshot();
     if !data.applied_contains(&id) {
         return json_error(StatusCode::CONFLICT, "apply the configuration first");
+    }
+    if let Some(other) = on_other_build(&state, &data, &id) {
+        return json_error(StatusCode::CONFLICT, &other);
     }
     if state.supervisor.state().pid.is_none()
         && let Err(error) = state.supervisor.start().await
@@ -750,8 +778,9 @@ async fn effective_config(State(state): State<AppState>, Path(id): Path<String>)
 
 async fn preset_preview(State(state): State<AppState>) -> Response {
     let data = state.store.snapshot();
-    match preset::render_preset_for_ares(&data) {
-        Ok(text) => Json(json!({ "preset": text, "arguments": preset::build_args(&data, &state.store.paths.preset, preset::active_vram(&data)).unwrap_or_default() })).into_response(),
+    let (build, view) = data.for_build(&data.configs, state.builds.active_id().as_deref());
+    match preset::render_preset_for_ares(&view) {
+        Ok(text) => Json(json!({ "preset": text, "build": build, "arguments": preset::build_args(&view, &state.store.paths.preset, preset::active_vram(&view)).unwrap_or_default() })).into_response(),
         Err(error) => json_error(StatusCode::BAD_REQUEST, &error.to_string()),
     }
 }
@@ -805,15 +834,6 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
     for config in &data.configs {
         config.validate(&data, true)?;
     }
-    // Refuse what the installed build does not take before Ares is stopped.
-    if let Some(build) = current_build(state).await {
-        for config in &data.configs {
-            crate::capabilities::check_config(config, &build)?;
-        }
-        let args =
-            preset::build_args(&data, &state.store.paths.preset, preset::active_vram(&data))?;
-        crate::capabilities::check_args(&args, &build)?;
-    }
     let old_active = data.active.clone();
     if let Some(id) = &request.config_id {
         if data.config(id).is_none() {
@@ -825,14 +845,41 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
         })?;
         data.active = Some(id.clone());
     }
-    let preset_text = preset::render_preset_for_ares(&data)?;
+    // Ares runs the active configuration's build, with the configurations on it.
+    let follow = state.builds.active_id();
+    let (build, view) = data.for_build(&data.configs, follow.as_deref());
+    // Refuse what a build does not take before Ares is stopped: each
+    // configuration against its own build, the server flags against the
+    // build Ares is started from.
+    for config in &data.configs {
+        let own = config.ares_build.trim();
+        if !own.is_empty() && state.builds.get(own).is_none() {
+            anyhow::bail!(
+                "configuration '{}' runs on Ares build {own}, which is not stored any more; \
+                 choose another build for it",
+                config.id
+            );
+        }
+        let checked = build_for(state, config.build_on(follow.as_deref()).as_deref()).await;
+        if let Some(checked) = checked {
+            crate::capabilities::check_config(config, &checked)?;
+        }
+    }
+    if let Some(checked) = build_for(state, build.as_deref()).await {
+        let args =
+            preset::build_args(&view, &state.store.paths.preset, preset::active_vram(&view))?;
+        crate::capabilities::check_args(&args, &checked)?;
+    }
+    let preset_text = preset::render_preset_for_ares(&view)?;
     let hash = preset::preset_hash(&preset_text);
     // Skipping the restart is only safe when Ares' preset file on disk is this
     // preset too. Without it (settings copied to a new data directory, or the
     // file removed) Ares cannot start, so take the full apply.
     let installed = std::fs::read_to_string(&state.store.paths.preset)
         .is_ok_and(|text| preset::preset_hash(&text) == hash);
-    let already = installed && data.applied.as_ref().is_some_and(|a| a.preset_hash == hash);
+    let on_build = state.supervisor.state().pid.is_none() || state.builds.running_id() == build;
+    let already =
+        installed && on_build && data.applied.as_ref().is_some_and(|a| a.preset_hash == hash);
     if already && !request.force {
         state.store.update(|data| {
             data.applied = Some(crate::store::Applied {
@@ -854,7 +901,11 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
     // What Ares runs now, so this apply can be undone.
     let previous_preset = std::fs::read_to_string(&state.store.paths.preset).ok();
     let previous_applied = data.applied.clone();
-    let result = state.supervisor.apply(&preset_text).await;
+    let previous_build = state
+        .builds
+        .running_id()
+        .or_else(|| state.builds.active_id());
+    let result = state.supervisor.apply(&preset_text, build).await;
     match result {
         Ok(()) => {
             state.store.update(|data| {
@@ -870,7 +921,7 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
                     preset,
                     previous_applied,
                     old_active.clone(),
-                    state.builds.active_id(),
+                    previous_build,
                 )
             {
                 tracing::warn!("keeping the previous apply for undo: {error:#}");
@@ -1127,9 +1178,24 @@ async fn rotate_token(State(state): State<AppState>) -> Response {
 /// probed (no binary yet, or it does not answer); checks are then skipped
 /// and Ares' own start reports the problem.
 async fn current_build(state: &AppState) -> Option<std::sync::Arc<crate::capabilities::Build>> {
+    build_for(state, None).await
+}
+
+/// Stored build `id` and what it accepts; the installed build for `None` or
+/// a build that is not stored.
+async fn build_for(
+    state: &AppState,
+    id: Option<&str>,
+) -> Option<std::sync::Arc<crate::capabilities::Build>> {
     let data = state.store.snapshot();
+    let binary = match id {
+        Some(id) if state.builds.binary_path(id).is_file() => {
+            state.builds.binary_path(id).to_string_lossy().into_owned()
+        }
+        _ => state.builds.current_binary(&data.ares.binary),
+    };
     match crate::capabilities::probe(
-        &state.builds.current_binary(&data.ares.binary),
+        &binary,
         &data.ares.working_dir,
         &state.store.paths.state_dir,
     )
@@ -1752,7 +1818,13 @@ async fn restore_applied(State(state): State<AppState>, Path(id): Path<u64>) -> 
                 }
             }
         }
-        let result = state2.supervisor.apply(&snapshot.preset).await;
+        // The earlier preset runs on the build that ran it, while kept.
+        let run_on = snapshot
+            .build
+            .clone()
+            .filter(|b| state2.builds.get(b).is_some_and(|r| r.enabled))
+            .or_else(|| state2.builds.running_id());
+        let result = state2.supervisor.apply(&snapshot.preset, run_on).await;
         if result.is_err()
             && let Some(build) = &build_before
             && state2.builds.active_id().as_deref() != Some(build.as_str())
@@ -1995,8 +2067,95 @@ pub async fn memory_estimate(
 // ---------------------------------------------------------------------------
 // Ares builds (docs/ares-builds.md Phase B)
 
-fn saved_ids(data: &crate::store::FileData) -> Vec<String> {
-    data.configs.iter().map(|c| c.id.clone()).collect()
+fn saved_ids(data: &crate::store::FileData) -> Vec<crate::builds::Saved> {
+    crate::builds::saved(&data.configs)
+}
+
+/// The build a configuration runs on and what it accepts.
+async fn config_build(
+    state: &AppState,
+    config: &Config,
+) -> Option<std::sync::Arc<crate::capabilities::Build>> {
+    let follow = state.builds.active_id();
+    build_for(state, config.build_on(follow.as_deref()).as_deref()).await
+}
+
+/// A configuration's own build must be stored; a newly chosen one also
+/// enabled. `before` is the build it had.
+fn check_build_choice(
+    state: &AppState,
+    config: &Config,
+    before: Option<&str>,
+) -> Result<(), String> {
+    let id = config.ares_build.trim();
+    if id.is_empty() {
+        return Ok(());
+    }
+    match state.builds.get(id) {
+        None => Err(format!(
+            "Ares build {id} is not stored; choose one of Settings → Ares builds, or follow Settings"
+        )),
+        Some(record) if !record.enabled && before != Some(id) => Err(format!(
+            "{} is disabled; enable it in Settings → Ares builds first",
+            record.name()
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Why configuration `id` cannot load on the Ares that runs: it is on
+/// another build. Activating it switches.
+fn on_other_build(state: &AppState, data: &crate::store::FileData, id: &str) -> Option<String> {
+    let follow = state.builds.active_id();
+    let config = data.applied_configs().iter().find(|c| c.id == id)?;
+    let wanted = config.build_on(follow.as_deref());
+    let running = crate::store::running_build(
+        data.applied_configs(),
+        data.active.as_deref(),
+        follow.as_deref(),
+    );
+    (wanted != running).then(|| {
+        let name = wanted
+            .as_deref()
+            .and_then(|b| state.builds.get(b))
+            .map(|r| r.name())
+            .unwrap_or_else(|| "another Ares build".into());
+        format!("'{id}' runs on {name}; activate it to restart Ares on that build")
+    })
+}
+
+/// Puts Ares on the active configuration's build with the applied
+/// configurations that run on it, when it is not there already. Returns
+/// whether Ares was restarted.
+async fn follow_active_build(state: &AppState) -> anyhow::Result<bool> {
+    let data = state.store.snapshot();
+    let follow = state.builds.active_id();
+    let (build, view) = data.for_build(data.applied_configs(), follow.as_deref());
+    let text = preset::render_preset_for_ares(&view)?;
+    let installed = std::fs::read_to_string(&state.store.paths.preset).ok();
+    let running = state.supervisor.state().pid.is_some();
+    if installed.as_deref() == Some(text.as_str())
+        && (!running || state.builds.running_id() == build)
+    {
+        return Ok(false);
+    }
+    if let Some(checked) = build_for(state, build.as_deref()).await {
+        for config in &view.configs {
+            crate::capabilities::check_config(config, &checked)?;
+        }
+        let args =
+            preset::build_args(&view, &state.store.paths.preset, preset::active_vram(&view))?;
+        crate::capabilities::check_args(&args, &checked)?;
+    }
+    state.supervisor.apply(&text, build).await?;
+    let hash = preset::preset_hash(&text);
+    state.store.update(|data| {
+        if let Some(applied) = data.applied.as_mut() {
+            applied.preset_hash = hash.clone();
+        }
+        Ok(())
+    })?;
+    Ok(true)
 }
 
 /// The program at the configured path, against the stored builds.
@@ -2114,6 +2273,13 @@ async fn delete_build(
         Ok(Err(crate::builds::DeleteRefusal::NotFound)) => {
             json_error(StatusCode::NOT_FOUND, "build not found")
         }
+        Ok(Err(crate::builds::DeleteRefusal::Pinned(configs))) => json_error(
+            StatusCode::CONFLICT,
+            &format!(
+                "{} run on this build; choose another build for them first",
+                configs.join(", ")
+            ),
+        ),
         Ok(Err(crate::builds::DeleteRefusal::Active)) => json_error(
             StatusCode::CONFLICT,
             "Ares runs this build; switch to another build before deleting it",
@@ -2196,10 +2362,13 @@ async fn do_switch_build(state: &AppState, target: &str) -> anyhow::Result<Strin
         &state.store.paths.state_dir,
     )
     .await?;
-    if let Some(applied) = &data.applied {
-        for config in &applied.configs {
-            crate::capabilities::check_config(config, &build)?;
-        }
+    // The configurations that would run on it: those that follow Settings,
+    // and those of their own on it.
+    for config in data.applied_configs().iter().filter(|c| {
+        let own = c.ares_build.trim();
+        own.is_empty() || own == record.id
+    }) {
+        crate::capabilities::check_config(config, &build)?;
     }
     let args = preset::build_args(&data, &state.store.paths.preset, preset::active_vram(&data))?;
     crate::capabilities::check_args(&args, &build)?;
@@ -2210,6 +2379,20 @@ async fn do_switch_build(state: &AppState, target: &str) -> anyhow::Result<Strin
     // from a build that did not start); a stopped Ares stays stopped.
     let process = state.supervisor.state();
     if !(process.desired || process.pid.is_some() || process.status == "failed") {
+        // Configurations that follow Settings move with it; the next start
+        // reads a preset with what runs on its build.
+        if data.applied.is_some() && state.store.paths.preset.exists() {
+            let (_, view) = data.for_build(data.applied_configs(), Some(&record.id));
+            let text = preset::render_preset_for_ares(&view)?;
+            crate::util::atomic_write(&state.store.paths.preset, text.as_bytes())?;
+            let hash = preset::preset_hash(&text);
+            state.store.update(|data| {
+                if let Some(applied) = data.applied.as_mut() {
+                    applied.preset_hash = hash.clone();
+                }
+                Ok(())
+            })?;
+        }
         return Ok(format!(
             "{name} is selected; Ares runs it at its next start"
         ));
@@ -2218,11 +2401,42 @@ async fn do_switch_build(state: &AppState, target: &str) -> anyhow::Result<Strin
         .and_then(|id| state.builds.get(&id))
         .map(|r| format!(" Switch back to {} in Settings → Ares builds.", r.name()))
         .unwrap_or_default();
-    state.supervisor.restart().await.map_err(|error| {
+    // The active configuration may have a build of its own; Ares then stays
+    // on it, and only the preset changes as configurations move builds.
+    let (run_on, view) = data.for_build(data.applied_configs(), Some(&record.id));
+    let text = preset::render_preset_for_ares(&view)?;
+    let installed = std::fs::read_to_string(&state.store.paths.preset).ok();
+    let result = if installed.as_deref() == Some(text.as_str()) {
+        state.supervisor.restart().await
+    } else {
+        let started = state.supervisor.apply(&text, run_on.clone()).await;
+        if started.is_ok() {
+            let hash = preset::preset_hash(&text);
+            state.store.update(|data| {
+                if let Some(applied) = data.applied.as_mut() {
+                    applied.preset_hash = hash.clone();
+                }
+                Ok(())
+            })?;
+        }
+        started
+    };
+    result.map_err(|error| {
         anyhow::anyhow!(
             "Ares did not start on {name}: {error:#}. The build stays selected and nothing was rolled back.{back}"
         )
     })?;
+    if run_on.as_deref() != Some(record.id.as_str()) {
+        let own = run_on
+            .as_deref()
+            .and_then(|id| state.builds.get(id))
+            .map(|r| r.name())
+            .unwrap_or_else(|| "its own build".into());
+        return Ok(format!(
+            "{name} is now the build for configurations that follow Settings; \
+             Ares stays on {own}, the active configuration's build"
+        ));
+    }
     Ok(format!("Switched to {name}"))
 }
 

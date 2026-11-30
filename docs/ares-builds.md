@@ -1,12 +1,12 @@
 # Ares builds, capabilities and config compatibility
 
-> **Status: Phases A and B done; C and D proposed.** This document is the
+> **Status: Phases A, B and D done; C proposed.** This document is the
 > plan for making Easy-Ares aware of *which* Ares build it runs. Phase A
 > (build identity and the options a build accepts, `src/capabilities.rs`)
 > and Phase B (the build store and switching, `src/builds.rs`) are
 > implemented; section 17 says what each covers and where Phase B differs
-> from sections 9 and 10. Config compatibility and pinning (Phases C and D)
-> are planned.
+> from sections 9 and 10. Phase D (a build per configuration) is done as
+> section 17 describes. Config compatibility (Phase C) is planned.
 
 All admin routes in this document are under `/_easy/api/v1`.
 
@@ -63,7 +63,7 @@ Confirmed by the owner (2026-11-29):
 | Is a new build adopted automatically? | No. Easy-Ares reports it; the user switches. Choosing another program in Settings → Ares program is such a switch. |
 | Fallback if the new build fails to start | **None.** The user may be trying settings out, so nothing is reset behind their back: the build stays selected, the error and log tail are shown, and the previous build is one click away. Before stopping Ares, a switch still refuses a build that lacks an option the applied configs or server settings use. |
 | Which builds are kept | The newest 5, the active build, and every build that is a saved config's last known good build. Settings → Ares builds lists them, and each can be disabled (kept, but not offered for switching), enabled again, or deleted. |
-| Per-config build pinning | Later phase; one server-wide active build |
+| Per-config build pinning | Done (2026-11-30): a configuration runs on a kept build of its own; a new one stays on the build it was made on unless set to follow Settings |
 | Where builds are stored | `~/.local/share/easy-ares/builds/`, or `<EASY_ARES_HOME>/builds/` when set |
 | Migration of renamed/removed options | Phase C: proposed as a diff, applied only on user confirmation, undoable |
 
@@ -300,7 +300,7 @@ Each config gains metadata that is never rendered into the preset:
 
 ```toml
 [configs.ares]
-pin = ""                          # "" = follow the active build (pinning: phase D)
+pin = ""                          # Phase D stores this as the config field ares_build
 last_good_build = "b3f1c2d4e5f6"
 last_good_at = 1795890934
 verified_builds = ["b3f1c2d4e5f6", "9a8b7c6d5e4f"]   # bounded, newest first
@@ -418,7 +418,7 @@ the last apply (`docs/auto-tune.md` section 11.4) also restores the build.
 Never deleted automatically:
 
 - the active build and the previously active build;
-- any build that is some config's `last_good_build` or `pin`;
+- any build that is some config's `last_good_build` or `ares_build`;
 - any build with a user label.
 
 Of the remaining builds, the newest 5 (setting `ares.keep_unreferenced_builds`)
@@ -652,13 +652,36 @@ Acceptance:
 
 Depends on the revision system from auto-tune Phase 2 for undo.
 
-### Phase D — Per-config pinning
+### Phase D — A build per configuration (done)
 
-A config may pin a build. Activating a pinned config whose build is not
-active restarts Ares on that build with only the configs compatible with it,
-like today's exclusive-VRAM restart. `/v1/models` shows favorites on other
-builds with status `needs-restart`. Built only if the server-wide switch
-proves insufficient.
+Each configuration has an `ares_build`: a kept build id, or empty to follow
+the build chosen in Settings → Ares builds. A configuration created without
+one takes the build Ares runs at that moment, so it stays on the build it
+was made on; the editor's **Ares build** field offers the kept, enabled
+builds and **Follow Settings**. Copies and tuned configurations keep their
+source's build.
+
+- **Which build runs.** One Ares process, one build: the active
+  configuration's. With none active, the Settings build when a configuration
+  follows it, else the build of the first configuration.
+- **The preset** holds only the applied configurations that run on that
+  build (`FileData::for_build`). Apply refuses a configuration whose build is
+  no longer kept, and checks each configuration against its own build and
+  the server flags against the build Ares starts from, before Ares is
+  stopped. An apply that changes nothing but the build restarts Ares.
+- **Activating** a configuration on another build restarts Ares on that
+  build with the configurations that run on it, through the apply flow, with
+  rollback to the previous preset and build. Loading one is refused with
+  409 until it is activated. `/v1/models` lists favorites on another build
+  with status `needs_restart`.
+- **Switching the Settings build** moves only the configurations that follow
+  it. When the active configuration has a build of its own, Ares stays on it
+  and only the preset changes.
+- **Retention.** A build a configuration runs on is never pruned, and
+  deleting it is refused (409) until those configurations choose another.
+- **Tuning** runs candidates on the base configuration's build.
+- Configurations saved before this phase follow Settings; nothing moves
+  until a build is chosen for them.
 
 ## 18. Risks
 

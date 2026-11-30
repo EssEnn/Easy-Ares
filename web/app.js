@@ -883,7 +883,39 @@ function renderConfigs() {
   `;
   bindConfigsPage();
   if (config) fillConfigEditor(config);
+  if (config) loadBuildChoices();
   if (!config) bindHistoryPanels();
+}
+
+// The builds a configuration can run on: the kept builds that are enabled,
+// and the one it has even when disabled.
+async function loadBuildChoices() {
+  try {
+    state.buildList = await api('/_easy/api/v1/ares/builds');
+  } catch {
+    state.buildList = null;
+  }
+  const box = $('#cfg-build-box');
+  if (!box || !state.configDraft) return;
+  box.innerHTML = buildSelectHtml(state.configDraft);
+  const select = $('#cfg-ares-build');
+  if (select) watchEdits(select);
+}
+
+function buildSelectHtml(config) {
+  const list = state.buildList;
+  if (!list) return '<span class="muted small">Loading the kept builds…</span>';
+  const active = list.active || '';
+  // A new configuration stays on the build it is made on.
+  const own = config.ares_build ?? (state.configIsNew ? active : '');
+  const all = list.builds || [];
+  const choices = all.filter((b) => b.enabled || b.id === own);
+  const settings = all.find((b) => b.id === active);
+  const follow = `<option value="" ${own ? '' : 'selected'}>Follow Settings${settings ? ` (now ${esc(buildLabel(settings))})` : ''}</option>`;
+  const options = choices.map((b) => `<option value="${esc(b.id)}" ${b.id === own ? 'selected' : ''}>${esc(buildLabel(b))}${b.date ? ` · ${esc(b.date)}` : ''}${b.enabled ? '' : ' · disabled'}</option>`).join('');
+  const missing = own && !choices.some((b) => b.id === own)
+    ? `<option value="${esc(own)}" selected>${esc(own)} (no longer kept)</option>` : '';
+  return `<select id="cfg-ares-build">${follow}${options}${missing}</select>`;
 }
 
 function modelSize(path) {
@@ -962,6 +994,7 @@ function configEditorHtml(config) {
         ${specField('load-on-startup', `<select id="cfg-load-on-startup"><option value="false" ${!config.load_on_startup ? 'selected' : ''}>No</option><option value="true" ${config.load_on_startup ? 'selected' : ''}>Yes</option></select>`, identityClass('load-on-startup', config))}
         ${specField('idle-unload', `<input id="cfg-idle-unload" value="${esc(config.idle_unload || 'never')}">`, identityClass('idle-unload', config))}
         ${specField('exclusive_vram', `<input id="cfg-exclusive-vram" value="${esc(config.exclusive_vram || '')}" placeholder="none (server limit)">`, identityClass('exclusive_vram', config))}
+        ${field('Ares build', `<span id="cfg-build-box">${buildSelectHtml(config)}</span>`, 'The Ares build this configuration runs on.', 'A new configuration stays on the build it was made on; choose Follow Settings to move with the build chosen in Settings → Ares builds. Builds that have run before are kept there. Activating a configuration on another build restarts Ares on that build, with only the configurations that run on it.')}
       </div>
     </div>
     <div id="options-root">${optionsHtml(config)}</div>
@@ -1805,19 +1838,23 @@ function bindConfigsPage() {
   bindOptionWidgets();
 }
 
+function watchEdits(input) {
+  input.addEventListener('input', () => {
+    input.classList.add('changed');
+    const note = $('#dirty-note');
+    if (note) note.textContent = 'You have unsaved changes.';
+    scheduleEstimate();
+    updateMarkers();
+    scheduleCheckpoint();
+  });
+}
+
 function fillConfigEditor(config) {
   // Inputs are already populated by the template. Keep this hook for future
   // live validation and dirty-state tracking.
   $$('#config-fields input, #config-fields select, #config-fields textarea').forEach((input) => {
     if (input.id === 'option-filter') return;
-    input.addEventListener('input', () => {
-      input.classList.add('changed');
-      const note = $('#dirty-note');
-      if (note) note.textContent = 'You have unsaved changes.';
-      scheduleEstimate();
-      updateMarkers();
-      scheduleCheckpoint();
-    });
+    watchEdits(input);
   });
   startDraftHistory(config);
   bindHistoryPanels();
@@ -1863,6 +1900,8 @@ function collectConfig() {
     load_on_startup: $('#cfg-load-on-startup')?.value === 'true',
     idle_unload: $('#cfg-idle-unload')?.value.trim() || 'never',
     exclusive_vram: $('#cfg-exclusive-vram')?.value.trim() || '',
+    // Left out until the builds are known: the server keeps the build.
+    ares_build: $('#cfg-ares-build') ? $('#cfg-ares-build').value : existing.ares_build,
     options: collectOptions(),
     recommended: existing.recommended || null,
   };
@@ -1911,7 +1950,7 @@ async function activateConfig() {
       method: 'POST',
       body: { unload_others: false },
     });
-    toast(result.restarted ? 'Ares restarted with the exclusive profile' : 'Model loading');
+    toast(result.restarted ? 'Ares restarted for this configuration' : 'Model loading');
     await refreshAll();
   } catch (error) { toast(error.message, 'error'); }
 }
@@ -2052,7 +2091,7 @@ function when(at) {
 function changedKeys(a, b) {
   const keys = new Set([...Object.keys(a?.options || {}), ...Object.keys(b?.options || {})]);
   const out = [...keys].filter((k) => !sameValue(a?.options?.[k], b?.options?.[k]));
-  for (const field of ['name', 'model', 'favorite', 'aliases', 'exclusive_vram', 'idle_unload', 'load_on_startup']) {
+  for (const field of ['name', 'model', 'favorite', 'aliases', 'exclusive_vram', 'ares_build', 'idle_unload', 'load_on_startup']) {
     if (JSON.stringify(a?.[field]) !== JSON.stringify(b?.[field])) out.push(field);
   }
   return out;

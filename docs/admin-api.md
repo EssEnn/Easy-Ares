@@ -165,6 +165,7 @@ A configuration object:
   "load_on_startup": false,
   "idle_unload": "30m",
   "exclusive_vram": "",
+  "ares_build": "4b5ba3c0c963",
   "options": {
     "context": 32768,
     "ram": "24G",
@@ -196,6 +197,16 @@ Activation requires that the configuration is in the running preset. For a
 non-exclusive configuration, activation preloads it with `/models/load`. For a
 configuration with `exclusive_vram`, activation restarts Ares with that cap and
 unloads other models.
+
+`ares_build` is the kept Ares build the configuration runs on, or `""` to
+follow the build chosen in Settings. Left out on create, it is the build Ares
+runs at that moment; left out on update, it stays as it was. A build that is
+not kept is refused (400), and a disabled one unless the configuration
+already had it. Ares runs the active configuration's build, with the
+configurations on that build in its preset: activating one on another build
+restarts Ares there (`"restarted": true`), and `load` of one refuses with
+409 until it is activated. Deleting a build a configuration runs on is
+refused with 409. `GET /preset/preview` also returns the `build` it is for.
 
 Example:
 

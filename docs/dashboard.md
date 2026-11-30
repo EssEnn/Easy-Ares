@@ -103,11 +103,20 @@ its size.
 | **Duplicate** | Copies the configuration under a new id | No |
 | **Delete** | Moves it to the trash (Undo in the message brings it back); Ares keeps serving it until the next apply | No |
 | **☆ Favorite** | Adds it to, or removes it from, `/v1/models` at once | No |
-| **Activate** | Makes it the active configuration and loads its model now | Only with an exclusive VRAM limit |
+| **Activate** | Makes it the active configuration and loads its model now | With an exclusive VRAM limit, or when it runs on another Ares build |
 | **Save draft** | Saves your changes; Ares keeps the applied version | No |
 | **Apply & restart** | Saves, then restarts Ares with every saved configuration | Yes |
 
 Changing only the name or the favorite never restarts Ares.
+
+**Ares build** (in Identity) is the Ares build the configuration runs on: one
+of the builds kept in Settings → Ares builds, or **Follow Settings**. A new
+configuration stays on the build Ares ran when it was made; choose Follow
+Settings for it to move with the build chosen there. Ares runs one build at
+a time, the active configuration's, so activating a configuration on another
+build restarts Ares on that build, with only the configurations that run on
+it; the others are listed in `/v1/models` as `needs_restart` until one of
+them is activated. A build a configuration runs on cannot be deleted.
 
 ### Recommended settings
 

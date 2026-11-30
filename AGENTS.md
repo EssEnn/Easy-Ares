@@ -247,5 +247,8 @@ and the options a build accepts, `src/capabilities.rs`) and Phase B (the
 build store and switching, `src/builds.rs`) are done; section 3 has the
 owner's decisions. Ares always runs from a stored copy: anything that needs
 the running build uses `Builds::current_binary`, not `ares.binary`. A failed
-switch is deliberately not rolled back. Phases C and D (config
-compatibility, pinning) are proposed.
+switch is deliberately not rolled back. Phase D is done: a configuration
+has an `ares_build` (empty follows Settings; a new one takes the build Ares
+runs), Ares runs the active configuration's build, and the preset holds
+only the configurations on it (`FileData::for_build`). Phase C (config
+compatibility) is proposed.

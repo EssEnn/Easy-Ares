@@ -64,6 +64,7 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
             config,
             by_id.get(&config.id),
             upstream.is_some(),
+            other_build(&state, &data, config),
         ));
     }
     data_out.sort_by(|a, b| {
@@ -110,8 +111,23 @@ pub async fn get_model(
         config,
         by_id.get(&config.id),
         upstream.is_some(),
+        other_build(&state, &data, config),
     ))
     .into_response()
+}
+
+/// The build a configuration runs on, when Ares runs another: it serves the
+/// active configuration's build only.
+fn other_build(state: &AppState, data: &FileData, config: &crate::store::Config) -> Option<String> {
+    let follow = state.builds.active_id();
+    let applied = data.applied_configs().iter().find(|c| c.id == config.id)?;
+    let wanted = applied.build_on(follow.as_deref());
+    let running = crate::store::running_build(
+        data.applied_configs(),
+        data.active.as_deref(),
+        follow.as_deref(),
+    );
+    (wanted != running).then(|| wanted.unwrap_or_default())
 }
 
 fn favorite_json(
@@ -119,10 +135,16 @@ fn favorite_json(
     config: &crate::store::Config,
     upstream: Option<&Value>,
     ares_up: bool,
+    other_build: Option<String>,
 ) -> Value {
     let applied = data.applied_contains(&config.id);
     let status = if !applied {
         json!({ "value": "pending_apply", "reason": "not in the running preset yet" })
+    } else if let Some(build) = &other_build {
+        json!({
+            "value": "needs_restart",
+            "reason": format!("runs on Ares build {build}; activating it restarts Ares on that build"),
+        })
     } else if !ares_up {
         json!({ "value": "unavailable", "reason": "Ares is not reachable" })
     } else {
@@ -154,6 +176,7 @@ fn favorite_json(
             "applied": applied,
             "active": data.active.as_deref() == Some(config.id.as_str()),
             "exclusive_vram": config.exclusive_vram,
+            "ares_build": config.ares_build,
         }
     });
     if let Some(context_length) = context_length {

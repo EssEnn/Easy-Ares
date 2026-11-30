@@ -292,6 +292,10 @@ pub struct Config {
     pub idle_unload: String,
     /// Optional server-wide VRAM cap that requires an exclusive restart.
     pub exclusive_vram: String,
+    /// The Ares build this configuration runs on: a stored build id, or empty
+    /// to follow the build chosen in Settings → Ares builds. Activating a
+    /// configuration on another build restarts Ares on that build.
+    pub ares_build: String,
     pub options: BTreeMap<String, Value>,
     /// The runtime settings Easy-Ares recommended for this configuration and
     /// why, so the editor can mark fields as recommended or changed and reset
@@ -317,6 +321,7 @@ impl Default for Config {
             load_on_startup: false,
             idle_unload: "never".into(),
             exclusive_vram: String::new(),
+            ares_build: String::new(),
             options: BTreeMap::new(),
             recommended: None,
             tuned: None,
@@ -469,6 +474,17 @@ pub fn parse_listen(value: &str) -> Result<std::net::SocketAddr> {
 }
 
 impl Config {
+    /// The build this configuration runs on, where `follow` is the build
+    /// chosen in Settings (none before the first build is stored).
+    pub fn build_on(&self, follow: Option<&str>) -> Option<String> {
+        let own = self.ares_build.trim();
+        if own.is_empty() {
+            follow.map(str::to_owned)
+        } else {
+            Some(own.to_owned())
+        }
+    }
+
     pub fn validate(&self, data: &FileData, check_files: bool) -> Result<()> {
         if !valid_id(&self.id) {
             anyhow::bail!(
@@ -512,6 +528,17 @@ impl Config {
         }
         if !self.exclusive_vram.trim().is_empty() && !options::valid_size(&self.exclusive_vram) {
             anyhow::bail!("exclusive VRAM cap must be a size such as 10G or empty");
+        }
+        let build = self.ares_build.trim();
+        if !build.is_empty()
+            && !(build.len() == 12
+                && build
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        {
+            anyhow::bail!(
+                "ares_build must be a stored build id such as 4b5ba3c0c963, or empty to follow the build chosen in Settings"
+            );
         }
         for (key, value) in &self.options {
             if key == "model"
@@ -619,6 +646,117 @@ impl FileData {
                     .any(|a| !self.configs.iter().any(|c| c.id == a.id))
             }
         }
+    }
+
+    /// The configurations Ares was last given: the applied ones, or the saved
+    /// ones before the first apply.
+    pub fn applied_configs(&self) -> &[Config] {
+        match &self.applied {
+            Some(applied) => &applied.configs,
+            None => &self.configs,
+        }
+    }
+
+    /// What Ares runs for `configs`: the build, and these settings with only
+    /// the configurations on that build. `follow` is the build chosen in
+    /// Settings.
+    pub fn for_build(
+        &self,
+        configs: &[Config],
+        follow: Option<&str>,
+    ) -> (Option<String>, FileData) {
+        let build = running_build(configs, self.active.as_deref(), follow);
+        let mut view = self.clone();
+        view.configs = configs
+            .iter()
+            .filter(|c| c.build_on(follow) == build)
+            .cloned()
+            .collect();
+        (build, view)
+    }
+}
+
+/// The build Ares runs: the active configuration's. With none active, the
+/// build chosen in Settings when a configuration follows it, else the build
+/// of the first configuration.
+pub fn running_build(
+    configs: &[Config],
+    active: Option<&str>,
+    follow: Option<&str>,
+) -> Option<String> {
+    if let Some(config) = active.and_then(|id| configs.iter().find(|c| c.id == id)) {
+        return config.build_on(follow);
+    }
+    if configs.is_empty()
+        || configs
+            .iter()
+            .any(|c| c.build_on(follow).as_deref() == follow)
+    {
+        return follow.map(str::to_owned);
+    }
+    configs
+        .iter()
+        .min_by(|a, b| a.id.cmp(&b.id))?
+        .build_on(follow)
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    fn config(id: &str, build: &str) -> Config {
+        Config {
+            id: id.into(),
+            ares_build: build.into(),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn ares_runs_the_active_configurations_build_with_the_configurations_on_it() {
+        let mut data = FileData {
+            configs: vec![
+                config("a", ""),
+                config("b", "0a8ffef00000"),
+                config("c", "192928b00000"),
+            ],
+            ..FileData::default()
+        };
+        let follow = Some("192928b00000");
+        let configs = data.configs.clone();
+        // Nothing active: the Settings build, with what follows it and what
+        // is pinned to it.
+        let (build, view) = data.for_build(&configs, follow);
+        assert_eq!(build.as_deref(), follow);
+        let ids: Vec<_> = view.configs.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c"]);
+        // A pinned configuration active: its build, alone.
+        data.active = Some("b".into());
+        let (build, view) = data.for_build(&configs, follow);
+        assert_eq!(build.as_deref(), Some("0a8ffef00000"));
+        assert_eq!(view.configs.len(), 1);
+        assert_eq!(view.configs[0].id, "b");
+        // Before any build is stored everything follows the configured program.
+        data.active = None;
+        let (build, view) = data.for_build(&[config("a", "")], None);
+        assert_eq!(build, None);
+        assert_eq!(view.configs.len(), 1);
+    }
+
+    #[test]
+    fn a_build_id_is_twelve_hex_digits() {
+        let data = FileData::default();
+        let mut c = config("a", "0A8FFEF");
+        c.name = "A".into();
+        c.model = "/nonexistent.gguf".into();
+        assert!(
+            c.validate(&data, false)
+                .unwrap_err()
+                .to_string()
+                .contains("ares_build")
+        );
+        c.ares_build = "4b5ba3c0c963".into();
+        assert!(c.validate(&data, false).is_ok());
     }
 }
 

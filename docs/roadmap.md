@@ -18,7 +18,7 @@
 | Ares builds Phase A: build identity, options each build accepts | Done | [ares-builds.md](ares-builds.md) §17 |
 | Ares builds Phase B: kept builds, switching, labels | Done | [ares-builds.md](ares-builds.md) §17 |
 | Ares builds Phase C: config compatibility and migration | **Next** | [ares-builds.md](ares-builds.md) §8, §17 |
-| Ares builds Phase D: pinning a configuration to a build | Later, only if needed | [ares-builds.md](ares-builds.md) §17 |
+| Ares builds Phase D: a build per configuration | Done | [ares-builds.md](ares-builds.md) §17 |
 
 Locked decisions (owner): [auto-tune.md](auto-tune.md) §2 and
 [ares-builds.md](ares-builds.md) §3. Do not change them without the owner.

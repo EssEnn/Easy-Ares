@@ -236,8 +236,7 @@ impl Stats {
                         .map(|m| m.id.clone())
                         .collect();
                     if supervisor.builds().observe_loaded(&loaded) {
-                        let saved: Vec<String> =
-                            data.configs.iter().map(|c| c.id.clone()).collect();
+                        let saved = crate::builds::saved(&data.configs);
                         supervisor.builds().prune(&saved);
                         events.send("builds", serde_json::json!({ "changed": true }));
                     }

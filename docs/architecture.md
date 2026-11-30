@@ -352,8 +352,10 @@ It does not tune sampling or chat behavior, and it never enables
 
 Build identity, per-build options and the build store with switching are
 built. [ares-builds.md](ares-builds.md) proposes checking every config
-against a new build and offering migrations (Phase C), and pinning a config
-to a build (Phase D).
+against a new build and offering migrations (Phase C). A configuration has
+a build of its own (Phase D): Ares runs the active configuration's build,
+and its preset holds only the configurations on that build
+(`FileData::for_build`, `Supervisor::start_on`).
 
 ## Known trade-offs
 

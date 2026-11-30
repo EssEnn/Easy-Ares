@@ -27,6 +27,24 @@ pub const KEEP_RECENT: usize = 5;
 /// Ares crashing (or at a requested stop after a load).
 pub const STABLE_SECS: u64 = 300;
 
+/// A saved configuration as the build store sees it.
+#[derive(Debug, Clone, Default)]
+pub struct Saved {
+    pub id: String,
+    /// The build it is pinned to; empty when it follows the Settings build.
+    pub build: String,
+}
+
+pub fn saved(configs: &[crate::store::Config]) -> Vec<Saved> {
+    configs
+        .iter()
+        .map(|c| Saved {
+            id: c.id.clone(),
+            build: c.ares_build.trim().to_owned(),
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BuildRecord {
     pub id: String,
@@ -112,6 +130,8 @@ pub enum DeleteRefusal {
     Active,
     /// Configurations whose last known good build it is; delete with force.
     Needed(Vec<String>),
+    /// Configurations that run on it; choose another build for them first.
+    Pinned(Vec<String>),
 }
 
 impl Builds {
@@ -189,13 +209,32 @@ impl Builds {
     }
 
     /// The saved configurations (of `saved`) whose last known good build is `id`.
-    pub fn needed_by(&self, id: &str, saved: &[String]) -> Vec<String> {
+    pub fn needed_by(&self, id: &str, saved: &[Saved]) -> Vec<String> {
         let inner = self.inner.lock().unwrap();
         saved
             .iter()
-            .filter(|c| inner.index.last_good.get(*c).map(String::as_str) == Some(id))
-            .cloned()
+            .filter(|c| inner.index.last_good.get(&c.id).map(String::as_str) == Some(id))
+            .map(|c| c.id.clone())
             .collect()
+    }
+
+    /// The saved configurations pinned to build `id`.
+    pub fn pinned_by(id: &str, saved: &[Saved]) -> Vec<String> {
+        saved
+            .iter()
+            .filter(|c| c.build == id)
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    /// The build Ares started from last, while it runs.
+    pub fn running_id(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .run
+            .as_ref()
+            .map(|r| r.build.clone())
     }
 
     pub fn last_good(&self, config: &str) -> Option<String> {
@@ -279,8 +318,9 @@ impl Builds {
         Ok(record)
     }
 
-    /// The stored binary Ares starts from, and its build id. With no active
-    /// build yet (first run, or another program chosen in Settings), the
+    /// The stored binary Ares starts from, and its build id: `wanted` (the
+    /// build of the configuration Ares runs for), else the active build.
+    /// With neither (first run, or another program chosen in Settings), the
     /// configured program is stored and becomes active. The copy is checked
     /// against its hash before every start.
     pub async fn run_binary(
@@ -288,10 +328,23 @@ impl Builds {
         configured: &str,
         working_dir: &str,
         state_dir: &Path,
-        saved: &[String],
+        saved: &[Saved],
+        wanted: Option<&str>,
     ) -> Result<(PathBuf, String)> {
-        let id = match self.active_id() {
-            Some(id) if self.binary_path(&id).is_file() => id,
+        let id = match (wanted, self.active_id()) {
+            (Some(id), _) if self.active_id().as_deref() != Some(id) => {
+                let record = self.get(id).with_context(|| {
+                    format!(
+                        "Ares build {id} is not stored any more; choose another build for the \
+                         configurations that use it"
+                    )
+                })?;
+                if !self.binary_path(id).is_file() {
+                    anyhow::bail!("the stored copy of {} is missing", record.name());
+                }
+                id.to_owned()
+            }
+            (_, Some(id)) if self.binary_path(&id).is_file() => id,
             _ => {
                 let record = self.import(configured, working_dir, state_dir).await?;
                 self.set_active(&record.id)?;
@@ -365,7 +418,7 @@ impl Builds {
     pub fn delete(
         &self,
         id: &str,
-        saved: &[String],
+        saved: &[Saved],
         force: bool,
     ) -> Result<std::result::Result<(), DeleteRefusal>> {
         if self.get(id).is_none() {
@@ -373,6 +426,10 @@ impl Builds {
         }
         if self.active_id().as_deref() == Some(id) {
             return Ok(Err(DeleteRefusal::Active));
+        }
+        let pinned = Self::pinned_by(id, saved);
+        if !pinned.is_empty() {
+            return Ok(Err(DeleteRefusal::Pinned(pinned)));
         }
         let needed = self.needed_by(id, saved);
         if !needed.is_empty() && !force {
@@ -398,7 +455,7 @@ impl Builds {
 
     /// Deletes builds beyond the newest KEEP_RECENT that are neither active
     /// nor a saved configuration's last known good build.
-    pub fn prune(&self, saved: &[String]) -> Vec<String> {
+    pub fn prune(&self, saved: &[Saved]) -> Vec<String> {
         let doomed = {
             let inner = self.inner.lock().unwrap();
             prune_candidates(&inner.records, &inner.index, saved)
@@ -543,7 +600,7 @@ impl Builds {
 fn prune_candidates(
     records: &BTreeMap<String, BuildRecord>,
     index: &Index,
-    saved: &[String],
+    saved: &[Saved],
 ) -> Vec<String> {
     let mut newest: Vec<&BuildRecord> = records.values().collect();
     newest.sort_by_key(|r| std::cmp::Reverse((r.imported_at, r.id.clone())));
@@ -556,8 +613,11 @@ fn prune_candidates(
         keep.insert(active);
     }
     for config in saved {
-        if let Some(build) = index.last_good.get(config) {
+        if let Some(build) = index.last_good.get(&config.id) {
             keep.insert(build);
+        }
+        if !config.build.is_empty() {
+            keep.insert(&config.build);
         }
     }
     records
@@ -621,6 +681,27 @@ mod tests {
         (dir, builds)
     }
 
+    fn saved_config(id: &str, build: &str) -> Saved {
+        Saved {
+            id: id.into(),
+            build: build.into(),
+        }
+    }
+
+    #[test]
+    fn a_pinned_build_is_kept_and_cannot_be_deleted() {
+        let ids: Vec<(String, u64)> = (1..=7).map(|n| (format!("b{n}"), n)).collect();
+        let refs: Vec<(&str, u64)> = ids.iter().map(|(i, n)| (i.as_str(), *n)).collect();
+        let (_dir, builds) = store_with(&refs);
+        builds.set_active("b7").unwrap();
+        let saved = [saved_config("old", "b1"), saved_config("new", "")];
+        assert_eq!(builds.prune(&saved), vec!["b2".to_string()]);
+        assert!(matches!(
+            builds.delete("b1", &saved, true).unwrap(),
+            Err(DeleteRefusal::Pinned(c)) if c == ["old"]
+        ));
+    }
+
     #[test]
     fn retention_keeps_the_newest_the_active_and_what_configs_need() {
         let ids: Vec<(String, u64)> = (1..=8).map(|n| (format!("b{n}"), n)).collect();
@@ -633,7 +714,7 @@ mod tests {
             // A configuration that no longer exists protects nothing.
             inner.index.last_good.insert("gone".into(), "b3".into());
         }
-        let removed = builds.prune(&["chat".into()]);
+        let removed = builds.prune(&[saved_config("chat", "")]);
         assert_eq!(removed, vec!["b3".to_string()]);
         let kept: BTreeSet<String> = builds.list().into_iter().map(|r| r.id).collect();
         let expected: BTreeSet<String> = ["b1", "b2", "b4", "b5", "b6", "b7", "b8"]
@@ -696,14 +777,14 @@ mod tests {
             .index
             .last_good
             .insert("chat".into(), "b".into());
-        let saved = vec!["chat".to_string()];
+        let saved = vec![saved_config("chat", "")];
         assert!(matches!(
             builds.delete("a", &saved, true).unwrap(),
             Err(DeleteRefusal::Active)
         ));
         assert!(matches!(
             builds.delete("b", &saved, false).unwrap(),
-            Err(DeleteRefusal::Needed(c)) if c == saved
+            Err(DeleteRefusal::Needed(c)) if c == ["chat"]
         ));
         assert!(builds.delete("b", &saved, true).unwrap().is_ok());
         assert!(builds.get("b").is_none());

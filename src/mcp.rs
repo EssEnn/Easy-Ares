@@ -215,6 +215,7 @@ fn config_fields(include_id: bool) -> Value {
         "load_on_startup": { "type": "boolean" },
         "idle_unload": { "type": "string", "description": "For example 30m, 2h or never." },
         "exclusive_vram": { "type": "string", "description": "VRAM cap such as 20G; activation then restarts Ares with this cap. Empty for none." },
+        "ares_build": { "type": "string", "description": "Stored Ares build id it runs on (see list_builds); empty to follow the build chosen in Settings. Left out, a new configuration takes the build Ares runs now. Activating a configuration on another build restarts Ares on it." },
         "options": {
             "type": "object",
             "description": "Ares options by key (see list_options), for example {\"context\": 32768, \"kv\": \"q8\"}.",
@@ -787,6 +788,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "load_on_startup",
     "idle_unload",
     "exclusive_vram",
+    "ares_build",
 ];
 
 // ---------------------------------------------------------------------------

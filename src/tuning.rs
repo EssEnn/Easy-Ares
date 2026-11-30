@@ -375,8 +375,15 @@ pub async fn start(state: &AppState, request: JobRequest) -> Result<String> {
     } else {
         request.candidates.clone()
     };
+    // Candidates run on the base configuration's build.
+    let binary = match base.build_on(state.builds.active_id().as_deref()) {
+        Some(id) if state.builds.binary_path(&id).is_file() => {
+            state.builds.binary_path(&id).to_string_lossy().into_owned()
+        }
+        _ => state.builds.current_binary(&data.ares.binary),
+    };
     let build = crate::capabilities::probe(
-        &state.builds.current_binary(&data.ares.binary),
+        &binary,
         &data.ares.working_dir,
         &state.store.paths.state_dir,
     )
@@ -697,7 +704,9 @@ async fn probe(
     let preset = dir.join("preset.ini");
     crate::preset::write_preset(&preset, &data)?;
     let args = crate::preset::build_args(&data, &preset, crate::preset::active_vram(&data))?;
-    let saved: Vec<String> = data.configs.iter().map(|c| c.id.clone()).collect();
+    // A candidate runs on its base configuration's build.
+    let saved = crate::builds::saved(&state.store.snapshot().configs);
+    let wanted = config.build_on(state.builds.active_id().as_deref());
     let (binary, _) = state
         .builds
         .run_binary(
@@ -705,6 +714,7 @@ async fn probe(
             &data.ares.working_dir,
             &state.store.paths.state_dir,
             &saved,
+            wanted.as_deref(),
         )
         .await?;
     let build = crate::capabilities::probe(

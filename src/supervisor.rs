@@ -167,11 +167,13 @@ impl Supervisor {
     /// a running Ares must never be left pointing at a preset file it did not
     /// read. If the new preset does not come up, restore the previous one and
     /// start it again.
-    pub async fn apply(&self, new_preset: &str) -> Result<()> {
+    pub async fn apply(&self, new_preset: &str, build: Option<String>) -> Result<()> {
         let _guard = self.inner.op.lock().await;
         self.reset_crashes();
         let paths = &self.inner.store.paths;
         let old = std::fs::read_to_string(&paths.preset).ok();
+        // The previous preset goes back on the build it ran on.
+        let previous = self.inner.builds.running_id();
 
         // 1. Stop first. Nothing has been written yet, so a failed stop leaves
         //    the running Ares and its preset untouched.
@@ -183,16 +185,16 @@ impl Supervisor {
             && let Err(error) = crate::util::atomic_write(&paths.preset_previous, old.as_bytes())
         {
             let error = anyhow::Error::new(error).context("saving the previous preset");
-            return Err(self.restart_previous(error, true).await);
+            return Err(self.restart_previous(error, true, previous).await);
         }
         if let Err(error) = crate::util::atomic_write(&paths.preset, new_preset.as_bytes()) {
             // The atomic write left the old preset in place; bring it back up.
             let error = anyhow::Error::new(error).context("writing the new preset");
-            return Err(self.restart_previous(error, old.is_some()).await);
+            return Err(self.restart_previous(error, old.is_some(), previous).await);
         }
 
-        // 3. Start the new preset; on failure roll back.
-        match self.start_locked().await {
+        // 3. Start the new preset on its build; on failure roll back.
+        match self.start_on(build).await {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.append_log("easy-ares", format!("apply failed: {error}"));
@@ -205,7 +207,7 @@ impl Supervisor {
                                 "{error:#}; restoring the previous preset failed: {restore}"
                             );
                         }
-                        Err(self.restart_previous(error, true).await)
+                        Err(self.restart_previous(error, true, previous).await)
                     }
                     None => {
                         // First apply: there is nothing to roll back to. Remove
@@ -220,11 +222,17 @@ impl Supervisor {
 
     /// Start Ares on the preset currently on disk after a failed apply and
     /// fold the outcome into the original error.
-    async fn restart_previous(&self, error: anyhow::Error, had_previous: bool) -> anyhow::Error {
+    async fn restart_previous(
+        &self,
+        error: anyhow::Error,
+        had_previous: bool,
+        build: Option<String>,
+    ) -> anyhow::Error {
         if !had_previous {
             return error;
         }
-        match self.start_locked().await {
+        let build = build.or_else(|| self.planned_build());
+        match self.start_on(build).await {
             Ok(()) => {
                 anyhow::anyhow!("{error:#}; the previous preset was restored and Ares restarted")
             }
@@ -234,7 +242,21 @@ impl Supervisor {
         }
     }
 
+    /// The build Ares runs for the applied configurations: the active one's.
+    fn planned_build(&self) -> Option<String> {
+        let data = self.inner.store.snapshot();
+        crate::store::running_build(
+            data.applied_configs(),
+            data.active.as_deref(),
+            self.inner.builds.active_id().as_deref(),
+        )
+    }
+
     async fn start_locked(&self) -> Result<()> {
+        self.start_on(self.planned_build()).await
+    }
+
+    async fn start_on(&self, wanted: Option<String>) -> Result<()> {
         if self.state().pid.is_some() {
             return Ok(());
         }
@@ -251,7 +273,7 @@ impl Supervisor {
         })?;
         // Ares runs from its copy in the build store, so rebuilding Ares
         // cannot change the program under a running Easy-Ares.
-        let saved: Vec<String> = data.configs.iter().map(|c| c.id.clone()).collect();
+        let saved = crate::builds::saved(&data.configs);
         let (binary, build_id) = match self
             .inner
             .builds
@@ -260,6 +282,7 @@ impl Supervisor {
                 &data.ares.working_dir,
                 &self.inner.store.paths.state_dir,
                 &saved,
+                wanted.as_deref(),
             )
             .await
         {

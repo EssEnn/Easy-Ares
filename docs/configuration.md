@@ -79,6 +79,7 @@ aliases = ["default"]
 load_on_startup = false
 idle_unload = "30m"
 exclusive_vram = ""
+ares_build = "4b5ba3c0c963"     # kept Ares build it runs on; "" follows Settings
 
 [configs.options]
 context = 32768
@@ -154,7 +155,9 @@ object and are accepted by Ares.
 Unloaded favorites are still listed with `status.value = "unloaded"`, so a
 client can select one and let Ares load it. If Ares is offline, favorites are
 listed as `unavailable`. A favorite that has not been applied yet is listed as
-`pending_apply` until the next apply.
+`pending_apply` until the next apply, and one whose configuration runs on
+another Ares build than the active configuration as `needs_restart`:
+activating it restarts Ares on that build.
 
 Favorites are metadata-only: toggling one does not restart Ares. Adding or
 removing a configuration, or editing any Ares option, does require

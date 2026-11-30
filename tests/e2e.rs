@@ -334,7 +334,7 @@ async fn apply_rolls_back_when_ares_rejects_the_new_preset() {
     let bad = "[test-model]\nmodel = /nonexistent/easy-ares/missing.gguf\n";
     let error = state
         .supervisor
-        .apply(bad)
+        .apply(bad, None)
         .await
         .expect_err("apply with a missing model must fail");
     let message = format!("{error:#}");
@@ -373,7 +373,7 @@ async fn apply_rolls_back_after_a_startup_timeout() {
     );
     let error = state
         .supervisor
-        .apply(&hanging)
+        .apply(&hanging, None)
         .await
         .expect_err("apply with an unhealthy Ares must fail");
     let message = format!("{error:#}");
@@ -408,7 +408,7 @@ async fn failed_first_apply_leaves_no_preset_behind() {
     let bad = "[test-model]\nmodel = /nonexistent/easy-ares/missing.gguf\n";
     let error = state
         .supervisor
-        .apply(bad)
+        .apply(bad, None)
         .await
         .expect_err("apply with a missing model must fail");
     assert!(
@@ -1286,6 +1286,158 @@ async fn ares_runs_a_stored_build_and_switches_without_rollback() {
     assert_eq!(row(&broken)["crashes"], 1);
     assert!(delete(&first, false).await.unwrap().status().is_success());
     assert!(!state.builds.binary_path(&first).exists());
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// Starts an apply and waits for it.
+async fn apply_all(client: &reqwest::Client, base: &str) -> serde_json::Value {
+    let started: serde_json::Value = client
+        .post(format!("{base}/_easy/api/v1/apply"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let op = started["operation_id"].as_str().unwrap().to_owned();
+    for _ in 0..200 {
+        let operation: serde_json::Value = client
+            .get(format!("{base}/_easy/api/v1/operations/{op}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if operation["status"] != "running" {
+            return operation;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the apply did not finish");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configuration_runs_on_its_own_build() {
+    let (store, home) = fake_store(true);
+    let program = fake_variant(&home, "first");
+    store
+        .update(|data| {
+            data.ares.binary = program.clone();
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    let exe = |state: &AppState| {
+        let pid = state.supervisor.state().pid.expect("Ares runs");
+        std::fs::read_link(format!("/proc/{pid}/exe")).unwrap()
+    };
+    let model = home.join("model.gguf").to_string_lossy().into_owned();
+    let post = |path: String, body: serde_json::Value| {
+        client
+            .post(format!("{base}/_easy/api/v1{path}"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&body)
+            .send()
+    };
+    let preset = || std::fs::read_to_string(&store.paths.preset).unwrap();
+
+    state.supervisor.start().await.expect("start fake Ares");
+    let first = state.builds.active_id().expect("the program was stored");
+
+    // A new configuration stays on the build it was made on, unless it is
+    // told to follow Settings.
+    let made: serde_json::Value = post(
+        "/configs".into(),
+        serde_json::json!({ "id": "on-first", "name": "On first", "model": model }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(made["ares_build"], first.as_str(), "{made}");
+    let follows = post(
+        "/configs".into(),
+        serde_json::json!({ "id": "follows", "name": "Follows", "model": model, "ares_build": "" }),
+    )
+    .await
+    .unwrap();
+    assert!(follows.status().is_success());
+    // Only a kept build can be chosen.
+    let unknown = post(
+        "/configs".into(),
+        serde_json::json!({ "id": "nowhere", "name": "Nowhere", "model": model, "ares_build": "000000000000" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown.status(), 400);
+    let applied = apply_all(&client, &base).await;
+    assert_eq!(applied["status"], "done", "{applied}");
+
+    // A new build in Settings: what follows moves to it, the pinned
+    // configuration leaves the preset.
+    std::fs::rename(fake_variant(&home, "second"), &program).unwrap();
+    let done = switch_build(&client, &base, "source").await;
+    assert_eq!(done["status"], "done", "{done}");
+    let second = state.builds.active_id().unwrap();
+    assert_ne!(second, first);
+    assert_eq!(exe(&state), state.builds.binary_path(&second));
+    assert!(preset().contains("[follows]") && !preset().contains("[on-first]"));
+
+    // It cannot be loaded on the other build; activating it restarts Ares
+    // on its own build, with only what runs there.
+    let load = post("/configs/on-first/load".into(), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(load.status(), 409);
+    assert!(load.text().await.unwrap().contains("activate it"));
+    let activated: serde_json::Value =
+        post("/configs/on-first/activate".into(), serde_json::json!({}))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(activated["restarted"], true, "{activated}");
+    assert_eq!(exe(&state), state.builds.binary_path(&first));
+    assert!(preset().contains("[on-first]") && !preset().contains("[follows]"));
+    // A second apply changes nothing while it stays active.
+    let again = apply_all(&client, &base).await;
+    assert!(
+        again["message"].as_str().unwrap().contains("unchanged"),
+        "{again}"
+    );
+    assert_eq!(exe(&state), state.builds.binary_path(&first));
+
+    // Back to one that follows Settings: Ares goes back to that build.
+    let back: serde_json::Value = post("/configs/follows/activate".into(), serde_json::json!({}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(back["restarted"], true, "{back}");
+    assert_eq!(exe(&state), state.builds.binary_path(&second));
+
+    // A build a configuration runs on is kept and cannot be deleted.
+    let delete = client
+        .delete(format!(
+            "{base}/_easy/api/v1/ares/builds/{first}?force=true"
+        ))
+        .header("X-Easy-Ares-Request", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), 409);
+    assert!(delete.text().await.unwrap().contains("on-first"));
 
     state.supervisor.stop().await.unwrap();
     server.abort();
