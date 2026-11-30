@@ -565,6 +565,20 @@ impl Config {
                     if !path.is_file() {
                         anyhow::bail!("drafter file does not exist: {}", path.display());
                     }
+                    // Ares takes an MTP block ("<arch>-mtp") or a DFlash
+                    // drafter from a file; a whole model is refused at load.
+                    // Some published "MTP" files are labelled as the model
+                    // itself (Unsloth's for Qwen3.8), so say it at save.
+                    if let Ok(info) = crate::gguf::read_info(&path)
+                        && let Some(arch) = info.architecture.as_deref()
+                        && !arch.ends_with("-mtp")
+                        && arch != "dflash"
+                    {
+                        anyhow::bail!(
+                            "drafter file {} has the architecture '{arch}', which Ares does not take as a drafter: it needs an MTP block ('{arch}-mtp') or a DFlash drafter ('dflash')",
+                            path.display()
+                        );
+                    }
                 }
             }
         }
@@ -663,4 +677,62 @@ pub struct TunedFrom {
     pub at: u64,
     /// The settings the job changed against the base.
     pub changed: BTreeMap<String, Value>,
+}
+
+#[cfg(test)]
+mod drafter_tests {
+    use super::*;
+
+    /// A GGUF header with only `general.architecture`.
+    fn gguf_with_arch(path: &Path, arch: &str) {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"GGUF");
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes());
+        let key = "general.architecture";
+        b.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        b.extend_from_slice(key.as_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+        b.extend_from_slice(arch.as_bytes());
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn a_drafter_file_labelled_as_a_whole_model_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.gguf");
+        gguf_with_arch(&model, "qwen4exp");
+        let good = dir.path().join("mtp-q2_0.gguf");
+        gguf_with_arch(&good, "qwen4exp-mtp");
+        // Unsloth's "MTP" files for Qwen3.8 carry the model's architecture.
+        let bad = dir.path().join("mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf");
+        gguf_with_arch(&bad, "qwen4exp");
+        let data = FileData::default();
+        let config = |drafter: &Path| {
+            let mut c = Config {
+                id: "fn".into(),
+                name: "fn".into(),
+                model: model.to_string_lossy().into_owned(),
+                ..Config::default()
+            };
+            c.options.insert(
+                "drafters".into(),
+                serde_json::json!([drafter.to_string_lossy()]),
+            );
+            c
+        };
+        assert!(config(&good).validate(&data, true).is_ok());
+        let error = config(&bad).validate(&data, true).unwrap_err().to_string();
+        assert!(
+            error.contains("'qwen4exp'") && error.contains("'qwen4exp-mtp'"),
+            "{error}"
+        );
+        let mut builtin = config(&good);
+        builtin
+            .options
+            .insert("drafters".into(), serde_json::json!(["mtp"]));
+        assert!(builtin.validate(&data, true).is_ok());
+    }
 }

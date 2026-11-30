@@ -249,8 +249,14 @@ impl Search {
             }
         }
         // Between the last that loaded and the first that failed, when Ares
-        // gave no figure (its figure is exact; nothing to halve then).
-        if let (Some(loaded), Some(failed), None) = (self.loaded, self.failed, self.held)
+        // gave no figure, or one no better than what loaded already (its
+        // figure is an estimate for the failed plan, not always the limit).
+        let figure_trusted = match (self.held, self.loaded) {
+            (Some(h), Some(l)) => round_down(h) >= l,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if let (Some(loaded), Some(failed), false) = (self.loaded, self.failed, figure_trusted)
             && failed > loaded + 2048
         {
             let at = round_down(loaded + (failed - loaded) / 2);
@@ -431,7 +437,9 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
             Rank {
                 n: c.n,
                 score: 0.0,
-                context: context_of(base, &c.options),
+                // Unset in the configuration: what Ares chose, from its plan.
+                context: context_of(base, &c.options)
+                    .or_else(|| c.measured.as_ref().and_then(|m| m.context)),
                 decode_tps: cold.as_ref().and_then(|r| r.decode_tps),
                 prompt_tps: cold.as_ref().and_then(|r| r.prompt_tps),
                 steadiness: steadiness(&c.runs),
@@ -754,5 +762,91 @@ mod tests {
         );
         let again = Profiles::open(dir.path());
         assert_eq!(again.get(&key).unwrap().room(), Some(98_944));
+    }
+}
+
+#[cfg(test)]
+mod figure_tests {
+    use super::*;
+
+    #[test]
+    fn a_figure_below_what_loaded_falls_back_to_halving() {
+        // Seen on the 27B: 95,232 loaded, 110,592 failed with Ares saying
+        // about 92,288 fit (its estimate for that plan).
+        let start = Start {
+            estimate_context: Some(110_592),
+            trained: 262_144,
+            ..Start::default()
+        };
+        let mut c = Config::default();
+        c.options.insert("context".into(), json!(95_232));
+        let mut search = Search::new(
+            Objective::Balanced,
+            c,
+            start,
+            8,
+            Instant::now() + std::time::Duration::from_secs(3600),
+        );
+        let done = |n: usize, o: BTreeMap<String, Value>, ok: bool, e: Option<&str>| Candidate {
+            n,
+            options: o,
+            status: if ok { "done" } else { "failed" }.into(),
+            error: e.map(str::to_owned),
+            ..Candidate::default()
+        };
+        let mut list = Vec::new();
+        let (b, _) = search.next(&list).unwrap();
+        list.push(done(1, b, true, None));
+        let (p, _) = search.next(&list).unwrap();
+        assert_eq!(p["context"], 110_592);
+        list.push(done(
+            2,
+            p,
+            false,
+            Some("--context 110592: the devices hold about 92288 tokens"),
+        ));
+        let (p, why) = search.next(&list).unwrap();
+        assert_eq!(p["context"], 102_400, "{why}");
+        assert!(why.contains("halfway"), "{why}");
+    }
+}
+
+#[cfg(test)]
+mod rank_context_tests {
+    use super::*;
+
+    #[test]
+    fn an_unset_context_ranks_by_what_ares_chose() {
+        // Seen with the 27B IQ3_S: the base set no context and Ares chose
+        // 67,584; the same context set explicitly must not outrank it.
+        let run = |d: f64| BenchRun {
+            kind: "cold".into(),
+            decode_tps: Some(d),
+            prompt_tps: Some(1600.0),
+            ..BenchRun::default()
+        };
+        let measured = |c: u64| crate::memory::MeasuredLoad {
+            context: Some(c),
+            ..crate::memory::MeasuredLoad::default()
+        };
+        let base = Config::default();
+        let unset = Candidate {
+            n: 1,
+            status: "done".into(),
+            measured: Some(measured(67_584)),
+            runs: vec![run(132.0)],
+            ..Candidate::default()
+        };
+        let set = Candidate {
+            n: 2,
+            options: [("context".to_string(), json!(67_584))].into(),
+            status: "done".into(),
+            measured: Some(measured(67_584)),
+            runs: vec![run(113.0)],
+            ..Candidate::default()
+        };
+        let (rows, _) = rank(&base, &[unset, set], Objective::Balanced);
+        assert_eq!(rows[0].n, 1);
+        assert_eq!(rows[0].context, Some(67_584));
     }
 }

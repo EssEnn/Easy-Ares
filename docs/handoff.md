@@ -267,4 +267,5 @@ This is the owner's setup; do not build any of it into the application.
 | [ares-compatibility.md](ares-compatibility.md) | What Easy-Ares relies on in Ares |
 | [development.md](development.md) | Build, test and debug workflow |
 | [research/memory-measurements.md](research/memory-measurements.md) | The real loads behind the estimate |
+| [research/auto-tune-results.md](research/auto-tune-results.md) | What auto-tune found for nine quants on the development machine |
 | [research/tuners-and-dashboards.md](research/tuners-and-dashboards.md) | How other tools tune and estimate |

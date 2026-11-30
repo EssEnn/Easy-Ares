@@ -10,6 +10,7 @@
 | [Memory estimate](memory.md) | How the VRAM/RAM fit is worked out, measured and shown |
 | [Research](research/tuners-and-dashboards.md) | How Strata, qwfnfer and LM Studio tune, estimate and show memory |
 | [Memory measurements](research/memory-measurements.md) | Real loads of the 27B and Flash-Next by K/V format, context, parallel requests and RAM |
+| [Auto-tune results](research/auto-tune-results.md) | Five 27B and four Flash-Next quants tuned on real Ares: context, speed, the drafter |
 | [Ares compatibility](ares-compatibility.md) | Exactly what Easy-Ares depends on and how to adapt it |
 | [Development](development.md) | Build, test, fake Ares, manual testing, debugging |
 | [Auto-tune and safe defaults](auto-tune.md) | Hardware detection, recommended settings, undo, tuning jobs, search and measured profiles (done) |

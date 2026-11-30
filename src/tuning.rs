@@ -181,6 +181,9 @@ pub struct Job {
     /// Configurations made from this job's candidates.
     #[serde(default)]
     pub created: Vec<String>,
+    /// VRAM in use when the job had stopped Ares, to wait for after each load.
+    #[serde(skip)]
+    pub gpu_baseline: Option<u64>,
     pub created_at: u64,
     pub ended_at: Option<u64>,
     pub ares_was_running: bool,
@@ -479,6 +482,8 @@ async fn run(
         failure = Some(format!("could not stop Ares: {error:#}"));
     }
 
+    job.gpu_baseline = gpu_used().await;
+
     // The heat safeguard: stop the job when a GPU reaches the limit.
     let limits = state.store.snapshot().tuning;
     let too_hot: std::sync::Arc<Mutex<Option<String>>> = std::sync::Arc::default();
@@ -679,7 +684,9 @@ async fn probe(
                 .tuning
                 .dir
                 .join(&job.id)
-                .join("cache")
+                // One per candidate: every candidate reads the same test texts,
+                // and each must start with nothing of them cached.
+                .join(format!("cache-{}", index + 1))
                 .to_string_lossy()
         ),
     );
@@ -800,7 +807,8 @@ async fn probe(
                 fill: job.fill,
                 runs: job.runs,
                 repeats: job.repeats,
-                tag: format!("{}-{}", job.id, index + 1),
+                // The same texts for every candidate, so they compare fairly.
+                tag: job.id.clone(),
             };
             benchmark(&client, &config.id, &plan, &mut job.candidates[index]).await
         }
@@ -810,6 +818,9 @@ async fn probe(
     if exited.is_none() {
         stop_child(&mut child, pid, data.ares.graceful_stop_seconds).await;
     }
+    // Ares can take half a minute to give its VRAM back; the next load (or
+    // a recommendation right after the job) must not see it still taken.
+    wait_gpu_released(job.gpu_baseline).await;
     while let Ok(line) = line_rx.try_recv() {
         take_line(&mut job.candidates[index], &mut recorder, state, line);
     }
@@ -1421,5 +1432,32 @@ impl Tuning {
             job.created.push(config_id.to_owned());
         }
         self.put(state, &job);
+    }
+}
+
+/// VRAM in use on all GPUs, when `nvidia-smi` answers.
+async fn gpu_used() -> Option<u64> {
+    let gpus = tokio::task::spawn_blocking(|| crate::stats::sample_gpus().0)
+        .await
+        .ok()?;
+    if gpus.is_empty() {
+        return None;
+    }
+    Some(gpus.iter().filter_map(|g| g.memory_used).sum())
+}
+
+/// Waits (at most a minute) until the VRAM in use is back to what it was
+/// when the job started, give or take 512 MiB.
+async fn wait_gpu_released(baseline: Option<u64>) {
+    let Some(baseline) = baseline else {
+        return;
+    };
+    for _ in 0..60 {
+        match gpu_used().await {
+            Some(used) if used > baseline + 512 * 1024 * 1024 => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            _ => return,
+        }
     }
 }

@@ -1004,6 +1004,12 @@ settings** under **Test loads and auto-tune** on the Configurations page.
   `measured`.
 - Not done: parallel requests in a search (one-request timings cannot judge
   them; a concurrency benchmark would be needed), and a CLI.
+- Refined after tuning nine quants (2026-11-30,
+  [research/auto-tune-results.md](research/auto-tune-results.md)): halving
+  when Ares' figure comes out below what already loaded; waiting for the GPU
+  to give a candidate's VRAM back before the next load and before the job
+  ends; the same test texts for every candidate, each with its own prompt
+  cache; ranking an unset context by the context Ares chose.
 
 Checked on real Ares (2026-11-30), 27B IQ3_XXS, q8, MTP, 14.8G limit:
 

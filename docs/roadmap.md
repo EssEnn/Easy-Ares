@@ -66,6 +66,8 @@ Check by hand with the real Ares (`handoff.md` → Testing on this machine).
 | 7 | Packaging and a systemd unit | Today Easy-Ares is started by hand (see handoff) | new |
 | 8 | Recommendations for several models sharing RAM, multi-GPU splits | Not needed on the development machine (one GPU) | `src/recommend.rs`; [auto-tune.md](auto-tune.md) §17 Phase 1 |
 | 9 | A CLI for tuning | MCP covers agents; the dashboard covers people | `src/main.rs` |
+| 10 | Flash-Next: shorten the recommended context when RAM is tight | UD-Q3_K_XL on 62.6 GiB: the experts fill the RAM budget and a 32K prompt is refused (507); see [research/auto-tune-results.md](research/auto-tune-results.md) | `src/recommend.rs` `moe_ram`, `src/memory.rs` `estimate_moe` |
+| 11 | Read Flash-Next's load log into the measured loads | `LoadRecorder` only understands the dense plan lines, so tuning jobs record no VRAM or RAM for Flash-Next | `src/memory.rs` `LoadRecorder` |
 
 ## Parked, not planned
 
