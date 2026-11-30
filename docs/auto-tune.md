@@ -284,7 +284,7 @@ context/KV/parallel until it fits.
 |---|---|
 | `vram` | computed budget, unless user defined an exclusive cap |
 | `ram` | computed model share when multiple models; otherwise empty or 80% available |
-| `context` | estimated safe value, rounded down to 1024; 32k fallback without profile |
+| `context` | estimated safe value with 512 MiB to spare, rounded down to 1024; Flash-Next: the longest up to 131,072 whose K and V fit the RAM budget beside the expert tier's floor, halved while the estimate says it would not load; none, with a warning, when less than 8,192 tokens load |
 | `kv` | `q8` |
 | `parallel` | 1 |
 | `split` | single on one GPU; tensor on two when it fits and peer access exists; layer for MoE without peer |
@@ -306,6 +306,12 @@ context/KV/parallel until it fits.
 
 Sampling and chat settings are not part of autofill. They remain at Ares
 defaults unless copied from a base config.
+
+A recommendation must load. When the estimate says the model does not load
+even at 8,192 tokens of context (and, for Flash-Next, without the drafter),
+no context is recommended and the warning says why and what would help: a
+smaller quantization, more RAM or a larger card. When only Flash-Next's
+drafter is in the way, it is left out and the plan says so.
 
 ### 9.4 Estimates and reasons
 
@@ -880,7 +886,7 @@ SSE events, the MCP tools `start_tuning`, `tuning_job` and
 `cancel_tuning`, and **Test loads** on the Configurations page. How it
 works, and where it differs from section 12:
 
-- A job takes a base configuration and up to 12 candidates: option
+- A job takes a base configuration and up to 16 candidates: option
   overrides limited to `recommend::RUNTIME_KEYS` without `kv` (never
   sampling, chat or the K/V format, section 2). A candidate that does not
   fit gets a suggestion of what fewer K/V bits would hold, from the number
@@ -980,17 +986,25 @@ settings** under **Test loads and auto-tune** on the Configurations page.
   is exact, so no halving is needed (halving only when Ares gives no
   figure); at most 5 context loads. Then the drafter on and off at that
   context (`drafters = ["none"]` and no `draft-vocab`, which Ares refuses
-  without the MTP drafter). For Flash-Next, whose context is in RAM: the
-  RAM budget that holds every expert (or the most Ares may take). Never
-  the K/V format or sampling (section 2). Limits: `max_loads` (default 8,
-  2 to 12) and a time budget (default 1800 s).
+  without the MTP drafter). Flash-Next, whose context is in RAM, searches
+  its context only downward, when the card cannot hold it (the indexer's
+  keys are in VRAM): halving, never below 8,192, then halfway back up. When
+  nothing loads, the variants run at the shortest context tried. For
+  Flash-Next also the RAM budget that holds every expert (or what the
+  machine can spare: available less a sixteenth). Then the micro-batch
+  (`ubatch-size`) at 1,024 and 2,048 rows (Longest context on the 27B: 256);
+  when a wider one does not fit at the longest context, it is measured
+  again at the context Ares says it leaves. Never the K/V format or
+  sampling (section 2). Limits: `max_loads` (default 12, 2 to 16) and a
+  time budget (default 1800 s).
 - **Repeats and medians.** `repeats` (default 3 for a search, else 1) times
   each candidate on a text of its own per repeat; `median` holds the middle
   value of each figure per kind.
 - **Ranking** (`objective`): `balanced` 0.55 writing + 0.20 reading + 0.15
   context + 0.10 steadiness (each against the best of the job), `context`
   (longest, then writing), `speed` (writing, then reading). A failed load is
-  never ranked. `winner` and `verdict` say which and why.
+  never ranked, nor one with less than 8,192 tokens of context. `winner`
+  and `verdict` say which and why.
 - **Tuned configuration.** From any candidate that loaded (the winner by
   default): the job's base as it was, with only that candidate's settings
   changed; id `<base>-tuned`, not a favorite, no aliases, not loaded at
@@ -1010,6 +1024,11 @@ settings** under **Test loads and auto-tune** on the Configurations page.
   to give a candidate's VRAM back before the next load and before the job
   ends; the same test texts for every candidate, each with its own prompt
   cache; ranking an unset context by the context Ares chose.
+- Refined after tuning on smaller machines and measuring step sizes
+  (2026-11-30, [research/auto-tune-small-machines.md](research/auto-tune-small-machines.md)):
+  the Flash-Next context search, variants at the shortest context when
+  nothing loads, the RAM variant from what is available, no ranking below
+  8,192 tokens of context, and the micro-batch variants.
 
 Checked on real Ares (2026-11-30), 27B IQ3_XXS, q8, MTP, 14.8G limit:
 

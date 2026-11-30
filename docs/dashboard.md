@@ -265,13 +265,14 @@ two modes:
   It starts with your settings as saved, then looks for the longest context
   that loads (from the estimate, narrowed with the room Ares reports when a
   context does not fit), then tries the drafter on and off; for Flash-Next
-  it tries the RAM budget that holds every expert. Pick a **Goal**:
+  it tries the RAM budget that holds every expert. Last it tries a larger
+  micro-batch, which reads prompts faster (on the 27B for some context). Pick a **Goal**:
   **Balanced** (writing speed counts most, then reading speed, context and
   steadiness), **Longest context** or **Fastest** (keeps your context).
-  **Most loads** limits how many settings it loads (8 by default, each a
+  **Most loads** limits how many settings it loads (12 by default, each a
   minute or two).
 - **Try my list**: fill in **Context lengths** and **Parallel requests**
-  (comma-separated); every combination is tried, at most 12. Leave them
+  (comma-separated); every combination is tried, at most 16. Leave them
   empty to test the configuration as saved.
 
 Both modes:

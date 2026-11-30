@@ -30,7 +30,7 @@ use crate::state::AppState;
 use crate::store::Config;
 use crate::util::now_secs;
 
-pub const MAX_CANDIDATES: usize = 12;
+pub const MAX_CANDIDATES: usize = 16;
 pub const DEFAULT_LOAD_TIMEOUT: u64 = 900;
 const LOG_TAIL: usize = 40;
 /// The fixed benchmark: a short reply, so speed is measured, not stamina.
@@ -456,7 +456,7 @@ pub async fn start(state: &AppState, request: JobRequest) -> Result<String> {
         .clamp(30, 3600);
     let search = request.search.then(|| {
         (
-            request.max_loads.unwrap_or(8),
+            request.max_loads.unwrap_or(12),
             request.time_budget_seconds.unwrap_or(1800).clamp(120, 7200),
         )
     });
@@ -1351,8 +1351,11 @@ async fn search_start(state: &AppState, base: &Config) -> crate::search::Start {
             .as_ref()
             .filter(|f| f.is_moe())
             .map(|f| (f.expert_bytes + 3 * GIB).div_ceil(GIB) * GIB),
+        // What the machine can spare now that Ares is stopped, less the
+        // sixteenth Ares keeps for other programs: the recommender's rule.
+        // The total alone would offer RAM that other programs hold.
         moe_ram_cap: (host.ram_total > 0)
-            .then(|| (host.ram_total - host.ram_total / 16) / GIB * GIB),
+            .then(|| host.ram_available.saturating_sub(host.ram_total / 16) / GIB * GIB),
     }
 }
 

@@ -109,6 +109,10 @@ pub struct Search {
     planned: bool,
 }
 
+/// Less context than this is too little to use: the search does not halve
+/// below it and the ranking leaves such a result out.
+pub const MIN_USEFUL_CONTEXT: u64 = 8192;
+
 /// At most this many context probes, the boundary is then close enough.
 const CONTEXT_PROBES: usize = 5;
 
@@ -147,6 +151,23 @@ impl Search {
         let Some(context) = context_of(&self.base, &candidate.options) else {
             return;
         };
+        // A wider step takes VRAM from the context: when it does not fit at
+        // the longest context, measure it at the context Ares says it leaves.
+        if candidate.status == "failed"
+            && candidate.options.contains_key("ubatch-size")
+            && let Some(held) = candidate.error.as_deref().and_then(held_tokens)
+        {
+            let at = round_down(held);
+            if at < context && at >= MIN_USEFUL_CONTEXT {
+                let mut options = candidate.options.clone();
+                options.insert("context".into(), json!(at));
+                self.variants.push((
+                    options,
+                    format!("the same step, at the {at} tokens Ares said it leaves room for"),
+                ));
+            }
+            return;
+        }
         // Only candidates that differ from the base in context and in
         // nothing that takes VRAM per token say where the boundary is.
         let context_only = candidate.options.keys().all(|k| k == "context");
@@ -177,7 +198,9 @@ impl Search {
         loop {
             match self.stage {
                 Stage::Baseline => {
-                    self.stage = if self.start.moe || self.objective == Objective::Speed {
+                    // Flash-Next too: its context is in RAM, but the indexer's
+                    // keys are on the GPU, so a small card needs a shorter one.
+                    self.stage = if self.objective == Objective::Speed {
                         Stage::Variants
                     } else {
                         Stage::Context
@@ -230,17 +253,20 @@ impl Search {
         }
         // First probe: the estimate's limit, or the trained length when the
         // estimate allows it.
+        // Flash-Next only searches down: its context is a choice, not a limit
+        // of the card, until the card cannot hold it.
         if self.probes == 0
+            && !self.start.moe
             && let Some(estimate) = self.start.estimate_context
         {
             let at = round_down(estimate.min(trained));
-            if !self.tried.contains(&at) && at >= 4096 {
+            if !self.tried.contains(&at) && at >= 4096 && self.loaded.is_none_or(|l| at > l) {
                 return Some((at, "the longest context the estimate says fits".into()));
             }
         }
         // Loaded with room above it and nothing failed yet: a step longer,
         // in case the estimate was cautious.
-        if let (Some(loaded), None) = (self.loaded, self.failed)
+        if let (Some(loaded), None, false) = (self.loaded, self.failed, self.start.moe)
             && loaded < trained
         {
             let at = round_down((loaded + (loaded / 16).max(8192)).min(trained));
@@ -251,6 +277,13 @@ impl Search {
         // Between the last that loaded and the first that failed, when Ares
         // gave no figure, or one no better than what loaded already (its
         // figure is an estimate for the failed plan, not always the limit).
+        // Nothing loaded yet and Ares gave no figure: half of what failed.
+        if let (None, Some(failed), None) = (self.loaded, self.failed, self.held) {
+            let at = round_down(failed / 2);
+            if at >= MIN_USEFUL_CONTEXT && !self.tried.contains(&at) {
+                return Some((at, "half of what did not load".into()));
+            }
+        }
         let figure_trusted = match (self.held, self.loaded) {
             (Some(h), Some(l)) => round_down(h) >= l,
             (Some(_), None) => true,
@@ -271,8 +304,11 @@ impl Search {
     fn variant_context(&self) -> Option<u64> {
         match self.objective {
             Objective::Speed => context_of(&self.base, &BTreeMap::new()),
+            // Nothing loaded: the shortest context tried, where a variant
+            // that takes less VRAM (no drafter) has the best chance.
             _ => self
                 .loaded
+                .or(self.failed)
                 .or_else(|| context_of(&self.base, &BTreeMap::new())),
         }
     }
@@ -336,7 +372,7 @@ impl Search {
             let target = need.min(cap) / GIB * GIB;
             if base_ram.is_none_or(|b| b / GIB != target / GIB) && target >= 4 * GIB {
                 list.push((
-                    [("ram".to_string(), json!(format!("{}G", target / GIB)))].into(),
+                    at_context([("ram".to_string(), json!(format!("{}G", target / GIB)))].into()),
                     if need <= cap {
                         "a RAM budget that holds every expert, so none is read from the SSD".into()
                     } else {
@@ -345,12 +381,59 @@ impl Search {
                 ));
             }
         }
-        // The longest context found, when no probe above measured it at its
-        // own settings (only drafter variants carry it).
+        // Step sizes: how many prompt rows a step takes. They change reading
+        // speed (prefill) and, through the VRAM they take, context and, on
+        // Flash-Next, the expert slots that writing reads from. Never the text.
+        for (key, value, why) in step_variants(self.start.moe, self.objective) {
+            let set = self.base.options.get(key).and_then(Value::as_u64);
+            if set != Some(value) {
+                list.push((
+                    at_context([(key.to_string(), json!(value))].into()),
+                    why.into(),
+                ));
+            }
+        }
         list.reverse();
         self.variants = list;
         !self.variants.is_empty()
     }
+}
+
+/// The step sizes a search tries. Ares' defaults (`ares --help`): the 27B
+/// reads a prompt in steps of its micro-batch, 512 rows (its prompt batch
+/// cannot be wider); Flash-Next reads a prompt alone layer by layer in steps
+/// of up to 32,768 rows and keeps a micro-batch sized from GPU memory (512
+/// rows on a 16 GB card). Measured on the RTX 4080 (2026-11-30,
+/// `docs/research/auto-tune-small-machines.md`): a micro-batch of 1,024
+/// read 9 % (27B) and 15 % (Flash-Next) faster than 512, 2,048 about as
+/// much, 256 was slower; on the 27B each step up costs context (1,024: 5K
+/// tokens of 90K). Flash-Next's default prompt batch was the fastest, a
+/// smaller one only slower, so it is not tried. Writing speed did not
+/// change beyond its run-to-run spread.
+fn step_variants(moe: bool, objective: Objective) -> Vec<(&'static str, u64, &'static str)> {
+    if !moe && objective == Objective::Context {
+        return vec![(
+            "ubatch-size",
+            256,
+            "a smaller micro-batch (256 rows), whose scratch leaves room for more context",
+        )];
+    }
+    vec![
+        (
+            "ubatch-size",
+            1_024,
+            if moe {
+                "a larger micro-batch (1,024 rows) for faster reading, on VRAM the expert slots give up"
+            } else {
+                "a larger micro-batch (1,024 rows) for faster reading, at the cost of some context"
+            },
+        ),
+        (
+            "ubatch-size",
+            2_048,
+            "a larger micro-batch still (2,048 rows)",
+        ),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +529,18 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
             }
         })
         .collect();
+    let shortest = rows.iter().filter_map(|r| r.context).min();
+    rows.retain(|r| r.context.is_none_or(|c| c >= MIN_USEFUL_CONTEXT));
+    if rows.is_empty()
+        && let Some(short) = shortest
+    {
+        return (
+            rows,
+            format!(
+                "Only {short} tokens of context fit, too few to use (at least {MIN_USEFUL_CONTEXT}): a smaller quantization or more VRAM is needed."
+            ),
+        );
+    }
     if rows.is_empty() {
         return (rows, "Nothing loaded, so nothing is ranked.".into());
     }
@@ -579,7 +674,7 @@ impl Profiles {
 mod tests {
     use super::*;
 
-    fn base(context: u64, drafters: bool) -> Config {
+    pub(super) fn base(context: u64, drafters: bool) -> Config {
         let mut c = Config {
             id: "chat".into(),
             ..Config::default()
@@ -591,7 +686,7 @@ mod tests {
         c
     }
 
-    fn result(
+    pub(super) fn result(
         n: usize,
         options: BTreeMap<String, Value>,
         ok: bool,
@@ -606,7 +701,7 @@ mod tests {
         }
     }
 
-    fn far() -> Instant {
+    pub(super) fn far() -> Instant {
         Instant::now() + std::time::Duration::from_secs(3600)
     }
 
@@ -649,7 +744,10 @@ mod tests {
         );
         assert_eq!(variant["context"], 98_304);
         done.push(result(5, variant, true, None));
-        assert!(search.next(&done).is_none());
+        // Then the step sizes, at the longest context; nothing else.
+        let (step, why) = search.next(&done).unwrap();
+        assert_eq!(step["ubatch-size"], 1_024, "{why}");
+        assert_eq!(step["context"], 98_304);
         assert_eq!(
             search.boundary(),
             (Some(98_304), Some(102_400), Some(98_944))
@@ -813,6 +911,7 @@ mod figure_tests {
 
 #[cfg(test)]
 mod rank_context_tests {
+    use super::tests::{base, far, result};
     use super::*;
 
     #[test]
@@ -848,5 +947,148 @@ mod rank_context_tests {
         let (rows, _) = rank(&base, &[unset, set], Objective::Balanced);
         assert_eq!(rows[0].n, 1);
         assert_eq!(rows[0].context, Some(67_584));
+    }
+
+    #[test]
+    fn flash_next_halves_the_context_a_small_card_cannot_hold() {
+        // Seen on an 8 GB card: 131,072 tokens failed with "no room for the
+        // indexer's keys of so many tokens" and no figure.
+        let start = Start {
+            moe: true,
+            trained: 262_144,
+            estimate_context: Some(262_144),
+            ..Start::default()
+        };
+        let mut search = Search::new(Objective::Balanced, base(131_072, false), start, 8, far());
+        let full = "--context 131072: the devices have no room for the indexer's keys of so many tokens next to the experts' slots; name a smaller context";
+        let mut done = Vec::new();
+        let (c, _) = search.next(&done).unwrap();
+        done.push(result(1, c, false, Some(full)));
+        let (c, why) = search.next(&done).unwrap();
+        assert_eq!(c["context"], 65_536, "{why}");
+        done.push(result(2, c, true, None));
+        let (c, why) = search.next(&done).unwrap();
+        assert_eq!(c["context"], 98_304, "{why}");
+        done.push(result(3, c, true, None));
+        // Then no step above what the configuration asked for.
+        while let Some((c, why)) = search.next(&done) {
+            assert!(
+                context_of(&base(131_072, false), &c).unwrap() < 131_072,
+                "{why}"
+            );
+            done.push(result(done.len() + 1, c, true, None));
+        }
+    }
+
+    #[test]
+    fn flash_next_that_loads_is_not_searched_longer() {
+        let start = Start {
+            moe: true,
+            trained: 262_144,
+            estimate_context: Some(262_144),
+            ..Start::default()
+        };
+        let mut search = Search::new(Objective::Balanced, base(131_072, false), start, 8, far());
+        let mut done = Vec::new();
+        let (c, _) = search.next(&done).unwrap();
+        done.push(result(1, c, true, None));
+        // Only step sizes follow, never a longer context.
+        while let Some((c, why)) = search.next(&done) {
+            assert!(
+                c.contains_key("batch-size") || c.contains_key("ubatch-size"),
+                "{why}"
+            );
+            assert!(!c.contains_key("context"), "{why}");
+            done.push(result(done.len() + 1, c, true, None));
+        }
+    }
+
+    #[test]
+    fn a_context_too_small_to_use_is_not_ranked() {
+        // Seen with the 27B Q2_K_XL on a 12 GB card: without the drafter it
+        // loaded, with 1,664 tokens.
+        let tiny = Candidate {
+            n: 2,
+            status: "done".into(),
+            measured: Some(crate::memory::MeasuredLoad {
+                context: Some(1_664),
+                ..crate::memory::MeasuredLoad::default()
+            }),
+            runs: vec![BenchRun {
+                kind: "cold".into(),
+                decode_tps: Some(50.7),
+                ..BenchRun::default()
+            }],
+            ..Candidate::default()
+        };
+        let (rows, why) = rank(&Config::default(), &[tiny], Objective::Balanced);
+        assert!(rows.is_empty());
+        assert!(why.contains("1664 tokens"), "{why}");
+    }
+
+    #[test]
+    fn with_nothing_loaded_the_drafter_is_tried_off_at_the_shortest_context() {
+        // Seen with Flash-Next on an 8 GB card: every context failed with the
+        // drafter, which takes room from the experts' slots.
+        let start = Start {
+            moe: true,
+            trained: 262_144,
+            ..Start::default()
+        };
+        let mut search = Search::new(Objective::Balanced, base(131_072, true), start, 8, far());
+        let no_room = "--context 131072: the devices have no room for the indexer's keys";
+        let mut done = Vec::new();
+        while let Some((c, why)) = search.next(&done) {
+            if c.get("drafters") == Some(&json!(["none"])) {
+                assert_eq!(c["context"], 8192, "{why}");
+                return;
+            }
+            done.push(result(done.len() + 1, c, false, Some(no_room)));
+        }
+        panic!("the drafter was never tried off");
+    }
+
+    #[test]
+    fn a_wider_step_that_does_not_fit_is_measured_where_ares_has_room() {
+        let start = Start {
+            trained: 262_144,
+            has_mtp: true,
+            ..Start::default()
+        };
+        // Speed: no context search, straight to the variants.
+        let mut search = Search::new(Objective::Speed, base(90_112, true), start, 12, far());
+        let mut done = Vec::new();
+        let (c, _) = search.next(&done).unwrap();
+        done.push(result(1, c, true, None));
+        loop {
+            let (c, why) = search.next(&done).expect("a step variant");
+            if c.get("ubatch-size") == Some(&json!(1_024)) {
+                let no_room = "--context 90112: the devices hold about 84500 tokens of context for 1 sequence with this plan";
+                done.push(result(done.len() + 1, c, false, Some(no_room)));
+                break;
+            }
+            done.push(result(done.len() + 1, c, true, None));
+            assert!(done.len() < 6, "{why}");
+        }
+        let (c, why) = search.next(&done).unwrap();
+        assert_eq!(c["ubatch-size"], 1_024, "{why}");
+        assert_eq!(c["context"], 83_968, "{why}");
+    }
+
+    #[test]
+    fn every_setting_a_search_tries_is_one_tuning_may_change() {
+        for moe in [false, true] {
+            for objective in [Objective::Balanced, Objective::Context, Objective::Speed] {
+                for (key, _, _) in step_variants(moe, objective) {
+                    assert!(
+                        crate::recommend::RUNTIME_KEYS.contains(&key),
+                        "{key} would be refused"
+                    );
+                }
+            }
+        }
+        for key in ["context", "drafters", "draft-vocab", "ram"] {
+            assert!(crate::recommend::RUNTIME_KEYS.contains(&key), "{key}");
+        }
     }
 }

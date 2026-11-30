@@ -43,6 +43,7 @@ Flash-Next does not have to fit in VRAM. Ares places it by these rules
 | Indexer keys of every page of context | VRAM |
 | K and V of the first pages, up to a thirty-second of the room for expert slots | VRAM |
 | K and V of the rest of the context | RAM, booked before the expert tier |
+| Expert tier floor: the experts a decode step can pick (8 rows of 10, and 8 free slots a layer) that the VRAM slots do not hold | RAM, never given back (Ares `expert_store::Floors`); on a 12 GB card 6 to 8 GiB |
 | Experts | VRAM slots with what the GPU has left, then the RAM tier with what the RAM budget has left, then read from the model file on the SSD while it runs |
 | N-gram embedding table (`per_layer_token_embd`, 26.8 GiB for IQ4_XS) | read from the SSD row by row through a cache; neither VRAM nor locked RAM |
 
@@ -50,9 +51,13 @@ The panel shows how the experts divide between VRAM, RAM and the SSD,
 which is what decides the speed: *fits* when no expert is read from the
 SSD, *tight* (it loads, slower) when some are, and *won't load* when the
 GPU has no room left for the experts one step needs, or the RAM budget
-cannot hold what the engine needs plus the context beyond VRAM. The context
-is limited by RAM, not VRAM, and every token of it in RAM is one less for
-experts.
+cannot hold what the engine needs, the expert tier's floor and the context
+beyond VRAM. The context is limited by RAM, not VRAM, and every token of it
+in RAM is one less for experts. On a small card the floor is large: few
+slots fit in VRAM, so RAM keeps the rest of what a step can pick. Without it
+the estimate let UD-IQ3_XXS and UD-Q3_K_XL run with a 9G budget on a 12 GB
+card, where Ares refused long prompts (507, "the tier of experts as small as
+it goes").
 
 Calibrated on eight real loads of the IQ4_XS files (K/V formats, context
 lengths, parallel requests, RAM budgets): the estimate gives the expert

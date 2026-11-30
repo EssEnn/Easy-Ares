@@ -268,4 +268,5 @@ This is the owner's setup; do not build any of it into the application.
 | [development.md](development.md) | Build, test and debug workflow |
 | [research/memory-measurements.md](research/memory-measurements.md) | The real loads behind the estimate |
 | [research/auto-tune-results.md](research/auto-tune-results.md) | What auto-tune found for nine quants on the development machine |
+| [research/auto-tune-small-machines.md](research/auto-tune-small-machines.md) | Auto-tune on 6–12 GB cards and 16–32 GB RAM; batch and micro-batch measured |
 | [research/tuners-and-dashboards.md](research/tuners-and-dashboards.md) | How other tools tune and estimate |

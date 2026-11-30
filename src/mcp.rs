@@ -601,7 +601,7 @@ fn tools() -> &'static [ToolSpec] {
                         "runs": { "type": "string", "enum": ["cold", "cold_warm"], "description": "cold: the prompt read in full; cold_warm (default): then the same prompt again from the prompt cache." },
                         "search": { "type": "boolean", "description": "Let Easy-Ares choose the candidates instead of candidates: the longest context that loads (from the estimate, narrowed with the room Ares reports), then the drafter on and off; for Flash-Next the RAM budget. Never the K/V format or sampling." },
                         "objective": { "type": "string", "enum": ["balanced", "context", "speed"], "description": "What the ranking (and a search) optimises: balanced (default; writing speed most, then reading, context, steadiness), context (longest), speed (fastest writing)." },
-                        "max_loads": { "type": "integer", "description": "Most loads of a search, 2 to 12 (default 8)." },
+                        "max_loads": { "type": "integer", "description": "Most loads of a search, 2 to 16 (default 12)." },
                         "repeats": { "type": "integer", "description": "Times each candidate is timed, 1 to 5; medians are kept (default 3 for a search, else 1)." },
                         "allow_downtime": { "type": "boolean", "description": "Must be true: Ares is stopped while the job runs." },
                         "load_timeout_seconds": { "type": "integer", "description": "Longest wait for one load (default 900)." }

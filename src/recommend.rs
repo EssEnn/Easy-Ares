@@ -17,6 +17,7 @@ use crate::capabilities::Build;
 use crate::gguf::ScannedModel;
 use crate::hardware::Hardware;
 use crate::memory::{self, Environment, ModelFacts};
+use crate::search::MIN_USEFUL_CONTEXT;
 
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
@@ -40,6 +41,8 @@ pub const RUNTIME_KEYS: &[&str] = &[
     "ram",
     "queue",
     "max-tokens",
+    "batch-size",
+    "ubatch-size",
 ];
 
 /// What a recommendation keeps on a configuration, so the editor can mark
@@ -232,6 +235,57 @@ fn safe_context(estimate: &memory::Estimate) -> Option<u64> {
     Some((fit.saturating_sub(margin).min(c.trained) / 1024) * 1024)
 }
 
+/// Flash-Next's context: the longest up to 131,072 tokens whose K and V fit
+/// in the RAM budget with 512 MiB to spare, then halved while the estimate
+/// says it does not load (the indexer keys of every page are in VRAM), down
+/// to the shortest useful one; then the same without the drafter, which is
+/// taken out of `trial` when only that loads. Returns the context and
+/// whether RAM set it, or why nothing loads.
+fn moe_context(
+    facts: &ModelFacts,
+    trial: &mut BTreeMap<String, Value>,
+    estimate: &dyn Fn(&BTreeMap<String, Value>) -> memory::Estimate,
+) -> Result<(u64, bool), String> {
+    let longest = facts.trained_context.min(131_072) / 1024 * 1024;
+    let mut why = String::new();
+    let had_drafter = trial.contains_key("drafters");
+    for drafter in [true, false] {
+        if !drafter && trial.remove("drafters").is_none() {
+            break;
+        }
+        trial.insert("context".into(), json!(longest));
+        let ram_fit = safe_context(&estimate(trial)).unwrap_or(longest);
+        let mut context = longest.min(ram_fit);
+        let ram_bound = context < longest;
+        while context >= MIN_USEFUL_CONTEXT {
+            trial.insert("context".into(), json!(context));
+            let e = estimate(trial);
+            if e.status != "over" {
+                trial.remove("context");
+                return Ok((context, ram_bound && context == longest.min(ram_fit)));
+            }
+            if why.is_empty() {
+                why = e.headline.clone();
+            }
+            context = (context / 2) / 1024 * 1024;
+        }
+        if why.is_empty() {
+            trial.insert("context".into(), json!(MIN_USEFUL_CONTEXT));
+            why = estimate(trial).headline;
+        }
+    }
+    trial.remove("context");
+    Err(format!(
+        "This model does not load on this machine, even with {} tokens of context{}. {why} Use a smaller quantization, a larger RAM budget or a larger card.",
+        tokens(MIN_USEFUL_CONTEXT),
+        if had_drafter {
+            " and without the drafter"
+        } else {
+            ""
+        }
+    ))
+}
+
 #[derive(Default)]
 struct Plan {
     options: BTreeMap<String, Value>,
@@ -419,6 +473,8 @@ pub fn recommend_facts(
     // What the model takes before context, and what Ares may plan, from the
     // last format tried: for the warning when nothing fits.
     let mut fixed_and_budget: Option<(u64, u64)> = None;
+    // Why nothing loads, when the estimate says so (Flash-Next).
+    let mut too_large: Option<String> = None;
     if hw.gpus.is_empty() {
         omitted.insert(
             "context".into(),
@@ -433,21 +489,39 @@ pub fn recommend_facts(
     } else if moe {
         let mut trial = plan.options.clone();
         trial.insert("kv".into(), json!(kv));
-        let e = estimate_with(&trial);
-        let limit = e
-            .context
-            .as_ref()
-            .and_then(|c| c.max_fit)
-            .unwrap_or(facts.trained_context);
-        let context = facts.trained_context.min(131_072).min(limit) / 1024 * 1024;
-        chosen = Some((
-            kv,
-            context,
-            format!(
-                "Flash-Next keeps the first pages of K and V in VRAM and the rest in RAM, so RAM sets the length; {} tokens leaves the expert tier most of the RAM budget.",
-                tokens(context)
-            ),
-        ));
+        match moe_context(facts, &mut trial, &estimate_with) {
+            Ok((context, ram_bound)) => {
+                if plan.options.contains_key("drafters") && !trial.contains_key("drafters") {
+                    plan.options.remove("drafters");
+                    plan.reasons.remove("drafters");
+                    omitted.insert(
+                        "drafters".into(),
+                        "With the MTP block Flash-Next does not load on this card at any useful context; without it, it does.".into(),
+                    );
+                }
+                let reason = if ram_bound {
+                    format!(
+                        "The most context whose K and V fit in the RAM budget beside the experts the tier always keeps, with 512 MiB to spare: {} tokens.",
+                        tokens(context)
+                    )
+                } else if context < facts.trained_context.min(131_072) {
+                    format!(
+                        "The longest context that loads on this card: the indexer keys of every page are in VRAM, beside the dense layers and the expert slots a step needs; {} tokens.",
+                        tokens(context)
+                    )
+                } else {
+                    format!(
+                        "Flash-Next keeps the first pages of K and V in VRAM and the rest in RAM, so RAM sets the length; {} tokens leaves the expert tier most of the RAM budget.",
+                        tokens(context)
+                    )
+                };
+                chosen = Some((kv, context, reason));
+            }
+            Err(why) => {
+                chosen = Some((kv, 0, String::new()));
+                too_large = Some(why);
+            }
+        }
     } else {
         let mut trial = plan.options.clone();
         trial.insert("kv".into(), json!(kv));
@@ -516,7 +590,7 @@ pub fn recommend_facts(
                 "q8, the default: it keeps the context almost exact at half the memory of f16. Fewer bits fit more context but change how the model answers, so that is yours to choose.".into(),
             );
         }
-        if context >= 4096 {
+        if context >= MIN_USEFUL_CONTEXT {
             plan.set("context", json!(context), reason);
             let max_tokens = (context / 4) / 1024 * 1024;
             plan.set(
@@ -528,13 +602,18 @@ pub fn recommend_facts(
                 ),
             );
         } else {
-            rec.warnings.push(match fixed_and_budget {
-                Some((fixed, budget)) => format!(
-                    "This model is too large for this card: before any context it takes about {} of the {} Ares may plan, so with the context in {kv} less than 4,096 tokens fit with 512 MiB to spare. Use a smaller quantization, or raise the VRAM limit in Settings.",
+            rec.warnings.push(match (too_large.take(), fixed_and_budget) {
+                (Some(why), _) => why,
+                (None, Some((fixed, budget))) => format!(
+                    "This model is too large for this card: before any context it takes about {} of the {} Ares may plan, so with the context in {kv} less than {} tokens fit with 512 MiB to spare. Use a smaller quantization, or raise the VRAM limit in Settings.",
                     gib(fixed),
-                    gib(budget)
+                    gib(budget),
+                    tokens(MIN_USEFUL_CONTEXT)
                 ),
-                None => format!("This model is too large for this card: less than 4,096 tokens of context fit in {kv}."),
+                (None, None) => format!(
+                    "This model is too large for this card: less than {} tokens of context fit in {kv}.",
+                    tokens(MIN_USEFUL_CONTEXT)
+                ),
             });
         }
     }
@@ -557,6 +636,14 @@ pub fn recommend_facts(
     }
 
     let e = estimate_with(&plan.options);
+    // A recommendation must load: when the estimate of the whole plan says it
+    // would not, say so rather than hand it out as safe.
+    if e.status == "over" && rec.warnings.iter().all(|w| !w.starts_with("This model")) {
+        rec.warnings.push(format!(
+            "This model would not load with these settings: {}",
+            e.headline
+        ));
+    }
     rec.estimates = Estimates {
         status: e.status.into(),
         headline: e.headline.clone(),
@@ -836,5 +923,155 @@ mod tests {
         assert_eq!(cache_size(Some(30 * GIB)), Some(10 * GIB));
         assert_eq!(cache_size(Some(21 * GIB)), None);
         assert_eq!(cache_size(None), None);
+    }
+
+    /// Facts of the Qwen3.8 Flash-Next UD-IQ4_XS files (as in `memory`).
+    fn flash_next() -> ModelFacts {
+        let dense = (4.17 * GIB as f64) as u64;
+        let experts = 60_384_870_400;
+        let ngram = 28_800_138_240;
+        ModelFacts {
+            architecture: "qwen4exp".into(),
+            trained_context: 262_144,
+            tensor_bytes: dense + experts + ngram,
+            token_embd_bytes: (322.1 * MIB as f64) as u64,
+            vocab: 248_320,
+            expert_bytes: experts,
+            expert_count: 512,
+            experts_used: 10,
+            moe_layers: 48,
+            ngram_table_bytes: ngram,
+            attention_layers: 12,
+            kv_heads: 2,
+            key_length: 256,
+            value_length: 256,
+            indexer_layers: 12,
+            indexer_key_length: 128,
+            recurrent_layers: 36,
+            recurrent_bytes_per_layer: 48 * 128 * 128 * 4 + 3 * 10240 * 4,
+            ..Default::default()
+        }
+    }
+
+    /// Flash-Next recommended for a card with `free_gib` of 16 free (the rest
+    /// used by others) and a machine of `ram_gib` with 85 % available.
+    fn flash_plan(free_gib: u64, ram_gib: u64) -> Recommendation {
+        let total = 16 * 1024 * MIB;
+        let reading = memory::GpuReading {
+            index: 0,
+            name: "test card".into(),
+            total,
+            reserved: 0,
+            used: total - free_gib * GIB,
+            display_active: true,
+            ares_used: 0,
+        };
+        let host = memory::Host {
+            ram_total: ram_gib * GIB,
+            ram_available: ram_gib * GIB * 85 / 100,
+            ares_ram: 0,
+            kernel_reserve: 194 * MIB,
+        };
+        let env = Environment {
+            gpus: Ok(vec![reading]),
+            host: host.clone(),
+            measured: None,
+            devices: Vec::new(),
+            vram_cap: None,
+            cap_source: "Settings",
+            server_ram_limit: None,
+        };
+        let hardware = Hardware {
+            gpus: vec![crate::hardware::Gpu {
+                vram_total: free_gib * GIB,
+                compute_capability: "8.9".into(),
+                ares_supported: true,
+                ..Default::default()
+            }],
+            ram: crate::hardware::Ram {
+                total: host.ram_total,
+                available: host.ram_available,
+                swap_total: 0,
+            },
+            storage: crate::hardware::Storage {
+                free: Some(500 * GIB),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let inputs = Inputs {
+            hardware: &hardware,
+            build: None,
+            scanned: &[],
+            env: &env,
+            base: None,
+            cache_dir: "~/.cache/ares-prompts".into(),
+            draft_vocab_dir: None,
+            kv: None,
+            measured_room: None,
+        };
+        let model = Path::new("/m/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf");
+        recommend_facts(model, &flash_next(), &inputs, Recommendation::default())
+    }
+
+    #[test]
+    fn flash_next_is_never_recommended_where_it_does_not_load() {
+        // A 6 GB card: the dense layers and a step's expert slots do not fit
+        // at any context. No context is recommended, and the plan says why.
+        for free in [5, 7] {
+            let plan = flash_plan(free, 32);
+            assert!(
+                !plan.options.contains_key("context"),
+                "{free}: {:?}",
+                plan.options
+            );
+            assert!(
+                plan.warnings
+                    .iter()
+                    .any(|w| w.starts_with("This model does not load")),
+                "{free}: {:?}",
+                plan.warnings
+            );
+        }
+        // On every card and RAM size, what is recommended loads by the
+        // estimate, or nothing is and the plan says why.
+        for free in [5, 7, 9, 11, 13, 15] {
+            for ram in [8, 12, 16, 24, 32, 64] {
+                let plan = flash_plan(free, ram);
+                match plan.options.get("context") {
+                    Some(_) => assert_ne!(
+                        plan.estimates.status, "over",
+                        "{free}/{ram}: {}",
+                        plan.estimates.headline
+                    ),
+                    None => assert!(!plan.warnings.is_empty(), "{free}/{ram}"),
+                }
+            }
+        }
+        // A 12 GB card on 10 GB of RAM: the tier.s floor leaves no room for
+        // the context; nothing is offered as safe.
+        let tight = flash_plan(11, 10);
+        assert!(
+            !tight.options.contains_key("context"),
+            "{:?}",
+            tight.options
+        );
+        // With 32 GB it loads, at a context the estimate says fits.
+        for (free, ram) in [(11, 32), (15, 64)] {
+            let plan = flash_plan(free, ram);
+            let context = plan.options["context"].as_u64().unwrap();
+            assert!(context >= MIN_USEFUL_CONTEXT, "{free}/{ram}: {context}");
+            assert_ne!(
+                plan.estimates.status, "over",
+                "{free}/{ram}: {}",
+                plan.estimates.headline
+            );
+            assert!(
+                plan.warnings.is_empty(),
+                "{free}/{ram}: {:?}",
+                plan.warnings
+            );
+        }
+        assert_eq!(flash_plan(15, 64).options["context"], json!(131_072));
     }
 }

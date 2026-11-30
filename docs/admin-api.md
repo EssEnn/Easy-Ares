@@ -592,7 +592,7 @@ Request:
   "runs": "cold_warm",
   "search": false,
   "objective": "balanced",
-  "max_loads": 8,
+  "max_loads": 12,
   "repeats": 1,
   "allow_downtime": true,
   "load_timeout_seconds": 900
@@ -600,15 +600,16 @@ Request:
 ```
 
 `allow_downtime` must be `true`. Candidates are option overrides (`null`
-removes one), at most 12, limited to runtime settings (`context`,
+removes one), at most 16, limited to runtime settings (`context`,
 `parallel`, `drafters`, `draft-vocab`, `mmproj`, `mmproj-weights`,
-`image-max-tokens`, `cache`, `cache-size`, `ram`, `queue`, `max-tokens`). No
+`image-max-tokens`, `cache`, `cache-size`, `ram`, `queue`, `max-tokens`,
+`batch-size`, `ubatch-size`). No
 candidates: the configuration as saved.
 With `search: true` (and no `candidates`) Easy-Ares chooses the candidates:
 the base as saved, the longest context that loads (dense models, unless
 `objective` is `speed`), the drafter on and off, and Flash-Next's RAM
 budget; see [auto-tune.md](auto-tune.md) Phase 4. `objective` is `balanced`
-(default), `context` or `speed`; `max_loads` 2 to 12 (default 8);
+(default), `context` or `speed`; `max_loads` 2 to 16 (default 12);
 `repeats` 1 to 5 (default 3 for a search, else 1); `time_budget_seconds`
 (default 1800).
 

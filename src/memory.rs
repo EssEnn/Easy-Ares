@@ -455,6 +455,28 @@ const MOE_SLOT_PADDING: f64 = 1.093;
 /// Flash-Next's step buffers before a K/V format adds to them, MiB at 512
 /// rows; the plan's room for slots is counted after these.
 const MOE_BASE_STEP: f64 = 480.7;
+/// Every layer keeps the experts a decode step can pick in VRAM and RAM
+/// together: 8 rows (the CUDA kernels' `MAX_BATCH`) of the experts a row
+/// picks, and 8 free slots (Ares `expert_store::Floors`, `VRAM_RESERVE`).
+/// What the VRAM slots do not hold of that, the RAM tier keeps however small
+/// it gets, so it is RAM the context cannot have.
+const MOE_STEP_ROWS: u64 = 8;
+const MOE_FREE_SLOTS: u64 = 8;
+/// What Ares books as "the step record and read-back" for Flash-Next: the
+/// record of a step of the prompt batch (32,768 rows) and the read-back
+/// buffers. Ares reported 920.5 MiB on a 12 GB card (2026-11-30).
+const MOE_STEP_RECORD: u64 = 921 * MIB;
+
+/// The RAM the expert tier never gives back: per layer, a step's slots less
+/// those VRAM holds (at least a row's picks and the free ones), at least two.
+fn moe_ram_floor(facts: &ModelFacts, vram_slots: u64) -> u64 {
+    let layers = facts.moe_layers.max(1);
+    let step = (MOE_STEP_ROWS * facts.experts_used + MOE_FREE_SLOTS).min(facts.expert_count);
+    let least = (facts.experts_used + MOE_FREE_SLOTS).min(step);
+    let in_vram = (vram_slots / layers).max(least).min(step);
+    let per_layer = step.saturating_sub(in_vram).max(2);
+    ((per_layer * layers) as f64 * facts.expert_size() * MOE_SLOT_PADDING) as u64
+}
 
 /// Memory of one configuration by purpose, before the context is chosen.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -1755,8 +1777,10 @@ fn estimate_moe(
     let drafter_experts = inputs.drafter_expert_bytes as f64;
     let expert_size = facts.expert_size();
     let slot_size = expert_size * MOE_SLOT_PADDING;
-    // A step needs at least the experts its token picks in every layer.
-    let min_slots = slot_size * (facts.experts_used.max(1) * facts.moe_layers) as f64;
+    // Each layer keeps at least a row's picks and the free slots in VRAM
+    // (Ares `Floors`: `least`); fewer and the plan fails.
+    let min_slots =
+        slot_size * ((facts.experts_used.max(1) + MOE_FREE_SLOTS) * facts.moe_layers) as f64;
 
     // Ares' plan for Flash-Next may take what the device has, without the
     // 256 MiB the dense plan leaves unreserved (150 to 210 MiB stayed free).
@@ -1812,6 +1836,13 @@ fn estimate_moe(
         detail: "host-side buffers of a step".into(),
         elastic: false,
     });
+    ram_segments.push(Segment {
+        key: "buffers",
+        label: "Step record",
+        bytes: MOE_STEP_RECORD,
+        detail: "the record of a prompt step of the whole prompt batch and the read-back buffers, which Ares books before anything else".into(),
+        elastic: false,
+    });
     // Measured 145.4 MiB with 112.6 MiB of recurrent state per sequence.
     ram_segments.push(Segment {
         key: "transit",
@@ -1822,6 +1853,19 @@ fn estimate_moe(
                 .into(),
         elastic: false,
     });
+    let floor = moe_ram_floor(facts, slot_count).min(experts_left);
+    if floor > 0 {
+        ram_segments.push(Segment {
+            key: "experts",
+            label: "Expert tier floor",
+            bytes: floor,
+            detail: format!(
+                "the experts a step can pick that the VRAM slots do not hold ({} rows of {} in each layer, and {} free): the tier never gives them back",
+                MOE_STEP_ROWS, facts.experts_used, MOE_FREE_SLOTS
+            ),
+            elastic: false,
+        });
+    }
     if far > 0 {
         ram_segments.push(Segment {
             key: "context",
@@ -1835,24 +1879,25 @@ fn estimate_moe(
     let required: u64 = ram_segments.iter().map(|s| s.bytes).sum();
     let (ram_limit, mut ram_detail) = ram_budget(inputs, env);
     let (ram_status, ram_spare, tier) = match ram_limit {
-        Some(b) if required > b => ("over", Some(b as i64 - required as i64), 0),
+        Some(b) if required > b => ("over", Some(b as i64 - required as i64), floor),
         Some(b) => {
             let free = b - required;
-            let tier = free.min(experts_left);
-            if tier > 0 {
+            let above_floor = free.min(experts_left - floor);
+            let tier = floor + above_floor;
+            if above_floor > 0 {
                 ram_segments.push(Segment {
                     key: "experts",
                     label: "Expert tier",
-                    bytes: tier,
+                    bytes: above_floor,
                     detail: format!(
-                        "{} experts that have no slot in VRAM",
-                        tokens((tier as f64 / expert_size.max(1.0)) as u64)
+                        "{} more experts that have no slot in VRAM",
+                        tokens((above_floor as f64 / expert_size.max(1.0)) as u64)
                     ),
                     elastic: true,
                 });
             }
-            if free > tier {
-                ram_segments.push(prompt_cache_segment(free - tier));
+            if free > above_floor {
+                ram_segments.push(prompt_cache_segment(free - above_floor));
             }
             ("fits", Some(free as i64), tier)
         }
@@ -2294,9 +2339,10 @@ mod tests {
         assert!(vram.used <= vram.budget.unwrap());
         assert!(vram.budget.unwrap() - vram.used < MIB);
         assert!(x.in_vram > 7 * GIB, "{x:?}");
-        // 56.2 GiB of experts: about 8.2 in VRAM and 30.4 in a 32 GiB RAM
-        // budget leave about 17.7 GiB on the SSD. It loads, slower.
-        assert!(x.on_ssd > 16 * GIB && x.on_ssd < 19 * GIB, "{x:?}");
+        // 56.2 GiB of experts: about 7.4 in VRAM and 29.3 in a 32 GiB RAM
+        // budget (less the step record) leave about 19.5 GiB on the SSD. It
+        // loads, slower.
+        assert!(x.on_ssd > 18 * GIB && x.on_ssd < 21 * GIB, "{x:?}");
         assert_eq!(e.status, "tight");
         // Most of the context is in RAM, ahead of the expert tier.
         assert!(x.context_in_ram > x.context_in_vram);
@@ -2361,6 +2407,44 @@ mod tests {
         assert!(e.headline.contains("RAM"), "{}", e.headline);
         let fit = e.context.unwrap().max_fit.unwrap();
         assert!(fit < 131_072 && fit > 20_000, "{fit}");
+    }
+
+    /// Flash-Next on a card with `free_gib` free, nothing else using it.
+    fn flash_on_card(free_gib: f64, context: u64, ram: u64) -> Estimate {
+        let facts = flash_next();
+        let inputs = flash_inputs(context, ram);
+        let parts = formula(&facts, &inputs);
+        let usable = 16376 - 381;
+        let others = usable - (free_gib * 1024.0) as u64;
+        let mut machine = env(vec![rtx4080(others * MIB, 0)], None);
+        machine.host.ram_available = 60 * GIB;
+        estimate_moe(Value::Null, &facts, &inputs, &parts, &machine, Vec::new())
+    }
+
+    fn ram_floor(e: &Estimate) -> u64 {
+        let ram = e.ram.as_ref().unwrap();
+        ram.segments
+            .iter()
+            .find(|s| s.label == "Expert tier floor")
+            .map_or(0, |s| s.bytes)
+    }
+
+    #[test]
+    fn the_expert_tier_keeps_what_a_step_needs_beyond_vram() {
+        // Ares keeps 88 slots a layer (8 rows of 10 experts and 8 free) in
+        // VRAM and RAM together. A full 16 GB card holds about half of them in
+        // VRAM; a 12 GB card few, so RAM keeps more than 7 GiB of experts the
+        // context cannot have. Seen with the UD-IQ3_XXS and UD-Q3_K_XL quants
+        // and a 9G budget: 507 "the tier of experts as small as it goes".
+        let full = flash_on_card(14.3, 131_072, 32 * GIB);
+        let small = flash_on_card(10.8, 131_072, 32 * GIB);
+        assert!(ram_floor(&full) < 6 * GIB, "{}", ram_floor(&full));
+        assert!(ram_floor(&small) > 7 * GIB, "{}", ram_floor(&small));
+        // So 9G does not run it on the 12 GB card, 16G does.
+        let tight = flash_on_card(10.8, 131_072, 9 * GIB);
+        assert_eq!(tight.status, "over", "{}", tight.headline);
+        assert!(tight.headline.contains("RAM"), "{}", tight.headline);
+        assert_ne!(flash_on_card(10.8, 131_072, 16 * GIB).status, "over");
     }
 
     fn measured_inputs() -> Inputs {

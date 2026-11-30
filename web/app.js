@@ -2796,7 +2796,7 @@ function tuningCardHtml() {
           ${field('Context lengths', '<input id="tune-contexts" placeholder="as saved, e.g. 65536, 98304">', 'Tokens of context to try, separated by commas.', '')}
           ${field('Parallel requests', '<input id="tune-parallel" placeholder="as saved, e.g. 1, 2">', 'Numbers of parallel requests to try.', '')}` : `
           ${field('Goal', '<select id="tune-objective"><option value="balanced" selected>Balanced</option><option value="context">Longest context</option><option value="speed">Fastest</option></select>', 'What the best settings are best at.', 'Balanced weighs writing speed most, then reading speed, context and steadiness. Longest context finds the most context that loads. Fastest keeps the context and tries what makes replies quicker.')}
-          ${field('Most loads', '<input id="tune-loads" type="number" min="2" max="12" step="1" value="8">', 'How many settings it may load, each a minute or two.', 'It starts from the estimate and narrows the context with the room Ares reports, then tries the drafter on and off; on Flash-Next, the RAM budget.')}`}
+          ${field('Most loads', '<input id="tune-loads" type="number" min="2" max="16" step="1" value="12">', 'How many settings it may load, each a minute or two.', 'It starts from the estimate and narrows the context with the room Ares reports, then tries the drafter on and off, then larger micro-batches, which read prompts faster for some context; on Flash-Next also the RAM budget.')}`}
           ${field('Repeats', `<input id="tune-repeats" type="number" min="1" max="5" step="1" value="${state.tuneMode === 'list' ? 1 : 3}">`, 'Times each load is timed; the middle value counts.', '')}
           ${field('Measure speed', '<label class="check"><input id="tune-bench" type="checkbox" checked> Time replies on each load</label>', 'A prompt that fills part of the context, then a 128-token reply.', '')}
           ${field('Prompt fill', '<div class="input-row"><input id="tune-fill" type="number" min="1" max="90" step="1" value="25"><span class="muted">% of the context</span></div>', 'How much of each context the test prompt fills, so reading a long prompt is timed too.', 'Within what one request may hold: with parallel requests the context is shared.')}
@@ -2825,7 +2825,7 @@ function tuningCandidates() {
   };
   expand('context', contexts);
   expand('parallel', parallels);
-  if (candidates.length > 12) throw new Error(`That is ${candidates.length} combinations; at most 12 per run.`);
+  if (candidates.length > 16) throw new Error(`That is ${candidates.length} combinations; at most 16 per run.`);
   return candidates.length === 1 && !Object.keys(candidates[0]).length ? [] : candidates;
 }
 
@@ -2837,7 +2837,7 @@ async function startTuning() {
   if (!search) {
     try { candidates = tuningCandidates(); } catch (error) { toast(error.message, 'error'); return; }
   }
-  const loads = search ? Math.min(12, Math.max(2, Number($('#tune-loads')?.value) || 8)) : Math.max(1, candidates.length);
+  const loads = search ? Math.min(16, Math.max(2, Number($("#tune-loads")?.value) || 12)) : Math.max(1, candidates.length);
   const question = search
     ? `Find the best settings for "${id}"? Easy-Ares loads it up to ${loads} times with settings it chooses. Ares stops serving while this runs (clients get "503, try again"), for about ${loads}–${loads * 2} minutes, and is put back afterwards. The best result can then become a new configuration; this one is not changed.`
     : `Load "${id}" ${loads === 1 ? 'once' : `${loads} times`} to measure it? Ares stops serving while this runs (clients get "503, try again") and is put back afterwards. Each load can take a minute or more.`;

@@ -47,8 +47,9 @@ How to use every page is in the [dashboard guide](docs/dashboard.md).
   fits, drafter, image projector, prompt cache and, for Flash-Next, the RAM
   budget. Each field says why, and resets to it. Sampling and chat settings
   are never touched.
-- **Auto-tune** — finds the longest context that really loads and whether
-  the drafter pays, on the real Ares, times each setting cold and warm,
+- **Auto-tune** — finds the longest context that really loads, whether
+  the drafter pays and whether a larger micro-batch reads faster, on the
+  real Ares, times each setting cold and warm,
   ranks them for your goal and turns the best into a new configuration;
   later recommendations use what it measured. Ares is put back afterwards.
 - **Sampling templates** — the settings a model's makers recommend per mode,
