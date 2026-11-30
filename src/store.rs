@@ -243,6 +243,8 @@ pub struct AresServerSettings {
     pub timeout: u64,
     pub allowed_hosts: String,
     pub cors_origins: String,
+    /// `--backend`: `cuda`, `vulkan`, or empty for Ares to choose.
+    pub backend: String,
 }
 
 impl Default for AresServerSettings {
@@ -253,6 +255,7 @@ impl Default for AresServerSettings {
             timeout: 600,
             allowed_hosts: String::new(),
             cors_origins: String::new(),
+            backend: String::new(),
         }
     }
 }

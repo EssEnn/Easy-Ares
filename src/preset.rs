@@ -233,6 +233,10 @@ pub fn build_args(
         args.push("--cors-origins".into());
         args.push(data.ares.server.cors_origins.trim().into());
     }
+    if !data.ares.server.backend.trim().is_empty() {
+        args.push("--backend".into());
+        args.push(data.ares.server.backend.trim().into());
+    }
     let format = if data.ares.log.format == "text" {
         "text"
     } else {
@@ -273,6 +277,10 @@ pub static MANAGED_FLAGS: &[&str] = &[
     "--api-key-file",
     "--allowed-hosts",
     "--cors-origins",
+    "--backend",
+    "--self-check",
+    "--self-check-models",
+    "--self-check-out",
     "--log-format",
     "--log-file",
     "--log-text",
@@ -387,5 +395,32 @@ mod tests {
         let mut data = data();
         data.ares.extra_args.push("--port".into());
         assert!(build_args(&data, std::path::Path::new("/tmp/preset.ini"), None).is_err());
+    }
+
+    #[test]
+    fn the_backend_is_an_argument_only_when_chosen() {
+        let mut data = data();
+        let path = std::path::Path::new("/tmp/preset.ini");
+        assert!(
+            !build_args(&data, path, None)
+                .unwrap()
+                .contains(&"--backend".to_owned())
+        );
+        data.ares.server.backend = "vulkan".into();
+        let args = build_args(&data, path, None).unwrap();
+        assert!(args.windows(2).any(|w| w == ["--backend", "vulkan"]));
+    }
+
+    #[test]
+    fn a_self_check_cannot_be_started_through_extra_arguments() {
+        // Ares would check the machine instead of serving.
+        for flag in ["--self-check", "--self-check=quick", "--backend"] {
+            let mut data = data();
+            data.ares.extra_args.push(flag.into());
+            assert!(
+                build_args(&data, std::path::Path::new("/tmp/preset.ini"), None).is_err(),
+                "{flag}"
+            );
+        }
     }
 }

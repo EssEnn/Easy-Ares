@@ -511,6 +511,39 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Text inserted when the thinking budget runs out.",
         "Only used with a thinking budget."
     ),
+    opt!(
+        "reasoning-loop-tokens",
+        "--reasoning-loop-tokens",
+        "Loop guard length",
+        "Thinking",
+        Model,
+        Number,
+        "512",
+        "Ends the thinking when its last this many tokens go round one cycle.",
+        "The thinking ends as a spent budget ends it, and the answer follows. At least twice the loop guard cycle; 0 looks for no loop. A request's own reasoning_loop_tokens overrides it."
+    ),
+    opt!(
+        "reasoning-loop-period",
+        "--reasoning-loop-period",
+        "Loop guard cycle",
+        "Thinking",
+        Model,
+        Number,
+        "64",
+        "The longest cycle, in tokens, that the loop guard counts as a loop.",
+        "1 to 1024, and at most half the loop guard length."
+    ),
+    opt!(
+        "reasoning-loop-passages",
+        "--reasoning-loop-passages",
+        "Repeated passages",
+        "Thinking",
+        Model,
+        Float,
+        "off",
+        "Ends the thinking when much of it repeats passages it already wrote.",
+        "The share, 0 to 1, of the thinking's last 1024 tokens that lies in passages of 16 tokens written three times or more; 0 is off. It catches longer or changing loops, but repeated code, tables or lists count too, so it is off unless set: 0.5 leaves a thinking that quotes itself."
+    ),
     // Sampling defaults.
     basic!(opt!(
         "temperature",
@@ -799,6 +832,17 @@ pub static OPTIONS: &[OptionSpec] = &[
         "The most tokens any reply may have, even if the request asks for more.",
         "A request that asks for more is capped, and the response header x-ares-max-tokens-limit says so. A request with no limit gets the default reply limit, or this. Must not be below the default reply limit."
     ),
+    opt!(
+        "repeat-run-tokens",
+        "--repeat-run-tokens",
+        "Repeat guard",
+        "Reply length",
+        Model,
+        Number,
+        "256",
+        "Ends a reply when one token comes this many times in a row.",
+        "The reply ends as a token limit ends it. 0 looks for none. A request's own repeat_run_tokens overrides it."
+    ),
     // Server-wide options. They are edited in Settings and shown read-only on
     // the configuration page.
     opt!(
@@ -921,6 +965,17 @@ pub static OPTIONS: &[OptionSpec] = &[
         "no limit",
         "The most VRAM Ares may use on each GPU, for all models together.",
         "One size for every GPU (10G) or one per GPU (0:10G,1:11G). Without a limit, Ares leaves some memory free on a GPU that drives a display or that other programs use. A configuration can set an exclusive limit instead."
+    ),
+    select!(
+        "backend",
+        "--backend",
+        "GPU backend",
+        "Server",
+        Server,
+        "CUDA where there is an NVIDIA GPU this build runs, else Vulkan",
+        "How Ares runs the GPUs: CUDA for NVIDIA cards, Vulkan for others.",
+        "Vulkan runs one device and the 27B-class models only, without images so far, and takes no VRAM limit. Leave it empty unless Ares picks the wrong one.",
+        ["cuda", "vulkan"]
     ),
 ];
 
@@ -1085,7 +1140,18 @@ pub fn validate_value(key: &str, value: &Value) -> Result<(), String> {
             }
         }
     }
-    _ = key;
+    match key {
+        "reasoning-loop-period" if !value.as_u64().is_some_and(|n| (1..=1024).contains(&n)) => {
+            return Err("must be from 1 to 1024".into());
+        }
+        "reasoning-loop-tokens" | "repeat-run-tokens" if value.as_u64().is_none() => {
+            return Err("must be 0 or more".into());
+        }
+        "reasoning-loop-passages" if !value.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)) => {
+            return Err("must be from 0 to 1".into());
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -1339,5 +1405,19 @@ OPTIONS:
         assert!(validate_value("split", &serde_json::json!("diagonal")).is_err());
         assert!(validate_value("ram", &serde_json::json!("24G")).is_ok());
         assert!(validate_value("chat-var", &serde_json::json!(["a=b", "c=d"])).is_ok());
+    }
+
+    #[test]
+    fn the_loop_guards_keep_to_ares_ranges() {
+        use serde_json::json;
+        assert!(validate_value("reasoning-loop-period", &json!(64)).is_ok());
+        assert!(validate_value("reasoning-loop-period", &json!(0)).is_err());
+        assert!(validate_value("reasoning-loop-period", &json!(2048)).is_err());
+        assert!(validate_value("reasoning-loop-tokens", &json!(0)).is_ok());
+        assert!(validate_value("repeat-run-tokens", &json!(-1)).is_err());
+        assert!(validate_value("reasoning-loop-passages", &json!(0.5)).is_ok());
+        assert!(validate_value("reasoning-loop-passages", &json!(1.5)).is_err());
+        assert!(validate_value("backend", &json!("vulkan")).is_ok());
+        assert!(validate_value("backend", &json!("rocm")).is_err());
     }
 }

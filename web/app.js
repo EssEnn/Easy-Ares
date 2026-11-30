@@ -1707,6 +1707,7 @@ function serverOptionsHtml() {
     'log-file': ares.log?.file || '',
     'log-text': ares.log?.text ? 'on' : 'off',
     vram: server.vram || '',
+    backend: server.backend || '',
   };
   return state.options
     .filter((spec) => spec.scope === 'server')
@@ -2269,6 +2270,7 @@ async function renderSettingsPage() {
         <div class="form-grid">
           ${field('RAM limit', `<input id="set-ram-limit" value="${esc(aresServer.ram_limit || '')}" placeholder="all the machine has">`, 'The most RAM Ares may use, for all models together.', withEffect('A size such as 48G. A configuration\'s RAM budget is its share of this. Without a limit Ares uses what the machine has free and gives memory back when other programs need it.', 'Ares restart'))}
           ${specField('vram', `<input id="set-vram" value="${esc(aresServer.vram || '')}" placeholder="no limit">`)}
+          ${specField('backend', `<select id="set-backend">${[['', 'Ares chooses'], ['cuda', 'CUDA'], ['vulkan', 'Vulkan']].map(([value, label]) => `<option value="${value}"${(aresServer.backend || '') === value ? ' selected' : ''}>${label}</option>`).join('')}</select>`)}
         </div>
       </div>
 
@@ -2438,6 +2440,7 @@ async function saveSettings(event) {
         timeout: Number($('#set-timeout').value) || 600,
         allowed_hosts: $('#set-allowed-hosts').value.trim(),
         cors_origins: $('#set-cors-origins').value.trim(),
+        backend: $('#set-backend').value,
       },
       startup_timeout_seconds: Number($('#set-startup-timeout').value) || 30,
       graceful_stop_seconds: Number($('#set-graceful-stop').value) || 60,

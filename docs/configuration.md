@@ -58,6 +58,7 @@ vram = ""                         # global VRAM cap; empty = no cap
 timeout = 600
 allowed_hosts = ""                # only for clients that reach Ares directly
 cors_origins = ""                 # also applies through the public API
+backend = ""                      # cuda | vulkan; empty = Ares chooses
 
 [models]
 directories = ["~/models", "/models"]

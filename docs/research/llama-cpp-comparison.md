@@ -83,3 +83,25 @@ The scripts are outside the repository, in `~/.cache/easy-ares-test/llama`:
 `run.sh` (start llama-server; `works` also serves one 2K prompt), `bench.sh`
 (the client), `gen.sh` (the prompts), `llama-matrix.sh`, `llama-tune.sh`,
 and `ares-matrix.sh`.
+
+## Ares 192928b against 0a8ffef
+
+Ares `192928b` (2026-11-30: the 27B's steps as CUDA graphs, the loop guard's
+options, the self-check, Vulkan) against `0a8ffef`, run one after the other
+with the owner's configuration at 90,112 tokens, the image projector loaded,
+through the build store's switch:
+
+| | 0a8ffef | 192928b |
+|---|---|---|
+| Reading, 22K prompt | 1,609 tok/s (13.7 s) | 1,611 tok/s (13.7 s) |
+| Reading, 16K prompt | 1,610 tok/s | 1,598 tok/s |
+| Writing with MTP, 22K prompt | 116 tok/s (91–120) | 119 tok/s (97–124) |
+| Writing with MTP, 16K prompt | 128 tok/s (118–131) | 120 tok/s (112–129) |
+| Next turn, first token | 0.14–0.24 s | 0.14–0.19 s |
+| An image (1,024 tokens) and 256 tokens out | 2.50 s | 2.48 s |
+| VRAM in use (card total) | 15,372 MiB | 15,414 MiB (+42) |
+
+The new build is as fast as the old one here: every difference is inside
+the spread between runs. The CUDA graphs save under 1 ms a step by Ares' own
+measurement (24.8 to 23.9 ms at 1,000 cells without drafts), about 4 %,
+which the drafter's variation hides; they cost about 30 MiB of VRAM, as seen.

@@ -7,14 +7,14 @@ changes.
 ## Tested surface
 
 Developed against Ares `main` at commit
-`0a8ffef5ddc7a62fef52bd97e0b83668f7b2d6bd` (2026-11-28).
+`192928b85a6bb0446422dcb7517733395000fdc9` (2026-11-30); `0a8ffef` (2026-11-28) before it.
 
 Ares has no release. Treat this as a snapshot, not a version guarantee.
 
 | Area | What Easy-Ares uses |
 |---|---|
 | Binary | `ares --version` output, exit behavior, PATH/absolute path resolution |
-| Startup | `--models-preset`, `--host`, `--port`, `--timeout`, `--ram`, `--vram`, `--api-key`, `--allowed-hosts`, `--cors-origins`, `--log-format`, `--log-file`, `--log-text` |
+| Startup | `--models-preset`, `--host`, `--port`, `--timeout`, `--ram`, `--vram`, `--api-key`, `--allowed-hosts`, `--cors-origins`, `--backend`, `--log-format`, `--log-file`, `--log-text`. `--self-check` and its options are refused in extra arguments: Ares would check the machine instead of serving |
 | Preset | INI sections; `model`, `aliases`, `load-on-startup`, `idle-unload`; all model-scoped options |
 | Model state | `GET /v1/models`, `GET /models/sse`, `POST /models/load`, `POST /models/unload` |
 | Runtime | `GET /health`, `GET /props`, `GET /metrics?model=<id>` |

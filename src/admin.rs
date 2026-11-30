@@ -1024,6 +1024,24 @@ async fn put_settings(
     {
         return json_error(StatusCode::BAD_REQUEST, "vram must be a size such as 10G");
     }
+    match payload.ares.server.backend.trim() {
+        "" | "cuda" => {}
+        "vulkan" if !payload.ares.server.vram.trim().is_empty() => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "vram is for CUDA devices: Ares refuses a load on the Vulkan backend with a VRAM limit; clear it or choose CUDA",
+            );
+        }
+        "vulkan" => {}
+        other => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "backend '{other}' is not one Ares has: cuda, vulkan, or empty for Ares to choose"
+                ),
+            );
+        }
+    }
     if payload.ares.binary.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "Ares binary is required");
     }
@@ -1059,6 +1077,7 @@ async fn put_settings(
         || old.ares.env != payload.ares.env
         || old.ares.server.ram_limit != payload.ares.server.ram_limit
         || old.ares.server.vram != payload.ares.server.vram
+        || old.ares.server.backend != payload.ares.server.backend
         || old.ares.server.timeout != payload.ares.server.timeout
         || old.server.api_key != server.api_key;
     let listen_changed = old.server.listen != server.listen;

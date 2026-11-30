@@ -541,6 +541,26 @@ mod tests {
     }
 
     #[test]
+    fn the_help_of_192928b_parses_with_its_new_options() {
+        let caps = parse_help(include_str!("../tests/fixtures/ares-help/192928b.txt"));
+        assert!(caps.parse_warnings.is_empty(), "{:?}", caps.parse_warnings);
+        for option in [
+            "--backend",
+            "--reasoning-loop-tokens",
+            "--reasoning-loop-period",
+            "--reasoning-loop-passages",
+            "--repeat-run-tokens",
+        ] {
+            assert!(caps.accepts(option), "{option}");
+        }
+        // Everything 0a8ffef took is still there.
+        let old = parse_help(HELP);
+        for name in old.flags.keys() {
+            assert!(caps.flags.contains_key(name), "{name} is gone");
+        }
+    }
+
+    #[test]
     fn the_real_help_parses_without_warnings() {
         let caps = parse_help(HELP);
         assert!(caps.parse_warnings.is_empty(), "{:?}", caps.parse_warnings);

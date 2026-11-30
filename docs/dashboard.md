@@ -328,7 +328,7 @@ effect.
 |---|---|
 | **Ares program** | The `ares` path, its working folder, extra arguments and environment |
 | **Ares builds** | The Ares builds kept to run and switch between |
-| **Memory limits** | The RAM and VRAM limits for Ares as a whole |
+| **Memory limits** | The RAM and VRAM limits for Ares as a whole, and the GPU backend (CUDA or Vulkan; empty lets Ares choose, and Vulkan takes no VRAM limit) |
 | **Ares network** | The private address Easy-Ares uses for Ares, client timeout, CORS and host names |
 | **Logging** | Ares log level, format and file; prompts and replies are not logged unless you turn it on |
 | **Ares process** | Start with Easy-Ares, load the active model, timeouts and crash restarts |
