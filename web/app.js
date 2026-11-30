@@ -951,7 +951,6 @@ function configEditorHtml(config) {
       </span>
     </div>
     <div id="recommend-notes">${recommendNotesHtml()}</div>
-    <div id="sampling-templates">${samplingTemplatesHtml()}</div>
     <div class="card">
       <h2>Identity</h2>
       <div class="form-grid">
@@ -1350,7 +1349,10 @@ function optionsHtml(config) {
     const basic = items.filter((spec) => !spec.advanced).length;
     const advanced = items.length - basic;
     const advancedSet = items.filter((spec) => spec.advanced && optionIsSet(config.options?.[spec.key])).length;
-    const onlyAdvanced = basic === 0 && advancedSet === 0;
+    // The model's sampling templates sit at the top of the sampling group,
+    // which then always shows.
+    const templates = group === SAMPLING_GROUP;
+    const onlyAdvanced = basic === 0 && advancedSet === 0 && !(templates && hasTemplates());
     const counts = advanced
       ? `${plural(items.length, 'setting')} · ${advanced} advanced`
       : plural(items.length, 'setting');
@@ -1359,6 +1361,7 @@ function optionsHtml(config) {
       <details open>
         <summary><h2>${esc(group)}</h2><span class="muted small">${esc(counts)}</span></summary>
         ${note ? `<p class="group-note muted small">${esc(note)}</p>` : ''}
+        ${templates ? `<div id="sampling-templates">${samplingTemplatesHtml()}</div>` : ''}
         <div class="option-list">
           ${items.map((spec) => optionRow(spec, config)).join('')}
         </div>
@@ -2983,7 +2986,15 @@ document.addEventListener('click', (event) => {
 // ---------------------------------------------------------------------------
 // Sampling templates: the makers' recommended settings per mode
 
+// The option group the templates belong to (`src/options.rs`).
+const SAMPLING_GROUP = 'Sampling defaults';
+
 const templateCache = new Map();
+
+function hasTemplates() {
+  const info = state.samplingTemplates;
+  return !!(info && info.model === state.configDraft?.model && info.list.length);
+}
 
 async function templatesFor(model) {
   if (!model) return [];
@@ -3007,6 +3018,8 @@ async function loadSamplingTemplates() {
   if (box) {
     box.innerHTML = samplingTemplatesHtml();
     bindSamplingTemplates();
+    // The group may have rendered hidden before the templates were known.
+    if (hasTemplates()) box.closest('.option-group')?.classList.remove('only-advanced');
   }
 }
 
@@ -3018,8 +3031,8 @@ function templateInUse(template) {
 function samplingTemplatesHtml() {
   const info = state.samplingTemplates;
   if (!info || info.model !== state.configDraft?.model || !info.list.length) return '';
-  return `<div class="card sampling-templates">
-    <div class="section-label"><h3>Sampling templates</h3><span class="muted small">${esc(info.list[0].source)}</span></div>
+  return `<div class="sampling-templates">
+    <div class="section-label"><h3>Templates</h3><span class="muted small">${esc(info.list[0].source)}; one click fills the settings below</span></div>
     <div class="tier-cards">${info.list.map((t) => {
       const used = templateInUse(t);
       const values = t.options.map(([k, v]) => `${k} ${v}`).join(' · ');

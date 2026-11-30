@@ -144,8 +144,10 @@ Ares build. **Read again** after changing hardware or Ares.
 
 ![Sampling templates of the Qwen3.8 27B](assets/templates.jpg)
 
-For models whose makers publish recommended settings, **Sampling templates**
-(above the settings) offers them as buttons. The Qwen3.8 27B has two:
+For models whose makers publish recommended settings, **Templates** at the
+top of the **Sampling defaults** settings offers them as buttons; the group
+is shown in the Everyday view too when the model has templates. The
+Qwen3.8 27B has two:
 
 | Template | Thinking | temperature | top-p | top-k | min-p | presence penalty | repeat penalty |
 |---|---|---|---|---|---|---|---|

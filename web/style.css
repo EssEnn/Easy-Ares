@@ -490,3 +490,4 @@ html[data-density="compact"] .topbar { padding-top: 14px; padding-bottom: 8px; }
 #start-tuning { margin-top: 10px; }
 .tuning-table tr.winner td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 #tuning-card .segmented { margin: 8px 0 4px; }
+.option-group .sampling-templates { margin: 10px 0 18px; }
