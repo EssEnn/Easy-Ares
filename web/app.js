@@ -212,7 +212,7 @@ function shell() {
           </div>
           <div class="top-actions">
             <div id="page-actions" class="page-actions"></div>
-            <button id="refresh" class="ghost" title="Reload status from Easy-Ares">Refresh</button>
+            <button id="refresh" class="ghost" title="Reload status from Easy-Ares; on Configurations, scan the model folders again">Refresh</button>
           </div>
         </header>
         <div id="setup-banner"></div>
@@ -273,6 +273,7 @@ async function refreshAll() {
     }
     updateSideStatus();
     if (state.page === '/' && state.stats) render();
+    if (state.page === '/configs') await rescanModels();
   } catch (error) {
     toast(error.message, 'error');
   }
@@ -845,6 +846,29 @@ function renderConfigsPage() {
   renderConfigs();
 }
 
+function modelSelectOptions(models, selected) {
+  return `<option value="">All models</option>${models.map((m) => `<option value="${esc(m.path)}" ${samePath(m.path, selected) ? 'selected' : ''}>${esc(m.name)} ${m.quant ? `· ${esc(m.quant)}` : ''}${m.context_length ? ` · ${m.context_length}` : ''}</option>`).join('')}`;
+}
+
+function modelPathOptions() {
+  return state.models.map((m) => `<option value="${esc(m.path)}">${esc(m.name)}</option>`).join('');
+}
+
+// Scan the model folders again and update the model lists in place, so a
+// model added to a folder shows up without losing unsaved edits.
+async function rescanModels() {
+  const scan = await api('/_easy/api/v1/models/scan');
+  const before = state.models.length;
+  state.models = scan.models || [];
+  const select = $('#model-select');
+  if (!select) { renderConfigs(); return; }
+  select.innerHTML = modelSelectOptions(state.models.filter((m) => m.kind === 'model'), state.selectedModel || '');
+  const paths = $('#model-paths');
+  if (paths) paths.innerHTML = modelPathOptions();
+  const added = state.models.length - before;
+  toast(added > 0 ? `Found ${plural(added, 'new model file')}` : 'Model folders scanned', 'success');
+}
+
 function renderConfigs() {
   const view = $('#view');
   if (!view) return;
@@ -866,8 +890,7 @@ function renderConfigs() {
     <div class="config-toolbar">
       <label class="field inline"><span>Model</span>
         <select id="model-select">
-          <option value="">All models</option>
-          ${models.map((m) => `<option value="${esc(m.path)}" ${samePath(m.path, selectedModel) ? 'selected' : ''}>${esc(m.name)} ${m.quant ? `· ${esc(m.quant)}` : ''}${m.context_length ? ` · ${m.context_length}` : ''}</option>`).join('')}
+          ${modelSelectOptions(models, selectedModel)}
         </select>
       </label>
       <label class="field inline"><span>Configuration</span>
@@ -988,7 +1011,7 @@ function configEditorHtml(config) {
       <div class="form-grid">
         ${field('Config id', `<input id="cfg-id" value="${esc(config.id)}" ${state.configIsNew ? '' : 'readonly'}>`, 'The model name clients send in their requests.', 'Letters, digits, ".", "_" and "-". It cannot be changed once the configuration is created; duplicate the configuration to get a new id.')}
         ${field('Display name', `<input id="cfg-name" value="${esc(config.name)}">`, 'A name for this dashboard only; clients never see it.', 'Takes effect when you save.')}
-        ${specField('model', `<input id="cfg-model" list="model-paths" value="${esc(config.model)}"><datalist id="model-paths">${state.models.map((m) => `<option value="${esc(m.path)}">${esc(m.name)}</option>`).join('')}</datalist>`)}
+        ${specField('model', `<input id="cfg-model" list="model-paths" value="${esc(config.model)}"><datalist id="model-paths">${modelPathOptions()}</datalist>`)}
         ${field('Favorite', `<label class="check"><input id="cfg-favorite" type="checkbox" ${config.favorite ? 'checked' : ''}> Offer to clients</label>`, 'Favorites are the models clients see in /v1/models, once applied.', 'Only favorite configurations are listed in the public /v1/models. Takes effect when you save, without restarting Ares.')}
         ${specField('aliases', `<input id="cfg-aliases" value="${esc((config.aliases || []).join(', '))}" placeholder="none">`, identityClass('aliases', config))}
         ${specField('load-on-startup', `<select id="cfg-load-on-startup"><option value="false" ${!config.load_on_startup ? 'selected' : ''}>No</option><option value="true" ${config.load_on_startup ? 'selected' : ''}>Yes</option></select>`, identityClass('load-on-startup', config))}
