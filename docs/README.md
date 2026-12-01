@@ -1,5 +1,9 @@
 # Easy-Ares documentation
 
+**To install and use Easy-Ares, follow [Get started](../README.md#get-started)
+in the README.** It goes from building Ares to a first answer in eight steps.
+This page lists the rest of the documentation.
+
 | Document | Read it for |
 |---|---|
 | [Dashboard guide](dashboard.md) | How to use the Overview, Configurations, Settings and Logs pages, recommended settings and undo |

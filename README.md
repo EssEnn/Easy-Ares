@@ -1,317 +1,208 @@
 # Easy-Ares
 
-A Rust supervisor, configuration manager and OpenAI-compatible gateway for the
-[Ares](https://github.com/prometheion/ares) inference server.
+Easy-Ares runs the [Ares](https://github.com/prometheion/ares) inference
+server for you. You pick a model and its settings in a web dashboard;
+Easy-Ares starts Ares with them, checks that it came up, and serves the
+models to any OpenAI or Anthropic client on one address.
 
-Easy-Ares owns the public port, runs Ares as a supervised child process, keeps
-named model configurations on disk, and exposes favorites through
-`GET /v1/models`. It also serves a live dashboard with model, cache, throughput
-and GPU statistics.
-
-> **Status: pre-release.** Ares itself is experimental and has no release. The
-> two projects are developed against each other, not against a stable contract.
-> Easy-Ares isolates the moving Ares surface behind a small adapter, but expect
-> changes.
+> **Status: pre-release.** Ares is experimental and has no release. The two
+> projects are developed against each other, so expect changes.
 
 ![Easy-Ares Overview: what Ares is serving, speed, and GPU and RAM use](docs/assets/dashboard.jpg)
 
-![Configuration editor with the live memory fit](docs/assets/configurations.jpg)
+## Get started
 
-How to use every page is in the [dashboard guide](docs/dashboard.md).
+### 1. What you need
 
-## What it does
+- Linux.
+- An NVIDIA RTX 30 or RTX 40 card. Other GPUs only run some models through
+  Vulkan; see Ares' own docs.
+- Rust 1.95 or newer: <https://rustup.rs>.
+- To build Ares: the CUDA toolkit 13 or newer and `glslc` 2024 or newer. The
+  [Ares quickstart](https://github.com/prometheion/ares/blob/main/docs/user/quickstart.md)
+  lists them and how to install them.
+- A model as a GGUF file, such as `Qwen3.8-27B-UD-Q4_K_S.gguf`.
 
-- **Supervised Ares** — starts, health-checks, restarts and gracefully stops
-  Ares; captures its logs; applies configuration changes with rollback.
-- **Named configurations** — every model-scoped Ares option lives on that
-  configuration, including per-model RAM, prompt-cache, scheduling and sampling
-  settings. There are no hidden global model defaults.
-- **Favorites as models** — only favorited configurations appear in the public
-  `/v1/models`, and each one can be selected by an ordinary OpenAI or Anthropic
-  client.
-- **Live gateway** — proxies `/v1/chat/completions`, `/v1/completions`,
-  `/v1/messages`, `/v1/responses`, `/props`, `/tokenize`, `/models/*` and
-  streaming responses without buffering.
-- **Live dashboard** — what Ares is serving with its process controls,
-  generation and prompt speed, time to first token, prompt reuse, draft
-  acceptance, GPU memory split between Ares and other programs, GPU load,
-  temperature and power, and RAM. Light and dark themes; works on a phone.
-- **Admin API + SSE** — the dashboard is only a client of the same API that
-  scripts and the MCP server use.
-- **Memory fit** — the configuration editor shows, live, how much VRAM and RAM a
-  configuration needs, what it is for, whether Ares can load it and the largest
-  context that fits, calibrated by what Ares measured at its last load. See
-  [docs/memory.md](docs/memory.md).
-- **Recommended settings** — a new configuration starts from what suits this
-  machine (GPU, RAM, drive, Ares build): K/V format, the most context that
-  fits, drafter, image projector, prompt cache and, for Flash-Next, the RAM
-  budget. Each field says why, and resets to it. Sampling and chat settings
-  are never touched.
-- **Auto-tune** — finds the longest context that really loads, whether
-  the drafter pays and whether a larger micro-batch reads faster, on the
-  real Ares, times each setting cold and warm,
-  ranks them for your goal and turns the best into a new configuration;
-  later recommendations use what it measured. Ares is put back afterwards.
-- **Sampling templates** — the settings a model's makers recommend per mode,
-  one click each (Thinking and Instruct for the Qwen3.8 27B); a new
-  configuration starts from the first.
-- **Undo** — undo and redo while editing, the last 20 saved versions of
-  each configuration, a 30-day trash for deleted ones, and undo of the last
-  5 applies.
-- **Keeps Ares builds** — runs Ares from a stored copy, so rebuilding Ares
-  changes nothing until you switch; keeps the last builds to switch back to,
-  and reads the options each build accepts from `ares --help`, hiding and
-  refusing the rest before stopping Ares. Each configuration can stay on a
-  build of its own: a new one stays on the build it was made on, and
-  activating it restarts Ares on that build.
-- **MCP server** — `easy-ares mcp` lets an AI agent check status, edit
-  configurations and apply them over stdio. Access and executable settings stay
-  dashboard-only. See [docs/mcp.md](docs/mcp.md).
-- **Tokenless on localhost** — local admin access needs no token by default.
-  Remote access always requires the admin token.
+Easy-Ares does not build, download or include Ares. You build it once
+yourself (step 2).
 
-## Requirements
-
-Easy-Ares itself builds on any Linux machine with a recent Rust toolchain.
-
-Running Ares needs:
-
-- Linux
-- an NVIDIA Ampere (RTX 30) or Ada (RTX 40) GPU
-- CUDA 13+ and `glslc` to build Ares
-- an Ares binary built from
-  [prometheion/ares](https://github.com/prometheion/ares)
-
-Easy-Ares does **not** build, download or bundle Ares.
-
-## Quick start
+### 2. Build Ares
 
 ```sh
+git clone https://github.com/prometheion/ares
+cd ares
+cargo build --release
+```
+
+The build takes a while. The program is `ares/target/release/ares`.
+
+### 3. Build and start Easy-Ares
+
+```sh
+git clone https://github.com/EssEnn/Easy-Ares
+cd Easy-Ares
 cargo build --release
 ./target/release/easy-ares
 ```
 
-Open <http://127.0.0.1:8080>.
+Open <http://127.0.0.1:8080> in a browser. On this machine the dashboard
+needs no password.
 
-1. Open **Settings → Ares program** and point at your `ares` executable.
-   **Detect** finds it; **Validate** checks `ares --version`. Add your model
-   folders under **Model discovery**, and optionally a **VRAM limit** under
-   **Memory limits**, then **Save settings**.
-2. Open **Configurations**, choose a model and press **New configuration**.
-   It starts with settings recommended for this machine (each says why) and
-   the model's sampling template when it has one, such as Thinking for the
-   Qwen3.8 27B. Pick a starting point (Chat, Coding or Long documents) or
-   adjust the settings; each has a tooltip with its default and when it
-   takes effect.
-3. Check the **Memory fit** panel beside the settings: it shows the VRAM and
-   RAM the configuration needs, whether it fits, and the longest context
-   that does.
-4. Press **Apply & restart**. Easy-Ares writes a preset, starts Ares and waits
-   for `/health`, and rolls back if Ares does not start.
-5. Leave **Favorite** on. Favorites appear in `/v1/models` and can be
-   selected by any OpenAI-compatible client.
-6. Optional: under **Test loads and auto-tune**, press **Find the best
-   settings**. Easy-Ares loads the configuration on Ares with settings it
-   chooses, measures memory and speed, ranks them and offers the best as a
-   new configuration.
+### 4. Tell it where Ares and your models are
 
-The [dashboard guide](docs/dashboard.md) walks through every page.
+In the dashboard, open **Settings**:
+
+1. **Ares program**: press **Detect**, or type the path to
+   `ares/target/release/ares`. **Validate** checks that it runs.
+2. **Model discovery**: add the folders that hold your GGUF files.
+3. **Memory limits** (optional): set a **VRAM limit** to keep some GPU
+   memory for your desktop, such as `14.8G` on a 16 GB card.
+4. Press **Save settings**.
+
+### 5. Make your first configuration
+
+A configuration is one model with its settings, under a name clients use.
+
+1. Open **Configurations**, choose your model in the **Model** list and press
+   **New configuration**. It starts with settings chosen for this machine;
+   each one says why. Sampling comes from the model's recommended settings.
+2. Pick a starting point (**Chat**, **Coding** or **Long documents**) if you
+   like, and change what you want. Every setting has a tooltip.
+3. Check the **Memory fit** panel: it should say **Fits**. It also shows the
+   longest context that fits.
+4. Leave **Favorite** on. Only favorites are offered to clients.
+5. Press **Apply & restart**. Ares restarts with the configuration. If it
+   fails to start, Easy-Ares puts the previous setup back and shows why.
+
+![Configuration editor with the live memory fit](docs/assets/configurations.jpg)
+
+### 6. Use it
+
+Clients talk to Easy-Ares, not to Ares. Use the configuration's id (or one
+of its aliases) as the model name.
 
 ```sh
 curl http://127.0.0.1:8080/v1/models
 
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{
-    "model": "qwen27-fast",
-    "messages": [{"role": "user", "content": "Hello"}],
-    "stream": true
-  }'
+  -d '{"model": "qwen27", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-## How it works
+- **OpenAI clients** (Open WebUI, editors, SDKs): base URL
+  `http://127.0.0.1:8080/v1`, any API key unless you set one in
+  **Settings → Easy-Ares address and access**.
+- **Claude Code and other Anthropic clients:**
+
+  ```sh
+  export ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=unused
+  claude --model qwen27
+  ```
+
+If you have several configurations, name the one you want in the request;
+Ares loads it when needed.
+
+### 7. Optional: find the best settings
+
+On a configuration, under **Test loads and auto-tune**, press **Find the best
+settings**. Easy-Ares tries settings on the real Ares, measures memory and
+speed, and offers the best as a new configuration. Your configuration is not
+changed. Ares is put back afterwards.
+
+### 8. Optional: let an AI agent manage it
+
+`easy-ares mcp` is an MCP server, so an agent can check status, edit
+configurations and apply them. For Claude Code:
+
+```sh
+claude mcp add easy-ares -- /path/to/Easy-Ares/target/release/easy-ares mcp
+```
+
+Other clients and the list of tools: [docs/mcp.md](docs/mcp.md).
+
+## Day to day
+
+- **Keep it running in the background:**
+
+  ```sh
+  setsid nohup ./target/release/easy-ares >> ~/.config/easy-ares/logs/easy-ares.out 2>&1 < /dev/null &
+  ```
+
+  Stopping Easy-Ares (Ctrl+C or `kill` of its pid) stops Ares too. A systemd
+  unit is planned.
+- **Watch it:** the **Overview** page shows speed, GPU and RAM; **Logs**
+  shows Ares' output.
+- **Change a configuration:** edit it and press **Apply & restart**. Renaming
+  and **Favorite** apply without a restart.
+- **Undo:** undo and redo while editing, the last 20 saved versions of each
+  configuration, a 30-day trash, and undo of the last 5 applies.
+- **Update Ares:** pull and rebuild Ares as in step 2. Nothing changes until
+  you choose: **Settings → Ares builds** shows the new build with **Switch to
+  it**, and keeps the old one to switch back to. A configuration can also be
+  kept on a build of its own (its **Ares build** field).
+- **Something is wrong:** run `./target/release/easy-ares doctor`; it checks
+  the Ares program, the GPU, the model folders and every configuration.
+- **Use it from another machine:** set the public address under **Settings →
+  Easy-Ares address and access** and set an API key. The dashboard then asks
+  for the admin token, which `easy-ares token` prints. Do not put it on the
+  internet without both.
+
+The [dashboard guide](docs/dashboard.md) explains every page and button.
+
+## What it does
+
+- **Runs Ares for you**: starts, health-checks, restarts and stops it, keeps
+  its logs, and rolls back a change that makes it fail.
+- **Named configurations**: every model setting Ares has lives on a
+  configuration; there are no hidden global defaults.
+- **One address for clients**: OpenAI chat, completions and Responses, and
+  Anthropic Messages, streamed. `/v1/models` lists the favorites.
+- **Memory fit**: the VRAM and RAM a configuration needs and the longest
+  context that fits, corrected by what Ares measured
+  ([docs/memory.md](docs/memory.md)).
+- **Recommended settings** for your GPU, RAM, drive and Ares build. Sampling
+  and chat settings are never changed for you.
+- **Auto-tune** on the real Ares: longest context, whether the drafter pays,
+  cold and warm speed, ranked for your goal.
+- **Sampling templates**: the settings a model's makers recommend per mode.
+- **Ares builds**: Ares runs from a kept copy, so rebuilding it changes
+  nothing until you switch; the options each build accepts are read from it.
+- **Admin API, live events and MCP**: the dashboard uses the same API as
+  scripts and agents ([docs/admin-api.md](docs/admin-api.md)).
+- **Safe by default**: listens on `127.0.0.1` only; another machine always
+  needs the admin token; prompts are not logged.
+
+## Where your data is
 
 ```text
-Browser / agents / OpenAI clients
-              │
-              ▼
-     Easy-Ares :8080
-     ├─ /                    dashboard (embedded HTML/CSS/JS)
-     ├─ /_easy/api/v1/*      admin API + SSE
-     ├─ /v1/models           generated from favorites
-     └─ /v1/*, /props, ...   streaming reverse proxy
-              │
-              ▼
-     Ares :18000 (child process)
-     ├─ --models-preset <generated preset>
-     ├─ on-demand load/unload
-     └─ CUDA / GPUs
+~/.config/easy-ares/easy-ares.toml   settings and configurations
+~/.config/easy-ares/state/           the Ares preset, history, trash, measurements, tuning reports
+~/.config/easy-ares/logs/            logs
+~/.local/share/easy-ares/builds/     the kept Ares builds
 ```
 
-Ares accepts all model configurations in one preset file. Easy-Ares renders
-that file from its store, starts Ares with it, and proxies API traffic. Ares
-loads a model when a request names it and unloads idle models when room is
-needed, so switching between already-applied configurations does not require a
-restart.
-
-Ares reads its preset only at startup. Adding, removing or editing a
-configuration therefore uses a staged **Apply & restart**:
-
-1. validate all configurations;
-2. render a new preset and compare its hash;
-3. stop Ares gracefully;
-4. install the new preset and start Ares;
-5. roll back automatically if Ares does not become healthy;
-6. preload the selected configuration.
-
-## Configuration model
-
-A configuration is a named, self-contained model + options pair:
-
-```toml
-[[configs]]
-id = "qwen27-fast"
-name = "Qwen 3.8 27B — Q4, 32k"
-model = "/models/Qwen3.8-27B-UD-Q4_K_S.gguf"
-favorite = true
-aliases = ["default"]
-load_on_startup = false
-idle_unload = "30m"
-exclusive_vram = ""
-
-[configs.options]
-context = 32768
-ram = "24G"
-cache = "~/.cache/easy-ares/prompts"
-cache-size = "64G"
-devices = "0"
-split = "single"
-kv = "q5"
-parallel = 4
-drafters = "mtp"
-temperature = 0.6
-top-p = 0.95
-max-tokens = 8192
-```
-
-Everything Ares accepts in a model section is available here. The full catalog,
-including tooltips, defaults and controls, is in `src/options.rs` and is returned
-by `GET /_easy/api/v1/options`.
-
-Global Settings contains only shared/server values: the Ares binary, internal
-and public addresses, total server RAM, global VRAM cap, timeout, access,
-logging, model directories and Easy-Ares behavior.
-
-### Per-model memory
-
-Ares supports per-model `ram`, `cache`, `cache-size`, `queue`,
-`generation-floor` and `watchdog`, so these live on the configuration.
-`vram` is the one server-wide memory cap in Ares. A configuration may set an
-**exclusive VRAM cap**; activating that configuration unloads other models and
-restarts Ares with that cap.
-
-## Security
-
-- Default bind: `127.0.0.1:8080`.
-- Admin auth defaults to **tokenless on loopback**, token required from any
-  non-loopback address.
-- Mutating admin requests require `X-Easy-Ares-Request: 1`, a JSON content type
-  and a same-origin `Origin` when present. This protects tokenless localhost
-  from cross-site request forgery.
-- Host headers are validated for tokenless local requests to prevent DNS
-  rebinding.
-- The public `/v1` API can require an API key. Easy-Ares validates it and
-  injects it upstream; Ares itself stays on loopback.
-- Ares prompt text logging is off by default.
-
-Do not expose the dashboard or Ares to the internet without an API key and
-admin token. For shared machines, set `admin_auth = "token"`.
-
-## Data locations
-
-By default:
-
-```text
-~/.config/easy-ares/easy-ares.toml   settings + configurations
-~/.config/easy-ares/state/preset.ini generated preset currently used by Ares
-~/.config/easy-ares/state/memory-profiles.json  what Ares measured when it loaded each model
-~/.config/easy-ares/state/config-history.jsonl    saved versions of each configuration (last 20)
-~/.config/easy-ares/state/trash.json              deleted configurations (30 days)
-~/.config/easy-ares/state/applied-history.json    presets of the last 5 applies
-~/.config/easy-ares/state/capabilities/         the options each Ares build accepts
-~/.config/easy-ares/state/tuning/               tuning job reports
-~/.config/easy-ares/state/tuning-profiles.json   what tuning measured, used by recommendations
-~/.local/share/easy-ares/builds/                 kept Ares builds; Ares runs from here
-~/.config/easy-ares/logs/            reserved for on-disk logs
-```
-
-Set `EASY_ARES_HOME` or pass `--home` to use another data directory (the
-builds are then kept in `<home>/builds`).
+`--home <dir>` or `EASY_ARES_HOME` uses another folder. The settings file is
+described in [docs/configuration.md](docs/configuration.md).
 
 ## Commands
 
 ```sh
-easy-ares                 # serve the dashboard and gateway
-easy-ares serve
-easy-ares doctor          # binary, GPU, model directories, config checks
+easy-ares                 # start the dashboard and the API (same as: easy-ares serve)
+easy-ares doctor          # check the Ares program, GPU, model folders and configurations
 easy-ares token           # print the admin token
 easy-ares mcp             # MCP server on stdio for AI agents
-easy-ares model-info F    # GGUF metadata and tensor sizes of a model file
+easy-ares model-info F    # what is inside a GGUF file
 ```
 
-## Development and tests
+## More documentation
 
-```sh
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-```
+[docs/README.md](docs/README.md) lists every document: the dashboard guide,
+settings, API, MCP, memory, the measurements, and the design documents.
 
-The integration suite uses a Rust fake-Ares binary, not Python:
-
-```sh
-cargo run --features test-fixture --bin fake-ares -- \
-  --models-preset /tmp/preset.ini --port 18000
-```
-
-There is **no Python in this repository**, its build, its tests or its tooling.
-See `AGENTS.md` and `docs/development.md`.
-
-## Documentation
-
-- [Dashboard guide](docs/dashboard.md)
-- [Architecture](docs/architecture.md)
-- [Configuration](docs/configuration.md)
-- [Admin API](docs/admin-api.md)
-- [MCP server](docs/mcp.md)
-- [Memory estimate](docs/memory.md)
-- [Research: other tuners and dashboards](docs/research/tuners-and-dashboards.md)
-- [Research: memory measurements](docs/research/memory-measurements.md)
-- [Ares compatibility](docs/ares-compatibility.md)
-- [Development](docs/development.md)
-- [Auto-tune and safe defaults — done](docs/auto-tune.md)
-- [Ares builds and config compatibility — Phases A, B and D done, C proposed](docs/ares-builds.md)
-- [Roadmap](docs/roadmap.md)
-- [Handoff](docs/handoff.md)
-- [Agent notes](AGENTS.md)
-
-## Roadmap
-
-Done: build detection (per-build options), kept Ares builds with
-switching, a build per configuration, hardware-aware recommended settings with autofill and reset,
-sampling templates, undo for edits, saves, deletes and applies, and
-auto-tune (test loads, search, ranking, tuned configurations, measured
-profiles).
-
-Next:
-
-- Config compatibility across builds: flag configs a new build breaks and
-  offer migrations ([docs/ares-builds.md](docs/ares-builds.md), Phase C)
-- More detailed request/stream statistics
-- Native packaging and a systemd unit
-
-The full list of remaining work is in [docs/roadmap.md](docs/roadmap.md);
-to take the project over, start with [docs/handoff.md](docs/handoff.md).
+To work on Easy-Ares, read [docs/development.md](docs/development.md) and
+[AGENTS.md](AGENTS.md); to take the project over, start with
+[docs/handoff.md](docs/handoff.md). What is planned next is in
+[docs/roadmap.md](docs/roadmap.md).
 
 ## License
 
