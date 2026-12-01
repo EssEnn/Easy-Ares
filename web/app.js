@@ -812,12 +812,14 @@ function historyLength(series) {
 // Configurations
 
 async function loadConfigs() {
-  const [configs, options, models, settings] = await Promise.all([
+  const [configs, options, models, settings, moved] = await Promise.all([
     api('/_easy/api/v1/configs'),
     api('/_easy/api/v1/options'),
     api('/_easy/api/v1/models/scan'),
     api('/_easy/api/v1/settings'),
+    api('/_easy/api/v1/configs/moved').catch(() => ({ moved: [] })),
   ]);
+  state.moved = moved.moved || [];
   state.configs = configs.configs || [];
   state.configPending = configs.pending;
   state.options = options.options || [];
@@ -865,8 +867,53 @@ async function rescanModels() {
   select.innerHTML = modelSelectOptions(state.models.filter((m) => m.kind === 'model'), state.selectedModel || '');
   const paths = $('#model-paths');
   if (paths) paths.innerHTML = modelPathOptions();
+  const moved = await api('/_easy/api/v1/configs/moved').catch(() => null);
+  if (moved) {
+    state.moved = moved.moved || [];
+    const banner = movedBanner();
+    const old = $('.moved-banner');
+    if (old) old.outerHTML = banner;
+    else if (banner) select.closest('.config-toolbar')?.insertAdjacentHTML('beforebegin', banner);
+    $('#update-moved')?.addEventListener('click', updateMoved);
+  }
   const added = state.models.length - before;
   toast(added > 0 ? `Found ${plural(added, 'new model file')}` : 'Model folders scanned', 'success');
+}
+
+const FILE_FIELD = { model: 'model', mmproj: 'image projector', drafters: 'drafter', 'draft-vocab': 'drafter vocabulary', 'chat-template-file': 'chat template' };
+
+// Configurations naming files that no longer exist (a model moved to another
+// folder), with where each file is now. Apply is refused until they are fixed.
+function movedBanner() {
+  const moved = state.moved || [];
+  if (!moved.length) return '';
+  const configs = new Set(moved.map((m) => m.config)).size;
+  const fixable = moved.filter((m) => m.to).length;
+  const lines = moved.map((m) => {
+    const where = m.to
+      ? `is now <code>${esc(m.to)}</code>`
+      : m.found.length > 1
+        ? `is in ${m.found.length} places in the model folders; choose one in the configuration`
+        : 'was not found in the model folders; choose the file in the configuration or delete it';
+    return `<li><strong>${esc(m.config)}</strong>: ${esc(FILE_FIELD[m.field] || m.field)} <code>${esc(m.from)}</code> ${where}</li>`;
+  }).join('');
+  return `<div class="banner warn moved-banner">
+    <span><strong>Files moved.</strong> ${plural(configs, 'configuration')} ${configs === 1 ? 'names' : 'name'} files that no longer exist, so <strong>Apply &amp; restart</strong> is refused until ${configs === 1 ? 'it is' : 'they are'} fixed.</span>
+    ${fixable ? `<button type="button" class="small primary" id="update-moved">Update ${plural(fixable, 'path')}</button>` : ''}
+    <ul class="moved-list">${lines}</ul>
+  </div>`;
+}
+
+async function updateMoved() {
+  try {
+    const result = await api('/_easy/api/v1/configs/moved', { method: 'POST', body: {} });
+    if (result.updated.includes(state.configDraft?.id)) state.configDraft = null;
+    toast(`Updated ${plural(result.updated.length, 'configuration')}; each one's history can undo it`, 'success');
+    await loadConfigs();
+    renderConfigs();
+  } catch (error) {
+    toast(error.message, 'error');
+  }
 }
 
 function renderConfigs() {
@@ -887,6 +934,7 @@ function renderConfigs() {
       <input id="option-filter" type="search" placeholder="Filter settings" autocomplete="off"></label>` : ''}
     <button id="new-config">New configuration</button>`);
   view.innerHTML = `
+    ${movedBanner()}
     <div class="config-toolbar">
       <label class="field inline"><span>Model</span>
         <select id="model-select">
@@ -1786,6 +1834,7 @@ function bindConfigsPage() {
     state.configIsNew = false;
     renderConfigs();
   });
+  $('#update-moved')?.addEventListener('click', updateMoved);
   $('#new-config')?.addEventListener('click', () => {
     const model = state.models.find((m) => samePath(m.path, state.selectedModel))
       || state.models.find((m) => m.kind === 'model')
@@ -2103,7 +2152,7 @@ document.addEventListener('keydown', (event) => {
 
 const ACTION_LABEL = {
   create: 'created', edit: 'saved', saved: 'saved before history began', favorite: 'favorite changed',
-  copy: 'copied', restore: 'restored', undo: 'undo', recommended: 'recommended settings', reset: 'reset',
+  copy: 'copied', restore: 'restored', 'files moved': 'paths updated after files moved', undo: 'undo', recommended: 'recommended settings', reset: 'reset',
 };
 
 function when(at) {

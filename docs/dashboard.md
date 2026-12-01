@@ -329,6 +329,20 @@ installs the new preset, starts Ares and waits for it to be healthy; if it does
 not start, the previous preset is restored and the log tail is shown. Ares is
 unavailable for the few seconds this takes.
 
+Every apply checks the files of every configuration, so one configuration
+whose model is gone stops all of them; the error names it.
+
+### Moved model files
+
+When you move a model (or its image projector or drafter) to another folder,
+the configurations that use it still name the old path. The Configurations
+page then shows **Files moved** with each missing file and, when the model
+folders hold exactly one file of that name, where it is now.
+**Update paths** points those configurations at the new place, saved as a
+revision each (undo it in the configuration's history). A file found in
+several places, or nowhere, is listed for you to choose in the configuration
+or to delete the configuration. **Refresh** checks again.
+
 ## Settings
 
 ![Settings](assets/settings.jpg)

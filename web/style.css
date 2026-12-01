@@ -491,3 +491,5 @@ html[data-density="compact"] .topbar { padding-top: 14px; padding-bottom: 8px; }
 .tuning-table tr.winner td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 #tuning-card .segmented { margin: 8px 0 4px; }
 .option-group .sampling-templates { margin: 10px 0 18px; }
+.moved-banner { margin-bottom: 14px; }
+.moved-list { flex-basis: 100%; margin: 0; padding-left: 20px; font-size: 13px; overflow-wrap: anywhere; }

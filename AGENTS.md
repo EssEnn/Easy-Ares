@@ -48,6 +48,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/search.rs` | Auto-tune search: next candidate, medians, ranking, measured profiles |
 | `src/hardware.rs` | GPUs, CPU, RAM, storage and the Ares build for recommendations; hardware fingerprint |
 | `src/recommend.rs` | Safe runtime settings per model and machine, with reasons; never sampling or chat |
+| `src/relocate.rs` | Files configurations name that moved, found again by file name in the model folders |
 | `src/sampling.rs` | Built-in sampling templates per model (its makers' recommended settings per mode) |
 | `src/history.rs` | Saved revisions, trash and earlier applies, for undo |
 | `src/supervisor.rs` | Child process lifecycle, health, logs, restart, apply/rollback |

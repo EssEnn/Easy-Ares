@@ -34,6 +34,7 @@ pub fn router() -> Router<AppState> {
             get(get_config).put(update_config).delete(delete_config),
         )
         .route("/configs/estimate", post(estimate_draft))
+        .route("/configs/moved", get(moved_files).post(update_moved_files))
         .route("/configs/recommend", post(recommend_config))
         .route("/sampling/templates", get(sampling_templates))
         .route("/configs/{id}/history", get(config_history))
@@ -512,6 +513,66 @@ async fn update_config(
     }
 }
 
+/// Files configurations name that no longer exist, and where each one is now.
+async fn moved_files(State(state): State<AppState>) -> Response {
+    let data = state.store.snapshot();
+    match tokio::task::spawn_blocking(move || crate::relocate::find(&data)).await {
+        Ok(moved) => Json(json!({ "moved": moved })).into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+/// Points every configuration whose files moved at their new place, when
+/// exactly one file of that name is in the model folders. Each changed
+/// configuration is saved as a revision that can be undone.
+async fn update_moved_files(State(state): State<AppState>) -> Response {
+    let data = state.store.snapshot();
+    let moved = match tokio::task::spawn_blocking(move || crate::relocate::find(&data)).await {
+        Ok(moved) => moved,
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    };
+    let data = state.store.snapshot();
+    let mut updated = Vec::new();
+    for existing in &data.configs {
+        let mut config = existing.clone();
+        if !crate::relocate::apply(&mut config, &moved) {
+            continue;
+        }
+        if state.history.revisions(&config.id).is_empty() {
+            remember(&state, "saved", existing);
+        }
+        updated.push(config);
+    }
+    if !updated.is_empty() {
+        let result = state.store.update(|data| {
+            for config in &updated {
+                if let Some(slot) = data.configs.iter_mut().find(|c| c.id == config.id) {
+                    *slot = config.clone();
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+        }
+        for config in &updated {
+            remember(&state, "files moved", config);
+        }
+        state
+            .events
+            .send("configs", json!({ "moved": updated.len() }));
+    }
+    let data = state.store.snapshot();
+    let left = tokio::task::spawn_blocking(move || crate::relocate::find(&data))
+        .await
+        .unwrap_or_default();
+    Json(json!({
+        "updated": updated.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+        "moved": left,
+    }))
+    .into_response()
+}
+
 async fn delete_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let data = state.store.snapshot();
     if !data.configs.iter().any(|c| c.id == id) {
@@ -832,7 +893,14 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
         anyhow::bail!("no configurations saved");
     }
     for config in &data.configs {
-        config.validate(&data, true)?;
+        config.validate(&data, true).map_err(|error| {
+            let hint = if error.to_string().contains("does not exist") {
+                ". If the file moved, Configurations → Update paths finds it in the model folders"
+            } else {
+                ""
+            };
+            anyhow::anyhow!("configuration '{}': {error}{hint}", config.id)
+        })?;
     }
     let old_active = data.active.clone();
     if let Some(id) = &request.config_id {

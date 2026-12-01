@@ -103,6 +103,7 @@ only used for that check here, never as a build step).
 | Kept Ares builds, switching | `src/builds.rs` |
 | Hardware detection | `src/hardware.rs` |
 | Recommended settings | `src/recommend.rs` |
+| Moved model files | `src/relocate.rs` |
 | Sampling templates | `src/sampling.rs` |
 | Revisions, trash, earlier applies | `src/history.rs` |
 | Tuning jobs, benchmark, heat safeguard | `src/tuning.rs` |

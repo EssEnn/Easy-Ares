@@ -1891,3 +1891,75 @@ async fn a_search_ranks_and_a_result_becomes_a_new_configuration() {
     server.abort();
     let _ = std::fs::remove_dir_all(home);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_model_is_found_again_and_the_apply_names_the_configuration() {
+    let (store, home) = fake_store(true);
+    // The model moves into a folder of its own inside the model folders.
+    let folder = home.join("models/Test");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::rename(home.join("model.gguf"), folder.join("model.gguf")).unwrap();
+    store
+        .update(|data| {
+            data.models.directories = vec![home.join("models").to_string_lossy().into_owned()];
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    let api = |path: &str| format!("{base}/_easy/api/v1{path}");
+
+    let failed = apply_all(&client, &base).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let error = failed["error"].as_str().unwrap();
+    assert!(error.contains("configuration 'test-model'"), "{error}");
+    assert!(error.contains("Update paths"), "{error}");
+
+    let moved: serde_json::Value = client
+        .get(api("/configs/moved"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new_path = folder.join("model.gguf").to_string_lossy().into_owned();
+    assert_eq!(moved["moved"][0]["config"], "test-model", "{moved}");
+    assert_eq!(moved["moved"][0]["to"], new_path.as_str(), "{moved}");
+
+    let updated: serde_json::Value = client
+        .post(api("/configs/moved"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        updated["updated"],
+        serde_json::json!(["test-model"]),
+        "{updated}"
+    );
+    assert_eq!(updated["moved"], serde_json::json!([]), "{updated}");
+    assert_eq!(store.snapshot().configs[0].model, new_path);
+    let history: serde_json::Value = client
+        .get(api("/configs/test-model/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        history["revisions"][0]["action"], "files moved",
+        "{history}"
+    );
+
+    let applied = apply_all(&client, &base).await;
+    assert_eq!(applied["status"], "done", "{applied}");
+    state.supervisor.shutdown().await;
+    server.abort();
+}

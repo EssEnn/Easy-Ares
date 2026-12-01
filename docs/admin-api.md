@@ -190,6 +190,8 @@ A configuration object:
 | `POST` | `/configs/{id}/load` | ask Ares to load it |
 | `POST` | `/configs/{id}/unload` | ask Ares to unload it |
 | `GET` | `/configs/{id}/effective` | rendered preset section + warnings |
+| `GET` | `/configs/moved` | files configurations name that no longer exist: `{"moved":[{"config","field","from","to","found"}]}`; `to` is set when the model folders hold exactly one file of that name |
+| `POST` | `/configs/moved` | point configurations at the `to` of their moved files, a revision each (action `files moved`); returns `{"updated","moved"}` with what is left |
 | `POST` | `/configs/estimate` | memory estimate for a draft: `{"model","options","exclusive_vram"}` |
 | `GET` | `/configs/{id}/estimate` | memory estimate for a saved configuration |
 
