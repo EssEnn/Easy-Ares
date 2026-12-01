@@ -156,7 +156,8 @@ Ares build. **Read again** after changing hardware or Ares.
 For models whose makers publish recommended settings, **Templates** at the
 top of the **Sampling defaults** settings offers them as buttons; the group
 is shown in the Everyday view too when the model has templates. The
-Qwen3.8 27B has two:
+Qwen3.8 27B and the Qwen3.8 Flash-Next have the same two, from their model
+cards:
 
 | Template | Thinking | temperature | top-p | top-k | min-p | presence penalty | repeat penalty |
 |---|---|---|---|---|---|---|---|
@@ -166,9 +167,12 @@ Qwen3.8 27B has two:
 - The template the settings match is marked **in use**.
 - Pressing one fills in its values; **Undo** puts the previous ones back,
   and nothing is saved until you press **Save draft**.
-- A new configuration starts from the first template (Thinking for the 27B).
+- A new configuration starts from the first template (Thinking for both).
 - Templates set sampling and thinking only, and tuning never changes them.
   Models without known recommendations show no templates.
+- Flash-Next also takes a reasoning effort (xhigh, the default, medium or
+  low): set **Reasoning effort** in the **Thinking** settings. The
+  templates leave it to the model.
 
 ### Starting points
 

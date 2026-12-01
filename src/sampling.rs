@@ -30,14 +30,24 @@ struct Family {
 }
 
 const QWEN38_27B_SOURCE: &str = "Qwen3.8 27B model card, recommended sampling";
+const QWEN38_FLASH_NEXT_SOURCE: &str = "Qwen3.8 Flash-Next model card, recommended sampling";
 
 fn qwen38_27b() -> Vec<Template> {
+    qwen38_thinking_and_instruct(QWEN38_27B_SOURCE)
+}
+
+/// Flash-Next's card gives the same two settings as the 27B's.
+fn qwen38_flash_next() -> Vec<Template> {
+    qwen38_thinking_and_instruct(QWEN38_FLASH_NEXT_SOURCE)
+}
+
+fn qwen38_thinking_and_instruct(source: &'static str) -> Vec<Template> {
     vec![
         Template {
             id: "thinking",
             name: "Thinking",
             summary: "The model thinks before it answers. Best for reasoning, code and hard questions.",
-            source: QWEN38_27B_SOURCE,
+            source,
             options: vec![
                 ("reasoning", json!("on")),
                 ("temperature", json!(1.0)),
@@ -52,7 +62,7 @@ fn qwen38_27b() -> Vec<Template> {
             id: "instruct",
             name: "Instruct (non-thinking)",
             summary: "The model answers at once, without thinking. Faster replies for chat and simple tasks.",
-            source: QWEN38_27B_SOURCE,
+            source,
             options: vec![
                 ("reasoning", json!("off")),
                 ("temperature", json!(0.7)),
@@ -66,10 +76,16 @@ fn qwen38_27b() -> Vec<Template> {
     ]
 }
 
-const FAMILIES: &[Family] = &[Family {
-    names: &["qwen3827b"],
-    templates: qwen38_27b,
-}];
+const FAMILIES: &[Family] = &[
+    Family {
+        names: &["qwen3827b"],
+        templates: qwen38_27b,
+    },
+    Family {
+        names: &["qwen38flashnext"],
+        templates: qwen38_flash_next,
+    },
+];
 
 fn normalize(text: &str) -> String {
     text.chars()
@@ -150,8 +166,28 @@ mod tests {
     }
 
     #[test]
+    fn flash_next_has_the_same_two_from_its_own_card() {
+        let list = templates_for(
+            Some("Qwen3.8 Flash Next"),
+            "Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf",
+        );
+        let ids: Vec<&str> = list.iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["thinking", "instruct"]);
+        assert_eq!(list[0].source, QWEN38_FLASH_NEXT_SOURCE);
+        let thinking = &list[0].options;
+        assert!(thinking.contains(&("temperature", json!(1.0))));
+        assert!(thinking.contains(&("top-p", json!(0.95))));
+        assert!(list[1].options.contains(&("presence-penalty", json!(1.5))));
+        // Matched by file name when the metadata has no name.
+        assert_eq!(
+            templates_for(None, "Qwen3.8-Flash-Next-Q4_K_M.gguf").len(),
+            2
+        );
+    }
+
+    #[test]
     fn other_models_have_none_and_templates_only_set_sampling() {
-        assert!(templates_for(Some("Qwen3.8 Flash Next"), "Qwen3.8-Flash-Next.gguf").is_empty());
+        assert!(templates_for(Some("Llama 4 Scout"), "Llama-4-Scout.gguf").is_empty());
         for family in FAMILIES {
             for template in (family.templates)() {
                 for (key, _) in &template.options {
