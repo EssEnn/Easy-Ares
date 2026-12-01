@@ -2299,7 +2299,7 @@ async function renderSettingsPage() {
 
       <div class="card" id="builds-card">
         <h2>Ares builds</h2>
-        <p class="group-note muted small">Ares runs from a copy kept here, so rebuilding Ares does not change what runs until you switch. The newest 5 builds, the one Ares runs and the last build each configuration worked on are kept.</p>
+        <p class="group-note muted small">Ares runs from a copy kept here, so rebuilding Ares does not change what runs until you switch. The newest 5 builds, the one Ares runs, the builds configurations are set to run on and the last build each configuration worked on are kept.</p>
         <div id="builds-list"><p class="muted small">Loading…</p></div>
       </div>
 

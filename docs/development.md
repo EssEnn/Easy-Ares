@@ -58,6 +58,9 @@ cargo test --all-features
 The same file also tests the apply rollback paths: Ares rejecting the new
 preset, a startup timeout, and a failed first apply with nothing to restore.
 It also checks that an unchanged apply still installs a missing preset file.
+Other tests cover builds without some options, tuning jobs, the build store
+and switching, a build per configuration, undo, recommendations and the MCP
+server; `AGENTS.md` lists what each exercises.
 
 It does not need a GPU.
 
@@ -205,5 +208,5 @@ The current development machine used:
 
 - Rust 1.100
 - an RTX 4080 (Ada, supported by Ares)
-- the real Ares `0a8ffef` for hands-on tests (see handoff.md); the Rust fake
+- the real Ares `192928b` for hands-on tests (`0a8ffef` kept as the earlier build) (see handoff.md); the Rust fake
   Ares for the automated tests

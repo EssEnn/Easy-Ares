@@ -126,14 +126,15 @@ flag the build lacks, before anything is stopped.
 
 The build store keeps a read-only copy of each build
 (`~/.local/share/easy-ares/builds/<id>/ares`) and the supervisor always starts
-Ares from the active copy, after checking its hash; the configured program is
+Ares from a kept copy, after checking its hash: the active configuration's
+own build (`ares_build`), else the build chosen in Settings; the configured program is
 only where new builds are found. The supervisor reports each run's start and
 end, and the stats loop reports loaded models, so a build is marked proven
 once a configuration ran on it without a crash, and each configuration
 remembers its last good build. A check every 30 s announces a new build at
 the configured program; switching is the user's choice and is not rolled
-back. Capability checks, the hardware card and recommendations read the
-active build.
+back. Capability checks of a configuration read its own build; the hardware
+card and recommendations read the Settings build.
 
 ### Ares adapter (`src/ares.rs`)
 
@@ -326,7 +327,7 @@ require a second copy in JavaScript.
 
 A job stops the supervised Ares and sets a maintenance flag (the gateway
 answers 503; admin routes that start Ares answer 409). Per candidate it
-starts its own Ares from the active stored build on a free port with a
+starts its own Ares from the base configuration's build on a free port with a
 one-model preset in `state/tuning/<job>/`, feeds its log to a
 `LoadRecorder`, waits for the model on that Ares' `/v1/models`, times two
 short replies and stops it by pid. The applied preset is never written, so

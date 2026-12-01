@@ -61,7 +61,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
 | `docs/auto-tune.md` | Auto-tune: safe defaults, undo, tuning jobs, search and profiles (done) |
-| `docs/ares-builds.md` | Ares builds: identity, capabilities and the build store (done), config compatibility (proposed) |
+| `docs/ares-builds.md` | Ares builds: identity, capabilities, the build store and a build per configuration (done), config compatibility (proposed) |
 | `docs/roadmap.md` | Status and the remaining work, in order |
 | `docs/handoff.md` | Current state and known issues for the next agent |
 | `docs/` | Architecture, configuration, API, compatibility, development |
@@ -111,7 +111,8 @@ Never hard-code a second copy of an option in `web/app.js`.
 ## Configuration rules
 
 - `Config` is the source of truth: id, name, model, aliases, favorite,
-  `load-on-startup`, `idle-unload`, exclusive VRAM, and an options map.
+  `load-on-startup`, `idle-unload`, exclusive VRAM, its Ares build
+  (`ares_build`, empty follows Settings), and an options map.
 - IDs are stable and URL-safe: letters, digits, `.`, `_`, `-`.
 - Aliases must be unique and must not collide with another config id.
 - Paths are stored as written but rendered absolute; `~` is expanded by
@@ -193,6 +194,10 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - the build store: Ares runs from a stored copy, a rebuild at the program
   path is reported and used only after a switch, a build that fails to start
   stays selected (no rollback) and switching back restarts Ares
+- a build per configuration: a new configuration takes the running build,
+  activating one on another build restarts Ares there with only its
+  configurations, loading it before is refused, and its build cannot be
+  deleted
 
 When changing the supervisor, add a test for the failure path. When changing
 the preset renderer, add a golden-style assertion.

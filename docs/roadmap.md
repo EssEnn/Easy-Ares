@@ -1,6 +1,6 @@
 # Roadmap
 
-> Updated 2026-11-30. What is built, what is left, in the order to do it,
+> Updated 2026-12-01. What is built, what is left, in the order to do it,
 > and where each piece is designed. Read [handoff.md](handoff.md) first for
 > how to run and test the project.
 

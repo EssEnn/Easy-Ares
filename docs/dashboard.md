@@ -375,15 +375,19 @@ it at the next restart.
   configuration ran on it for 5 minutes, or until you stopped Ares, without
   a crash), how often it crashed, and which configurations last worked on
   it.
-- **Switch to this** restarts Ares on that build. A build that lacks an
-  option your configurations use is refused before Ares stops. A build
+- **Switch to this** makes it the build for configurations that follow
+  Settings and restarts Ares on it; a configuration with a build of its own
+  (its **Ares build** field) stays on that build. A build that lacks an
+  option those configurations use is refused before Ares stops. A build
   that fails to start stays selected so you can read why in the log;
   switch back from the same list.
 - **Disable** keeps a build but stops offering it; **Delete** removes it,
-  and asks first when a configuration last worked on it.
+  asks first when a configuration last worked on it, and is refused while a
+  configuration is set to run on it.
 - **Label** names a build, such as "before the K/V rework".
-- The newest 5 builds, the one Ares runs and each configuration's last
-  good build are kept; older ones are deleted.
+- The newest 5 builds, the one Ares runs, the builds configurations are set
+  to run on and each configuration's last good build are kept; older ones
+  are deleted.
 
 ## Logs
 

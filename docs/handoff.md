@@ -1,6 +1,6 @@
 # Handoff
 
-> Updated 2026-11-30 for the next agent or developer picking up Easy-Ares.
+> Updated 2026-12-01 for the next agent or developer picking up Easy-Ares.
 > `git log` names the latest commit; CI (format, clippy, tests, release
 > build) passes on `main`.
 
@@ -113,10 +113,16 @@ only used for that check here, never as a build step).
 
 The flows that matter most:
 
-- **Apply**: `admin::do_apply` → `supervisor::apply` (stop, write preset,
-  start, roll back on failure) → history snapshot.
-- **Start Ares**: `supervisor::start_locked` → `builds::run_binary` (stored
+- **Apply**: `admin::do_apply` → `FileData::for_build` (the active
+  configuration's build and the configurations on it) → `supervisor::apply`
+  (stop, write preset, start on that build, roll back on failure) → history
+  snapshot.
+- **Start Ares**: `supervisor::start_on` (the build of the active
+  configuration, else the Settings build) → `builds::run_binary` (stored
   copy, hash checked) → capability check → spawn → wait for `/health`.
+- **Activate**: `admin::activate_config` → `follow_active_build` restarts
+  Ares through `supervisor::apply` when the configuration is on another
+  build, else loads it.
 - **Tuning job**: `tuning::start` (refuse what can be refused) → `run` (stop
   Ares, maintenance 503, per candidate `probe` on its own Ares and port,
   `benchmark`, `search::Search::next` for a search) → rank, profile, start
@@ -200,13 +206,15 @@ This is the owner's setup; do not build any of it into the application.
   `ps -eo pid,args | grep "target/release/easy-ares$"`, `kill` that pid,
   wait for it to exit, and start it again as above. Ares restarts with it
   and loads the active configuration.
-- Ares: program `/home/mo/ares/target/release/ares` (`0a8ffef`), run from the
-  kept copy in `~/.local/share/easy-ares/builds/7f4937ccfc16/`, on
+- Ares: program `/home/mo/ares/target/release/ares` (`192928b`), run from the
+  kept copy in `~/.local/share/easy-ares/builds/4b5ba3c0c963/` (the earlier
+  `0a8ffef` is kept as `7f4937ccfc16`), on
   `127.0.0.1:18000`, VRAM limit 14.8G, RTX 4080 16 GB, 62.6 GiB RAM.
 - Configurations: `qwen38-27b` (Qwen3.8-27B UD-IQ3_XXS, 90,112 tokens, q8,
   MTP, `ram 16G`, active) and `qwen38-flash-next` (UD-IQ4_XS in
   `~/Strata-data/models`, 131,072 tokens, `ram 50G`, its MTP drafter in
-  `~/Strata-data/mtp`). Both favorites.
+  `~/Strata-data/mtp`). Both favorites; both follow the Settings build
+  (`ares_build` empty).
 - **The 27B's 90,112 tokens are at the edge**: Ares' room for it is about
   89,300 to 100,500 tokens depending on what else uses VRAM that day. If it
   fails to load, lower its context (Recommended settings gives a value with
@@ -222,7 +230,13 @@ This is the owner's setup; do not build any of it into the application.
 - **Ares changes.** Options appear and disappear between Ares commits (an
   older build lacked `--vram` and exited with code 2). Every flag Easy-Ares
   emits is checked against the build's `--help` first
-  (`src/capabilities.rs`); keep it that way.
+  (`src/capabilities.rs`); keep it that way. `ares --self-check` (since
+  `192928b`) checks the machine instead of serving, so Easy-Ares refuses its
+  flags in extra arguments; run it by hand (`ares --self-check quick
+  --self-check-models ~/models`), it writes a JSON report and a summary.
+- **One Ares, one build.** Ares runs the active configuration's build and
+  only the configurations on that build are in its preset; the others are
+  `needs_restart` in `/v1/models` until one of them is activated.
 - **Ares reads the preset only at startup.** No live reload; use the staged
   apply.
 - **Apply is asynchronous.** `POST /apply` returns an operation id; poll it
@@ -269,4 +283,6 @@ This is the owner's setup; do not build any of it into the application.
 | [research/memory-measurements.md](research/memory-measurements.md) | The real loads behind the estimate |
 | [research/auto-tune-results.md](research/auto-tune-results.md) | What auto-tune found for nine quants on the development machine |
 | [research/auto-tune-small-machines.md](research/auto-tune-small-machines.md) | Auto-tune on 6–12 GB cards and 16–32 GB RAM; batch and micro-batch measured |
+| [research/llama-cpp-comparison.md](research/llama-cpp-comparison.md) | The 27B on Ares and llama.cpp; Ares `192928b` against `0a8ffef`, with and without the drafter |
+| [research/flash-next-ram-levels.md](research/flash-next-ram-levels.md) | Flash-Next IQ4_XS at 90K with 64 to 16 GB of RAM |
 | [research/tuners-and-dashboards.md](research/tuners-and-dashboards.md) | How other tools tune and estimate |

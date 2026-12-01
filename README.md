@@ -61,7 +61,9 @@ How to use every page is in the [dashboard guide](docs/dashboard.md).
 - **Keeps Ares builds** — runs Ares from a stored copy, so rebuilding Ares
   changes nothing until you switch; keeps the last builds to switch back to,
   and reads the options each build accepts from `ares --help`, hiding and
-  refusing the rest before stopping Ares.
+  refusing the rest before stopping Ares. Each configuration can stay on a
+  build of its own: a new one stays on the build it was made on, and
+  activating it restarts Ares on that build.
 - **MCP server** — `easy-ares mcp` lets an AI agent check status, edit
   configurations and apply them over stdio. Access and executable settings stay
   dashboard-only. See [docs/mcp.md](docs/mcp.md).
@@ -288,7 +290,7 @@ See `AGENTS.md` and `docs/development.md`.
 - [Ares compatibility](docs/ares-compatibility.md)
 - [Development](docs/development.md)
 - [Auto-tune and safe defaults — done](docs/auto-tune.md)
-- [Ares builds and config compatibility — Phases A–B done, rest proposed](docs/ares-builds.md)
+- [Ares builds and config compatibility — Phases A, B and D done, C proposed](docs/ares-builds.md)
 - [Roadmap](docs/roadmap.md)
 - [Handoff](docs/handoff.md)
 - [Agent notes](AGENTS.md)
@@ -296,7 +298,7 @@ See `AGENTS.md` and `docs/development.md`.
 ## Roadmap
 
 Done: build detection (per-build options), kept Ares builds with
-switching, hardware-aware recommended settings with autofill and reset,
+switching, a build per configuration, hardware-aware recommended settings with autofill and reset,
 sampling templates, undo for edits, saves, deletes and applies, and
 auto-tune (test loads, search, ranking, tuned configurations, measured
 profiles).
@@ -304,8 +306,7 @@ profiles).
 Next:
 
 - Config compatibility across builds: flag configs a new build breaks and
-  offer migrations ([docs/ares-builds.md](docs/ares-builds.md), Phases C
-  and D)
+  offer migrations ([docs/ares-builds.md](docs/ares-builds.md), Phase C)
 - More detailed request/stream statistics
 - Native packaging and a systemd unit
 
