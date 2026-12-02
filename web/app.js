@@ -272,6 +272,7 @@ async function refreshAll() {
       state.tuningJob = { ...state.status.tuning, status: 'running', candidates: [] };
     }
     updateSideStatus();
+    if (state.page === '/') await loadConfigs().catch(() => {});
     if (state.page === '/' && state.stats) render();
     if (state.page === '/configs') await rescanModels();
   } catch (error) {
@@ -285,7 +286,8 @@ function updateSideStatus() {
   if (pill && process) {
     const word = process.status === 'running' ? 'Ares running' : `Ares ${process.status || 'unknown'}`;
     pill.innerHTML = `<span class="dot ${esc(process.status)}"></span>${esc(word)}`;
-    const active = state.stats?.active_config || state.status?.active;
+    const served = state.stats ? servedModel(state.stats) : null;
+    const active = served?.id || state.stats?.active_config || state.status?.active;
     const loaded = (state.stats?.models || []).find((m) => m.id === active);
     const build = (process.version || '').match(/\(([0-9a-f]{6,})/)?.[1];
     const detail = $('#side-detail');
@@ -401,6 +403,7 @@ function connectEvents() {
       if (state.page === '/settings') loadBuilds();
     } else if (event.kind === 'configs') {
       if (state.page === '/configs') loadConfigs().then(renderConfigs).catch(() => {});
+      else loadConfigs().catch(() => {});
       refreshAll();
     } else if (event.kind === 'operation') {
       const applying = event.data.kind === 'apply';
@@ -541,13 +544,29 @@ function overviewActions() {
 
 // The configuration Ares serves, with the settings that shape it and the
 // controls for the process, so the Overview says in one place what is running.
-function nowServingHtml(activeId, process, model) {
-  const config = state.configs.find((c) => c.id === activeId);
+// The model Ares is serving: the active configuration when it is loaded,
+// otherwise one a request loaded (Ares loads any applied configuration a
+// request names), otherwise the active one.
+function servedModel(stats) {
+  const models = stats?.models || [];
+  const active = models.find((m) => m.id === stats.active_config);
+  if (active?.loaded) return active;
+  return models.find((m) => m.loaded) || models.find((m) => m.status === 'loading') || active;
+}
+
+function nowServingHtml(shownId, process, model, stats) {
+  const config = state.configs.find((c) => c.id === shownId);
   const running = process.status === 'running';
   const controls = `
     ${running ? '<button type="button" id="stop-ares">Stop</button>' : '<button type="button" id="start-ares">Start</button>'}
     <button type="button" id="restart-ares">Restart Ares</button>
-    ${model?.loaded ? '<button type="button" id="unload-active">Unload</button>' : ''}`;
+    ${model?.loaded ? `<button type="button" id="unload-active" data-id="${esc(model.id)}">Unload</button>` : ''}`;
+  const activeId = stats?.active_config;
+  const others = (stats?.models || []).filter((m) => m.loaded && m.id !== shownId).map((m) => m.id);
+  const notes = [
+    activeId && activeId !== shownId ? `Loaded by a request; the active configuration is ${activeId}.` : null,
+    others.length ? `Also loaded: ${others.join(', ')}.` : null,
+  ].filter(Boolean);
   if (!config) {
     return `<section class="card now-serving" aria-label="Ares">
       <div><span class="eyebrow">Ares ${esc(process.status || 'stopped')}</span>
@@ -574,6 +593,7 @@ function nowServingHtml(activeId, process, model) {
       <span class="eyebrow">${esc(label)}</span>
       <strong class="now-name">${esc(config.name || config.id)}</strong>
       <span class="mono muted small">${esc(facts.join(' · '))}</span>
+      ${notes.length ? `<span class="muted small">${esc(notes.join(' '))}</span>` : ''}
     </div>
     <div class="actions">${controls}<a class="button-link" href="/configs" data-link>Edit configuration</a></div>
   </section>`;
@@ -657,14 +677,14 @@ function overviewHtml() {
   const stats = state.stats || {};
   const process = stats.process || state.status?.process || {};
   const models = stats.models || [];
-  const active = models.find((m) => m.id === stats.active_config);
+  const served = servedModel(stats);
   const pending = stats.pending;
   const legend = (items) => `<span class="chart-legend">${items.map(([cls, label]) => `<span><i class="${cls}"></i>${esc(label)}</span>`).join('')}</span>`;
   return `
     <div id="overview-root" class="page-stack">
       ${pending ? `<div class="banner warn">There are configuration changes not applied to Ares. <button class="primary" id="apply-pending">Apply &amp; restart</button></div>` : ''}
-      ${nowServingHtml(stats.active_config, process, active)}
-      ${speedTilesHtml(models, active)}
+      ${nowServingHtml(served?.id || stats.active_config, process, served, stats)}
+      ${speedTilesHtml(models, served)}
 
       <div class="grid two">
         <div class="card chart-card">
@@ -717,7 +737,7 @@ function bindOverview() {
     'stop-ares': () => confirm('Stop Ares? Requests fail until it is started again.') && api('/_easy/api/v1/ares/stop', { method: 'POST', body: {} }).then(() => toast('Stopping Ares')).catch((e) => toast(e.message, 'error')),
     'restart-ares': () => api('/_easy/api/v1/ares/restart', { method: 'POST', body: {} }).then(() => toast('Restarting Ares')).catch((e) => toast(e.message, 'error')),
     'unload-active': () => {
-      const id = state.stats?.active_config;
+      const id = $('#unload-active')?.dataset.id;
       if (!id) return;
       api(`/_easy/api/v1/configs/${encodeURIComponent(id)}/unload`, { method: 'POST', body: {} }).then(() => toast('Unloading the model')).catch((e) => toast(e.message, 'error'));
     },

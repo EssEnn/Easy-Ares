@@ -40,9 +40,11 @@ for the admin token (`easy-ares token` prints it).
 
 ![Overview](assets/dashboard.jpg)
 
-**Now serving** names the active configuration and the settings that shape it:
-context, parallel requests, K/V format, drafters, RAM budget, the VRAM limit
-and whether images are on. Its buttons:
+**Now serving** names the configuration Ares has loaded and the settings that
+shape it: context, parallel requests, K/V format, drafters, RAM budget, the
+VRAM limit and whether images are on. That is the active configuration when it
+is loaded; when a request named another one, Ares loads that one and the card
+shows it, with a note naming the active configuration. Its buttons:
 
 | Button | Does |
 |---|---|
