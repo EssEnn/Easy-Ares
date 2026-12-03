@@ -51,7 +51,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/search.rs` | Auto-tune search: next candidate, medians, ranking, measured profiles |
 | `src/hardware.rs` | GPUs, CPU, RAM, storage and the Ares build for recommendations; hardware fingerprint |
 | `src/recommend.rs` | Safe runtime settings per model and machine, with reasons; never sampling or chat |
-| `src/drafters.rs` | The drafters a model can use (its MTP block, drafter files of its architecture) for the Drafters menu |
+| `src/companions.rs` | The drafters and image projectors a model can use, checked as Ares checks them, for the menus and recommendations |
 | `src/relocate.rs` | Files configurations name that moved, found again by file name in the model folders |
 | `src/sampling.rs` | Built-in sampling templates per model (its makers' recommended settings per mode) |
 | `src/history.rs` | Saved revisions, trash and earlier applies, for undo |

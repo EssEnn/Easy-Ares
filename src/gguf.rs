@@ -99,8 +99,12 @@ pub fn parse_info(bytes: &[u8]) -> Result<GgufInfo> {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GgufLayout {
     /// Numeric and boolean metadata as numbers, strings as strings. Arrays are
-    /// recorded by length only, under `<key>.len`.
+    /// recorded by length, under `<key>.len`.
     pub metadata: std::collections::BTreeMap<String, serde_json::Value>,
+    /// The values of short integer arrays (at most [`MAX_INT_ARRAY`] long),
+    /// such as a DFlash drafter's `dflash.target_layers`.
+    #[serde(skip)]
+    pub int_arrays: std::collections::BTreeMap<String, Vec<u64>>,
     pub tensors: Vec<TensorInfo>,
     /// Bytes of tensor data in this file (file size minus the header).
     pub data_bytes: u64,
@@ -126,6 +130,15 @@ impl GgufLayout {
     pub fn arch_u64(&self, key: &str) -> Option<u64> {
         let arch = self.architecture()?;
         self.metadata.get(&format!("{arch}.{key}"))?.as_u64()
+    }
+
+    /// A numeric metadata value by its full key.
+    pub fn u64_key(&self, key: &str) -> Option<u64> {
+        self.metadata.get(key)?.as_u64()
+    }
+
+    pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensors.iter().find(|t| t.name == name)
     }
 
     pub fn tensor_bytes(&self) -> u64 {
@@ -198,6 +211,12 @@ pub fn parse_layout(bytes: &[u8], file_len: u64) -> Result<GgufLayout> {
             JsonValue::ArrayLen(len) => {
                 layout.metadata.insert(format!("{key}.len"), len.into());
             }
+            JsonValue::Ints(values) => {
+                layout
+                    .metadata
+                    .insert(format!("{key}.len"), (values.len() as u64).into());
+                layout.int_arrays.insert(key, values);
+            }
         }
     }
     let mut raw = Vec::with_capacity(tensor_count as usize);
@@ -242,9 +261,13 @@ pub fn parse_layout(bytes: &[u8], file_len: u64) -> Result<GgufLayout> {
     Ok(layout)
 }
 
+/// Integer arrays up to this long keep their values.
+pub const MAX_INT_ARRAY: u64 = 1024;
+
 enum JsonValue {
     Scalar(serde_json::Value),
     ArrayLen(u64),
+    Ints(Vec<u64>),
 }
 
 struct Reader<'a> {
@@ -354,6 +377,16 @@ impl<'a> Reader<'a> {
             8 => scalar(self.string()?.into()),
             9 => {
                 let start = self.pos;
+                let elem = u32::from_le_bytes(self.bytes.get(start..start + 4)?.try_into().ok()?);
+                let count =
+                    u64::from_le_bytes(self.bytes.get(start + 4..start + 12)?.try_into().ok()?);
+                if matches!(elem, 0..=5 | 10 | 11) && count <= MAX_INT_ARRAY {
+                    self.take(12)?;
+                    let values = (0..count)
+                        .map(|_| self.value_u64(elem))
+                        .collect::<Option<Vec<u64>>>()?;
+                    return Some(JsonValue::Ints(values));
+                }
                 self.skip_value(9)?;
                 // Re-read the length from the array header just skipped.
                 let len = u64::from_le_bytes(self.bytes[start + 4..start + 12].try_into().ok()?);
@@ -450,6 +483,16 @@ fn split_parts(path: &Path) -> Option<(String, u32, u32)> {
 }
 
 /// Scan the configured directories for GGUF files.
+/// A Flash-Next MTP file as the model's makers publish it: architecture
+/// `qwen4exp` like the model, holding only the block. Only such a file's
+/// tensors tell it from a model, so they are read for one-file `qwen4exp`
+/// files alone (the models are split into several).
+fn own_mtp_file(path: &Path, arch: Option<&str>) -> bool {
+    arch == Some("qwen4exp")
+        && split_parts(path).is_none()
+        && crate::companions::layout(path).is_ok_and(|l| crate::companions::is_drafter_file(&l))
+}
+
 pub fn scan(settings: &ModelSettings) -> Vec<ScannedModel> {
     let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for dir in &settings.directories {
@@ -509,7 +552,8 @@ pub fn scan(settings: &ModelSettings) -> Vec<ScannedModel> {
             "projector"
         } else if arch
             .as_deref()
-            .is_some_and(|a| a.ends_with("-mtp") || a.contains("dflash"))
+            .is_some_and(|a| a.ends_with("-mtp") || a == "dflash")
+            || own_mtp_file(first, arch.as_deref())
         {
             "drafter"
         } else {

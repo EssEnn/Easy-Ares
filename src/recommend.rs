@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::capabilities::Build;
-use crate::gguf::ScannedModel;
+use crate::companions::{self, Candidate, Companions};
 use crate::hardware::Hardware;
 use crate::memory::{self, Environment, ModelFacts};
 use crate::search::MIN_USEFUL_CONTEXT;
@@ -105,7 +105,9 @@ impl Recommendation {
 pub struct Inputs<'a> {
     pub hardware: &'a Hardware,
     pub build: Option<&'a Build>,
-    pub scanned: &'a [ScannedModel],
+    /// The drafters and image projectors in the model folders, each marked
+    /// whether Ares would take it for this model.
+    pub companions: &'a Companions,
     pub env: &'a Environment<'a>,
     /// Ares' working folder, for relative paths.
     pub base: Option<&'a Path>,
@@ -143,45 +145,6 @@ pub(crate) fn tokens(n: u64) -> String {
         out.push(c);
     }
     out
-}
-
-/// Lowercase letters and digits only: "Qwen3.8 Flash Next" → "qwen38flashnext".
-fn squash(text: &str) -> String {
-    text.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
-
-/// The image projector made for this model: Ares refuses another model's.
-/// Its name must contain the model's, or it must be the only projector in
-/// the model's own folder.
-pub fn matching_projector<'a>(
-    model: &Path,
-    name: Option<&str>,
-    scanned: &'a [ScannedModel],
-) -> Option<&'a ScannedModel> {
-    let projectors: Vec<&ScannedModel> = scanned.iter().filter(|m| m.kind == "projector").collect();
-    if let Some(name) = name.map(squash).filter(|n| n.len() >= 4)
-        && let Some(found) = projectors.iter().find(|p| squash(&p.name).contains(&name))
-    {
-        return Some(found);
-    }
-    let folder = model.parent()?;
-    let mut here = projectors
-        .iter()
-        .filter(|p| Path::new(&p.path).parent() == Some(folder));
-    match (here.next(), here.next()) {
-        (Some(only), None) => Some(only),
-        _ => None,
-    }
-}
-
-/// A Flash-Next MTP block file among the scanned files.
-fn moe_drafter(scanned: &[ScannedModel]) -> Option<&ScannedModel> {
-    scanned
-        .iter()
-        .find(|m| m.architecture.as_deref() == Some("qwen4exp-mtp"))
 }
 
 /// `ram`: all experts and what the engine needs, within what the machine can
@@ -320,6 +283,16 @@ pub fn recommend(model: &Path, inputs: &Inputs) -> Recommendation {
     recommend_facts(model, &facts, inputs, rec)
 }
 
+/// The file of `kind` to take among those Ares would take for this model:
+/// the one beside the model when there are several.
+fn matching<'a>(model: &Path, list: &'a [Candidate], kind: &str) -> Option<&'a Candidate> {
+    let found: Vec<&Candidate> = list
+        .iter()
+        .filter(|c| c.matches && c.kind == kind)
+        .collect();
+    companions::best(model, &found)
+}
+
 /// The recommendation for a model whose facts are known (or made up, in tests).
 pub fn recommend_facts(
     model: &Path,
@@ -352,27 +325,33 @@ pub fn recommend_facts(
         },
     );
 
-    // Drafters: the model's own MTP block, or a Flash-Next MTP block file.
-    if moe {
-        match moe_drafter(inputs.scanned) {
-            Some(file) => plan.set(
-                "drafters",
-                json!([file.path]),
-                "Flash-Next's MTP block from its own file drafts tokens that the model then checks: faster replies, the same text.".into(),
-            ),
-            None => {
-                omitted.insert(
-                    "drafters".into(),
-                    "No Flash-Next MTP block file (architecture qwen4exp-mtp) was found in the model folders; name one to draft.".into(),
-                );
-            }
-        }
-    } else if facts.mtp_bytes > 0 {
+    // Drafters: the MTP block in the model file, or a file of the block made
+    // for this model (companions.rs checks it as Ares does).
+    let block_file = matching(model, &inputs.companions.drafters, "mtp");
+    let drafting = if inputs.companions.mtp_block.is_some() {
         plan.set(
             "drafters",
             json!(["mtp"]),
             "The model file has an MTP block: Ares drafts tokens with it and checks them, so replies come faster with the same text.".into(),
         );
+        true
+    } else if let Some(file) = block_file {
+        plan.set(
+            "drafters",
+            json!([file.path]),
+            format!("{} is an MTP block made for this model: Ares drafts tokens with it and checks them, so replies come faster with the same text.", file.name),
+        );
+        true
+    } else {
+        if moe {
+            omitted.insert(
+                "drafters".into(),
+                "No MTP block made for this model was found in the model folders; Flash-Next drafts only with one, so name one to draft.".into(),
+            );
+        }
+        false
+    };
+    if drafting {
         let vocab = inputs
             .draft_vocab_dir
             .as_ref()
@@ -387,8 +366,8 @@ pub fn recommend_facts(
         }
     }
 
-    // Images: the model's own projector, sized for the card.
-    if let Some(projector) = matching_projector(model, facts.name.as_deref(), inputs.scanned) {
+    // Images: a projector made for this model, sized for the card.
+    if let Some(projector) = matching(model, &inputs.companions.projectors, "projector") {
         let small = vram < 20 * GIB;
         let image_tokens = if small {
             1024
@@ -401,7 +380,7 @@ pub fn recommend_facts(
             "mmproj",
             json!(projector.path),
             format!(
-                "{} is this model's image projector; without it, requests with images are refused.",
+                "{} is an image projector made for this model; without it, requests with images are refused.",
                 projector.name
             ),
         );
@@ -666,50 +645,34 @@ pub fn recommend_facts(
 mod tests {
     use super::*;
 
-    fn scanned(kind: &str, name: &str, path: &str) -> ScannedModel {
-        ScannedModel {
-            key: path.into(),
+    fn candidate(kind: &'static str, path: &str, matches: bool) -> Candidate {
+        Candidate {
             path: path.into(),
-            name: name.into(),
+            name: Path::new(path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into(),
             architecture: None,
-            context_length: None,
-            quant: None,
+            kind,
             size_bytes: 0,
-            split_count: 1,
-            kind: kind.into(),
-            modified: 0,
+            matches,
+            reason: (!matches).then(|| "another model's".into()),
         }
     }
 
-    #[test]
-    fn a_projector_must_be_the_models_own() {
-        let list = vec![
-            scanned("projector", "Qwen3.8-27B", "/m/mmproj-Qwen3.8-27B-F16.gguf"),
-            scanned(
-                "projector",
-                "Qwen3.8-Flash-Next GSQ-RCO (mmproj)",
-                "/s/mmproj-flash.gguf",
-            ),
-            scanned("projector", "Inkling-2-Mini", "/i/mmproj-F16.gguf"),
-        ];
-        let found = |model: &str, name: &str| {
-            matching_projector(Path::new(model), Some(name), &list).map(|p| p.path.clone())
-        };
-        assert_eq!(
-            found("/m/27b.gguf", "Qwen3.8-27B").as_deref(),
-            Some("/m/mmproj-Qwen3.8-27B-F16.gguf")
-        );
-        assert_eq!(
-            found("/x/next.gguf", "Qwen3.8 Flash Next").as_deref(),
-            Some("/s/mmproj-flash.gguf")
-        );
-        // No name match and no lone projector beside it: none.
-        assert_eq!(found("/z/other.gguf", "Other-7B"), None);
-        // The only projector in the model's folder.
-        assert_eq!(
-            found("/i/model.gguf", "Something").as_deref(),
-            Some("/i/mmproj-F16.gguf")
-        );
+    /// The 27B's companions: its MTP block, its projector and Flash-Next's.
+    fn qwen27b_companions() -> Companions {
+        Companions {
+            architecture: Some("qwen35".into()),
+            problem: None,
+            mtp_block: Some(companions::MtpBlock { bytes: 351_008_768 }),
+            drafters: vec![],
+            projectors: vec![
+                candidate("projector", "/m/mmproj-Qwen3.8-27B-F16.gguf", true),
+                candidate("projector", "/s/mmproj-flash.gguf", false),
+            ],
+        }
     }
 
     /// The Qwen3.8 27B IQ3_XXS file's facts.
@@ -779,15 +742,11 @@ mod tests {
             },
             ..Default::default()
         };
-        let list = vec![scanned(
-            "projector",
-            "Qwen3.8-27B",
-            "/m/mmproj-Qwen3.8-27B-F16.gguf",
-        )];
+        let companions = qwen27b_companions();
         let inputs = Inputs {
             hardware: &hardware,
             build,
-            scanned: &list,
+            companions: &companions,
             env: &env,
             base: None,
             cache_dir: "~/.cache/ares-prompts".into(),
@@ -956,6 +915,10 @@ mod tests {
     /// Flash-Next recommended for a card with `free_gib` of 16 free (the rest
     /// used by others) and a machine of `ram_gib` with 85 % available.
     fn flash_plan(free_gib: u64, ram_gib: u64) -> Recommendation {
+        flash_plan_with(free_gib, ram_gib, &Companions::default())
+    }
+
+    fn flash_plan_with(free_gib: u64, ram_gib: u64, companions: &Companions) -> Recommendation {
         let total = 16 * 1024 * MIB;
         let reading = memory::GpuReading {
             index: 0,
@@ -1002,7 +965,7 @@ mod tests {
         let inputs = Inputs {
             hardware: &hardware,
             build: None,
-            scanned: &[],
+            companions,
             env: &env,
             base: None,
             cache_dir: "~/.cache/ares-prompts".into(),
@@ -1012,6 +975,39 @@ mod tests {
         };
         let model = Path::new("/m/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf");
         recommend_facts(model, &flash_next(), &inputs, Recommendation::default())
+    }
+
+    #[test]
+    fn only_files_made_for_the_model_are_recommended() {
+        // The 27B: its MTP block and its own projector, not Flash-Next's.
+        let plan = plan_for(16 * 1024, None);
+        assert_eq!(plan.options["drafters"], json!(["mtp"]));
+        assert_eq!(plan.options["mmproj"], "/m/mmproj-Qwen3.8-27B-F16.gguf");
+        // Flash-Next with only another model's MTP block: no drafter, and why.
+        let other = Companions {
+            drafters: vec![candidate("mtp", "/x/qwen35-mtp.gguf", false)],
+            ..Default::default()
+        };
+        let plan = flash_plan_with(15, 64, &other);
+        assert!(!plan.options.contains_key("drafters"));
+        assert!(plan.omitted["drafters"].contains("No MTP block made for this model"));
+        // With its own MTP file beside it and a packed one elsewhere: the one
+        // beside the model.
+        let own = Companions {
+            drafters: vec![
+                candidate("mtp", "/s/mtp-q2_0.gguf", true),
+                candidate("mtp", "/m/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", true),
+                candidate("dflash", "/m/dflash.gguf", true),
+            ],
+            projectors: vec![candidate("projector", "/s/mmproj-flash.gguf", true)],
+            ..Default::default()
+        };
+        let plan = flash_plan_with(15, 64, &own);
+        assert_eq!(
+            plan.options["drafters"],
+            json!(["/m/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf"])
+        );
+        assert_eq!(plan.options["mmproj"], "/s/mmproj-flash.gguf");
     }
 
     #[test]

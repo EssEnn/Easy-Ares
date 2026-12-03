@@ -1593,7 +1593,7 @@ function optionControl(spec, value, present) {
   if (spec.control === 'json') {
     return `<textarea id="${id}" rows="3" data-option="${esc(spec.key)}" data-control="json" placeholder="${esc(spec.default)}">${esc(displayValue)}</textarea>`;
   }
-  if (spec.key === 'drafters') return drafterControl(spec, displayValue);
+  if (FILE_MENUS[spec.key]) return fileMenuControl(spec, displayValue);
   if (spec.control === 'list') {
     const text = Array.isArray(displayValue) ? displayValue.join(', ') : (displayValue || '');
     return `<input id="${id}" data-option="${esc(spec.key)}" data-control="list" value="${esc(text)}" placeholder="${esc(spec.default)}">`;
@@ -1602,127 +1602,173 @@ function optionControl(spec, value, present) {
 }
 
 // ---------------------------------------------------------------------------
-// Drafters: one choice from what the model can use. The hidden input holds
-// the value as a list control would (`mtp`, `none` or a file path), so saving
-// is unchanged; the menu lists the model's MTP block and the drafter files
-// made for it, and "Show all" adds the other drafter files.
+// File menus: Drafters and Image projector, one choice each from the files
+// Easy-Ares found for the model (GET /models/companions, which marks each
+// file as Ares would take it or not). Files made for this model are listed;
+// "Show all" adds the others with the reason Ares would refuse them. The
+// hidden input holds the value as the plain field would (`mtp`, `none` or a
+// path for drafters; a path or nothing for the projector), so saving is
+// unchanged.
 
-function drafterControl(spec, value) {
+const FILE_MENUS = {
+  drafters: {
+    list: 'drafters',
+    control: 'list',
+    noun: 'drafter files',
+    fixed: (info) => [
+      { value: '', title: 'Ares decides', detail: 'The 27B uses its MTP block if it has one; Flash-Next drafts only with a file named here.' },
+      { value: 'none', title: 'Off', detail: 'No model drafter. The cheap n-gram drafter still runs.' },
+      ...(info?.mtp_block ? [{ value: 'mtp', title: 'Built-in MTP block', detail: `In the model file · ${bytes(info.mtp_block.bytes)}`, tag: 'built in' }] : []),
+    ],
+    kindLabel: (f) => (f.kind === 'dflash' ? 'DFlash drafter' : 'MTP drafter'),
+    empty: (info) => (info?.mtp_block ? '' : 'No MTP block in this model, and no drafter made for it in the model folders.'),
+  },
+  mmproj: {
+    list: 'projectors',
+    control: 'text',
+    noun: 'projectors',
+    fixed: () => [
+      { value: '', title: 'No projector', detail: 'Requests with images are refused.' },
+    ],
+    kindLabel: () => 'image projector',
+    empty: () => 'No image projector made for this model in the model folders.',
+  },
+};
+
+function fileMenuControl(spec, value) {
   const items = Array.isArray(value) ? value : value ? [value] : [];
-  return `<div class="drafter-picker">
-    <input type="hidden" id="opt-drafters" data-option="drafters" data-control="list" value="${esc(items.join(', '))}">
-    <button type="button" class="drafter-button" aria-haspopup="true" aria-expanded="false">
-      <span class="drafter-summary">${esc(drafterSummary(items))}</span>
+  const key = spec.key;
+  return `<div class="file-picker" data-menu="${esc(key)}">
+    <input type="hidden" id="opt-${esc(key)}" data-option="${esc(key)}" data-control="${FILE_MENUS[key].control}" value="${esc(items.join(', '))}">
+    <button type="button" class="file-button" aria-haspopup="true" aria-expanded="false">
+      <span class="file-summary">${esc(fileMenuSummary(key, items))}</span>
       ${svg('<path d="M6 9l6 6 6-6"></path>')}
     </button>
-    <div class="drafter-menu" hidden role="radiogroup" aria-label="${esc(spec.label || spec.key)}"><p class="muted small">Looking for drafters…</p></div>
+    <div class="file-menu" hidden role="radiogroup" aria-label="${esc(spec.label || key)}"><p class="muted small">Looking in the model folders…</p></div>
   </div>`;
 }
 
-function drafterItems() {
-  return ($('#opt-drafters')?.value || '').split(',').map((s) => s.trim()).filter(Boolean);
+function fileMenuItems(key) {
+  const value = $(`#opt-${key}`)?.value || '';
+  return FILE_MENUS[key].control === 'list'
+    ? value.split(',').map((s) => s.trim()).filter(Boolean)
+    : (value.trim() ? [value.trim()] : []);
 }
 
-function drafterName(item) {
-  if (item === 'mtp') return 'Built-in MTP block';
-  const file = state.drafters?.files?.find((f) => samePath(f.path, item));
+function fileMenuName(key, item) {
+  const fixed = FILE_MENUS[key].fixed(state.companions).find((f) => f.value === item);
+  if (fixed) return fixed.title;
+  const file = state.companions?.[FILE_MENUS[key].list]?.find((f) => samePath(f.path, item));
   return file?.name || item.split('/').pop();
 }
 
-function drafterSummary(items) {
-  if (!items.length) return 'Ares decides';
-  if (items.length === 1 && items[0] === 'none') return 'Off';
-  if (items.length > 1) return `Several: ${items.map(drafterName).join(', ')}`;
-  return drafterName(items[0]);
+function fileMenuSummary(key, items) {
+  if (!items.length) return FILE_MENUS[key].fixed(state.companions)[0].title;
+  if (items.length > 1) return `Several: ${items.map((i) => fileMenuName(key, i)).join(', ')}`;
+  return fileMenuName(key, items[0]);
 }
 
-function drafterRadio(value, title, detail, tag, current) {
+function fileMenuRow(key, value, title, detail, tag, current, tagClass = '') {
   const on = current === value;
-  return `<label class="drafter-row ${on ? 'on' : ''}">
-    <input type="radio" name="drafter-choice" value="${esc(value)}" ${on ? 'checked' : ''}>
-    <span class="drafter-text"><span>${esc(title)}</span>${detail ? `<span class="muted small">${esc(detail)}</span>` : ''}</span>
-    ${tag ? `<span class="tag ${tag === 'built in' ? 'rec' : ''}">${esc(tag)}</span>` : ''}
+  return `<label class="file-row ${on ? 'on' : ''}">
+    <input type="radio" name="file-choice-${esc(key)}" data-choice value="${esc(value)}" ${on ? 'checked' : ''}>
+    <span class="file-text"><span>${esc(title)}</span>${detail ? `<span class="muted small">${esc(detail)}</span>` : ''}</span>
+    ${tag ? `<span class="tag ${tagClass}">${esc(tag)}</span>` : ''}
   </label>`;
 }
 
-function drafterMenuHtml() {
-  const info = state.drafters;
-  const items = drafterItems();
-  const current = items.length === 0 ? '' : items.length > 1 ? '__several' : items[0];
-  const all = state.drafterShowAll;
-  const files = (info?.files || []).filter((f) => all || f.matches || samePath(f.path, current));
-  const known = current === '' || current === 'none' || current === 'mtp' || current === '__several'
-    || files.some((f) => samePath(f.path, current));
-  const fileRow = (f) => drafterRadio(f.path, f.name,
-    `${f.path.replace(/\/[^/]*$/, '/')} · ${f.kind === 'dflash' ? 'DFlash' : 'MTP'} drafter${f.architecture ? ` (${f.architecture})` : ''} · ${bytes(f.size_bytes)}`,
-    f.matches ? 'file' : 'other model', samePath(f.path, current) ? f.path : current);
-  const others = (info?.files || []).filter((f) => !f.matches).length;
+function fileMenuHtml(key) {
+  const menu = FILE_MENUS[key];
+  const info = state.companions;
+  const items = fileMenuItems(key);
+  const several = items.length > 1;
+  const raw = items.length === 1 ? items[0] : '';
+  const all = !!state.fileShowAll?.[key];
+  const files = info?.[menu.list] || [];
+  // The current value as a row's value: a file's path as listed.
+  const listed = files.find((f) => samePath(f.path, raw));
+  const current = several ? '__several' : listed ? listed.path : raw;
+  const fixed = menu.fixed(info);
+  const shown = files.filter((f) => all || f.matches || f.path === current);
+  const known = several || fixed.some((f) => f.value === current) || shown.some((f) => f.path === current);
+  const others = files.filter((f) => !f.matches).length;
+  const fileRow = (f) => fileMenuRow(key, f.path, f.name,
+    [`${f.path.replace(/\/[^/]*$/, '/')} · ${menu.kindLabel(f)} · ${bytes(f.size_bytes)}`, f.matches ? '' : `Ares would refuse it: ${f.reason || 'not made for this model'}`].filter(Boolean).join('. '),
+    f.matches ? 'made for it' : 'refused', current, f.matches ? 'rec' : 'bad');
+  const matching = files.some((f) => f.matches);
+  const note = info?.problem
+    ? `<p class="small file-note error">${esc(info.problem)}</p>`
+    : !matching && menu.empty(info) ? `<p class="muted small file-note">${esc(menu.empty(info))}</p>` : '';
   return `
-    ${drafterRadio('', 'Ares decides', 'The 27B uses its MTP block if it has one; Flash-Next drafts only with a file named here.', '', current)}
-    ${drafterRadio('none', 'Off', 'No model drafter. The cheap n-gram drafter still runs.', '', current)}
-    ${info?.mtp_block ? drafterRadio('mtp', 'Built-in MTP block', `In the model file · ${bytes(info.mtp_block.bytes)}`, 'built in', current) : ''}
-    ${files.map(fileRow).join('')}
-    ${current === '__several' ? drafterRadio('__several', `Keep: ${items.map(drafterName).join(', ')}`, 'This configuration names several; pick one above to replace them.', '', current) : ''}
-    ${!known ? drafterRadio(current, drafterName(current), `${current} · not in the model folders`, 'file', current) : ''}
-    ${!info?.mtp_block && !files.length ? `<p class="muted small drafter-empty">${info ? `No MTP block in this model and no drafter made for it${info.architecture ? ` (architecture ${esc(info.architecture)}-mtp)` : ''} in the model folders.` : 'Could not read the drafters for this model.'}</p>` : ''}
-    <div class="drafter-foot">
-      <label class="check small"><input type="checkbox" id="drafter-show-all" ${all ? 'checked' : ''}> Show all drafter files${others ? ` (${others} for other models)` : ''}</label>
+    ${fixed.map((f) => fileMenuRow(key, f.value, f.title, f.detail, f.tag, current, 'rec')).join('')}
+    ${shown.map(fileRow).join('')}
+    ${several ? fileMenuRow(key, '__several', `Keep: ${items.map((i) => fileMenuName(key, i)).join(', ')}`, 'This configuration names several; pick one above to replace them.', '', current) : ''}
+    ${!known ? fileMenuRow(key, current, fileMenuName(key, current), `${current} · not in the model folders, so not checked`, '', current) : ''}
+    ${note}
+    <div class="file-foot">
+      <label class="check small"><input type="checkbox" data-show-all ${all ? 'checked' : ''}> Show all ${esc(menu.noun)}${others ? ` (${others} not for this model)` : ''}</label>
     </div>`;
 }
 
-function renderDrafterMenu() {
-  const menu = $('.drafter-menu');
-  if (menu) menu.innerHTML = drafterMenuHtml();
-  const summary = $('.drafter-summary');
-  if (summary) summary.textContent = drafterSummary(drafterItems());
+function renderFileMenus() {
+  for (const picker of $$('.file-picker')) {
+    const key = picker.dataset.menu;
+    $('.file-menu', picker).innerHTML = fileMenuHtml(key);
+    $('.file-summary', picker).textContent = fileMenuSummary(key, fileMenuItems(key));
+  }
 }
 
-async function loadDrafters() {
-  if (!$('.drafter-picker')) return;
+let companionsSeq = 0;
+async function loadCompanions() {
+  if (!$('.file-picker')) return;
+  const seq = ++companionsSeq;
   const model = $('#cfg-model')?.value.trim() || state.configDraft?.model || '';
-  state.drafters = null;
+  let info = null;
   if (model) {
     try {
-      state.drafters = await api(`/_easy/api/v1/models/drafters?model=${encodeURIComponent(model)}`);
+      info = await api(`/_easy/api/v1/models/companions?model=${encodeURIComponent(model)}`);
     } catch (error) {
-      state.drafters = null;
+      info = { problem: error.message, drafters: [], projectors: [] };
     }
   }
-  renderDrafterMenu();
+  if (seq !== companionsSeq) return;
+  state.companions = info;
+  renderFileMenus();
 }
 
-function bindDrafterPicker() {
-  const picker = $('.drafter-picker');
-  if (!picker) return;
-  const button = $('.drafter-button', picker);
-  const menu = $('.drafter-menu', picker);
-  const input = $('#opt-drafters');
-  const close = () => { menu.hidden = true; button.setAttribute('aria-expanded', 'false'); };
-  button.addEventListener('click', () => {
-    menu.hidden = !menu.hidden;
-    button.setAttribute('aria-expanded', String(!menu.hidden));
-  });
-  picker.addEventListener('focusout', (event) => {
-    if (!picker.contains(event.relatedTarget)) close();
-  });
-  picker.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') { close(); button.focus(); }
-  });
-  menu.addEventListener('change', (event) => {
-    if (event.target.id === 'drafter-show-all') {
-      state.drafterShowAll = event.target.checked;
-      renderDrafterMenu();
-      return;
-    }
-    if (event.target.name !== 'drafter-choice' || event.target.value === '__several') return;
-    input.value = event.target.value;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    renderDrafterMenu();
-    close();
-    button.focus();
-  });
-  $('#cfg-model')?.addEventListener('change', loadDrafters);
-  loadDrafters();
+function bindFileMenus() {
+  for (const picker of $$('.file-picker')) {
+    const key = picker.dataset.menu;
+    const button = $('.file-button', picker);
+    const menu = $('.file-menu', picker);
+    const input = $(`#opt-${key}`);
+    const close = () => { menu.hidden = true; button.setAttribute('aria-expanded', 'false'); };
+    button.addEventListener('click', () => {
+      menu.hidden = !menu.hidden;
+      button.setAttribute('aria-expanded', String(!menu.hidden));
+    });
+    picker.addEventListener('focusout', (event) => {
+      if (!picker.contains(event.relatedTarget)) close();
+    });
+    picker.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') { close(); button.focus(); }
+    });
+    menu.addEventListener('change', (event) => {
+      if (event.target.matches('[data-show-all]')) {
+        state.fileShowAll = { ...state.fileShowAll, [key]: event.target.checked };
+        renderFileMenus();
+        return;
+      }
+      if (!event.target.matches('[data-choice]') || event.target.value === '__several') return;
+      input.value = event.target.value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      renderFileMenus();
+      close();
+      button.focus();
+    });
+  }
+  $('#cfg-model')?.addEventListener('change', loadCompanions);
+  loadCompanions();
 }
 
 function optionRow(spec, config) {
@@ -1919,7 +1965,7 @@ function syncOptionWidgets(row) {
   });
   const range = row.querySelector('#context-range');
   if (range) range.value = input.value === '' ? range.max : input.value;
-  if (input.id === 'opt-drafters') renderDrafterMenu();
+  if (input.closest('.file-picker')) renderFileMenus();
 }
 
 function bindOptionWidgets() {
@@ -1950,7 +1996,7 @@ function bindOptionWidgets() {
     if (tiers) tiers.innerHTML = tierCardsHtml();
   });
   contextInput()?.addEventListener('input', () => syncOptionWidgets(contextInput().closest('.option-row')));
-  bindDrafterPicker();
+  bindFileMenus();
 }
 
 // The "fits up to" marker under the context slider, from the last estimate.

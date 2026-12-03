@@ -70,7 +70,7 @@ pub fn router() -> Router<AppState> {
         .route("/options", get(get_options))
         .route("/options/check", get(check_options))
         .route("/models/scan", get(scan_models))
-        .route("/models/drafters", get(model_drafters))
+        .route("/models/companions", get(model_companions))
         .route("/fs/browse", get(browse))
         .route("/ares/detect", get(detect_ares))
         .route("/ares/validate", post(validate_ares))
@@ -1630,15 +1630,15 @@ async fn scan_models(State(state): State<AppState>) -> Response {
 }
 
 #[derive(Debug, Deserialize)]
-struct DraftersQuery {
+struct CompanionsQuery {
     model: String,
 }
 
-/// The drafters a model can use: its built-in MTP block and the drafter
-/// files in the model folders, each marked whether it was made for it.
-async fn model_drafters(
+/// The drafters and image projectors a model can use: its built-in MTP block
+/// and the files in the model folders, each marked whether Ares would take it.
+async fn model_companions(
     State(state): State<AppState>,
-    Query(query): Query<DraftersQuery>,
+    Query(query): Query<CompanionsQuery>,
 ) -> Response {
     let data = state.store.snapshot();
     let model = expand_path(
@@ -1647,11 +1647,11 @@ async fn model_drafters(
     );
     let settings = data.models.clone();
     match tokio::task::spawn_blocking(move || {
-        crate::drafters::for_model(&model, &crate::gguf::scan(&settings))
+        crate::companions::for_model(&model, &crate::gguf::scan(&settings))
     })
     .await
     {
-        Ok(drafters) => Json(drafters).into_response(),
+        Ok(companions) => Json(companions).into_response(),
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
 }
@@ -2344,7 +2344,7 @@ async fn recommend_config(
         let inputs = crate::recommend::Inputs {
             hardware: &hardware,
             build: build.as_deref(),
-            scanned: &scanned,
+            companions: &crate::companions::for_model(&model, &scanned),
             env: &env,
             base: base.as_deref(),
             cache_dir,

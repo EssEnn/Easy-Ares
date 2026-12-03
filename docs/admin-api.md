@@ -464,34 +464,63 @@ Scans the configured directories and returns GGUF models:
 }
 ```
 
-`kind`: `model`, `projector` or `drafter`.
+`kind`: `model`, `projector` or `drafter`. A Flash-Next MTP file as its
+makers publish it (architecture `qwen4exp`, holding only the block) is a
+`drafter`.
 
-### `GET /models/drafters?model=/models/model.gguf`
+### `GET /models/companions?model=/models/model.gguf`
 
-The drafters a model can use, for the editor's **Drafters** menu: the MTP
-block in the model file and the drafter files in the model folders.
+The drafters and image projectors a model can use, for the editor's
+**Drafters** and **Image projector** menus and for recommended settings:
+the MTP block in the model file, and the drafter and projector files in the
+model folders, each marked whether Ares would take it for this model.
 
 ```json
 {
   "architecture": "qwen35",
-  "mtp_block": { "bytes": 350944256, "layers": 1 },
-  "files": [
+  "problem": null,
+  "mtp_block": { "bytes": 351008768 },
+  "drafters": [
     {
-      "path": "/models/qwen35-mtp.gguf",
-      "name": "qwen35-mtp.gguf",
-      "architecture": "qwen35-mtp",
+      "path": "/models/mtp-q2_0.gguf",
+      "name": "mtp-q2_0.gguf",
+      "architecture": "qwen4exp-mtp",
       "kind": "mtp",
-      "size_bytes": 900000000,
-      "matches": true
+      "size_bytes": 889017216,
+      "matches": false,
+      "reason": "an MTP block of a qwen4exp model"
+    }
+  ],
+  "projectors": [
+    {
+      "path": "/models/mmproj-Qwen3.8-27B-F16.gguf",
+      "name": "mmproj-Qwen3.8-27B-F16.gguf",
+      "architecture": "clip",
+      "kind": "projector",
+      "size_bytes": 927000000,
+      "matches": true,
+      "reason": null
     }
   ]
 }
 ```
 
-`mtp_block` is `null` when the model has none (or its file cannot be read).
-`matches` is true for an MTP drafter of the model's architecture
-(`<architecture>-mtp`); a DFlash drafter (`kind` `dflash`) does not say which
-model it was made for and never matches. Matching files come first.
+- `problem`: why nothing can match (the model file cannot be read, or Ares
+  does not run its architecture); `null` otherwise.
+- `mtp_block`: the block inside the model file, `null` when it has none.
+- `kind`: `mtp`, `dflash` or `projector`.
+- `matches` is true when Ares would take the file for this model; `reason`
+  says why it would refuse it otherwise. Matching files come first.
+
+The checks are the ones Ares makes when it loads the model
+(`src/companions.rs` names each):
+
+| File | Made for the model when |
+|---|---|
+| MTP block of a `qwen35` model | architecture `qwen35-mtp`, `block_count` the model's layers and one, `embedding_length` the model's |
+| MTP block of a `qwen4exp` model | architecture `qwen4exp-mtp` with the model's shapes (width, attention heads, experts), or architecture `qwen4exp` holding only the block, at the model's layer count |
+| DFlash drafter | architecture `dflash`, the variant Ares runs, the model's width and vocabulary, and only layers the model has |
+| Image projector | architecture `clip`, projector type `qwen3vl_merger`, `clip.vision.projection_dim` = the model's `embedding_length` |
 
 ### `GET /fs/browse?path=/models&hidden=false`
 

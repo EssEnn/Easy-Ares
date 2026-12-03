@@ -195,6 +195,19 @@ impl ModelFacts {
     }
 }
 
+/// What Ares loads of a drafter file. A file that holds the MTP block as the
+/// last block of a model (`nextn_predict_layers` 1, as the Flash-Next
+/// makers publish it) may also carry a copy of the model's embedding and
+/// head, which Ares leaves (Ares `MtpWeights::file_bytes`): only the block
+/// counts. Any other drafter file is loaded whole.
+pub fn drafter_bytes(drafter: &ModelFacts) -> u64 {
+    if drafter.mtp_bytes > 0 {
+        drafter.mtp_bytes
+    } else {
+        drafter.tensor_bytes
+    }
+}
+
 /// Reading a model's header costs tens of megabytes, and the editor asks for
 /// an estimate on every change: keep the facts per file, keyed by size and
 /// modification time.
@@ -353,7 +366,7 @@ impl Inputs {
                         }
                         file => match model_facts(&path(file)) {
                             Ok(drafter) => {
-                                drafter_file_bytes += drafter.tensor_bytes;
+                                drafter_file_bytes += drafter_bytes(&drafter);
                                 drafter_expert_bytes += drafter.expert_bytes;
                                 model_drafter = true;
                             }
@@ -2768,5 +2781,49 @@ mod tests {
         assert_eq!(cap_for(Some("0:10G,1:11G"), 1), Some(11 * GIB));
         assert_eq!(cap_for(Some("10G"), 3), Some(10 * GIB));
         assert_eq!(cap_for(Some(""), 0), None);
+    }
+}
+
+#[cfg(test)]
+mod drafter_size_tests {
+    use super::*;
+    use crate::gguf::TensorInfo;
+    use serde_json::json;
+
+    fn tensor(name: &str, bytes: u64) -> TensorInfo {
+        TensorInfo {
+            name: name.into(),
+            dims: vec![2560, 248_320],
+            kind: 0,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn a_published_flash_next_mtp_file_counts_only_its_block() {
+        // mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf: the block as layer 48, with a
+        // copy of the model's embedding that Ares leaves.
+        let mut layout = GgufLayout::default();
+        for (key, value) in [
+            ("general.architecture", json!("qwen4exp")),
+            ("qwen4exp.block_count", json!(49)),
+            ("qwen4exp.nextn_predict_layers", json!(1)),
+        ] {
+            layout.metadata.insert(key.into(), value);
+        }
+        layout.tensors = vec![
+            tensor("token_embd.weight", 341 * MIB),
+            tensor("blk.48.nextn.eh_proj.weight", 7 * MIB),
+            tensor("blk.48.ffn_down_exps.weight", 700 * MIB),
+        ];
+        let facts = ModelFacts::from_layout(&layout);
+        assert_eq!(drafter_bytes(&facts), 707 * MIB);
+        // Strata's packed file (qwen4exp-mtp) is the block alone: all of it.
+        let mut packed = GgufLayout::default();
+        packed
+            .metadata
+            .insert("general.architecture".into(), json!("qwen4exp-mtp"));
+        packed.tensors = vec![tensor("mtp.fc_embedding.weight", 12 * MIB)];
+        assert_eq!(drafter_bytes(&ModelFacts::from_layout(&packed)), 12 * MIB);
     }
 }

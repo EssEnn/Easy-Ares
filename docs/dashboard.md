@@ -131,8 +131,9 @@ them is activated. A build a configuration runs on cannot be deleted.
 **New configuration** fills the runtime settings with what suits this
 machine: the most context that fits with 512 MiB to spare (with K and V in
 q8, or in the format you set),
-the model's MTP drafter and draft vocabulary, its own image projector, the
-shared prompt cache, Flash-Next's RAM budget, the request queue and the
+its MTP drafter (the block in the model file, else the MTP file made for
+it nearest the model) and draft vocabulary, an image projector made for it,
+the shared prompt cache, Flash-Next's RAM budget, the request queue and the
 reply length (a quarter of the context). Sampling comes from the model's
 first [sampling template](#sampling-templates) when it has one; chat settings
 stay at Ares' defaults.
@@ -212,12 +213,19 @@ default, which the field shows in grey.
   costs VRAM for its state, so 1 suits a single user.
 - Settings with a few short choices, such as **Context precision**, show them
   as buttons. **Default** uses the Ares default.
-- **Drafters** is a menu with one choice: **Ares decides** (the default),
-  **Off**, the **Built-in MTP block** (listed when the model file has one),
-  or one drafter file from the model folders. Only MTP drafters made for this
-  model's architecture are listed; tick **Show all drafter files** to also
-  list DFlash drafters and drafters for other models. A configuration that
-  names several drafters keeps them until you pick one.
+- **Drafters** and **Image projector** are menus with one choice each, from
+  the files in the model folders. They list only the files made for this
+  model, checked the way Ares checks them when it loads the model (for a
+  projector, rows as wide as the model's; for an MTP drafter, the model's
+  layers and shapes), marked **made for it**. Tick **Show all** to also list
+  the others, each with the reason Ares would refuse it.
+  - **Drafters**: **Ares decides** (the default), **Off**, the **Built-in MTP
+    block** (listed when the model file has one), or one drafter file. A
+    configuration that names several drafters keeps them until you pick one.
+  - **Image projector**: **No projector** (requests with images are refused)
+    or one projector file.
+  - A file the configuration names that is not in the model folders stays
+    listed, unchecked.
 - **Unload when idle** frees the model's VRAM and RAM after it has gone that
   many minutes without a request; the next request loads it again, which
   takes a few seconds to a minute. A new configuration starts at 10 minutes;
