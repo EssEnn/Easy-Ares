@@ -15,6 +15,7 @@ pub mod options;
 pub mod preset;
 pub mod recommend;
 pub mod relocate;
+pub mod requests;
 pub mod sampling;
 pub mod search;
 pub mod service;

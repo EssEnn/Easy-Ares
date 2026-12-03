@@ -87,6 +87,8 @@ pub struct Snapshot {
     pub gpu_error: Option<String>,
     pub host: HostStats,
     pub warnings: Vec<String>,
+    /// The newest requests and how many wait or run, from Ares' log.
+    pub requests: crate::requests::Summary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,6 +100,9 @@ pub struct HistoryPoint {
     pub vram_used: u64,
     pub active_requests: u64,
 }
+
+/// Requests the Overview lists.
+const RECENT_REQUESTS: usize = 12;
 
 #[derive(Clone)]
 pub struct Stats {
@@ -113,6 +118,7 @@ impl Stats {
         };
         let latest = stats.latest.clone();
         let history = stats.history.clone();
+        let requests = crate::requests::Requests::spawn(supervisor.subscribe_logs());
         tokio::spawn(async move {
             let mut previous: HashMap<String, Prev> = HashMap::new();
             let mut idle = crate::idle::IdleWatch::default();
@@ -138,6 +144,7 @@ impl Stats {
                     gpu_error: None,
                     host: HostStats::default(),
                     warnings: crate::preset::warnings(&data),
+                    requests: requests.summary(RECENT_REQUESTS, now_secs()),
                 };
 
                 match client.models().await {

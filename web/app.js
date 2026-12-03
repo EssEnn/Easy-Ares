@@ -673,6 +673,37 @@ function computerHtml(stats) {
   </section>`;
 }
 
+// The newest requests, from Ares' log: counts and timings, never text.
+function recentRequestsHtml(requests) {
+  if (!requests) return '';
+  const list = requests.recent || [];
+  const secs = (ms) => (ms == null ? '—' : ms < 10000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms / 1000)} s`);
+  const time = (at) => new Date(at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const open = [requests.running ? `${requests.running} running` : '', requests.waiting ? `${requests.waiting} waiting` : ''].filter(Boolean).join(' · ') || 'none open';
+  const rows = list.map((r) => {
+    const cached = r.prompt_tokens && r.cached_tokens != null ? ` <span class="muted small">${Math.round((100 * r.cached_tokens) / r.prompt_tokens)} % cached</span>` : '';
+    const generated = r.generated != null ? `${Number(r.generated).toLocaleString()}${r.thinking ? ` <span class="muted small">${Number(r.thinking).toLocaleString()} thinking</span>` : ''}` : '—';
+    const status = r.status === 'done' ? (r.finish || 'done') : r.status;
+    return `<tr>
+      <td class="mono">${esc(time(r.taken_at))}</td>
+      <td><strong>${esc(r.model)}</strong></td>
+      <td><span class="status ${r.status === 'done' ? (r.finish === 'stop' || r.finish === 'length' ? 'loaded' : '') : 'loading'}">${esc(status)}</span></td>
+      <td class="mono right">${r.prompt_tokens != null ? Number(r.prompt_tokens).toLocaleString() : '—'}${cached}</td>
+      <td class="mono right">${esc(secs(r.first_token_ms))}</td>
+      <td class="mono right">${r.decode_tps != null ? `${r.decode_tps.toFixed(1)}` : '—'}</td>
+      <td class="mono right">${generated}</td>
+      <td class="mono right">${r.drafts_accepted != null ? `${Math.round(r.drafts_accepted * 100)} %` : '—'}</td>
+    </tr>`;
+  }).join('');
+  return `<div class="card">
+    <div class="card-head"><h2>Recent requests</h2><span class="muted small">${esc(open)} · from Ares' log, counts and timings only</span></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Taken</th><th>Model</th><th>Result</th><th class="right">Prompt tokens</th><th class="right">First token</th><th class="right">Writing tok/s</th><th class="right">Generated</th><th class="right">Drafts</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="8" class="empty">No requests since Easy-Ares started.</td></tr>'}</tbody>
+    </table></div>
+  </div>`;
+}
+
 function overviewHtml() {
   const stats = state.stats || {};
   const process = stats.process || state.status?.process || {};
@@ -705,6 +736,8 @@ function overviewHtml() {
           <canvas id="chart-vram" height="150"></canvas>
         </div>
       </div>
+
+      ${recentRequestsHtml(stats.requests)}
 
       <div class="card">
         <div class="card-head"><h2>Models in Ares</h2><span class="muted small">status and live metrics</span></div>
