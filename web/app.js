@@ -2569,6 +2569,8 @@ async function renderSettingsPage() {
           ${field('Heat safeguard', `<label class="check"><input id="set-heat-guard" type="checkbox" ${(settings.tuning?.heat_guard ?? true) ? 'checked' : ''}> Stop a test when the GPU gets too hot</label>`, 'Checks the GPU temperature every 2 seconds while a test runs.', withEffect('The test stops its current load, skips the rest and puts Ares back. Ares serving normally is not limited by this.', 'Easy-Ares'))}
           ${field('Highest GPU temperature', `<div class="input-row"><input id="set-max-gpu-temp" type="number" min="50" max="100" step="1" value="${esc(String(settings.tuning?.max_gpu_temp ?? 85))}"><span class="muted">°C</span></div>`, 'A test stops when any GPU reaches this.', withEffect('50 to 100 °C. 85 °C suits most cards; a lower value is gentler on a card in a warm room.', 'Easy-Ares'))}
         </div>
+        <h3 class="small-heading">What test loads measured</h3>
+        <div id="profiles-list" class="muted small">Loading…</div>
       </div>
 
       <div class="card">
@@ -2594,6 +2596,7 @@ async function renderSettingsPage() {
   $('#rotate-token')?.addEventListener('click', rotateToken);
   $('#settings-form')?.addEventListener('submit', saveSettings);
   loadBuilds();
+  loadProfiles();
 }
 
 async function detectBinary() {
@@ -2936,6 +2939,36 @@ function buildDetail(b) {
     b.crashes ? `${crashes}${b.last_crash_at ? `, last ${when(b.last_crash_at)}` : ''}` : null,
     b.needed_by?.length ? `last worked for ${b.needed_by.join(', ')}` : null,
   ].filter(Boolean).join(' · ');
+}
+
+// Measured profiles: what test loads found per model, machine and build.
+async function loadProfiles() {
+  const box = $('#profiles-list');
+  if (!box) return;
+  try {
+    const { profiles } = await api('/_easy/api/v1/profiles');
+    if (!profiles.length) {
+      box.textContent = 'Nothing yet. Test loads and Find the best settings record the longest context that loaded and the writing speed here; recommendations then use them instead of the estimate.';
+      return;
+    }
+    box.classList.remove('muted');
+    box.innerHTML = `<div class="table-wrap"><table class="compat-table profiles-table"><thead><tr><th>Model</th><th>K/V</th><th>Parallel</th><th>VRAM limit</th><th class="right">Context that fits</th><th class="right">Writing</th><th>When</th><th></th></tr></thead><tbody>
+      ${profiles.map((p) => `<tr>
+        <td><strong title="${esc(p.model)}">${esc(p.model_name)}</strong>${p.this_machine ? '' : ' <span class="tag" title="Measured on other hardware or another Ares build: recommendations here do not use it">other machine or build</span>'}</td>
+        <td>${esc(p.kv)}</td><td>${p.parallel ?? ''}</td><td>${esc(p.vram_limit || 'none')}</td>
+        <td class="mono right">${p.room ? Number(p.room).toLocaleString() : '—'}</td>
+        <td class="mono right">${p.decode_tps ? `${p.decode_tps.toFixed(1)} tok/s` : '—'}</td>
+        <td class="small">${esc(when(p.at))}<br><span class="muted">${esc(p.job)}</span></td>
+        <td><button type="button" class="small ghost" data-forget-profile="${esc(p.key)}">Forget</button></td>
+      </tr>`).join('')}</tbody></table></div>
+      <p class="muted small">Recommendations for this machine and Ares build use these instead of the estimate. Forget one that no longer holds, for example after the desktop started taking more VRAM.</p>`;
+    $$('[data-forget-profile]', box).forEach((b) => b.addEventListener('click', async () => {
+      try {
+        await api(`/_easy/api/v1/profiles?key=${encodeURIComponent(b.dataset.forgetProfile)}`, { method: 'DELETE' });
+        loadProfiles();
+      } catch (error) { toast(error.message, 'error'); }
+    }));
+  } catch (error) { box.textContent = error.message; }
 }
 
 async function loadBuilds() {

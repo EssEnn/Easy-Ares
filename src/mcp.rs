@@ -579,6 +579,13 @@ fn tools() -> &'static [ToolSpec] {
             },
         },
         ToolSpec {
+            name: "measured_profiles",
+            title: "Measured profiles",
+            description: "What test loads measured per model, machine and Ares build, K/V format, parallel requests and VRAM limit: the longest context that loaded (room), Ares' own figure from a load that did not (held), writing speed, when and which job. `this_machine` marks the ones recommendations here use instead of the estimate.",
+            effect: Read,
+            input: no_input,
+        },
+        ToolSpec {
             name: "build_compat",
             title: "Build compatibility",
             description: "Whether a build can run each configuration: verified (it loaded there), compatible (the build takes every option it uses), needs-migration (options it uses were renamed or removed; migrate_config fixes it), incompatible (an option the build lacks with no known fix), or failed (it failed to load there, with Ares' reason). `moves` marks the configurations a switch to the build would move; `blocked` counts those it cannot run.",
@@ -1008,6 +1015,7 @@ impl McpServer {
             "applied_history" => client.get("/applied/history").await,
             "undo_apply" => self.undo_apply(args).await,
             "list_builds" => client.get("/ares/builds").await,
+            "measured_profiles" => client.get("/profiles").await,
             "sampling_templates" => match args.get("model").and_then(Value::as_str) {
                 Some(model) if !model.trim().is_empty() => {
                     client

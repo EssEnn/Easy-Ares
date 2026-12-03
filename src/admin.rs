@@ -50,6 +50,7 @@ pub fn router() -> Router<AppState> {
         .route("/applied/history", get(applied_history))
         .route("/applied/{id}/restore", post(restore_applied))
         .route("/hardware", get(get_hardware))
+        .route("/profiles", get(list_profiles).delete(forget_profile))
         .route("/hardware/refresh", post(refresh_hardware))
         .route("/configs/{id}/estimate", get(estimate_saved))
         .route("/memory/measured", get(measured_loads))
@@ -2159,6 +2160,68 @@ pub(crate) async fn read_hardware(state: &AppState) -> crate::hardware::Hardware
         &cache,
     )
     .await
+}
+
+/// What test loads measured, per model, machine and Ares build, K/V format,
+/// parallel requests and VRAM limit; recommendations read the ones of this
+/// machine and build.
+async fn list_profiles(State(state): State<AppState>) -> Response {
+    let hardware = read_hardware(&state).await;
+    let profiles: Vec<Value> = state
+        .profiles
+        .list()
+        .into_iter()
+        .map(|(key, profile)| {
+            // hardware|model|kv|parallel|vram limit; the model path is the
+            // only part that may hold "|", so split from both ends.
+            let mut head = key.splitn(2, '|');
+            let machine = head.next().unwrap_or_default().to_owned();
+            let rest = head.next().unwrap_or_default();
+            let mut tail = rest.rsplitn(4, '|');
+            let vram = tail.next().unwrap_or_default().to_owned();
+            let parallel = tail.next().and_then(|p| p.parse::<u64>().ok());
+            let kv = tail.next().unwrap_or_default().to_owned();
+            let model = tail.next().unwrap_or_default().to_owned();
+            let name = std::path::Path::new(&model)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| model.clone());
+            json!({
+                "key": key,
+                "machine": machine,
+                "this_machine": machine == hardware.fingerprint,
+                "model": model,
+                "model_name": name,
+                "kv": kv,
+                "parallel": parallel,
+                "vram_limit": vram,
+                "loaded": profile.loaded,
+                "held": profile.held,
+                "room": profile.room(),
+                "decode_tps": profile.decode_tps,
+                "at": profile.at,
+                "job": profile.job,
+            })
+        })
+        .collect();
+    Json(json!({ "profiles": profiles, "machine": hardware.fingerprint })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileQuery {
+    key: String,
+}
+
+/// Forgets one measured profile, so recommendations go back to the estimate.
+async fn forget_profile(
+    State(state): State<AppState>,
+    Query(query): Query<ProfileQuery>,
+) -> Response {
+    if state.profiles.remove(&query.key) {
+        Json(json!({ "success": true })).into_response()
+    } else {
+        json_error(StatusCode::NOT_FOUND, "no such profile")
+    }
 }
 
 async fn get_hardware(State(state): State<AppState>) -> Response {

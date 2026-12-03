@@ -443,6 +443,16 @@ it at the next restart.
   to run on and each configuration's last good build are kept; older ones
   are deleted.
 
+### What test loads measured
+
+Under **Settings → Tuning**, **What test loads measured** lists what test
+loads and **Find the best settings** found per model: the K/V format,
+parallel requests and VRAM limit they ran with, the longest context that
+fits and the writing speed, with when and which job. Recommendations for
+this machine and Ares build use these instead of the estimate; one marked
+**other machine or build** is not used here. **Forget** drops one that no
+longer holds, for example after the desktop started taking more VRAM.
+
 ## Logs
 
 The Logs page streams Ares and Easy-Ares output. **Filter** keeps the lines

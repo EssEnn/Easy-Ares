@@ -105,6 +105,7 @@ them.
 | `list_builds` | `GET /ares/builds` | read |
 | `switch_build` `{id, keep?}` | `POST /ares/builds/{id}/activate` + `GET /operations/{id}` | destructive |
 | `build_compat` `{id}` | `GET /ares/builds/{id}/compat` | read |
+| `measured_profiles` | `GET /profiles` | read |
 | `migrate_config` `{id, build?, accept}` | `POST /configs/{id}/migrate` | write |
 | `sampling_templates` `{model}` | `GET /sampling/templates` | read |
 | `start_tuning` `{base_config_id, candidates or search, objective (balanced, context, speed, throughput), max_loads, repeats, benchmark, fill, runs, allow_downtime, load_timeout_seconds}` | `POST /tuning/jobs` | destructive |

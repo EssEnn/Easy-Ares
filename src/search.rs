@@ -776,8 +776,35 @@ impl Profiles {
     pub fn put(&self, key: String, profile: Profile) {
         let mut inner = self.inner.lock().unwrap();
         inner.insert(key, profile);
-        if let Ok(text) = serde_json::to_string_pretty(&*inner)
-            && let Err(error) = crate::util::atomic_write(&self.path, text.as_bytes())
+        Self::save(&self.path, &inner);
+    }
+
+    /// Every profile with its key, newest first.
+    pub fn list(&self) -> Vec<(String, Profile)> {
+        let mut list: Vec<(String, Profile)> = self
+            .inner
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, p)| (k.clone(), p.clone()))
+            .collect();
+        list.sort_by_key(|(_, p)| std::cmp::Reverse(p.at));
+        list
+    }
+
+    /// Forgets a profile; false when there was none.
+    pub fn remove(&self, key: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let removed = inner.remove(key).is_some();
+        if removed {
+            Self::save(&self.path, &inner);
+        }
+        removed
+    }
+
+    fn save(path: &Path, inner: &BTreeMap<String, Profile>) {
+        if let Ok(text) = serde_json::to_string_pretty(inner)
+            && let Err(error) = crate::util::atomic_write(path, text.as_bytes())
         {
             tracing::warn!("saving tuning profiles: {error:#}");
         }
