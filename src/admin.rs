@@ -70,6 +70,7 @@ pub fn router() -> Router<AppState> {
         .route("/options", get(get_options))
         .route("/options/check", get(check_options))
         .route("/models/scan", get(scan_models))
+        .route("/models/drafters", get(model_drafters))
         .route("/fs/browse", get(browse))
         .route("/ares/detect", get(detect_ares))
         .route("/ares/validate", post(validate_ares))
@@ -1624,6 +1625,33 @@ async fn scan_models(State(state): State<AppState>) -> Response {
     let settings = state.store.snapshot().models;
     match tokio::task::spawn_blocking(move || crate::gguf::scan(&settings)).await {
         Ok(models) => Json(json!({ "models": models })).into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DraftersQuery {
+    model: String,
+}
+
+/// The drafters a model can use: its built-in MTP block and the drafter
+/// files in the model folders, each marked whether it was made for it.
+async fn model_drafters(
+    State(state): State<AppState>,
+    Query(query): Query<DraftersQuery>,
+) -> Response {
+    let data = state.store.snapshot();
+    let model = expand_path(
+        &query.model,
+        Some(std::path::Path::new(&data.ares.working_dir)),
+    );
+    let settings = data.models.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::drafters::for_model(&model, &crate::gguf::scan(&settings))
+    })
+    .await
+    {
+        Ok(drafters) => Json(drafters).into_response(),
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
 }

@@ -466,6 +466,33 @@ Scans the configured directories and returns GGUF models:
 
 `kind`: `model`, `projector` or `drafter`.
 
+### `GET /models/drafters?model=/models/model.gguf`
+
+The drafters a model can use, for the editor's **Drafters** menu: the MTP
+block in the model file and the drafter files in the model folders.
+
+```json
+{
+  "architecture": "qwen35",
+  "mtp_block": { "bytes": 350944256, "layers": 1 },
+  "files": [
+    {
+      "path": "/models/qwen35-mtp.gguf",
+      "name": "qwen35-mtp.gguf",
+      "architecture": "qwen35-mtp",
+      "kind": "mtp",
+      "size_bytes": 900000000,
+      "matches": true
+    }
+  ]
+}
+```
+
+`mtp_block` is `null` when the model has none (or its file cannot be read).
+`matches` is true for an MTP drafter of the model's architecture
+(`<architecture>-mtp`); a DFlash drafter (`kind` `dflash`) does not say which
+model it was made for and never matches. Matching files come first.
+
 ### `GET /fs/browse?path=/models&hidden=false`
 
 Read-only directory listing. Returns entries with `name`, `path`, `is_dir` and

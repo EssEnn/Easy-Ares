@@ -3,6 +3,7 @@ pub mod ares;
 pub mod builds;
 pub mod capabilities;
 pub mod compat;
+pub mod drafters;
 pub mod events;
 pub mod gateway;
 pub mod gguf;

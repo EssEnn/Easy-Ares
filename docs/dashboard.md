@@ -212,6 +212,12 @@ default, which the field shows in grey.
   costs VRAM for its state, so 1 suits a single user.
 - Settings with a few short choices, such as **Context precision**, show them
   as buttons. **Default** uses the Ares default.
+- **Drafters** is a menu with one choice: **Ares decides** (the default),
+  **Off**, the **Built-in MTP block** (listed when the model file has one),
+  or one drafter file from the model folders. Only MTP drafters made for this
+  model's architecture are listed; tick **Show all drafter files** to also
+  list DFlash drafters and drafters for other models. A configuration that
+  names several drafters keeps them until you pick one.
 - **Unload when idle** frees the model's VRAM and RAM after it has gone that
   many minutes without a request; the next request loads it again, which
   takes a few seconds to a minute. A new configuration starts at 10 minutes;

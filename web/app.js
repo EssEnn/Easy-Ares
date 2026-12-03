@@ -1593,11 +1593,136 @@ function optionControl(spec, value, present) {
   if (spec.control === 'json') {
     return `<textarea id="${id}" rows="3" data-option="${esc(spec.key)}" data-control="json" placeholder="${esc(spec.default)}">${esc(displayValue)}</textarea>`;
   }
+  if (spec.key === 'drafters') return drafterControl(spec, displayValue);
   if (spec.control === 'list') {
     const text = Array.isArray(displayValue) ? displayValue.join(', ') : (displayValue || '');
     return `<input id="${id}" data-option="${esc(spec.key)}" data-control="list" value="${esc(text)}" placeholder="${esc(spec.default)}">`;
   }
   return `<input id="${id}" data-option="${esc(spec.key)}" data-control="text" value="${esc(displayValue)}" placeholder="${esc(spec.default)}">`;
+}
+
+// ---------------------------------------------------------------------------
+// Drafters: one choice from what the model can use. The hidden input holds
+// the value as a list control would (`mtp`, `none` or a file path), so saving
+// is unchanged; the menu lists the model's MTP block and the drafter files
+// made for it, and "Show all" adds the other drafter files.
+
+function drafterControl(spec, value) {
+  const items = Array.isArray(value) ? value : value ? [value] : [];
+  return `<div class="drafter-picker">
+    <input type="hidden" id="opt-drafters" data-option="drafters" data-control="list" value="${esc(items.join(', '))}">
+    <button type="button" class="drafter-button" aria-haspopup="true" aria-expanded="false">
+      <span class="drafter-summary">${esc(drafterSummary(items))}</span>
+      ${svg('<path d="M6 9l6 6 6-6"></path>')}
+    </button>
+    <div class="drafter-menu" hidden role="radiogroup" aria-label="${esc(spec.label || spec.key)}"><p class="muted small">Looking for drafters…</p></div>
+  </div>`;
+}
+
+function drafterItems() {
+  return ($('#opt-drafters')?.value || '').split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+function drafterName(item) {
+  if (item === 'mtp') return 'Built-in MTP block';
+  const file = state.drafters?.files?.find((f) => samePath(f.path, item));
+  return file?.name || item.split('/').pop();
+}
+
+function drafterSummary(items) {
+  if (!items.length) return 'Ares decides';
+  if (items.length === 1 && items[0] === 'none') return 'Off';
+  if (items.length > 1) return `Several: ${items.map(drafterName).join(', ')}`;
+  return drafterName(items[0]);
+}
+
+function drafterRadio(value, title, detail, tag, current) {
+  const on = current === value;
+  return `<label class="drafter-row ${on ? 'on' : ''}">
+    <input type="radio" name="drafter-choice" value="${esc(value)}" ${on ? 'checked' : ''}>
+    <span class="drafter-text"><span>${esc(title)}</span>${detail ? `<span class="muted small">${esc(detail)}</span>` : ''}</span>
+    ${tag ? `<span class="tag ${tag === 'built in' ? 'rec' : ''}">${esc(tag)}</span>` : ''}
+  </label>`;
+}
+
+function drafterMenuHtml() {
+  const info = state.drafters;
+  const items = drafterItems();
+  const current = items.length === 0 ? '' : items.length > 1 ? '__several' : items[0];
+  const all = state.drafterShowAll;
+  const files = (info?.files || []).filter((f) => all || f.matches || samePath(f.path, current));
+  const known = current === '' || current === 'none' || current === 'mtp' || current === '__several'
+    || files.some((f) => samePath(f.path, current));
+  const fileRow = (f) => drafterRadio(f.path, f.name,
+    `${f.path.replace(/\/[^/]*$/, '/')} · ${f.kind === 'dflash' ? 'DFlash' : 'MTP'} drafter${f.architecture ? ` (${f.architecture})` : ''} · ${bytes(f.size_bytes)}`,
+    f.matches ? 'file' : 'other model', samePath(f.path, current) ? f.path : current);
+  const others = (info?.files || []).filter((f) => !f.matches).length;
+  return `
+    ${drafterRadio('', 'Ares decides', 'The 27B uses its MTP block if it has one; Flash-Next drafts only with a file named here.', '', current)}
+    ${drafterRadio('none', 'Off', 'No model drafter. The cheap n-gram drafter still runs.', '', current)}
+    ${info?.mtp_block ? drafterRadio('mtp', 'Built-in MTP block', `In the model file · ${bytes(info.mtp_block.bytes)}`, 'built in', current) : ''}
+    ${files.map(fileRow).join('')}
+    ${current === '__several' ? drafterRadio('__several', `Keep: ${items.map(drafterName).join(', ')}`, 'This configuration names several; pick one above to replace them.', '', current) : ''}
+    ${!known ? drafterRadio(current, drafterName(current), `${current} · not in the model folders`, 'file', current) : ''}
+    ${!info?.mtp_block && !files.length ? `<p class="muted small drafter-empty">${info ? `No MTP block in this model and no drafter made for it${info.architecture ? ` (architecture ${esc(info.architecture)}-mtp)` : ''} in the model folders.` : 'Could not read the drafters for this model.'}</p>` : ''}
+    <div class="drafter-foot">
+      <label class="check small"><input type="checkbox" id="drafter-show-all" ${all ? 'checked' : ''}> Show all drafter files${others ? ` (${others} for other models)` : ''}</label>
+    </div>`;
+}
+
+function renderDrafterMenu() {
+  const menu = $('.drafter-menu');
+  if (menu) menu.innerHTML = drafterMenuHtml();
+  const summary = $('.drafter-summary');
+  if (summary) summary.textContent = drafterSummary(drafterItems());
+}
+
+async function loadDrafters() {
+  if (!$('.drafter-picker')) return;
+  const model = $('#cfg-model')?.value.trim() || state.configDraft?.model || '';
+  state.drafters = null;
+  if (model) {
+    try {
+      state.drafters = await api(`/_easy/api/v1/models/drafters?model=${encodeURIComponent(model)}`);
+    } catch (error) {
+      state.drafters = null;
+    }
+  }
+  renderDrafterMenu();
+}
+
+function bindDrafterPicker() {
+  const picker = $('.drafter-picker');
+  if (!picker) return;
+  const button = $('.drafter-button', picker);
+  const menu = $('.drafter-menu', picker);
+  const input = $('#opt-drafters');
+  const close = () => { menu.hidden = true; button.setAttribute('aria-expanded', 'false'); };
+  button.addEventListener('click', () => {
+    menu.hidden = !menu.hidden;
+    button.setAttribute('aria-expanded', String(!menu.hidden));
+  });
+  picker.addEventListener('focusout', (event) => {
+    if (!picker.contains(event.relatedTarget)) close();
+  });
+  picker.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') { close(); button.focus(); }
+  });
+  menu.addEventListener('change', (event) => {
+    if (event.target.id === 'drafter-show-all') {
+      state.drafterShowAll = event.target.checked;
+      renderDrafterMenu();
+      return;
+    }
+    if (event.target.name !== 'drafter-choice' || event.target.value === '__several') return;
+    input.value = event.target.value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    renderDrafterMenu();
+    close();
+    button.focus();
+  });
+  $('#cfg-model')?.addEventListener('change', loadDrafters);
+  loadDrafters();
 }
 
 function optionRow(spec, config) {
@@ -1794,6 +1919,7 @@ function syncOptionWidgets(row) {
   });
   const range = row.querySelector('#context-range');
   if (range) range.value = input.value === '' ? range.max : input.value;
+  if (input.id === 'opt-drafters') renderDrafterMenu();
 }
 
 function bindOptionWidgets() {
@@ -1824,6 +1950,7 @@ function bindOptionWidgets() {
     if (tiers) tiers.innerHTML = tierCardsHtml();
   });
   contextInput()?.addEventListener('input', () => syncOptionWidgets(contextInput().closest('.option-row')));
+  bindDrafterPicker();
 }
 
 // The "fits up to" marker under the context slider, from the last estimate.
