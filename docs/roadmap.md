@@ -33,7 +33,7 @@ overwrites a configuration.
 
 | # | Piece | Why | Where |
 |---|---|---|---|
-| 1 | Ares upstream asks: `ares --help-json`, `ares --check-preset`, and reads of `/metrics` and `/props` not counted as use | Parsing human help text is the weakest part of build detection; a preset check would avoid most rollback restarts; Easy-Ares unloads idle models itself because its own polling keeps Ares' idle timer from running out | [ares-builds.md](ares-builds.md) §15 |
+| 1 | Ares upstream asks: `ares --help-json`, `ares --check-preset`, reads of `/metrics` and `/props` not counted as use, and VRAM given back at once when Flash-Next unloads (8.07 GiB did not come back on 192928b; the next load was refused) | Parsing human help text is the weakest part of build detection; a preset check would avoid most rollback restarts; Easy-Ares unloads idle models itself because its own polling keeps Ares' idle timer from running out | [ares-builds.md](ares-builds.md) §15 |
 | 2 | Recommendations for several models sharing RAM, multi-GPU splits | Not needed on the development machine (one GPU) | `src/recommend.rs`; [auto-tune.md](auto-tune.md) §17 Phase 1 |
 | 3 | Flash-Next: shorten the recommended context when RAM is tight | UD-Q3_K_XL on 62.6 GiB: the experts fill the RAM budget and a 32K prompt is refused (507); see [research/auto-tune-results.md](research/auto-tune-results.md) (not reproduced since the estimate learned the expert tier's floor; needs the UD-Q3_K_XL file to check) | `src/recommend.rs` `moe_ram`, `src/memory.rs` `estimate_moe` |
 

@@ -1,6 +1,6 @@
 # Handoff
 
-> Updated 2026-12-01 for the next agent or developer picking up Easy-Ares.
+> Updated 2026-12-03 for the next agent or developer picking up Easy-Ares.
 > `git log` names the latest commit; CI (format, clippy, tests, release
 > build) passes on `main`.
 
@@ -12,8 +12,8 @@ Read in this order (about half an hour):
 2. [AGENTS.md](../AGENTS.md): the rules that are not negotiable.
 3. This file: how to build, run, test and change it safely.
 4. [roadmap.md](roadmap.md): what is done and what is next, in order.
-5. For the piece you take on: its design ([ares-builds.md](ares-builds.md)
-   for the next one) and [architecture.md](architecture.md).
+5. For the piece you take on: its design (named in the roadmap) and
+   [architecture.md](architecture.md).
 
 ## What it is, and where it stands
 
@@ -211,11 +211,17 @@ This is the owner's setup; do not build any of it into the application.
   kept copy in `~/.local/share/easy-ares/builds/4b5ba3c0c963/` (the earlier
   `0a8ffef` is kept as `7f4937ccfc16`), on
   `127.0.0.1:18000`, VRAM limit 14.8G, RTX 4080 16 GB, 62.6 GiB RAM.
-- Configurations: `qwen38-27b` (Qwen3.8-27B UD-IQ3_XXS, 90,112 tokens, q8,
-  MTP, `ram 16G`, active) and `qwen38-flash-next` (UD-IQ4_XS in
-  `~/Strata-data/models`, 131,072 tokens, `ram 50G`, its MTP drafter in
-  `~/Strata-data/mtp`). Both favorites; both follow the Settings build
-  (`ares_build` empty).
+- Configurations (2026-12-03; the owner adds their own, so list them with
+  the API before relying on this): `qwen38-27b` (Qwen3.8-27B UD-IQ3_XXS in
+  `~/models/Qwen3.8-27B/`, 90,112 tokens, q8, MTP, `ram 16G`) and
+  `qwen38-flash-next` (UD-IQ4_XS in `~/Strata-data/models`, 131,072 tokens,
+  `ram 50G`, Strata's MTP drafter in `~/Strata-data/mtp`) follow the
+  Settings build; the owner's `qwen3.8-27b`, `qwen3.8-flash-next` (UD-IQ3_XXS,
+  262,000 tokens, active) and `qwen3.8-27b-omnimerge-v6` are set to
+  `4b5ba3c0c963`. The Omnimerge file does not load on 192928b: its
+  `qwen35.attention.recurrent_layers` key is unknown to Ares (the owner
+  chose to leave that). All have idle unload set to Never; new ones get
+  10 minutes.
 - **The 27B's 90,112 tokens are at the edge**: Ares' room for it is about
   89,300 to 100,500 tokens depending on what else uses VRAM that day. If it
   fails to load, lower its context (Recommended settings gives a value with
@@ -227,6 +233,16 @@ This is the owner's setup; do not build any of it into the application.
   `~/.config/easy-ares/easy-ares.toml`.
 
 ## Sharp edges
+
+- **Ares may not give VRAM back at once after unloading Flash-Next.** Seen
+  on 192928b (2026-12-03): "8.07 GiB of what the model took did not come
+  back"; the 27B loaded next was refused twice ("the devices hold about 0
+  tokens", 503 `model_load_failed`) and loaded a minute later. The Recent
+  requests card lists such refusals.
+- **Easy-Ares unloads idle models itself.** Ares counts reads of
+  `/metrics?model=` and `/props?model=` as use, and the statistics sampler
+  makes them every second, so Ares' own `idle-unload` never fires; see
+  `src/idle.rs`.
 
 - **Ares changes.** Options appear and disappear between Ares commits (an
   older build lacked `--vram` and exited with code 2). Every flag Easy-Ares

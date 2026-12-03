@@ -169,7 +169,10 @@ The [dashboard guide](docs/dashboard.md) explains every page and button.
 - **Recommended settings** for your GPU, RAM, drive and Ares build. Sampling
   and chat settings are never changed for you.
 - **Auto-tune** on the real Ares: longest context, whether the drafter pays,
-  cold and warm speed, ranked for your goal.
+  cold and warm speed, several requests at once, ranked for your goal; from
+  the dashboard, the MCP server or `easy-ares tune`.
+- **Recent requests** on the Overview: prompt tokens and cache use, time to
+  the first token, writing speed, and refusals with Ares' reason.
 - **Sampling templates**: the settings a model's makers recommend per mode.
 - **Ares builds**: Ares runs from a kept copy, so rebuilding it changes
   nothing until you switch; the options each build accepts are read from it,
