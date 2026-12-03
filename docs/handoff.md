@@ -244,7 +244,9 @@ This is the owner's setup; do not build any of it into the application.
   back"; the 27B loaded next was refused twice ("the devices hold about 0
   tokens", 503 `model_load_failed`) and loaded a minute later. The gateway
   now tries such a request again after 10 s and 20 s; the Recent requests
-  card lists refusals that remain.
+  card lists refusals that remain. It is a race in Ares' unload, not a
+  leak (reproduced 1 in 11, memory back about a second later); see
+  `docs/ares-builds.md` section 15, item 4.
 - **Easy-Ares unloads idle models itself.** Ares counts reads of
   `/metrics?model=` and `/props?model=` as use, and the statistics sampler
   makes them every second, so Ares' own `idle-unload` never fires; see

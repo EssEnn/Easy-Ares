@@ -559,9 +559,21 @@ Found while running Easy-Ares on Ares `192928b` (2026-12-03):
    logged "8.07 GiB of what the model took did not come back", and the 27B
    it loaded next was refused twice ("the devices hold about 0 tokens", 503
    `model_load_failed`); a minute later it loaded. Easy-Ares now retries
-   such a refusal after 10 and 20 s. Either waiting for the memory inside
-   Ares before planning the next load, or a 503 that says to retry
-   (`Retry-After`), would make that unnecessary.
+   such a refusal after 10 and 20 s.
+   Reproduced on 192928b (2026-12-03), 1 in 11 Flash-Next unloads: 6.25 of
+   14.40 GiB came back, 8.01 GiB did not, and 44.6 GiB of RSS stayed; a
+   second later the process held no VRAM and 1.9 GiB of RSS. Nothing leaks:
+   the expert tier (`Flow`: the expert slots and the RAM tier) is freed late.
+   `Loaded::unload` waits only for the runtime's `Arc`
+   (`crates/server/src/load/mod.rs`), while the RAM watch (`ares-ram`, every
+   50 ms) upgrades the tier through the hook of `PinnedRam::on_experts`
+   (`crates/model/src/qwen4exp/device/runtime/parts.rs`), and the VRAM watch
+   through `VramWatch::admit`. When an unload lands during such a look, the
+   last reference to the tier is dropped on that thread, after Ares has
+   measured and started the next load. The ask: wait for the tier too (keep a
+   `Weak<Flow>` and wait until it has no strong references, as for the
+   runtime), or take the hooks out before dropping the runtime. Tracked
+   upstream in prometheion/ares#157 (these findings are in a comment there).
 5. **Unknown metadata keys.** A GGUF merge (Qwen3.8-27B Omnimerge v6) adds
    `qwen35.attention.recurrent_layers`, which Ares refuses as an unknown
    key of the architecture. When its values match the layout Ares already
