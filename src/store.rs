@@ -821,11 +821,33 @@ pub struct TunedFrom {
     pub at: u64,
     /// The settings the job changed against the base.
     pub changed: BTreeMap<String, Value>,
+    /// The share of the context left unused, in per cent, so the
+    /// configuration still loads when other programs take more VRAM.
+    #[serde(default)]
+    pub context_margin: Option<f64>,
+}
+
+/// The context with `margin` per cent left free: rounded down to 1,024
+/// tokens, never below 8,192 (or the context itself when that is less).
+pub fn context_with_margin(context: u64, margin: f64) -> u64 {
+    let margin = margin.clamp(0.0, 50.0);
+    let kept = (context as f64 * (1.0 - margin / 100.0)) as u64 / 1024 * 1024;
+    kept.max(8192.min(context))
 }
 
 #[cfg(test)]
 mod drafter_tests {
     use super::*;
+
+    #[test]
+    fn a_context_margin_rounds_down_and_keeps_a_useful_context() {
+        assert_eq!(context_with_margin(100_480, 5.0), 95_232);
+        assert_eq!(context_with_margin(100_480, 10.0), 90_112);
+        assert_eq!(context_with_margin(8_192, 10.0), 8_192);
+        assert_eq!(context_with_margin(4_096, 10.0), 4_096);
+        assert_eq!(context_with_margin(90_112, 0.0), 90_112);
+        assert_eq!(context_with_margin(90_112, 80.0), 45_056, "at most half");
+    }
 
     /// A GGUF header with only `general.architecture`.
     fn gguf_with_arch(path: &Path, arch: &str) {

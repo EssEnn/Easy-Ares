@@ -2935,6 +2935,10 @@ struct TunedConfigRequest {
     id: Option<String>,
     #[serde(default)]
     name: Option<String>,
+    /// Per cent of the context to leave free (0 to 50), so a result that
+    /// loaded with no VRAM to spare still loads when the desktop takes more.
+    #[serde(default)]
+    context_margin: Option<f64>,
 }
 
 /// A new configuration from a tuning result: the job's base as it was, with
@@ -3012,6 +3016,30 @@ async fn create_tuned_config(
             config.options.insert(key.clone(), value.clone());
         }
     }
+    let mut changed = candidate.options.clone();
+    let margin = request.context_margin.filter(|m| *m > 0.0);
+    if let Some(margin) = margin {
+        if margin > 50.0 {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "context_margin is 0 to 50 per cent",
+            );
+        }
+        let context = config
+            .options
+            .get("context")
+            .and_then(Value::as_u64)
+            .or_else(|| candidate.measured.as_ref().and_then(|m| m.context));
+        let Some(context) = context else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "this result has no known context to leave a margin from",
+            );
+        };
+        let kept = crate::store::context_with_margin(context, margin);
+        config.options.insert("context".into(), json!(kept));
+        changed.insert("context".into(), json!(kept));
+    }
     config.id = id.clone();
     config.name = request
         .name
@@ -3030,7 +3058,8 @@ async fn create_tuned_config(
         base_config_id: base.id.clone(),
         objective: job.objective.label().into(),
         at: now_secs(),
-        changed: candidate.options.clone(),
+        changed,
+        context_margin: margin,
     });
     config.created_at = now_secs();
     let response = put_config(&state, config, "tuned");

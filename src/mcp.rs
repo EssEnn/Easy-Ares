@@ -672,7 +672,8 @@ fn tools() -> &'static [ToolSpec] {
                         "job": { "type": "string", "description": "The tuning job id." },
                         "candidate": { "type": "integer", "description": "The candidate number; the job's winner when left out." },
                         "id": { "type": "string", "description": "The new configuration's id; <base>-tuned by default." },
-                        "name": { "type": "string", "description": "Its display name." }
+                        "name": { "type": "string", "description": "Its display name." },
+                        "context_margin": { "type": "number", "description": "Per cent of the context to leave free (0 to 50), so a result that loaded with no VRAM to spare still loads when other programs take more. 5 suits a longest-context result." }
                     }),
                     &["job"],
                 )

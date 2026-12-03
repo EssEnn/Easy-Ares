@@ -110,7 +110,7 @@ them.
 | `sampling_templates` `{model}` | `GET /sampling/templates` | read |
 | `start_tuning` `{base_config_id, candidates or search, objective (balanced, context, speed, throughput), max_loads, repeats, benchmark, fill, runs, allow_downtime, load_timeout_seconds}` | `POST /tuning/jobs` | destructive |
 | `tuning_job` `{id}` | `GET /tuning/jobs/{id}`, or `/tuning/jobs` without an id | read |
-| `create_tuned_config` `{job, candidate, id, name}` | `POST /tuning/jobs/{id}/configs` | write |
+| `create_tuned_config` `{job, candidate, id, name, context_margin}` | `POST /tuning/jobs/{id}/configs` | write |
 | `cancel_tuning` `{id}` | `POST /tuning/jobs/{id}/cancel` | write |
 
 Details:

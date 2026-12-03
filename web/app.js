@@ -3224,6 +3224,7 @@ function renderTuning() {
       <thead><tr><th>#</th><th>Settings</th><th>Result</th><th>Load</th><th>VRAM Ares took</th><th title="Time to the first token reading the whole prompt (middle of the repeats)">First token, cold</th><th title="The conversation's next turn, from the prompt cache">First token, warm</th><th>Writing</th><th></th></tr></thead>
       <tbody>${tuningRowsHtml(job)}</tbody></table></div>` : ''}
     ${job.verdict && !running ? `<p class="small"><strong>Best:</strong> ${esc(job.verdict)}</p>` : ''}
+    ${!running && job.winner ? `<p class="small"><label>A new configuration leaves <select id="tuned-margin">${[0, 5, 10].map((m) => `<option value="${m}" ${m === (job.objective === 'context' ? 5 : 0) ? 'selected' : ''}>${m ? `${m} %` : 'none'}</option>`).join('')}</select> of the context free</label> <span class="muted">so it still loads on a day the desktop takes more VRAM.</span></p>` : ''}
     ${(job.created || []).length ? `<p class="small">Made from this run: ${job.created.map((id) => `<code>${esc(id)}</code>`).join(', ')}. Pick it in the Configuration list, then Apply &amp; restart to use it.</p>` : ''}
     ${(job.suggestions || []).map((s) => `<p class="small"><strong>Your choice:</strong> ${esc(s)}</p>`).join('')}
     ${job.restore ? `<p class="muted small">${esc(job.restore)}${job.error ? '' : '.'}</p>` : ''}
@@ -3236,7 +3237,8 @@ async function createTunedConfig(n) {
   const job = state.tuningJob;
   if (!job) return;
   try {
-    const config = await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(job.id)}/configs`, { method: 'POST', body: { candidate: n } });
+    const margin = Number($('#tuned-margin')?.value || 0);
+    const config = await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(job.id)}/configs`, { method: 'POST', body: { candidate: n, context_margin: margin } });
     toast(`Made "${config.id || 'the new configuration'}" from #${n}. It is not applied or a favorite yet.`, 'success');
     await loadConfigs();
     loadTuning();

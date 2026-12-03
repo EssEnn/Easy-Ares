@@ -320,6 +320,12 @@ Both modes:
   chat and everything else stay yours). It is not a favorite and not
   applied; pick it in the **Configuration** list and press **Apply &
   restart** to use it. Your configuration is not changed.
+- **A new configuration leaves … of the context free**: none, 5 % or 10 %
+  (5 % is chosen for a Longest context run). A longest-context result loads
+  with no VRAM to spare and can fail on a day the desktop takes more (on
+  the RTX 4080 the room for the 27B moved from 100,480 to 89,984 tokens in a
+  day); the margin shortens the new configuration's context by that share,
+  rounded down to 1,024 tokens.
 - What was measured is kept: the next **Recommended settings** for this
   model on this machine uses the room Ares reported instead of the
   estimate, and says **measured**.

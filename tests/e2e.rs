@@ -1886,6 +1886,19 @@ async fn a_search_ranks_and_a_result_becomes_a_new_configuration() {
     assert_eq!(refused.status(), 409);
     let job = tuning_job(&client, &base, &id).await;
     assert_eq!(job["created"], serde_json::json!(["test-model-tuned"]));
+    // A margin leaves part of the context free: 10 % of 16,384, rounded
+    // down to 1,024 tokens.
+    let created = post(
+        format!("tuning/jobs/{id}/configs"),
+        serde_json::json!({ "candidate": 1, "context_margin": 10 }),
+    )
+    .await
+    .unwrap();
+    assert!(created.status().is_success());
+    let data = store.snapshot();
+    let roomy = data.config("test-model-tuned-2").expect("a second one");
+    assert_eq!(roomy.options["context"], 14336);
+    assert_eq!(roomy.tuned.as_ref().unwrap().context_margin, Some(10.0));
 
     state.supervisor.stop().await.unwrap();
     server.abort();
