@@ -65,6 +65,12 @@ What follows:
   experts read from RAM and the SSD dominate a step).
 - **UD-Q2_K_XL is the fastest Flash-Next here**, ahead of the bigger quants:
   on this machine speed follows how much of the model stays in RAM.
+- **Checked again on 2026-12-03** (Ares 192928b, the estimate with the
+  expert tier's floor): UD-IQ3_XXS at 131,072 tokens with a 16G RAM budget,
+  its experts far larger than the budget, served an 86,328-token prompt
+  (1,434 tok/s reading); the estimate had said it loads, keeping 1.24 GiB
+  for the context beyond VRAM. The refusal below was not reproduced; the
+  UD-Q3_K_XL file was no longer on the machine.
 - **UD-Q3_K_XL is too big for 62.6 GiB at 131K tokens.** Its experts take
   nearly all of the 49G budget, and a 32K-token prompt without the drafter
   was refused: "the engine's RAM limit (--ram) had no room for 4.6 MiB more
