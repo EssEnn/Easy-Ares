@@ -21,7 +21,7 @@
 | Ares builds Phase D: a build per configuration | Done | [ares-builds.md](ares-builds.md) §17 |
 | Idle unload (10 minutes by default), moved model files, Flash-Next sampling templates | Done | [dashboard.md](dashboard.md) |
 | Auto-tune for several users: a concurrency benchmark and `parallel` 2 and 4 in the search | Done | [auto-tune.md](auto-tune.md) §17 |
-| Search stops when no context helps, keeps a load for the drafter; measured profiles shown and forgettable; a context margin for tuned configurations; Flash-Next loads recorded and its estimate calibrated by them | Done | [auto-tune.md](auto-tune.md) §17 |
+| Search stops when no context helps, keeps a load for the drafter; measured profiles shown and forgettable; a context margin for tuned configurations; Flash-Next loads recorded and its estimate calibrated by them; a systemd user unit (`easy-ares systemd-unit`) | Done | [auto-tune.md](auto-tune.md) §17 |
 
 Locked decisions (owner): [auto-tune.md](auto-tune.md) §2 and
 [ares-builds.md](ares-builds.md) §3. Do not change them without the owner.
@@ -35,10 +35,9 @@ overwrites a configuration.
 |---|---|---|---|
 | 1 | Ares upstream asks: `ares --help-json`, `ares --check-preset`, and reads of `/metrics` and `/props` not counted as use | Parsing human help text is the weakest part of build detection; a preset check would avoid most rollback restarts; Easy-Ares unloads idle models itself because its own polling keeps Ares' idle timer from running out | [ares-builds.md](ares-builds.md) §15 |
 | 2 | Request-level statistics | Per-request timings and queue depth on the Overview | `src/stats.rs` |
-| 3 | Packaging and a systemd unit | Today Easy-Ares is started by hand (see handoff) | new |
-| 4 | Recommendations for several models sharing RAM, multi-GPU splits | Not needed on the development machine (one GPU) | `src/recommend.rs`; [auto-tune.md](auto-tune.md) §17 Phase 1 |
-| 5 | A CLI for tuning | MCP covers agents; the dashboard covers people | `src/main.rs` |
-| 6 | Flash-Next: shorten the recommended context when RAM is tight | UD-Q3_K_XL on 62.6 GiB: the experts fill the RAM budget and a 32K prompt is refused (507); see [research/auto-tune-results.md](research/auto-tune-results.md) | `src/recommend.rs` `moe_ram`, `src/memory.rs` `estimate_moe` |
+| 3 | Recommendations for several models sharing RAM, multi-GPU splits | Not needed on the development machine (one GPU) | `src/recommend.rs`; [auto-tune.md](auto-tune.md) §17 Phase 1 |
+| 4 | A CLI for tuning | MCP covers agents; the dashboard covers people | `src/main.rs` |
+| 5 | Flash-Next: shorten the recommended context when RAM is tight | UD-Q3_K_XL on 62.6 GiB: the experts fill the RAM budget and a 32K prompt is refused (507); see [research/auto-tune-results.md](research/auto-tune-results.md) | `src/recommend.rs` `moe_ram`, `src/memory.rs` `estimate_moe` |
 
 ## Parked, not planned
 

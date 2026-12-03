@@ -17,6 +17,7 @@ pub mod recommend;
 pub mod relocate;
 pub mod sampling;
 pub mod search;
+pub mod service;
 pub mod state;
 pub mod stats;
 pub mod store;

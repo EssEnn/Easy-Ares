@@ -122,14 +122,20 @@ Other clients and the list of tools: [docs/mcp.md](docs/mcp.md).
 
 ## Day to day
 
-- **Keep it running in the background:**
+- **Keep it running in the background** with a systemd user service, which
+  starts it at login and restarts it if it fails:
 
   ```sh
-  setsid nohup ./target/release/easy-ares >> ~/.config/easy-ares/logs/easy-ares.out 2>&1 < /dev/null &
+  mkdir -p ~/.config/systemd/user
+  ./target/release/easy-ares systemd-unit > ~/.config/systemd/user/easy-ares.service
+  systemctl --user daemon-reload
+  systemctl --user enable --now easy-ares
   ```
 
-  Stopping Easy-Ares (Ctrl+C or `kill` of its pid) stops Ares too. A systemd
-  unit is planned.
+  `systemctl --user status easy-ares` shows it, `journalctl --user -u
+  easy-ares` its log, and `systemctl --user restart easy-ares` restarts it
+  after a rebuild. To start it at boot without logging in, run `loginctl
+  enable-linger` once. Stopping Easy-Ares stops Ares too.
 - **Watch it:** the **Overview** page shows speed, GPU and RAM; **Logs**
   shows Ares' output.
 - **Change a configuration:** edit it and press **Apply & restart**. Renaming
@@ -197,6 +203,7 @@ easy-ares doctor          # check the Ares program, GPU, model folders and confi
 easy-ares token           # print the admin token
 easy-ares mcp             # MCP server on stdio for AI agents
 easy-ares model-info F    # what is inside a GGUF file
+easy-ares systemd-unit    # print a systemd user unit that runs this Easy-Ares
 ```
 
 ## More documentation

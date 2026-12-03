@@ -36,6 +36,8 @@ enum Command {
         #[arg(long, env = "EASY_ARES_URL")]
         url: Option<String>,
     },
+    /// Print a systemd user unit that runs this Easy-Ares in the background.
+    SystemdUnit,
     /// Print a GGUF file's metadata and tensor sizes (for checking estimates).
     ModelInfo {
         /// The GGUF file (any part of a split model).
@@ -79,6 +81,21 @@ async fn main() -> Result<()> {
             easy_ares::mcp::serve_stdio(easy_ares::mcp::McpServer::new(target)).await
         }
         Command::ModelInfo { path } => model_info(&path),
+        Command::SystemdUnit => {
+            let exe = std::env::current_exe()
+                .and_then(|p| p.canonicalize())
+                .context("finding this program's path")?;
+            let stop = if paths.config_file.exists() {
+                Store::read_unlocked(&paths)?.ares.graceful_stop_seconds
+            } else {
+                60
+            };
+            print!(
+                "{}",
+                easy_ares::service::systemd_unit(&exe, cli.home.as_deref(), stop + 30)
+            );
+            Ok(())
+        }
     }
 }
 

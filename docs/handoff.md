@@ -204,7 +204,9 @@ This is the owner's setup; do not build any of it into the application.
   To restart it after a release build, find its pid with
   `ps -eo pid,args | grep "target/release/easy-ares$"`, `kill` that pid,
   wait for it to exit, and start it again as above. Ares restarts with it
-  and loads the active configuration.
+  and loads the active configuration. `easy-ares systemd-unit` prints a
+  systemd user unit (README → Day to day); the owner has not installed it,
+  so check with `systemctl --user status easy-ares` before assuming either.
 - Ares: program `/home/mo/ares/target/release/ares` (`192928b`), run from the
   kept copy in `~/.local/share/easy-ares/builds/4b5ba3c0c963/` (the earlier
   `0a8ffef` is kept as `7f4937ccfc16`), on
