@@ -58,6 +58,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/admin.rs` | Admin API, auth middleware, SSE, apply operations, filesystem browser |
 | `src/mcp.rs` | `easy-ares mcp`: stdio MCP server, a client of the admin API |
 | `src/memory.rs` | VRAM/RAM estimate per configuration, Ares load-log recorder, GPU budget |
+| `src/requests.rs` | Recent requests from Ares' per-request log lines (counts and timings, never text) |
 | `src/stats.rs` | Ares metrics parser, rates, GPU/host sampling, history |
 | `src/gguf.rs` | Minimal metadata reader and model scanner |
 | `src/web.rs` | Embedded dashboard assets |

@@ -140,7 +140,7 @@ impl Requests {
         request.last_seen = at;
         if let Some(started) = what.strip_prefix("started after ") {
             request.status = "running".into();
-            request.waited_ms = number_before(started, " ms");
+            request.waited_ms = started.split(':').next().and_then(duration_ms);
             request.prompt_tokens = number_after(started, "prompt of ").map(|n| n as u64);
             request.cached_tokens = number_before(started, " from the cache").map(|n| n as u64);
         } else if let Some(eval) = what.strip_prefix("prompt eval time =") {
@@ -189,6 +189,20 @@ impl Requests {
                 .collect(),
         }
     }
+}
+
+/// "1.1 ms", "122 us", "2.5 s": a duration as Ares writes it, in ms.
+fn duration_ms(text: &str) -> Option<f64> {
+    let mut parts = text.split_whitespace();
+    let value: f64 = parts.next()?.parse().ok()?;
+    let scale = match parts.next()? {
+        "ns" => 1e-6,
+        "us" | "µs" => 1e-3,
+        "ms" => 1.0,
+        "s" => 1e3,
+        _ => return None,
+    };
+    Some(value * scale)
 }
 
 /// The number that ends right before `suffix` (its first occurrence).
@@ -252,9 +266,20 @@ mod tests {
         assert_eq!(done.decode_tps, Some(86.85));
         assert_eq!(done.drafts_accepted, Some(0.54889));
         assert!((s.recent[0].first_token_ms.unwrap() - 1721.33).abs() < 0.01);
+        // Ares writes short waits in microseconds.
+        requests.observe(&line("request bbbb taken: chat, model x"), 150);
+        requests.observe(&line("request bbbb started after 122 us: prompt of 20 tokens, 3 from the cache, 17 to compute"), 150);
+        requests.observe(
+            &line("request bbbb prompt eval time =     166.53 ms /    20 tokens"),
+            150,
+        );
+        let quick = requests.summary(1, 150);
+        assert!((quick.recent[0].first_token_ms.unwrap() - 166.652).abs() < 0.001);
+        assert_eq!(duration_ms("2.5 s"), Some(2500.0));
         // A request that never finishes stops counting as open after an hour.
         requests.observe(&line("request aaaa taken: chat, model x"), 200);
         assert_eq!(requests.summary(10, 200).waiting, 1);
+        assert_eq!(requests.summary(10, 150 + STALE_SECS).running, 0);
         assert_eq!(requests.summary(10, 200 + STALE_SECS).waiting, 0);
     }
 }

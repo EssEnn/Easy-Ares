@@ -101,11 +101,25 @@ second after startup.
     }
   ],
   "host": { "ram_used": 6883336192, "ram_total": 67224457216, "cpu_usage": 3.4, "ares_ram": 3971350528 },
-  "warnings": []
+  "warnings": [],
+  "requests": {
+    "waiting": 0,
+    "running": 1,
+    "recent": [
+      { "id": "18eda3404bf33da0", "model": "qwen38-27b", "kind": "chat", "status": "done",
+        "taken_at": 1796271330, "finished_at": 1796271330, "waited_ms": 0.122,
+        "prompt_tokens": 20, "cached_tokens": 3, "prompt_ms": 166.53,
+        "generated": 46, "thinking": 32, "decode_tps": 166.72,
+        "drafts_accepted": 0.88372, "finish": "stop", "first_token_ms": 166.65 }
+    ]
+  }
 }
 ```
 
-TTFT percentiles are approximated from Ares' fixed histogram buckets. Counter
+`requests` comes from the lines Ares logs for each request (`src/requests.rs`):
+the newest 12, newest first (`status` `waiting`, `running` or `done`), and how
+many wait or run now; Easy-Ares keeps the last 100. They hold counts and
+timings only. TTFT percentiles are approximated from Ares' fixed histogram buckets. Counter
 rates become zero rather than negative when Ares resets counters at a load.
 
 ### `GET /stats/history?window=300`

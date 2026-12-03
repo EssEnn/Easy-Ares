@@ -67,8 +67,14 @@ The tiles below it:
 **This computer** splits each GPU's memory by owner (Ares, other programs, the
 driver, free) and shows GPU load, temperature, power and RAM. Ares' RAM
 includes its prompt cache, which Ares gives back when other programs need
-memory. **GPU busy** and **VRAM in use** chart the same GPU readings over time,
-and **Models in Ares** lists every model Ares knows with its live figures.
+memory. **GPU busy** and **VRAM in use** chart the same GPU readings over time.
+**Recent requests** lists the newest requests from Ares' own log, with how
+many are running or waiting now: when each was taken, the model, how it
+finished (`stop`, `length`, …), its prompt tokens and how many came from the
+prompt cache, the time to its first token (its wait plus reading what was not
+cached), writing speed, tokens generated (and how many were thinking) and
+drafts accepted. Ares logs only counts and timings here, never the text.
+**Models in Ares** lists every model Ares knows with its live figures.
 
 The **1 min / 5 min / 30 min** switch beside the title sets how much history
 the charts show. The default comes from **Settings → Appearance → Chart
