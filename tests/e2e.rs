@@ -2196,3 +2196,45 @@ async fn a_request_refused_for_want_of_room_is_tried_again() {
     server.abort();
     ares_server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_without_an_idle_time_keeps_the_saved_one() {
+    let (store, home) = fake_store(true);
+    store
+        .update(|data| {
+            data.configs[0].idle_unload = "never".into();
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    let model = home.join("model.gguf").to_string_lossy().into_owned();
+    let saved = client
+        .put(format!("{base}/_easy/api/v1/configs/test-model"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({
+            "id": "test-model", "name": "Test model", "model": model, "favorite": true,
+            "options": { "context": 4096 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(saved.status().is_success());
+    assert_eq!(store.snapshot().configs[0].idle_unload, "never");
+    // A new configuration without one gets ten minutes.
+    let created = client
+        .post(format!("{base}/_easy/api/v1/configs"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "id": "fresh", "name": "Fresh", "model": model }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        created.status().is_success(),
+        "{}",
+        created.text().await.unwrap()
+    );
+    assert_eq!(store.snapshot().config("fresh").unwrap().idle_unload, "10m");
+    server.abort();
+}

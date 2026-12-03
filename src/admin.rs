@@ -380,7 +380,9 @@ struct ConfigInput {
     aliases: Vec<String>,
     #[serde(default)]
     load_on_startup: bool,
-    #[serde(default = "default_idle")]
+    /// Empty: ten minutes for a new configuration, the saved value for an
+    /// update.
+    #[serde(default)]
     idle_unload: String,
     #[serde(default)]
     exclusive_vram: String,
@@ -397,10 +399,6 @@ struct ConfigInput {
     /// How the history labels this save: edit (default), reset, recommended.
     #[serde(default)]
     action: Option<String>,
-}
-
-fn default_idle() -> String {
-    "never".into()
 }
 
 impl ConfigInput {
@@ -489,7 +487,13 @@ async fn update_config(
         return json_error(StatusCode::NOT_FOUND, "config not found");
     };
     let action = input.action.clone().unwrap_or_else(|| "edit".into());
-    let config = input.into_config(Some(existing.created_at), existing.ares_build.clone());
+    // An update that leaves the idle time out keeps it; only a new
+    // configuration gets the default.
+    let keep_idle = input.idle_unload.trim().is_empty();
+    let mut config = input.into_config(Some(existing.created_at), existing.ares_build.clone());
+    if keep_idle {
+        config.idle_unload = existing.idle_unload.clone();
+    }
     // A configuration saved before history existed gets its current state as
     // the first revision, so this save can be undone.
     if state.history.revisions(&id).is_empty() {
