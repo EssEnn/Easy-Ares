@@ -35,7 +35,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 
 | Path | Responsibility |
 |---|---|
-| `src/main.rs` | CLI (`serve`, `doctor`, `token`), listener, shutdown |
+| `src/main.rs` | CLI (`serve`, `doctor`, `token`, `mcp`, `model-info`, `systemd-unit`, `tune`), listener, shutdown |
 | `src/lib.rs` | Axum router composition |
 | `src/state.rs` | `AppState`, operation records, shared counters |
 | `src/store.rs` | Settings + configuration schema, validation, atomic persistence |
@@ -46,6 +46,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/compat.rs` | A configuration's status on a build (verified … failed) and migrations for renamed or removed options |
 | `src/builds.rs` | Stored Ares builds: the copy Ares runs, proven builds, retention, switching |
 | `src/tuning.rs` | Tuning jobs: load candidates on a real Ares, measure, put Ares back |
+| `src/service.rs` | `easy-ares systemd-unit`: a systemd user unit for this binary |
 | `src/tune_cli.rs` | `easy-ares tune`: a tuning job from the command line, through the running Easy-Ares |
 | `src/search.rs` | Auto-tune search: next candidate, medians, ranking, measured profiles |
 | `src/hardware.rs` | GPUs, CPU, RAM, storage and the Ares build for recommendations; hardware fingerprint |

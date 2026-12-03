@@ -102,6 +102,11 @@ only used for that check here, never as a build step).
 | Hardware detection | `src/hardware.rs` |
 | Recommended settings | `src/recommend.rs` |
 | Moved model files | `src/relocate.rs` |
+| Config compatibility per build, migrations | `src/compat.rs` |
+| Idle unload | `src/idle.rs` |
+| Recent requests from Ares' log | `src/requests.rs` |
+| `easy-ares tune` | `src/tune_cli.rs` |
+| `easy-ares systemd-unit` | `src/service.rs` |
 | Sampling templates | `src/sampling.rs` |
 | Revisions, trash, earlier applies | `src/history.rs` |
 | Tuning jobs, benchmark, heat safeguard | `src/tuning.rs` |
@@ -220,8 +225,8 @@ This is the owner's setup; do not build any of it into the application.
   262,000 tokens, active) and `qwen3.8-27b-omnimerge-v6` are set to
   `4b5ba3c0c963`. The Omnimerge file does not load on 192928b: its
   `qwen35.attention.recurrent_layers` key is unknown to Ares (the owner
-  chose to leave that). All have idle unload set to Never; new ones get
-  10 minutes.
+  chose to leave that). All five unload after 10 minutes without a request
+  (set by the owner on 2026-12-03), as new configurations do.
 - **The 27B's 90,112 tokens are at the edge**: Ares' room for it is about
   89,300 to 100,500 tokens depending on what else uses VRAM that day. If it
   fails to load, lower its context (Recommended settings gives a value with

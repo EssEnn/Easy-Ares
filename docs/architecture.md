@@ -205,6 +205,11 @@ failure does not fail the operation but is appended to its message.
   configured Ares key; forwards Ares' status and error bodies.
 - `/health` is answered by Easy-Ares so the wrapper is observable even when
   Ares is down.
+- A POST that Ares refuses with 503 `model_load_failed` for want of room
+  ("hold about", "no room", "do not fit") is sent again after 10 s and then
+  20 s: Ares sometimes gives an unloaded model's VRAM back late. Other
+  refusals pass through at once. Ares refuses before it streams, so the
+  client has received nothing when the gateway retries.
 
 `/v1/models` is generated from favorited configurations, with Ares status and
 defaults overlaid when Ares is reachable:
@@ -274,6 +279,35 @@ Derived values:
 Counter resets (Ares counters restart when a model loads) produce a zero rate
 for that sample rather than a negative or huge value. A 15-minute history is
 kept in memory for the charts.
+
+The same loop feeds three more parts:
+
+- **Idle unload** (`src/idle.rs`): a loaded model whose request counters
+  and running requests stand still for its configuration's `idle-unload` is
+  unloaded through `POST /models/unload`. Ares' own idle unload never fires
+  under Easy-Ares, because Ares counts the `/metrics?model=` reads above as
+  use.
+- **The build store**: a configuration Ares reports `loaded` is verified on
+  the running build, one it reports `failed` is recorded with Ares' reason
+  (config compatibility, below).
+- **Recent requests** (`src/requests.rs`): a separate follower of Ares'
+  log keeps the last 100 requests from the lines Ares writes for each one
+  (taken, started, eval times, finished, refusals): counts and timings,
+  never text. The snapshot carries the newest 12 and the open count.
+
+### Moved model files (`src/relocate.rs`)
+
+A configuration whose model, projector or drafter file no longer exists
+blocks every apply (each checks every configuration's files). The
+Configurations page lists such files and, when the model folders hold
+exactly one file of that name, offers to point the configuration there, as
+an undoable revision.
+
+### Command line
+
+`easy-ares tune` (`src/tune_cli.rs`) and `easy-ares mcp` are clients of
+the admin API of a running Easy-Ares; `easy-ares systemd-unit`
+(`src/service.rs`) prints a systemd user unit for the binary.
 
 ### Web (`src/web.rs`, `web/`)
 
