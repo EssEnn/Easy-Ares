@@ -260,7 +260,10 @@ This is the owner's setup; do not build any of it into the application.
   inside a message). A prompt changed inside a message replays from the last
   one; the tuning warm run is a conversation's next turn for that reason.
 - **The Flash-Next estimate** is from Ares' placement rules, checked against
-  eight loads, and not corrected by each new load (marked *rough*).
+  eight loads (marked *rough*), until a load with the same K/V format,
+  parallel requests, drafter and step rows calibrates its expert slots
+  (marked *measured*). Flash-Next logs no "taken" summary, so tuning jobs
+  show no VRAM taken for it.
 
 ## Documentation map
 
