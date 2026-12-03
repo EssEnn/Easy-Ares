@@ -398,7 +398,7 @@ effect.
 | **Ares process** | Start with Easy-Ares, load the active model, timeouts and crash restarts |
 | **Easy-Ares address and access** | Public address, admin access, admin token, API key, folder browser |
 | **Model discovery** | Model folders, search depth, symbolic links, split models |
-| **Tuning** | The heat safeguard for test loads: on or off, and the highest GPU temperature |
+| **Tuning** | The heat safeguard for test loads (on or off, and the highest GPU temperature), and what test loads measured |
 | **Appearance** | Theme, default theme, density, chart history, animations |
 
 ![Settings → Tuning](assets/settings-tuning.jpg)
