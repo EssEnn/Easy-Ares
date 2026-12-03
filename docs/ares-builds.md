@@ -1,12 +1,12 @@
 # Ares builds, capabilities and config compatibility
 
-> **Status: Phases A, B and D done; C proposed.** This document is the
-> plan for making Easy-Ares aware of *which* Ares build it runs. Phase A
-> (build identity and the options a build accepts, `src/capabilities.rs`)
-> and Phase B (the build store and switching, `src/builds.rs`) are
-> implemented; section 17 says what each covers and where Phase B differs
-> from sections 9 and 10. Phase D (a build per configuration) is done as
-> section 17 describes. Config compatibility (Phase C) is planned.
+> **Status: all four phases done.** This document is the plan for making
+> Easy-Ares aware of *which* Ares build it runs. Phase A (build identity and
+> the options a build accepts, `src/capabilities.rs`), Phase B (the build
+> store and switching, `src/builds.rs`), Phase C (config compatibility and
+> migration, `src/compat.rs`) and Phase D (a build per configuration) are
+> implemented; section 17 says what each covers and where it differs from
+> the earlier sections.
 
 All admin routes in this document are under `/_easy/api/v1`.
 
@@ -65,7 +65,7 @@ Confirmed by the owner (2026-11-29):
 | Which builds are kept | The newest 5, the active build, and every build that is a saved config's last known good build. Settings → Ares builds lists them, and each can be disabled (kept, but not offered for switching), enabled again, or deleted. |
 | Per-config build pinning | Done (2026-11-30): a configuration runs on a kept build of its own; a new one stays on the build it was made on unless set to follow Settings |
 | Where builds are stored | `~/.local/share/easy-ares/builds/`, or `<EASY_ARES_HOME>/builds/` when set |
-| Migration of renamed/removed options | Phase C: proposed as a diff, applied only on user confirmation, undoable |
+| Migration of renamed/removed options | Done (Phase C): proposed line by line, applied only on user confirmation, undoable |
 
 ## 4. Non-goals
 
@@ -508,11 +508,12 @@ No new framework; vanilla JS as today.
 
 ## 14. Code structure
 
-Proposed modules:
+Modules (all built):
 
 ```text
 src/builds.rs        fingerprint, store layout, import/copy, retention
 src/capabilities.rs  --help parser, capability record, catalog merge
+src/compat.rs        compatibility status per configuration and build, migrations
 ```
 
 Existing modules to extend:
@@ -651,6 +652,41 @@ Acceptance:
 - an accepted migration is undoable
 
 Depends on the revision system from auto-tune Phase 2 for undo.
+
+**Done (2026-12-03), as built:**
+
+- **Where it is.** `src/compat.rs` works out the status of a configuration
+  on a build and applies migrations; `options::OPTION_CHANGES` is the
+  change table (`OptionChange` with `ChangeKind::Renamed(new)`,
+  `Removed` or `Meaning`). It is empty for real builds: between Ares
+  0a8ffef and 192928b options were only added. Under the `test-fixture`
+  feature it holds one entry (`window` removed) for the end-to-end test.
+- **Provenance** lives in the build store's index, not on the
+  configuration (§8.1 proposed `[configs.ares]`): `verified` (config →
+  the builds it has loaded on, newest first, at most 8) and `failed`
+  (config → build, Ares' reason, time; cleared by a later load on that
+  build). A configuration counts as verified the moment Ares reports it
+  `loaded`, before the build is proven. The stats loop feeds both.
+- **Statuses** are those of §8.2. `failed` wins over `verified` only while
+  the options all exist; missing options decide first.
+- **Routes:** `GET /configs/{id}/compat?build=` (default: the build it runs
+  on), `POST /configs/{id}/migrate {"build", "accept": [keys]}` (a revision
+  with action `migrated`), `GET /ares/builds/{id}/compat` (every
+  configuration, `moves` for those a switch would move, `blocked` for
+  those of them it cannot run; `id` may be `source`).
+- **Switching** (§9.4): instead of leaving configurations out of the
+  preset (`exclude`), `POST /ares/builds/{id}/activate {"keep": [ids]}`
+  sets them to the build they run on now as their own build (Phase D), a
+  revision each (`kept on build`), and they keep running there. Without
+  `keep`, the refusal names every configuration and option the build
+  lacks.
+- **Dashboard:** a Compatibility field under the Ares build on each
+  configuration, with the migration lines to tick and apply; a
+  configurations × builds table under Settings → Ares builds, with a line
+  on what the new build at the program path cannot run; Switch asks to keep
+  those configurations where they run.
+- **MCP:** `build_compat`, `migrate_config`, and `keep` on
+  `switch_build`.
 
 ### Phase D — A build per configuration (done)
 

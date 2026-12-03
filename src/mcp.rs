@@ -566,12 +566,43 @@ fn tools() -> &'static [ToolSpec] {
         ToolSpec {
             name: "switch_build",
             title: "Switch Ares build",
-            description: "Restart Ares on another stored build, or on the program at the configured path with id `source`. A build that lacks an option the applied configurations or server settings use is refused before Ares is stopped. A build that then fails to start is not rolled back: it stays selected and the error says how to switch back. Waits for the restart and returns the operation.",
+            description: "Restart Ares on another stored build, or on the program at the configured path with id `source`. A build that lacks an option the configurations moving to it use is refused before Ares is stopped, unless those configurations are listed in `keep`: they are set to stay on the build they run on now (a revision each). Call build_compat first to see which they are. A build that then fails to start is not rolled back: it stays selected and the error says how to switch back. Waits for the restart and returns the operation.",
             effect: Destructive,
+            input: || {
+                object(
+                    json!({
+                        "id": { "type": "string", "description": "A build id from list_builds, or `source`." },
+                        "keep": { "type": "array", "items": { "type": "string" }, "description": "Configuration ids to keep on the build they run on now." }
+                    }),
+                    &["id"],
+                )
+            },
+        },
+        ToolSpec {
+            name: "build_compat",
+            title: "Build compatibility",
+            description: "Whether a build can run each configuration: verified (it loaded there), compatible (the build takes every option it uses), needs-migration (options it uses were renamed or removed; migrate_config fixes it), incompatible (an option the build lacks with no known fix), or failed (it failed to load there, with Ares' reason). `moves` marks the configurations a switch to the build would move; `blocked` counts those it cannot run.",
+            effect: Read,
             input: || {
                 object(
                     json!({ "id": { "type": "string", "description": "A build id from list_builds, or `source`." } }),
                     &["id"],
+                )
+            },
+        },
+        ToolSpec {
+            name: "migrate_config",
+            title: "Migrate a configuration",
+            description: "Apply the proposed changes for a build to a configuration: a renamed option moves to its new name, a removed one is dropped. `accept` lists the option keys to change (from build_compat or get_config's compat); nothing else changes. Saved as a revision that undo_config reverses. Does not restart Ares.",
+            effect: Write,
+            input: || {
+                object(
+                    json!({
+                        "id": { "type": "string", "description": "The configuration id." },
+                        "build": { "type": "string", "description": "A build id, or `source`; default the build the configuration runs on." },
+                        "accept": { "type": "array", "items": { "type": "string" }, "description": "Option keys whose change to apply." }
+                    }),
+                    &["id", "accept"],
                 )
             },
         },
@@ -1019,6 +1050,24 @@ impl McpServer {
                 _ => Err("id must be the running job's id".into()),
             },
             "switch_build" => self.switch_build(args).await,
+            "build_compat" => match args.get("id").and_then(Value::as_str) {
+                Some(id) if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                    client.get(&format!("/ares/builds/{id}/compat")).await
+                }
+                _ => Err("id must be a build id from list_builds, or source".into()),
+            },
+            "migrate_config" => {
+                let id = id_arg(args, "id")?;
+                let accept = args
+                    .get("accept")
+                    .and_then(Value::as_array)
+                    .ok_or("'accept' must be a list of option keys")?;
+                let mut body = json!({ "accept": accept });
+                if let Some(build) = args.get("build").and_then(Value::as_str) {
+                    body["build"] = json!(build);
+                }
+                client.post(&format!("/configs/{id}/migrate"), body).await
+            }
             "start_ares" => client.post("/ares/start", json!({})).await,
             "stop_ares" => client.post("/ares/stop", json!({})).await,
             "restart_ares" => client.post("/ares/restart", json!({})).await,
@@ -1280,7 +1329,10 @@ impl McpServer {
             .ok_or("id must be a build id from list_builds, or source")?;
         let started = self
             .client
-            .post(&format!("/ares/builds/{id}/activate"), json!({}))
+            .post(
+                &format!("/ares/builds/{id}/activate"),
+                json!({ "keep": args.get("keep").cloned().unwrap_or_else(|| json!([])) }),
+            )
             .await?;
         let operation = started
             .get("operation_id")

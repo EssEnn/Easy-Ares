@@ -100,6 +100,24 @@ struct Index {
     /// Configuration id → the last build it ran on without a crash.
     #[serde(default)]
     last_good: BTreeMap<String, String>,
+    /// Configuration id → the builds it has loaded on, newest first.
+    #[serde(default)]
+    verified: BTreeMap<String, Vec<String>>,
+    /// Configuration id → its last load that failed, while no load on that
+    /// build has worked since.
+    #[serde(default)]
+    failed: BTreeMap<String, Failure>,
+}
+
+/// Builds kept per configuration in `verified`.
+const VERIFIED_KEPT: usize = 8;
+
+/// A configuration that failed to load on a build.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Failure {
+    pub build: String,
+    pub reason: String,
+    pub at: u64,
 }
 
 /// The Ares process currently running from a stored build.
@@ -235,6 +253,52 @@ impl Builds {
             .run
             .as_ref()
             .map(|r| r.build.clone())
+    }
+
+    /// Configurations that failed to load, with Ares' reason, on the build
+    /// Ares runs now. Returns true when a failure is new.
+    pub fn observe_failed(&self, failed: &[(String, String)]) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(build) = inner.run.as_ref().map(|r| r.build.clone()) else {
+            return false;
+        };
+        let mut changed = false;
+        for (id, reason) in failed {
+            let known = inner.index.failed.get(id);
+            if known.is_some_and(|f| f.build == build && &f.reason == reason) {
+                continue;
+            }
+            inner.index.failed.insert(
+                id.clone(),
+                Failure {
+                    build: build.clone(),
+                    reason: reason.clone(),
+                    at: now_secs(),
+                },
+            );
+            changed = true;
+        }
+        if changed {
+            let _ = self.save_index(&inner.index);
+        }
+        changed
+    }
+
+    /// Whether the configuration has loaded on the build.
+    pub fn verified_on(&self, config: &str, build: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.index.last_good.get(config).map(String::as_str) == Some(build)
+            || inner
+                .index
+                .verified
+                .get(config)
+                .is_some_and(|list| list.iter().any(|b| b == build))
+    }
+
+    /// The configuration's last failed load, if no load on that build has
+    /// worked since.
+    pub fn failure(&self, config: &str) -> Option<Failure> {
+        self.inner.lock().unwrap().index.failed.get(config).cloned()
     }
 
     pub fn last_good(&self, config: &str) -> Option<String> {
@@ -522,6 +586,22 @@ impl Builds {
                 fresh.push(id.clone());
             }
         }
+        if !fresh.is_empty() {
+            let build = run.build.clone();
+            for id in &fresh {
+                let list = inner.index.verified.entry(id.clone()).or_default();
+                list.retain(|b| b != &build);
+                list.insert(0, build.clone());
+                list.truncate(VERIFIED_KEPT);
+                if inner.index.failed.get(id).is_some_and(|f| f.build == build) {
+                    inner.index.failed.remove(id);
+                }
+            }
+            let _ = self.save_index(&inner.index);
+        }
+        let Some(run) = inner.run.as_mut() else {
+            return false;
+        };
         let stable = run
             .first_loaded_at
             .is_some_and(|at| now.saturating_sub(at) >= STABLE_SECS);
@@ -764,6 +844,33 @@ mod tests {
         builds.run_ended(true);
         assert!(builds.get("c").unwrap().proven_at.is_some());
         assert_eq!(builds.last_good("chat").as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn loads_and_failures_are_recorded_per_build() {
+        let (_dir, builds) = store_with(&[("a", 1), ("b", 2)]);
+        builds.run_started("a");
+        builds.observe_at(&["chat".into()], 1000);
+        // Loaded counts as verified at once, before the build is proven.
+        assert!(builds.verified_on("chat", "a"));
+        assert!(!builds.verified_on("chat", "b"));
+        builds.run_ended(true);
+
+        builds.run_started("b");
+        let why = "the model cannot be set up".to_string();
+        assert!(builds.observe_failed(&[("chat".into(), why.clone())]));
+        assert!(!builds.observe_failed(&[("chat".into(), why.clone())]));
+        let failure = builds.failure("chat").unwrap();
+        assert_eq!(
+            (failure.build.as_str(), failure.reason.as_str()),
+            ("b", why.as_str())
+        );
+        // A load that works on that build clears it.
+        builds.observe_at(&["chat".into()], 2000);
+        assert!(builds.failure("chat").is_none());
+        assert!(builds.verified_on("chat", "b"));
+        let reopened = Builds::open(builds.dir().to_path_buf());
+        assert!(reopened.verified_on("chat", "a") && reopened.verified_on("chat", "b"));
     }
 
     #[test]

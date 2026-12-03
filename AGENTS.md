@@ -43,6 +43,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/options.rs` | The complete Ares option catalog: group, scope, control, tooltip, default, restart behavior |
 | `src/ares.rs` | Small, tolerant HTTP client for Ares + binary detection/validation |
 | `src/capabilities.rs` | Ares build identity (SHA-256, version) and the options it accepts, parsed from `ares --help` |
+| `src/compat.rs` | A configuration's status on a build (verified … failed) and migrations for renamed or removed options |
 | `src/builds.rs` | Stored Ares builds: the copy Ares runs, proven builds, retention, switching |
 | `src/tuning.rs` | Tuning jobs: load candidates on a real Ares, measure, put Ares back |
 | `src/search.rs` | Auto-tune search: next candidate, medians, ranking, measured profiles |
@@ -63,7 +64,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
 | `docs/auto-tune.md` | Auto-tune: safe defaults, undo, tuning jobs, search and profiles (done) |
-| `docs/ares-builds.md` | Ares builds: identity, capabilities, the build store and a build per configuration (done), config compatibility (proposed) |
+| `docs/ares-builds.md` | Ares builds: identity, capabilities, the build store, config compatibility and a build per configuration (done) |
 | `docs/roadmap.md` | Status and the remaining work, in order |
 | `docs/handoff.md` | Current state and known issues for the next agent |
 | `docs/` | Architecture, configuration, API, compatibility, development |
@@ -200,6 +201,12 @@ The end-to-end test starts the Rust fake Ares and exercises:
   activating one on another build restarts Ares there with only its
   configurations, loading it before is refused, and its build cannot be
   deleted
+- config compatibility: a build without an option a configuration uses is
+  flagged before any switch, the switch is refused, a migration drops the
+  option as an undoable revision, or the switch keeps the configuration on
+  its current build
+- moved model files found again, and an apply error naming the
+  configuration
 
 When changing the supervisor, add a test for the failure path. When changing
 the preset renderer, add a golden-style assertion.
@@ -257,5 +264,8 @@ the running build uses `Builds::current_binary`, not `ares.binary`. A failed
 switch is deliberately not rolled back. Phase D is done: a configuration
 has an `ares_build` (empty follows Settings; a new one takes the build Ares
 runs), Ares runs the active configuration's build, and the preset holds
-only the configurations on it (`FileData::for_build`). Phase C (config
-compatibility) is proposed.
+only the configurations on it (`FileData::for_build`). Phase C is done:
+`src/compat.rs` gives each configuration a status on each build and
+applies migrations from `options::OPTION_CHANGES`, which you extend when
+Ares renames or removes an option; the build store records where each
+configuration loaded or failed.

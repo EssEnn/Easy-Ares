@@ -259,6 +259,21 @@ impl Stats {
                         .filter(|m| m.loaded)
                         .map(|m| m.id.clone())
                         .collect();
+                    let failed: Vec<(String, String)> = snapshot
+                        .models
+                        .iter()
+                        .filter(|m| m.status == "failed")
+                        .map(|m| {
+                            let reason = m.reason.clone().or_else(|| m.error.clone());
+                            (
+                                m.id.clone(),
+                                reason.unwrap_or_else(|| "failed to load".into()),
+                            )
+                        })
+                        .collect();
+                    if supervisor.builds().observe_failed(&failed) {
+                        events.send("builds", serde_json::json!({ "changed": true }));
+                    }
                     if supervisor.builds().observe_loaded(&loaded) {
                         let saved = crate::builds::saved(&data.configs);
                         supervisor.builds().prune(&saved);

@@ -103,7 +103,9 @@ them.
 | `start_ares` | `POST /ares/start` | write |
 | `stop_ares` / `restart_ares` | `POST /ares/stop`, `/restart` | destructive |
 | `list_builds` | `GET /ares/builds` | read |
-| `switch_build` `{id}` | `POST /ares/builds/{id}/activate` + `GET /operations/{id}` | destructive |
+| `switch_build` `{id, keep?}` | `POST /ares/builds/{id}/activate` + `GET /operations/{id}` | destructive |
+| `build_compat` `{id}` | `GET /ares/builds/{id}/compat` | read |
+| `migrate_config` `{id, build?, accept}` | `POST /configs/{id}/migrate` | write |
 | `sampling_templates` `{model}` | `GET /sampling/templates` | read |
 | `start_tuning` `{base_config_id, candidates or search, objective, max_loads, repeats, benchmark, fill, runs, allow_downtime, load_timeout_seconds}` | `POST /tuning/jobs` | destructive |
 | `tuning_job` `{id}` | `GET /tuning/jobs/{id}`, or `/tuning/jobs` without an id | read |

@@ -120,8 +120,7 @@ started, like a build that fails at startup.
 
 ## What to work on
 
-[roadmap.md](roadmap.md) lists the remaining work in order; the next piece
-is config compatibility across Ares builds (`ares-builds.md` Phase C).
+[roadmap.md](roadmap.md) lists the remaining work in order.
 [handoff.md](handoff.md) has the hands-on test setup with the real Ares.
 Before changing tuning, read:
 

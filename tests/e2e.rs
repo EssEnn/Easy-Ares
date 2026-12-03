@@ -1963,3 +1963,167 @@ async fn a_moved_model_is_found_again_and_the_apply_names_the_configuration() {
     state.supervisor.shutdown().await;
     server.abort();
 }
+
+async fn switch_build_keeping(
+    client: &reqwest::Client,
+    base: &str,
+    id: &str,
+    keep: &[&str],
+) -> serde_json::Value {
+    let started: serde_json::Value = client
+        .post(format!("{base}/_easy/api/v1/ares/builds/{id}/activate"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "keep": keep }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let op = started["operation_id"].as_str().unwrap().to_owned();
+    for _ in 0..200 {
+        let operation: serde_json::Value = client
+            .get(format!("{base}/_easy/api/v1/operations/{op}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if operation["status"] != "running" {
+            return operation;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("switching to {id} did not finish");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_lacking_an_option_is_flagged_and_offers_a_migration_or_keep() {
+    let (store, home) = fake_store(true);
+    let program = fake_variant(&home, "first");
+    store
+        .update(|data| {
+            data.ares.binary = program.clone();
+            data.configs[0]
+                .options
+                .insert("window".into(), serde_json::json!(4));
+            data.applied = Some(Applied {
+                at: now_secs(),
+                preset_hash: String::new(),
+                configs: data.configs.clone(),
+            });
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    let api = |path: &str| format!("{base}/_easy/api/v1{path}");
+    let get = |path: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get(path)
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let exe = |state: &AppState| {
+        let pid = state.supervisor.state().pid.expect("Ares runs");
+        std::fs::read_link(format!("/proc/{pid}/exe")).unwrap()
+    };
+
+    // It loads on the build it was made on: verified there.
+    state.supervisor.start().await.expect("start fake Ares");
+    let first = state.builds.active_id().unwrap();
+    let loaded = client
+        .post(api("/configs/test-model/load"))
+        .header("X-Easy-Ares-Request", "1")
+        .send()
+        .await
+        .unwrap();
+    assert!(loaded.status().is_success());
+    wait_for("the stats loop to see the load", 10, || {
+        state.builds.run_loaded() == vec!["test-model".to_string()]
+    })
+    .await;
+    let compat = get(api("/configs/test-model/compat")).await;
+    assert_eq!(compat["status"], "verified", "{compat}");
+
+    // A new build without --window at the program path is flagged before
+    // any switch: the configuration needs a migration.
+    std::fs::rename(fake_variant(&home, "no-window"), &program).unwrap();
+    let report = get(api("/ares/builds/source/compat")).await;
+    assert_eq!(report["blocked"], 1, "{report}");
+    assert_eq!(
+        report["configs"][0]["status"], "needs-migration",
+        "{report}"
+    );
+    assert_eq!(report["configs"][0]["moves"], true, "{report}");
+    let new_build = report["build"].as_str().unwrap().to_owned();
+
+    // Switching to it is refused before Ares stops.
+    let refused = switch_build(&client, &base, "source").await;
+    assert_eq!(refused["status"], "failed", "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("'window'"),
+        "{refused}"
+    );
+    assert_eq!(state.builds.active_id(), Some(first.clone()));
+    assert_eq!(exe(&state), state.builds.binary_path(&first));
+
+    // The migration, accepted, drops the option as a revision; undo puts
+    // it back.
+    let compat = get(api("/configs/test-model/compat?build=source")).await;
+    assert_eq!(compat["migrations"][0]["key"], "window", "{compat}");
+    assert_eq!(compat["migrations"][0]["kind"], "removed", "{compat}");
+    let migrated: serde_json::Value = client
+        .post(api("/configs/test-model/migrate"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "build": "source", "accept": ["window"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        migrated["migrated"],
+        serde_json::json!(["window"]),
+        "{migrated}"
+    );
+    assert_eq!(migrated["compat"]["status"], "compatible", "{migrated}");
+    assert!(!store.snapshot().configs[0].options.contains_key("window"));
+    let history = get(api("/configs/test-model/history")).await;
+    assert_eq!(history["revisions"][0]["action"], "migrated", "{history}");
+    let undone = client
+        .post(api("/configs/test-model/undo"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(undone.status().is_success());
+    assert!(store.snapshot().configs[0].options.contains_key("window"));
+
+    // Or the switch keeps it on the build it runs on, as its own build: the
+    // new build is selected and Ares stays where the configuration works.
+    let kept = switch_build_keeping(&client, &base, "source", &["test-model"]).await;
+    assert_eq!(kept["status"], "done", "{kept}");
+    assert_eq!(store.snapshot().configs[0].ares_build, first);
+    assert_eq!(state.builds.active_id(), Some(new_build));
+    assert_eq!(exe(&state), state.builds.binary_path(&first));
+    let history = get(api("/configs/test-model/history")).await;
+    assert_eq!(
+        history["revisions"][0]["action"], "kept on build",
+        "{history}"
+    );
+
+    state.supervisor.shutdown().await;
+    server.abort();
+}

@@ -349,11 +349,16 @@ the job's base with one candidate's settings into a new configuration.
 It does not tune sampling or chat behavior, and it never enables
 `expert-prune`.
 
-## Planned: config compatibility across builds
+## Config compatibility across builds
 
 Build identity, per-build options and the build store with switching are
-built. [ares-builds.md](ares-builds.md) proposes checking every config
-against a new build and offering migrations (Phase C). A configuration has
+built. Every configuration has a status on every build (`src/compat.rs`):
+verified, compatible, needs-migration, incompatible or failed, from the
+options the build takes, the known option changes
+(`options::OPTION_CHANGES`) and what the build store saw load or fail. A
+migration renames or drops options, accepted line by line, as a revision.
+A build switch refuses what the target cannot run unless the user keeps
+those configurations on their current build. A configuration has
 a build of its own (Phase D): Ares runs the active configuration's build,
 and its preset holds only the configurations on that build
 (`FileData::for_build`, `Supervisor::start_on`).

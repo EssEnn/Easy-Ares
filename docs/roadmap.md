@@ -1,6 +1,6 @@
 # Roadmap
 
-> Updated 2026-12-01. What is built, what is left, in the order to do it,
+> Updated 2026-12-03. What is built, what is left, in the order to do it,
 > and where each piece is designed. Read [handoff.md](handoff.md) first for
 > how to run and test the project.
 
@@ -17,8 +17,9 @@
 | Sampling templates per model | Done | [dashboard.md](dashboard.md#sampling-templates) |
 | Ares builds Phase A: build identity, options each build accepts | Done | [ares-builds.md](ares-builds.md) §17 |
 | Ares builds Phase B: kept builds, switching, labels | Done | [ares-builds.md](ares-builds.md) §17 |
-| Ares builds Phase C: config compatibility and migration | **Next** | [ares-builds.md](ares-builds.md) §8, §17 |
+| Ares builds Phase C: config compatibility and migration | Done | [ares-builds.md](ares-builds.md) §8, §17 |
 | Ares builds Phase D: a build per configuration | Done | [ares-builds.md](ares-builds.md) §17 |
+| Idle unload (10 minutes by default), moved model files, Flash-Next sampling templates | Done | [dashboard.md](dashboard.md) |
 
 Locked decisions (owner): [auto-tune.md](auto-tune.md) §2 and
 [ares-builds.md](ares-builds.md) §3. Do not change them without the owner.
@@ -26,34 +27,7 @@ The most important: tuning and recommendations never change sampling, chat
 or the K/V format; a failed build switch is not rolled back; tuning never
 overwrites a configuration.
 
-## Next: Ares builds Phase C — config compatibility
-
-Why: when a new Ares build drops or renames an option, the configurations
-that use it fail at the next apply. Phase A already refuses such an apply
-before Ares is stopped; Phase C tells the user beforehand and offers a fix.
-
-Scope (design: [ares-builds.md](ares-builds.md) §8, §7.4, §11, §12):
-
-1. A compatibility status per configuration against a build: `verified`
-   (it loaded on that build), `compatible`, `needs-migration`,
-   `incompatible`, `failed` (§8.2). The build store already records the last
-   good build of each configuration (`src/builds.rs`), which is `verified`. Shown on the Configurations page and in
-   Settings → Ares builds; the new-build banner says how many configurations
-   a new build would break.
-2. `OptionChange` notes in `src/options.rs` (renamed, removed, changed
-   meaning) and a migration diff from them, accepted line by line, saved as
-   an undoable revision (`src/history.rs` exists for that).
-3. `GET /configs/{id}/compat?build=`, `POST /configs/{id}/migrate`.
-4. Switching builds (`POST /ares/builds/{id}/activate`) lists the
-   configurations the target build cannot run and offers to leave them out
-   of the preset (§9.4 `exclude`).
-
-Done when: a configuration using an option a new build lacks is flagged
-before any switch, the migration is offered and undoable, and an e2e test
-with a fake-Ares variant (`FAKE-ARES-VARIANT:no-<option>`) covers it.
-Check by hand with the real Ares (`handoff.md` → Testing on this machine).
-
-## Then: smaller pieces, in order
+## Next: smaller pieces, in order
 
 | # | Piece | Why | Where |
 |---|---|---|---|

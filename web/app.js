@@ -1086,6 +1086,7 @@ function configEditorHtml(config) {
         ${specField('idle-unload', idleUnloadControl(config.idle_unload), identityClass('idle-unload', config))}
         ${specField('exclusive_vram', `<input id="cfg-exclusive-vram" value="${esc(config.exclusive_vram || '')}" placeholder="none (server limit)">`, identityClass('exclusive_vram', config))}
         ${field('Ares build', `<span id="cfg-build-box">${buildSelectHtml(config)}</span>`, 'The Ares build this configuration runs on.', 'A new configuration stays on the build it was made on; choose Follow Settings to move with the build chosen in Settings → Ares builds. Builds that have run before are kept there. Activating a configuration on another build restarts Ares on that build, with only the configurations that run on it.')}
+        ${state.configIsNew ? '' : field('Compatibility', '<div id="cfg-compat" class="compat-box muted small">Checking…</div>', 'Whether the build this configuration runs on can run it as saved.', 'Verified: it has loaded on that build. Not loaded yet: the build takes every option it uses. When Ares renamed or removed an option it uses, the changes are listed to accept one by one; each accepted set is a saved version that Undo reverses.', 'wide')}
       </div>
     </div>
     <div id="options-root">${optionsHtml(config)}</div>
@@ -1971,7 +1972,71 @@ function idleUnloadValue(fallback) {
   return Number.isInteger(minutes) ? `${minutes}m` : `${Math.round(minutes * 60)}s`;
 }
 
+// ---------------------------------------------------------------------------
+// Compatibility with Ares builds
+
+const COMPAT_LABEL = {
+  verified: ['rec', 'Verified on'],
+  compatible: ['', 'Not loaded yet on'],
+  'needs-migration': ['warn', 'Needs changes for'],
+  incompatible: ['bad', 'Cannot run on'],
+  failed: ['bad', 'Failed to load on'],
+};
+
+function compatTag(compat, short = false) {
+  const [cls, words] = COMPAT_LABEL[compat.status] || ['', compat.status];
+  const text = short ? ({ verified: 'verified', compatible: 'not loaded yet', 'needs-migration': 'needs changes', incompatible: 'cannot run', failed: 'failed' }[compat.status] || compat.status) : `${words} ${compat.build_name}`;
+  const tip = [
+    compat.missing?.length ? `options this build lacks: ${compat.missing.join(', ')}` : '',
+    compat.failure ? `Ares said: ${compat.failure}` : '',
+  ].filter(Boolean).join('. ');
+  return `<span class="tag ${cls}"${tip ? ` title="${esc(tip)}"` : ''}>${esc(text)}</span>`;
+}
+
+async function loadCompat(id) {
+  const box = $('#cfg-compat');
+  if (!box) return;
+  try {
+    const compat = await api(`/_easy/api/v1/configs/${encodeURIComponent(id)}/compat`);
+    if ($('#cfg-compat') !== box) return;
+    const lines = [];
+    if (compat.failure) lines.push(`<p class="error small">Ares said: ${esc(compat.failure)}</p>`);
+    const fixable = new Set((compat.migrations || []).map((m) => m.key));
+    const unfixable = (compat.missing || []).filter((k) => !fixable.has(k));
+    if (unfixable.length) {
+      lines.push(`<p class="small">${esc(compat.build_name)} does not take ${unfixable.map((k) => `<code>${esc(k)}</code>`).join(', ')}, and no replacement is known. Clear ${unfixable.length === 1 ? 'it' : 'them'} below, or set this configuration to a build that takes ${unfixable.length === 1 ? 'it' : 'them'}.</p>`);
+    }
+    if (compat.migrations?.length) {
+      lines.push(`<ul class="migrations">${compat.migrations.map((m) => `<li><label class="check"><input type="checkbox" data-migrate="${esc(m.key)}" checked>
+        ${m.kind === 'renamed' ? `<code>${esc(m.key)}</code> → <code>${esc(m.to)}</code> (renamed)` : `drop <code>${esc(m.key)}</code> (removed)`}
+        <span class="muted">= ${esc(JSON.stringify(m.value))} · since Ares ${esc(m.since_commit)}${m.note ? ` · ${esc(m.note)}` : ''}</span></label></li>`).join('')}</ul>
+        <button type="button" class="small" id="apply-migration">Apply the ticked changes</button>`);
+    }
+    for (const note of compat.notes || []) {
+      lines.push(`<p class="muted small"><code>${esc(note.key)}</code> changed meaning in Ares ${esc(note.since_commit)}: ${esc(note.note)}</p>`);
+    }
+    box.classList.remove('muted');
+    box.innerHTML = `${compatTag(compat)}${lines.join('')}`;
+    $('#apply-migration', box)?.addEventListener('click', () => applyMigration(id, compat.build));
+  } catch (error) {
+    box.textContent = error.message;
+  }
+}
+
+async function applyMigration(id, build) {
+  const accept = $$('#cfg-compat [data-migrate]').filter((c) => c.checked).map((c) => c.dataset.migrate);
+  if (!accept.length) { toast('Tick at least one change', 'error'); return; }
+  try {
+    await api(`/_easy/api/v1/configs/${encodeURIComponent(id)}/migrate`, { method: 'POST', body: { build, accept } });
+    toast(`Changed ${plural(accept.length, 'option')}; Undo in the history puts ${accept.length === 1 ? 'it' : 'them'} back`, 'success');
+    if (state.configDraft?.id === id) state.configDraft = null;
+    await loadConfigs();
+    renderConfigs();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
 function fillConfigEditor(config) {
+  if (!state.configIsNew && config?.id) loadCompat(config.id);
   $('#cfg-idle-never')?.addEventListener('change', (event) => {
     const minutes = $('#cfg-idle-minutes');
     if (minutes) minutes.disabled = event.target.checked;
@@ -2206,7 +2271,7 @@ document.addEventListener('keydown', (event) => {
 
 const ACTION_LABEL = {
   create: 'created', edit: 'saved', saved: 'saved before history began', favorite: 'favorite changed',
-  copy: 'copied', restore: 'restored', 'files moved': 'paths updated after files moved', undo: 'undo', recommended: 'recommended settings', reset: 'reset',
+  copy: 'copied', restore: 'restored', 'files moved': 'paths updated after files moved', migrated: 'migrated for a new Ares build', 'kept on build': 'kept on its Ares build', undo: 'undo', recommended: 'recommended settings', reset: 'reset',
 };
 
 function when(at) {
@@ -2899,7 +2964,11 @@ async function loadBuilds() {
     box.innerHTML = `${notice}${result.builds.length
       ? `<ul class="revisions">${rows}</ul>`
       : '<p class="muted small">No build stored yet. The Ares program is stored the first time Ares starts.</p>'}
+      <div id="compat-matrix"></div>
       <p class="muted small">Stored in <code>${esc(result.dir)}</code>.</p>`;
+    const columns = result.builds.filter((b) => b.enabled).map((b) => ({ id: b.id, name: b.commit || b.id }));
+    if (source.differs && !source.stored && !source.error) columns.unshift({ id: 'source', name: 'new build' });
+    loadCompatMatrix(columns);
     $$('[data-switch-build]', box).forEach((b) => b.addEventListener('click', () => switchBuild(b.dataset.switchBuild, b.dataset.name)));
     $$('[data-label-build]', box).forEach((b) => b.addEventListener('click', () => labelBuild(b.dataset.labelBuild, b.dataset.label)));
     $$('[data-enable-build]', box).forEach((b) => b.addEventListener('click', () => enableBuild(b.dataset.enableBuild, b.dataset.enabled !== 'true')));
@@ -2907,10 +2976,39 @@ async function loadBuilds() {
   } catch (error) { box.innerHTML = `<p class="error small">${esc(error.message)}</p>`; }
 }
 
+// Configurations × builds: whether each build can run each configuration.
+async function loadCompatMatrix(columns) {
+  const box = $('#compat-matrix');
+  if (!box || !columns.length) return;
+  const reports = await Promise.all(columns.map((c) => api(`/_easy/api/v1/ares/builds/${encodeURIComponent(c.id)}/compat`).catch(() => null)));
+  if ($('#compat-matrix') !== box) return;
+  const configs = reports.find(Boolean)?.configs || [];
+  if (!configs.length) return;
+  const source = columns.findIndex((c) => c.id === 'source');
+  const blocked = source >= 0 ? reports[source]?.blocked || 0 : 0;
+  const head = columns.map((c) => `<th>${esc(c.name)}</th>`).join('');
+  const body = configs.map((config, row) => `<tr><td><strong>${esc(config.config)}</strong></td>${reports.map((report) => {
+    const cell = report?.configs?.[row];
+    return `<td>${cell ? compatTag(cell, true) : '—'}</td>`;
+  }).join('')}</tr>`).join('');
+  box.innerHTML = `<h3 class="small-heading">Which build runs which configuration</h3>
+    ${source >= 0 ? `<p class="small ${blocked ? 'error' : 'muted'}">The new build ${blocked ? `cannot run ${plural(blocked, 'configuration')} that would move to it as saved; Switch offers to keep them on the build they run on now.` : 'runs every configuration that would move to it.'}</p>` : ''}
+    <div class="table-wrap"><table class="compat-table"><thead><tr><th>Configuration</th>${head}</tr></thead><tbody>${body}</tbody></table></div>
+    <p class="muted small">Verified: it has loaded on that build. Not loaded yet: the build takes every option it uses. Point at a tag for the options a build lacks.</p>`;
+}
+
 async function switchBuild(id, name) {
-  if (!confirm(`Switch Ares to ${name}? Ares restarts with the configurations it runs now; requests fail for a moment. If it does not start, it stays on ${name} so you can see why, and you can switch back here.`)) return;
+  // Configurations the target cannot run as saved: keep them where they run.
+  let keep = [];
+  const report = await api(`/_easy/api/v1/ares/builds/${encodeURIComponent(id)}/compat`).catch(() => null);
+  const blocked = (report?.configs || []).filter((c) => c.moves && !['verified', 'compatible', 'failed'].includes(c.status));
+  if (blocked.length) {
+    const list = blocked.map((c) => `${c.config} (lacks ${c.missing.join(', ')})`).join('\n');
+    if (!confirm(`${name} cannot run these configurations as saved:\n${list}\n\nKeep them on the build they run on now (set as their own build) and switch the others? Cancel to migrate them first on the Configurations page.`)) return;
+    keep = blocked.map((c) => c.config);
+  } else if (!confirm(`Switch Ares to ${name}? Ares restarts with the configurations it runs now; requests fail for a moment. If it does not start, it stays on ${name} so you can see why, and you can switch back here.`)) return;
   try {
-    const { operation_id: op } = await api(`/_easy/api/v1/ares/builds/${encodeURIComponent(id)}/activate`, { method: 'POST', body: {} });
+    const { operation_id: op } = await api(`/_easy/api/v1/ares/builds/${encodeURIComponent(id)}/activate`, { method: 'POST', body: { keep } });
     toast(`Switching Ares to ${name}…`);
     for (let i = 0; i < 180; i++) {
       await new Promise((resolve) => setTimeout(resolve, 1000));

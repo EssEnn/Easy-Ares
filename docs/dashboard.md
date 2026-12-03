@@ -339,6 +339,18 @@ unavailable for the few seconds this takes.
 Every apply checks the files of every configuration, so one configuration
 whose model is gone stops all of them; the error names it.
 
+### Compatibility with Ares builds
+
+Under **Ares build**, **Compatibility** says whether that build can run the
+configuration as saved: **Verified on** (it has loaded there), **Not loaded
+yet on** (the build takes every option it uses), **Failed to load on** (with
+Ares' reason), **Needs changes for** or **Cannot run on**. When Ares renamed
+or removed an option the configuration uses, each change is listed with a
+tick box, such as `old-name → new-name (renamed)` or `drop old-option
+(removed)`; **Apply the ticked changes** saves them as one version, which
+Undo in the history reverses. Nothing changes until you press it, and
+sampling or chat options change only by a rename.
+
 ### Moved model files
 
 When you move a model (or its image projector or drafter) to another folder,
@@ -410,6 +422,19 @@ it at the next restart.
   asks first when a configuration last worked on it, and is refused while a
   configuration is set to run on it.
 - **Label** names a build, such as "before the K/V rework".
+- **Which build runs which configuration** is a table of every configuration
+  against every build (and the new build at the program path, when there is
+  one): **verified** (it has loaded there), **not loaded yet** (the build
+  takes every option it uses), **needs changes** (Ares renamed or removed an
+  option it uses), **cannot run** (an option the build lacks with no known
+  replacement) or **failed** (it failed to load there). Point at a tag for
+  the options a build lacks or Ares' reason. A line above it says how many
+  configurations the new build could not run.
+- **Switch** to a build that cannot run some of the configurations that
+  would move to it asks first, naming them: OK keeps them on the build they
+  run on now (it becomes their **Ares build**, a version you can undo) and
+  switches the rest; Cancel leaves everything as it is so you can change
+  them first.
 - The newest 5 builds, the one Ares runs, the builds configurations are set
   to run on and each configuration's last good build are kept; older ones
   are deleted.

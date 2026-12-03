@@ -113,7 +113,10 @@ text; they are validated generically and passed through to Ares.
 2. Capture `ares --help` as a fixture in `tests/fixtures/ares-help/<commit>.txt`
    and run the parser test on it; fix the parser in `src/capabilities.rs` (and
    bump `PARSER_VERSION`) if the format changed.
-3. Update `src/options.rs` scopes, defaults, controls and help.
+3. Update `src/options.rs` scopes, defaults, controls and help. When Ares
+   renamed, removed or changed the meaning of an option, add it to
+   `OPTION_CHANGES` with the first commit that has the change: that is
+   what proposes the migration to configurations that use it.
 4. Update `src/ares.rs` only if an HTTP shape changed.
 5. Update `src/preset.rs` only if preset rendering changed.
 6. Update this document with the new tested commit.
@@ -152,5 +155,6 @@ own `--help` parsing.
 
 Build identity, per-build options and the build store (Phases A and B) are
 implemented: Ares runs from a stored copy, so an Ares rebuild is reported
-rather than picked up. Config compatibility across builds is proposed in
-[ares-builds.md](ares-builds.md).
+rather than picked up. Each configuration's compatibility with each build,
+and migrations for renamed or removed options, are in
+[ares-builds.md](ares-builds.md) (Phase C).

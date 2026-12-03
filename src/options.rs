@@ -983,6 +983,47 @@ pub fn find(key: &str) -> Option<&'static OptionSpec> {
     OPTIONS.iter().find(|o| o.key == key)
 }
 
+/// What became of an Ares option in a later build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "to", rename_all = "kebab-case")]
+pub enum ChangeKind {
+    /// The option is now called this; the value carries over.
+    Renamed(&'static str),
+    /// The option is gone; a configuration drops it.
+    Removed,
+    /// Same name, different meaning: worth a look, nothing to migrate.
+    Meaning,
+}
+
+/// A known change of an Ares option. `ares --help` cannot tell a rename
+/// from a removal plus an addition, so the changes are written down here;
+/// they only propose migrations (Configurations → Compatibility), which the
+/// user accepts line by line. Add an entry when Ares renames, removes or
+/// changes an option (see "When Ares changes" in docs/ares-compatibility.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct OptionChange {
+    /// The configuration key as it was.
+    pub key: &'static str,
+    /// The first Ares commit with the change.
+    pub since_commit: &'static str,
+    #[serde(flatten)]
+    pub kind: ChangeKind,
+    pub note: &'static str,
+}
+
+/// Known option changes, oldest first. Between Ares 0a8ffef and 192928b
+/// options were only added, so the list is empty for real builds.
+pub static OPTION_CHANGES: &[OptionChange] = &[
+    // Only for the end-to-end tests, which run a fake Ares without --window.
+    #[cfg(feature = "test-fixture")]
+    OptionChange {
+        key: "window",
+        since_commit: "fake",
+        kind: ChangeKind::Removed,
+        note: "test fixture only: the fake Ares variant no-window has no sliding window",
+    },
+];
+
 /// Groups in display order, each with a one-line note the dashboard shows
 /// under the group's heading.
 pub static GROUPS: &[(&str, &str)] = &[

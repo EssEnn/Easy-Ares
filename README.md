@@ -166,7 +166,12 @@ The [dashboard guide](docs/dashboard.md) explains every page and button.
   cold and warm speed, ranked for your goal.
 - **Sampling templates**: the settings a model's makers recommend per mode.
 - **Ares builds**: Ares runs from a kept copy, so rebuilding it changes
-  nothing until you switch; the options each build accepts are read from it.
+  nothing until you switch; the options each build accepts are read from it,
+  each configuration shows whether a build can run it, renamed or removed
+  options are migrated on your say-so, and a configuration can stay on a
+  build of its own.
+- **Idle unload**: a model unloads after 10 minutes without a request (set
+  per configuration, or Never), freeing VRAM and RAM.
 - **Admin API, live events and MCP**: the dashboard uses the same API as
   scripts and agents ([docs/admin-api.md](docs/admin-api.md)).
 - **Safe by default**: listens on `127.0.0.1` only; another machine always

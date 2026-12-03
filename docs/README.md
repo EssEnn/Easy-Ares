@@ -21,7 +21,7 @@ This page lists the rest of the documentation.
 | [Ares compatibility](ares-compatibility.md) | Exactly what Easy-Ares depends on and how to adapt it |
 | [Development](development.md) | Build, test, fake Ares, manual testing, debugging |
 | [Auto-tune and safe defaults](auto-tune.md) | Hardware detection, recommended settings, undo, tuning jobs, search and measured profiles (done) |
-| [Ares builds and compatibility](ares-builds.md) | Build detection, per-build options and kept builds (done); config compatibility (proposed) |
+| [Ares builds and compatibility](ares-builds.md) | Build detection, per-build options, kept builds, a build per configuration and config compatibility (done) |
 | [Roadmap](roadmap.md) | What is built, what is left in order, and where each piece is designed |
 | [Handoff](handoff.md) | Start here to take over: rules, build, test, code map, sharp edges |
 | [Agent notes](../AGENTS.md) | Rules and extension points for coding agents |

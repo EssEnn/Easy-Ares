@@ -82,6 +82,9 @@ pub fn router() -> Router<AppState> {
         .route("/tuning/jobs/{id}/configs", post(create_tuned_config))
         .route("/ares/builds/{id}", put(edit_build).delete(delete_build))
         .route("/ares/builds/{id}/activate", post(activate_build))
+        .route("/ares/builds/{id}/compat", get(build_compat))
+        .route("/configs/{id}/compat", get(config_compat))
+        .route("/configs/{id}/migrate", post(migrate_config))
         .route("/doctor", get(doctor))
         .route("/version", get(version))
 }
@@ -515,6 +518,194 @@ async fn update_config(
         }
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Compatibility of configurations with Ares builds (docs/ares-builds.md §8)
+
+/// A stored build by id, or `source`: the program at the Ares path, which a
+/// switch would store. Returns its id and what it accepts.
+async fn probe_build(
+    state: &AppState,
+    id: &str,
+) -> Result<(String, std::sync::Arc<crate::capabilities::Build>), String> {
+    let data = state.store.snapshot();
+    let binary = if id == "source" {
+        data.ares.binary.clone()
+    } else {
+        let path = state.builds.binary_path(id);
+        if state.builds.get(id).is_none() || !path.is_file() {
+            return Err(format!("build '{id}' is not stored"));
+        }
+        path.to_string_lossy().into_owned()
+    };
+    let build = crate::capabilities::probe(
+        &binary,
+        &data.ares.working_dir,
+        &state.store.paths.state_dir,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
+    Ok((build.identity.id.clone(), build))
+}
+
+fn compat_of(
+    state: &AppState,
+    config: &Config,
+    id: &str,
+    build: &crate::capabilities::Build,
+) -> crate::compat::Compat {
+    let failure = state
+        .builds
+        .failure(&config.id)
+        .filter(|f| f.build == id)
+        .map(|f| f.reason);
+    crate::compat::check(
+        config,
+        id,
+        build,
+        state.builds.verified_on(&config.id, id),
+        failure,
+        options::OPTION_CHANGES,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct CompatQuery {
+    build: Option<String>,
+}
+
+/// The configuration's compatibility with a build: `?build=` or the build it
+/// runs on.
+async fn config_compat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<CompatQuery>,
+) -> Response {
+    let data = state.store.snapshot();
+    let Some(config) = data.config(&id).cloned() else {
+        return json_error(StatusCode::NOT_FOUND, "config not found");
+    };
+    let follow = state.builds.active_id();
+    let Some(target) = query
+        .build
+        .filter(|b| !b.trim().is_empty())
+        .or_else(|| config.build_on(follow.as_deref()))
+    else {
+        return json_error(StatusCode::CONFLICT, "no Ares build is stored yet");
+    };
+    match probe_build(&state, &target).await {
+        Ok((build_id, build)) => {
+            Json(compat_of(&state, &config, &build_id, &build)).into_response()
+        }
+        Err(error) => json_error(StatusCode::NOT_FOUND, &error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MigrateRequest {
+    build: Option<String>,
+    #[serde(default)]
+    accept: Vec<String>,
+}
+
+/// Applies the accepted lines of the migration to a build, saved as a
+/// revision that can be undone.
+async fn migrate_config(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<MigrateRequest>,
+) -> Response {
+    let data = state.store.snapshot();
+    let Some(existing) = data.config(&id).cloned() else {
+        return json_error(StatusCode::NOT_FOUND, "config not found");
+    };
+    let follow = state.builds.active_id();
+    let Some(target) = request
+        .build
+        .filter(|b| !b.trim().is_empty())
+        .or_else(|| existing.build_on(follow.as_deref()))
+    else {
+        return json_error(StatusCode::CONFLICT, "no Ares build is stored yet");
+    };
+    let (build_id, build) = match probe_build(&state, &target).await {
+        Ok(found) => found,
+        Err(error) => return json_error(StatusCode::NOT_FOUND, &error),
+    };
+    let compat = compat_of(&state, &existing, &build_id, &build);
+    let mut config = existing.clone();
+    let done = crate::compat::migrate(&mut config, &compat.migrations, &request.accept);
+    if done.is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "nothing to migrate: accept one of the proposed changes",
+        );
+    }
+    if let Err(error) = config.validate(&data, false) {
+        return json_error(StatusCode::BAD_REQUEST, &error.to_string());
+    }
+    if state.history.revisions(&id).is_empty() {
+        remember(&state, "saved", &existing);
+    }
+    config.updated_at = now_secs();
+    let saved = state.store.update(|data| {
+        if let Some(slot) = data.configs.iter_mut().find(|c| c.id == id) {
+            *slot = config.clone();
+        }
+        Ok(())
+    });
+    if let Err(error) = saved {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+    remember(&state, "migrated", &config);
+    state.events.send("configs", json!({ "changed": id }));
+    Json(json!({
+        "migrated": done,
+        "config": config_json(&state.store.snapshot(), &config),
+        "compat": compat_of(&state, &config, &build_id, &build),
+    }))
+    .into_response()
+}
+
+/// Every configuration's compatibility with a build (`source` for the new
+/// build at the Ares program path). `moves` marks the configurations a
+/// switch to it would move there: those that follow Settings and those set
+/// to it.
+async fn build_compat(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let (build_id, build) = match probe_build(&state, &id).await {
+        Ok(found) => found,
+        Err(error) => return json_error(StatusCode::NOT_FOUND, &error),
+    };
+    let data = state.store.snapshot();
+    let configs: Vec<Value> = data
+        .configs
+        .iter()
+        .map(|config| {
+            let own = config.ares_build.trim();
+            let mut row = serde_json::to_value(compat_of(&state, config, &build_id, &build))
+                .unwrap_or_default();
+            row["moves"] = json!(own.is_empty() || own == build_id);
+            row["name"] = json!(config.name);
+            row
+        })
+        .collect();
+    let blocked = configs
+        .iter()
+        .filter(|row| {
+            row["moves"] == true
+                && !matches!(
+                    row["status"].as_str(),
+                    Some("verified" | "compatible" | "failed")
+                )
+        })
+        .count();
+    Json(json!({
+        "build": build_id,
+        "build_name": build.identity.label(),
+        "configs": configs,
+        "blocked": blocked,
+    }))
+    .into_response()
 }
 
 /// Files configurations name that no longer exist, and where each one is now.
@@ -2139,6 +2330,50 @@ pub async fn memory_estimate(
 // ---------------------------------------------------------------------------
 // Ares builds (docs/ares-builds.md Phase B)
 
+/// Sets the configurations' own build to `build`, saved as a revision each.
+fn keep_on_build(state: &AppState, ids: &[String], build: &str) -> anyhow::Result<()> {
+    let data = state.store.snapshot();
+    let mut kept = Vec::new();
+    for id in ids {
+        let Some(existing) = data.config(id) else {
+            anyhow::bail!("config '{id}' does not exist");
+        };
+        if existing.ares_build.trim() == build {
+            continue;
+        }
+        if state.history.revisions(id).is_empty() {
+            remember(state, "saved", existing);
+        }
+        let mut config = existing.clone();
+        config.ares_build = build.to_owned();
+        config.updated_at = now_secs();
+        kept.push(config);
+    }
+    state.store.update(|data| {
+        for config in &kept {
+            if let Some(slot) = data.configs.iter_mut().find(|c| c.id == config.id) {
+                slot.ares_build = config.ares_build.clone();
+                slot.updated_at = config.updated_at;
+            }
+            // The applied copy runs on the same build, or the preset would
+            // differ from what was applied.
+            if let Some(applied) = data.applied.as_mut()
+                && let Some(slot) = applied.configs.iter_mut().find(|c| c.id == config.id)
+            {
+                slot.ares_build = config.ares_build.clone();
+            }
+        }
+        Ok(())
+    })?;
+    for config in &kept {
+        remember(state, "kept on build", config);
+    }
+    if !kept.is_empty() {
+        state.events.send("configs", json!({ "kept": kept.len() }));
+    }
+    Ok(())
+}
+
 fn saved_ids(data: &crate::store::FileData) -> Vec<crate::builds::Saved> {
     crate::builds::saved(&data.configs)
 }
@@ -2375,7 +2610,20 @@ async fn delete_build(
 /// path with `source`. An operation like apply. A build that lacks an option
 /// the applied configurations or server settings use is refused before Ares
 /// is stopped; a build that then fails to start is not rolled back.
-async fn activate_build(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+#[derive(Debug, Default, Deserialize)]
+struct ActivateBuildRequest {
+    /// Configurations to keep on the build they run on now, set to it as
+    /// their own build, instead of moving to the new one.
+    #[serde(default)]
+    keep: Vec<String>,
+}
+
+async fn activate_build(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<ActivateBuildRequest>>,
+) -> Response {
+    let keep = body.map(|Json(b)| b.keep).unwrap_or_default();
     if let Some(busy) = tuning_busy(&state) {
         return busy;
     }
@@ -2383,7 +2631,7 @@ async fn activate_build(State(state): State<AppState>, Path(id): Path<String>) -
     let state2 = state.clone();
     let operation2 = operation.clone();
     tokio::spawn(async move {
-        match do_switch_build(&state2, &id).await {
+        match do_switch_build(&state2, &id, &keep).await {
             Ok(message) => state2.update_operation(&operation2, "done", &message, None),
             Err(error) => state2.update_operation(
                 &operation2,
@@ -2401,8 +2649,12 @@ async fn activate_build(State(state): State<AppState>, Path(id): Path<String>) -
         .into_response()
 }
 
-async fn do_switch_build(state: &AppState, target: &str) -> anyhow::Result<String> {
-    let data = state.store.snapshot();
+async fn do_switch_build(
+    state: &AppState,
+    target: &str,
+    keep: &[String],
+) -> anyhow::Result<String> {
+    let mut data = state.store.snapshot();
     let record = if target == "source" {
         state
             .builds
@@ -2434,13 +2686,32 @@ async fn do_switch_build(state: &AppState, target: &str) -> anyhow::Result<Strin
         &state.store.paths.state_dir,
     )
     .await?;
+    // Configurations the user keeps on the build they run on now get it as
+    // their own build, a revision each, before anything is checked.
+    if !keep.is_empty() {
+        let Some(current) = previous.clone() else {
+            anyhow::bail!("no build runs now to keep configurations on");
+        };
+        keep_on_build(state, keep, &current)?;
+        data = state.store.snapshot();
+    }
     // The configurations that would run on it: those that follow Settings,
     // and those of their own on it.
-    for config in data.applied_configs().iter().filter(|c| {
-        let own = c.ares_build.trim();
-        own.is_empty() || own == record.id
-    }) {
-        crate::capabilities::check_config(config, &build)?;
+    let blocked: Vec<String> = data
+        .applied_configs()
+        .iter()
+        .filter(|c| {
+            let own = c.ares_build.trim();
+            own.is_empty() || own == record.id
+        })
+        .filter_map(|config| crate::capabilities::check_config(config, &build).err())
+        .map(|error| error.to_string())
+        .collect();
+    if !blocked.is_empty() {
+        anyhow::bail!(
+            "{}. Migrate them (Configurations → Compatibility) or keep them on the build they run on now",
+            blocked.join("; ")
+        );
     }
     let args = preset::build_args(&data, &state.store.paths.preset, preset::active_vram(&data))?;
     crate::capabilities::check_args(&args, &build)?;

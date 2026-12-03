@@ -27,9 +27,7 @@ machine, keeps undo history, and tunes configurations by loading them on the
 real Ares.
 
 All of it is built and on `main`; see the table in
-[roadmap.md](roadmap.md). The next piece is **Ares builds Phase C** (config
-compatibility across builds); the roadmap says what it involves and what
-"done" means.
+[roadmap.md](roadmap.md), which lists what is left in order.
 
 ## Rules
 

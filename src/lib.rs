@@ -2,6 +2,7 @@ pub mod admin;
 pub mod ares;
 pub mod builds;
 pub mod capabilities;
+pub mod compat;
 pub mod events;
 pub mod gateway;
 pub mod gguf;
