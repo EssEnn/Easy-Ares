@@ -626,6 +626,9 @@ async fn run(
         job.winner = ranking.first().map(|r| r.n);
         job.ranking = ranking;
         job.verdict = verdict;
+        if job.winner.is_none() && planner.as_ref().is_some_and(|p| p.hopeless.is_some()) {
+            job.verdict = "Nothing loads, and a shorter context would not help: the model itself needs more VRAM than this card gives. A smaller quantization or a larger card is needed.".into();
+        }
     }
     save_profile(state, &job, &base);
     watching.store(false, Ordering::SeqCst);

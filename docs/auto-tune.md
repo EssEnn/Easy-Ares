@@ -984,7 +984,10 @@ settings** under **Test loads and auto-tune** on the Configurations page.
   estimate's limit first, then a step longer while it loads; on a failure
   Ares' own figure ("the devices hold about N tokens") rounded down, which
   is exact, so no halving is needed (halving only when Ares gives no
-  figure); at most 5 context loads. Then the drafter on and off at that
+  figure); at most 5 context loads, and the last load of the job is kept
+  for the drafter. A load that fails on the model itself (its weights alone
+  more than the card gives: `search::context_can_help`) ends the search,
+  since no context helps. Then the drafter on and off at that
   context (`drafters = ["none"]` and no `draft-vocab`, which Ares refuses
   without the MTP drafter). Flash-Next, whose context is in RAM, searches
   its context only downward, when the card cannot hold it (the indexer's

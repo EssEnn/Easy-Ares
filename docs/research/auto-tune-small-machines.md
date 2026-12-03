@@ -126,13 +126,14 @@ Found here and fixed:
   | 12 GB card, 16 GB RAM | 84,992: refused the prompt (507, the tier at its floor) | 9,216: served |
   | 8 GB card, 32 GB RAM | 131,072 without the drafter: did not load | none: "does not load on this machine", with the reason |
 
-Still open (in [roadmap.md](../roadmap.md)):
+Fixed since (2026-12-03):
 
-- The search shortens the context even when the error is not about context
-  (a 6 GB card: the dense weights do not fit at any length); it could stop at
-  the first such error.
-- When the context search uses all the loads (IQ3_XXS and Q3_K_XL at 16 GB),
-  the drafter is never tried off.
+- The search shortened the context even when the error was not about context
+  (a 6 GB card: the dense weights do not fit at any length). It now stops at
+  the first load that fails on the model itself (`search::context_can_help`)
+  and says a smaller quantization or a larger card is needed.
+- When the context search used all the loads (IQ3_XXS and Q3_K_XL at 16 GB),
+  the drafter was never tried off. The last load now goes to the drafter.
 
 ## Step sizes: batch and micro-batch
 

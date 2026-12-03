@@ -59,6 +59,35 @@ pub fn held_tokens(error: &str) -> Option<u64> {
         .ok()
 }
 
+/// Whether a shorter context could make a failed load fit. Not when Ares
+/// says the model alone takes more than the plan may (`the model takes X
+/// GiB` against `a plan may take Y GiB`), nor when the dense weights alone
+/// are more than the devices give, nor for errors that are not about room
+/// (a file that cannot be opened, a drafter of another model).
+pub fn context_can_help(error: &str) -> bool {
+    let number_after = |key: &str| -> Option<f64> {
+        let (_, rest) = error.split_once(key)?;
+        rest.chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect::<String>()
+            .parse()
+            .ok()
+    };
+    if let (Some(model), Some(plan)) = (
+        number_after("the model takes "),
+        number_after("a plan may take "),
+    ) {
+        return model < plan;
+    }
+    if let (Some(weights), Some(give)) = (number_after("("), number_after("with "))
+        && error.contains("MiB of weights")
+        && error.contains("MiB to give")
+    {
+        return weights < give;
+    }
+    error.contains("context")
+}
+
 fn round_down(n: u64) -> u64 {
     n / 1024 * 1024
 }
@@ -111,6 +140,8 @@ pub struct Search {
     tried: BTreeSet<u64>,
     variants: Vec<(BTreeMap<String, Value>, String)>,
     planned: bool,
+    /// A load failed in a way no context helps: nothing else is tried.
+    pub hopeless: Option<String>,
 }
 
 /// Less context than this is too little to use: the search does not halve
@@ -142,6 +173,7 @@ impl Search {
             tried: BTreeSet::new(),
             variants: Vec::new(),
             planned: false,
+            hopeless: None,
         }
     }
 
@@ -180,6 +212,15 @@ impl Search {
         }
         match candidate.status.as_str() {
             "done" => self.loaded = Some(self.loaded.map_or(context, |l| l.max(context))),
+            "failed"
+                if self.loaded.is_none()
+                    && candidate
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| !context_can_help(e)) =>
+            {
+                self.hopeless = candidate.error.clone();
+            }
             "failed" => {
                 self.failed = Some(self.failed.map_or(context, |f| f.min(context)));
                 if let Some(held) = candidate.error.as_deref().and_then(held_tokens) {
@@ -196,7 +237,10 @@ impl Search {
         if let Some(last) = done.last() {
             self.learn(last);
         }
-        if done.len() >= self.max_loads || Instant::now() >= self.deadline {
+        if done.len() >= self.max_loads
+            || Instant::now() >= self.deadline
+            || self.hopeless.is_some()
+        {
             return None;
         }
         loop {
@@ -219,6 +263,13 @@ impl Search {
                     ));
                 }
                 Stage::Context => {
+                    // The last load goes to the drafter on or off, which
+                    // matters more than a closer context boundary.
+                    let left = self.max_loads.saturating_sub(done.len());
+                    if left <= 1 && self.loaded.is_some() && self.drafter_variant() {
+                        self.stage = Stage::Variants;
+                        continue;
+                    }
                     if let Some(next) = self.next_context() {
                         self.probes += 1;
                         self.tried.insert(next.0);
@@ -316,6 +367,19 @@ impl Search {
                 .or(self.failed)
                 .or_else(|| context_of(&self.base, &BTreeMap::new())),
         }
+    }
+
+    /// Whether the variants start with the drafter on or off.
+    fn drafter_variant(&self) -> bool {
+        let drafting = match self.base.options.get("drafters") {
+            None | Some(Value::Null) => self.start.has_mtp && !self.start.moe,
+            Some(Value::Array(items)) => {
+                !items.is_empty() && !items.iter().all(|i| i.as_str() == Some("none"))
+            }
+            Some(Value::String(s)) => !s.trim().is_empty() && s.trim() != "none",
+            Some(_) => true,
+        };
+        drafting || (self.start.has_mtp && !self.start.moe)
     }
 
     /// Plans the variants once; false when there are none.
@@ -1183,6 +1247,64 @@ mod rank_context_tests {
         assert!(why.contains("2 requests at once got 160.0 tok/s"), "{why}");
         let (rows, _) = rank(&base(90_112, true), &list, Objective::Speed);
         assert_eq!(rows[0].n, 1, "one user: the fastest single request");
+    }
+
+    #[test]
+    fn only_errors_a_shorter_context_helps_shorten_it() {
+        // Real Ares messages (2026-11-30).
+        let weights = "the model failed to load: the model cannot be set up: the dense parts of the model (4195 MiB of weights, and state, K/V for 8192 cells and scratch) do not fit on 1 device(s) with 3408 MiB to give";
+        let kv = "the model failed to load: the model cannot be set up: the dense parts of the model (4195 MiB of weights, and state, K/V for 65536 cells and scratch) do not fit on 1 device(s) with 5408 MiB to give";
+        let model = "the model failed to load: the devices have no room for sequence state next to the model (by estimate: a plan may take 3.40 GiB of device 0 and the model takes 6.91 GiB); name fewer sequences";
+        let state = "the model failed to load: the devices have no room for sequence state next to the model (by estimate: a plan may take 9.40 GiB of device 0 and the model takes 9.02 GiB); name fewer sequences";
+        let held = "--context 131072: the devices hold about 84500 tokens of context for 1 sequence with this plan";
+        let indexer = "--context 262144: the devices have no room for the indexer's keys of so many tokens next to the experts' slots; name a smaller context";
+        let drafter =
+            "--drafters /m/mtp.gguf: a file of architecture 'qwen35' is no drafter of this model";
+        assert!(!context_can_help(weights));
+        assert!(context_can_help(kv));
+        assert!(!context_can_help(model));
+        assert!(context_can_help(state));
+        assert!(context_can_help(held));
+        assert!(context_can_help(indexer));
+        assert!(!context_can_help(drafter));
+
+        // A 6 GB card: the baseline fails on the weights; nothing else is tried.
+        let start = Start {
+            estimate_context: Some(65_536),
+            trained: 262_144,
+            ..Start::default()
+        };
+        let mut search = Search::new(Objective::Balanced, base(65_536, false), start, 12, far());
+        let mut done = Vec::new();
+        let (c, _) = search.next(&done).unwrap();
+        done.push(result(1, c, false, Some(weights)));
+        assert!(search.next(&done).is_none());
+        assert_eq!(search.hopeless.as_deref(), Some(weights));
+    }
+
+    #[test]
+    fn the_last_load_goes_to_the_drafter_when_the_context_search_is_long() {
+        let start = Start {
+            estimate_context: Some(200_000),
+            trained: 262_144,
+            has_mtp: true,
+            ..Start::default()
+        };
+        let mut search = Search::new(Objective::Balanced, base(65_536, true), start, 4, far());
+        let mut done = Vec::new();
+        let mut tried = Vec::new();
+        while let Some((c, why)) = search.next(&done) {
+            tried.push(c.clone());
+            // Every context loads, so the search would keep going longer.
+            done.push(result(done.len() + 1, c, true, None));
+            assert!(done.len() <= 4, "{why}");
+        }
+        assert_eq!(tried.len(), 4);
+        assert_eq!(
+            tried[3].get("drafters"),
+            Some(&json!(["none"])),
+            "{tried:?}"
+        );
     }
 
     #[test]

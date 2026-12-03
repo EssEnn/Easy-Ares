@@ -42,8 +42,6 @@ overwrites a configuration.
 | 8 | A CLI for tuning | MCP covers agents; the dashboard covers people | `src/main.rs` |
 | 9 | Flash-Next: shorten the recommended context when RAM is tight | UD-Q3_K_XL on 62.6 GiB: the experts fill the RAM budget and a 32K prompt is refused (507); see [research/auto-tune-results.md](research/auto-tune-results.md) | `src/recommend.rs` `moe_ram`, `src/memory.rs` `estimate_moe` |
 | 10 | Read Flash-Next's load log into the measured loads | `LoadRecorder` only understands the dense plan lines, so tuning jobs record no VRAM or RAM for Flash-Next | `src/memory.rs` `LoadRecorder` |
-| 11 | Shorten the context only for a context error | On a 6 GB card the dense weights do not fit at any length, yet the search halves down to 8,192 | `src/search.rs` `learn` |
-| 12 | Keep a load for the drafter when the context search is long | IQ3_XXS and Q3_K_XL at 16 GB RAM: the context probes used every load and the drafter was never tried off | `src/search.rs` `next` |
 
 ## Parked, not planned
 
