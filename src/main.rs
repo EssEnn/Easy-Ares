@@ -38,6 +38,33 @@ enum Command {
     },
     /// Print a systemd user unit that runs this Easy-Ares in the background.
     SystemdUnit,
+    /// Find the best settings for a configuration on the real Ares, through
+    /// the running Easy-Ares (stops Ares while it runs).
+    Tune {
+        /// The configuration id.
+        config: String,
+        /// balanced, context, speed or throughput (several users at once).
+        #[arg(long, default_value = "balanced")]
+        goal: String,
+        /// Most settings to load (2 to 16; 12 by default).
+        #[arg(long)]
+        loads: Option<u64>,
+        /// Timed replies per setting (3 by default).
+        #[arg(long)]
+        repeats: Option<u64>,
+        /// Make the best result a new configuration (not applied).
+        #[arg(long)]
+        create: bool,
+        /// With --create: per cent of the context to leave free (0 to 50).
+        #[arg(long)]
+        margin: Option<f64>,
+        /// Start without asking, though it stops Ares.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Easy-Ares base URL (defaults to the listen address in the settings).
+        #[arg(long, env = "EASY_ARES_URL")]
+        url: Option<String>,
+    },
     /// Print a GGUF file's metadata and tensor sizes (for checking estimates).
     ModelInfo {
         /// The GGUF file (any part of a split model).
@@ -81,6 +108,31 @@ async fn main() -> Result<()> {
             easy_ares::mcp::serve_stdio(easy_ares::mcp::McpServer::new(target)).await
         }
         Command::ModelInfo { path } => model_info(&path),
+        Command::Tune {
+            config,
+            goal,
+            loads,
+            repeats,
+            create,
+            margin,
+            yes,
+            url,
+        } => {
+            let target = easy_ares::mcp::resolve_target(&paths, url)?;
+            easy_ares::tune_cli::run(
+                target,
+                easy_ares::tune_cli::TuneArgs {
+                    config,
+                    goal,
+                    loads,
+                    repeats,
+                    create,
+                    margin,
+                    yes,
+                },
+            )
+            .await
+        }
         Command::SystemdUnit => {
             let exe = std::env::current_exe()
                 .and_then(|p| p.canonicalize())

@@ -92,13 +92,13 @@ fn url_is_loopback(url: &reqwest::Url) -> bool {
 // ---------------------------------------------------------------------------
 // Admin API client
 
-struct AdminClient {
+pub(crate) struct AdminClient {
     target: Target,
     http: reqwest::Client,
 }
 
 impl AdminClient {
-    fn new(target: Target) -> Self {
+    pub(crate) fn new(target: Target) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .build()
@@ -145,11 +145,11 @@ impl AdminClient {
         Err(format!("{method} {path} failed ({status}): {message}"))
     }
 
-    async fn get(&self, path: &str) -> ToolResult {
+    pub(crate) async fn get(&self, path: &str) -> ToolResult {
         self.request(Method::GET, path, None).await
     }
 
-    async fn post(&self, path: &str, body: Value) -> ToolResult {
+    pub(crate) async fn post(&self, path: &str, body: Value) -> ToolResult {
         self.request(Method::POST, path, Some(body)).await
     }
 

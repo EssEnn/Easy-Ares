@@ -105,7 +105,7 @@ Ares loads it when needed.
 ### 7. Optional: find the best settings
 
 On a configuration, under **Test loads and auto-tune**, press **Find the best
-settings**. Easy-Ares tries settings on the real Ares, measures memory and
+settings** (or run `easy-ares tune <configuration> --goal speed` in a terminal). Easy-Ares tries settings on the real Ares, measures memory and
 speed, and offers the best as a new configuration. Your configuration is not
 changed. Ares is put back afterwards.
 
@@ -204,6 +204,7 @@ easy-ares token           # print the admin token
 easy-ares mcp             # MCP server on stdio for AI agents
 easy-ares model-info F    # what is inside a GGUF file
 easy-ares systemd-unit    # print a systemd user unit that runs this Easy-Ares
+easy-ares tune ID         # find the best settings for a configuration (stops Ares while it runs)
 ```
 
 ## More documentation

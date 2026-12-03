@@ -976,8 +976,12 @@ still depends on what is written.
 
 **Status: done (2026-11-30).** `src/search.rs`, `search: true` on
 `POST /tuning/jobs`, `POST /tuning/jobs/{id}/configs`, the MCP tools
-`start_tuning` (with `search`) and `create_tuned_config`, and **Find the best
-settings** under **Test loads and auto-tune** on the Configurations page.
+`start_tuning` (with `search`) and `create_tuned_config`, **Find the best
+settings** under **Test loads and auto-tune** on the Configurations page, and
+`easy-ares tune <configuration> [--goal balanced|context|speed|throughput]
+[--loads N] [--repeats N] [--create [--margin P]] [--yes]` in a terminal,
+which follows the job, prints each candidate as it finishes, cancels on
+Ctrl+C and asks before stopping Ares unless given `--yes`.
 
 - **Search.** The base as saved first, to compare with. For a dense model
   (unless the goal is Fastest) the longest context that loads: the
