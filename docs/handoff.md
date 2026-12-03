@@ -237,8 +237,9 @@ This is the owner's setup; do not build any of it into the application.
 - **Ares may not give VRAM back at once after unloading Flash-Next.** Seen
   on 192928b (2026-12-03): "8.07 GiB of what the model took did not come
   back"; the 27B loaded next was refused twice ("the devices hold about 0
-  tokens", 503 `model_load_failed`) and loaded a minute later. The Recent
-  requests card lists such refusals.
+  tokens", 503 `model_load_failed`) and loaded a minute later. The gateway
+  now tries such a request again after 10 s and 20 s; the Recent requests
+  card lists refusals that remain.
 - **Easy-Ares unloads idle models itself.** Ares counts reads of
   `/metrics?model=` and `/props?model=` as use, and the statistics sampler
   makes them every second, so Ares' own `idle-unload` never fires; see

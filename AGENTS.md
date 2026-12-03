@@ -209,6 +209,7 @@ The end-to-end test starts the Rust fake Ares and exercises:
   its current build
 - moved model files found again, and an apply error naming the
   configuration
+- a request Ares refuses for want of room is sent again (a stand-in Ares)
 
 When changing the supervisor, add a test for the failure path. When changing
 the preset renderer, add a golden-style assertion.

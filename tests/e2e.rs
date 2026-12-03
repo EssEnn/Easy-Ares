@@ -2140,3 +2140,59 @@ async fn a_build_lacking_an_option_is_flagged_and_offers_a_migration_or_keep() {
     state.supervisor.shutdown().await;
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_refused_for_want_of_room_is_tried_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // A stand-in Ares: the first request is refused as Ares 192928b did
+    // while VRAM had not come back, the next is answered.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let ares = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let seen = seen.clone();
+            async move {
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        r#"{"error":{"message":"the model 'test-model' could not be loaded: --context 8192: the devices hold about 0 tokens of context","code":"model_load_failed"}}"#,
+                    )
+                } else {
+                    (axum::http::StatusCode::OK, r#"{"choices":[]}"#)
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ares_addr = listener.local_addr().unwrap();
+    let ares_server = tokio::spawn(async move {
+        axum::serve(listener, ares).await.unwrap();
+    });
+    let (store, _home) = fake_store(true);
+    store
+        .update(|data| {
+            data.ares.internal_listen = ares_addr.to_string();
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let started = std::time::Instant::now();
+    let response = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({ "model": "test-model", "messages": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    let logs = state.supervisor.logs(20);
+    assert!(
+        logs.iter().any(|l| l.line.contains("for want of room")),
+        "{logs:?}"
+    );
+    server.abort();
+    ares_server.abort();
+}

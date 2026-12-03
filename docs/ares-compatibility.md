@@ -56,6 +56,12 @@ Ares has no release. Treat this as a snapshot, not a version guarantee.
      `/metrics` and `/props` as use.
    - `/v1/models` status is used as the source of truth for loaded/loading/
      failed.
+   - Ares gives an unloaded model's VRAM back with a delay at times (8 GiB
+     after about a minute, Flash-Next on 192928b), and refuses the next load
+     meanwhile (503 `model_load_failed`, "the devices hold about 0 tokens").
+     The gateway sends such a POST again after 10 s and then 20 s, only for
+     refusals about room ("hold about", "no room", "do not fit"), and logs it;
+     Ares refuses before it streams, so the client has received nothing yet.
 
 5. **Ares counters reset when a model loads.**
    - The statistics collector treats a counter decrease as a reset, not a
