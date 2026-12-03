@@ -117,6 +117,25 @@ fn yes() -> bool {
     true
 }
 
+/// Several requests sent at once, as many as the configuration's
+/// `parallel`: what one request's timing cannot show.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Concurrent {
+    pub requests: u64,
+    pub completed: u64,
+    pub failed: u64,
+    /// The writing speeds of the requests added up: tokens per second the
+    /// server delivers to all of them together.
+    pub delivered_tps: Option<f64>,
+    /// The slowest request's time to its first token.
+    pub slowest_first_token: Option<f64>,
+    /// From sending the requests to the last reply.
+    pub wall_seconds: f64,
+    pub generated: u64,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Candidate {
     pub n: usize,
@@ -138,6 +157,9 @@ pub struct Candidate {
     /// Why a search tried it.
     #[serde(default)]
     pub purpose: String,
+    /// `parallel` requests at once, when the candidate takes more than one.
+    #[serde(default)]
+    pub concurrent: Option<Concurrent>,
     pub error: Option<String>,
     pub log_tail: Vec<String>,
 }
@@ -1155,6 +1177,13 @@ async fn benchmark(
             candidate.runs.push(bench_run("warm", &reply));
         }
     }
+    if plan.parallel > 1 {
+        candidate.concurrent = Some(
+            concurrent(client, id, plan, target)
+                .await
+                .context("several requests at once")?,
+        );
+    }
     candidate.median = ["cold", "warm"]
         .into_iter()
         .filter_map(|kind| crate::search::median_run(kind, &candidate.runs))
@@ -1165,6 +1194,58 @@ async fn benchmark(
         candidate.drafts_accepted = cold.drafts_accepted;
     }
     Ok(())
+}
+
+/// `plan.parallel` cold requests at once, each with a text of its own of
+/// `target` tokens: their writing speeds added up and the slowest first
+/// token. A request that fails is counted, not fatal.
+async fn concurrent(
+    client: &AresClient,
+    id: &str,
+    plan: &BenchPlan,
+    target: u64,
+) -> Result<Concurrent> {
+    let mut prompts = Vec::new();
+    for n in 1..=plan.parallel {
+        let (text, _) =
+            build_prompt(client, id, &format!("{}-at-once-{n}", plan.tag), target).await?;
+        prompts.push(user_turn(&format!("{text}{COLD_QUESTION}")));
+    }
+    let started = std::time::Instant::now();
+    let replies = futures_util::future::join_all(
+        prompts
+            .iter()
+            .map(|messages| client.benchmark(id, messages, BENCH_TOKENS, false)),
+    )
+    .await;
+    let wall_seconds = started.elapsed().as_secs_f64();
+    let mut result = Concurrent {
+        requests: plan.parallel,
+        wall_seconds,
+        ..Concurrent::default()
+    };
+    let mut delivered = 0.0;
+    for reply in replies {
+        match reply {
+            Ok(reply) => {
+                let run = bench_run("concurrent", &reply);
+                result.completed += 1;
+                result.generated += run.generated.unwrap_or(0);
+                delivered += run.decode_tps.unwrap_or(0.0);
+                result.slowest_first_token = match (result.slowest_first_token, run.prompt_seconds)
+                {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            Err(error) => {
+                result.failed += 1;
+                result.errors.push(format!("{error:#}"));
+            }
+        }
+    }
+    result.delivered_tps = (result.completed > 0).then_some(delivered);
+    Ok(result)
 }
 
 async fn stop_child(child: &mut tokio::process::Child, pid: u32, grace: u64) {

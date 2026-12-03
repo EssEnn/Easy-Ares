@@ -288,7 +288,11 @@ two modes:
   it tries the RAM budget that holds every expert. Last it tries a larger
   micro-batch, which reads prompts faster (on the 27B for some context). Pick a **Goal**:
   **Balanced** (writing speed counts most, then reading speed, context and
-  steadiness), **Longest context** or **Fastest** (keeps your context).
+  steadiness), **Longest context**, **Fastest** (keeps your context) or
+  **Several users at once** (keeps your context, tries 2 and 4 parallel
+  requests, sends that many requests together and ranks by their writing
+  speeds added up; the Writing column then also shows, for example, "4 at
+  once: 214.7 tok/s together, slowest first token 57 s").
   **Most loads** limits how many settings it loads (12 by default, each a
   minute or two).
 - **Try my list**: fill in **Context lengths** and **Parallel requests**

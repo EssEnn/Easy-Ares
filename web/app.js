@@ -3061,7 +3061,7 @@ function tuningCardHtml() {
           ${state.tuneMode === 'list' ? `
           ${field('Context lengths', '<input id="tune-contexts" placeholder="as saved, e.g. 65536, 98304">', 'Tokens of context to try, separated by commas.', '')}
           ${field('Parallel requests', '<input id="tune-parallel" placeholder="as saved, e.g. 1, 2">', 'Numbers of parallel requests to try.', '')}` : `
-          ${field('Goal', '<select id="tune-objective"><option value="balanced" selected>Balanced</option><option value="context">Longest context</option><option value="speed">Fastest</option></select>', 'What the best settings are best at.', 'Balanced weighs writing speed most, then reading speed, context and steadiness. Longest context finds the most context that loads. Fastest keeps the context and tries what makes replies quicker.')}
+          ${field('Goal', '<select id="tune-objective"><option value="balanced" selected>Balanced</option><option value="context">Longest context</option><option value="speed">Fastest</option><option value="throughput">Several users at once</option></select>', 'What the best settings are best at.', 'Balanced weighs writing speed most, then reading speed, context and steadiness. Longest context finds the most context that loads. Fastest keeps the context and tries what makes replies quicker. Several users at once keeps the context, tries 2 and 4 parallel requests and sends that many at once, ranking by their writing speeds added up.')}
           ${field('Most loads', '<input id="tune-loads" type="number" min="2" max="16" step="1" value="12">', 'How many settings it may load, each a minute or two.', 'It starts from the estimate and narrows the context with the room Ares reports, then tries the drafter on and off, then larger micro-batches, which read prompts faster for some context; on Flash-Next also the RAM budget.')}`}
           ${field('Repeats', `<input id="tune-repeats" type="number" min="1" max="5" step="1" value="${state.tuneMode === 'list' ? 1 : 3}">`, 'Times each load is timed; the middle value counts.', '')}
           ${field('Measure speed', '<label class="check"><input id="tune-bench" type="checkbox" checked> Time replies on each load</label>', 'A prompt that fills part of the context, then a 128-token reply.', '')}
@@ -3149,6 +3149,10 @@ function tuningRowsHtml(job) {
     const warm = pick('warm');
     const secs = (s) => (s === undefined || s === null ? '' : `${s < 10 ? s.toFixed(1) : Math.round(s)} s`);
     const speed = c.decode_tps ? `${c.decode_tps.toFixed(1)} tok/s` : '';
+    const k = c.concurrent;
+    const together = k
+      ? `${k.requests} at once: ${k.delivered_tps != null ? `${k.delivered_tps.toFixed(1)} tok/s together` : 'no timing'}${k.slowest_first_token != null ? `, slowest first token ${secs(k.slowest_first_token)}` : ''}${k.failed ? `, ${k.failed} failed` : ''}`
+      : '';
     const coldCell = cold.prompt_tokens
       ? `${secs(cold.prompt_seconds)} <span class="muted small">${Number(cold.prompt_tokens).toLocaleString()} tokens${cold.prompt_tps ? ` at ${Math.round(cold.prompt_tps)} tok/s` : ''}</span>`
       : '';
@@ -3166,7 +3170,7 @@ function tuningRowsHtml(job) {
       <td><span class="status ${c.status === 'done' ? 'loaded' : c.status === 'failed' ? 'failed' : ''}">${esc(c.status)}</span></td>
       <td>${c.load_seconds ? `${c.load_seconds.toFixed(0)} s` : ''}</td>
       <td>${m.taken ? esc(bytes(m.taken)) : ''}</td>
-      <td>${coldCell}</td><td>${warmCell}</td><td>${esc(speed)}</td>
+      <td>${coldCell}</td><td>${warmCell}</td><td>${esc(speed)}${together ? `<br><span class="muted small">${esc(together)}</span>` : ''}</td>
       <td class="small">${c.error ? esc(c.error) : c.drafts_accepted ? `drafts ${Math.round(c.drafts_accepted * 100)} % accepted` : ''}${made ? `<br>${made}` : ''}</td>
     </tr>`;
   }).join('');
@@ -3178,7 +3182,7 @@ function renderTuning() {
   if (!box) return;
   if (!job || job.base_config_id !== state.configDraft?.id) { box.innerHTML = ''; return; }
   const running = job.status === 'running';
-  const goal = { balanced: 'balanced', context: 'longest context', speed: 'fastest' }[job.objective] || 'balanced';
+  const goal = { balanced: 'balanced', context: 'longest context', speed: 'fastest', throughput: 'several users at once' }[job.objective] || 'balanced';
   box.innerHTML = `<div class="tuning-head">
       <strong>${running ? 'Running' : esc(job.status)}</strong> <span class="muted small">${job.search ? `finding the best settings, ${esc(goal)} · ` : ''}${esc(job.stage || '')}${job.build ? ` · ${esc(job.build)}` : ''}</span>
       ${running ? '<button type="button" id="cancel-tuning" class="small ghost danger">Cancel</button>' : ''}

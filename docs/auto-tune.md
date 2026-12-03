@@ -483,9 +483,9 @@ POST /applied/{id}/restore
 ## 12. Auto-tune job
 
 > **As built** (section 17, Phases 3 and 4): the modes are the objectives
-> `balanced`, `context` and `speed` (`recommend` is `POST /configs/recommend`);
+> `balanced`, `context`, `speed` and `throughput` (`recommend` is `POST /configs/recommend`);
 > K/V is never varied (section 2), so `allowed_kv` and `allow_lower_kv` do not
-> exist; parallel requests are not searched; the benchmark fills a share of
+> exist; parallel requests are searched only for `throughput`; the benchmark fills a share of
 > the context and times cold and warm runs; the heat safeguard is set in
 > Settings → Tuning. The rest of this section is the original design.
 
@@ -1000,9 +1000,21 @@ settings** under **Test loads and auto-tune** on the Configurations page.
 - **Repeats and medians.** `repeats` (default 3 for a search, else 1) times
   each candidate on a text of its own per repeat; `median` holds the middle
   value of each figure per kind.
+- **Several requests at once.** A candidate with `parallel` above 1 is also
+  timed with that many cold requests sent together, each with a text of
+  its own (`concurrent`: `requests`, `completed`, `failed`,
+  `delivered_tps` = their writing speeds added up, `slowest_first_token`,
+  `wall_seconds`). The `throughput` goal keeps the configuration's context
+  and tries `parallel` 2 and 4 (the context is shared, so each request may
+  hold less). On the RTX 4080 with the 27B IQ3_XXS at 90,112 tokens
+  (2026-12-03): one request 105.6 tok/s; 2 at once 181.1 tok/s together
+  (slowest first token 28.8 s); 4 at once 214.7 tok/s (57.1 s).
 - **Ranking** (`objective`): `balanced` 0.55 writing + 0.20 reading + 0.15
   context + 0.10 steadiness (each against the best of the job), `context`
-  (longest, then writing), `speed` (writing, then reading). A failed load is
+  (longest, then writing), `speed` (writing, then reading), `throughput`
+  (the tokens per second several requests get together; one request's
+  writing speed for `parallel` 1; a round where a request failed counts as
+  nothing). A failed load is
   never ranked, nor one with less than 8,192 tokens of context. `winner`
   and `verdict` say which and why.
 - **Tuned configuration.** From any candidate that loaded (the winner by

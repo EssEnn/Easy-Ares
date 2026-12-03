@@ -20,6 +20,7 @@
 | Ares builds Phase C: config compatibility and migration | Done | [ares-builds.md](ares-builds.md) §8, §17 |
 | Ares builds Phase D: a build per configuration | Done | [ares-builds.md](ares-builds.md) §17 |
 | Idle unload (10 minutes by default), moved model files, Flash-Next sampling templates | Done | [dashboard.md](dashboard.md) |
+| Auto-tune for several users: a concurrency benchmark and `parallel` 2 and 4 in the search | Done | [auto-tune.md](auto-tune.md) §17 |
 
 Locked decisions (owner): [auto-tune.md](auto-tune.md) §2 and
 [ares-builds.md](ares-builds.md) §3. Do not change them without the owner.
@@ -31,19 +32,18 @@ overwrites a configuration.
 
 | # | Piece | Why | Where |
 |---|---|---|---|
-| 1 | Concurrency benchmark, then parallel requests in the auto-tune search | One-request timings cannot judge `parallel` 2 or 4: they need several requests at once and the summed throughput | `src/tuning.rs` `benchmark`, `src/search.rs` `planned_variants`; [auto-tune.md](auto-tune.md) §12.6 |
-| 2 | Flash-Next estimate corrected by each measured load | Dense models are; the MoE estimate is fixed rules checked against eight loads, marked *rough* | `src/memory.rs` `estimate_moe`; [memory.md](memory.md) |
-| 3 | `GET /profiles` and a view of the measured profiles | Today they are only read by recommendations (`state/tuning-profiles.json`) | `src/search.rs` `Profiles` |
-| 4 | A context margin option for tuned configurations | A "longest context" result loads with no VRAM to spare and can fail another day when the desktop takes more (seen on the RTX 4080: room for the 27B moved from 100,480 to 89,984 tokens in a day) | `src/admin.rs` `create_tuned_config` |
-| 5 | Ares upstream asks: `ares --help-json`, `ares --check-preset`, and reads of `/metrics` and `/props` not counted as use | Parsing human help text is the weakest part of build detection; a preset check would avoid most rollback restarts; Easy-Ares unloads idle models itself because its own polling keeps Ares' idle timer from running out | [ares-builds.md](ares-builds.md) §15 |
-| 6 | Request-level statistics | Per-request timings and queue depth on the Overview | `src/stats.rs` |
-| 7 | Packaging and a systemd unit | Today Easy-Ares is started by hand (see handoff) | new |
-| 8 | Recommendations for several models sharing RAM, multi-GPU splits | Not needed on the development machine (one GPU) | `src/recommend.rs`; [auto-tune.md](auto-tune.md) §17 Phase 1 |
-| 9 | A CLI for tuning | MCP covers agents; the dashboard covers people | `src/main.rs` |
-| 10 | Flash-Next: shorten the recommended context when RAM is tight | UD-Q3_K_XL on 62.6 GiB: the experts fill the RAM budget and a 32K prompt is refused (507); see [research/auto-tune-results.md](research/auto-tune-results.md) | `src/recommend.rs` `moe_ram`, `src/memory.rs` `estimate_moe` |
-| 11 | Read Flash-Next's load log into the measured loads | `LoadRecorder` only understands the dense plan lines, so tuning jobs record no VRAM or RAM for Flash-Next | `src/memory.rs` `LoadRecorder` |
-| 12 | Shorten the context only for a context error | On a 6 GB card the dense weights do not fit at any length, yet the search halves down to 8,192 | `src/search.rs` `learn` |
-| 13 | Keep a load for the drafter when the context search is long | IQ3_XXS and Q3_K_XL at 16 GB RAM: the context probes used every load and the drafter was never tried off | `src/search.rs` `next` |
+| 1 | Flash-Next estimate corrected by each measured load | Dense models are; the MoE estimate is fixed rules checked against eight loads, marked *rough* | `src/memory.rs` `estimate_moe`; [memory.md](memory.md) |
+| 2 | `GET /profiles` and a view of the measured profiles | Today they are only read by recommendations (`state/tuning-profiles.json`) | `src/search.rs` `Profiles` |
+| 3 | A context margin option for tuned configurations | A "longest context" result loads with no VRAM to spare and can fail another day when the desktop takes more (seen on the RTX 4080: room for the 27B moved from 100,480 to 89,984 tokens in a day) | `src/admin.rs` `create_tuned_config` |
+| 4 | Ares upstream asks: `ares --help-json`, `ares --check-preset`, and reads of `/metrics` and `/props` not counted as use | Parsing human help text is the weakest part of build detection; a preset check would avoid most rollback restarts; Easy-Ares unloads idle models itself because its own polling keeps Ares' idle timer from running out | [ares-builds.md](ares-builds.md) §15 |
+| 5 | Request-level statistics | Per-request timings and queue depth on the Overview | `src/stats.rs` |
+| 6 | Packaging and a systemd unit | Today Easy-Ares is started by hand (see handoff) | new |
+| 7 | Recommendations for several models sharing RAM, multi-GPU splits | Not needed on the development machine (one GPU) | `src/recommend.rs`; [auto-tune.md](auto-tune.md) §17 Phase 1 |
+| 8 | A CLI for tuning | MCP covers agents; the dashboard covers people | `src/main.rs` |
+| 9 | Flash-Next: shorten the recommended context when RAM is tight | UD-Q3_K_XL on 62.6 GiB: the experts fill the RAM budget and a 32K prompt is refused (507); see [research/auto-tune-results.md](research/auto-tune-results.md) | `src/recommend.rs` `moe_ram`, `src/memory.rs` `estimate_moe` |
+| 10 | Read Flash-Next's load log into the measured loads | `LoadRecorder` only understands the dense plan lines, so tuning jobs record no VRAM or RAM for Flash-Next | `src/memory.rs` `LoadRecorder` |
+| 11 | Shorten the context only for a context error | On a 6 GB card the dense weights do not fit at any length, yet the search halves down to 8,192 | `src/search.rs` `learn` |
+| 12 | Keep a load for the drafter when the context search is long | IQ3_XXS and Q3_K_XL at 16 GB RAM: the context probes used every load and the drafter was never tried off | `src/search.rs` `next` |
 
 ## Parked, not planned
 
