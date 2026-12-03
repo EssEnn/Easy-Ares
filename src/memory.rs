@@ -629,6 +629,13 @@ pub struct MeasuredLoad {
     pub ram_embedding: Option<u64>,
     pub ram_transit: Option<u64>,
     pub ram_projector: Option<u64>,
+    /// Flash-Next: the VRAM Ares' plan leaves for expert slots once the
+    /// context has its share ("room for expert slots").
+    #[serde(default)]
+    pub moe_slot_room: Option<u64>,
+    /// Flash-Next: rows of a step ("steps of up to N rows").
+    #[serde(default)]
+    pub moe_ubatch: Option<u64>,
 }
 
 impl MeasuredLoad {
@@ -856,7 +863,14 @@ pub struct LoadRecorder {
 impl LoadRecorder {
     pub fn observe(&mut self, line: &str) -> Option<MeasuredLoad> {
         // Most log lines are about requests; skip them before parsing JSON.
-        let relevant = ["GiB", "MiB", "opened the model", "plan: "];
+        let relevant = [
+            "GiB",
+            "MiB",
+            "opened the model",
+            "plan: ",
+            "loaded in ",
+            "steps of up to ",
+        ];
         if !relevant.iter().any(|word| line.contains(word)) {
             return None;
         }
@@ -909,6 +923,16 @@ impl LoadRecorder {
             load.ram_step_buffers = size_before(m, " for its step buffers");
             load.ram_embedding = size_before(m, " for the token embedding table");
             load.ram_transit = size_before(m, " for checkpoints in transit");
+        } else if m.starts_with("estimate, device ") && m.contains("room for expert slots ") {
+            // Flash-Next logs its plan, not what it took.
+            load.weights = size_after(m, "dense weights ");
+            load.kv_per_1000 = size_before(m, " per 1000 tokens");
+            load.moe_slot_room = size_after(m, "room for expert slots ");
+        } else if m.starts_with("steps of up to ") {
+            load.moe_ubatch = number_after(m, "steps of up to ");
+        } else if m.starts_with("loaded in ") && load.moe_slot_room.is_some() {
+            load.measured_at = now_secs();
+            return self.pending.take();
         } else if m.starts_with("device ") && m.contains("; taken ") {
             load.weights = size_after(m, "): weights ");
             load.recurrent_per_sequence = size_before(m, " per sequence)");
@@ -1363,13 +1387,13 @@ pub fn estimate_facts(
     let mut notes = Vec::new();
     let inputs = Inputs::from_options(options, facts, base, &mut notes);
     let mut parts = formula(facts, &inputs);
-    if facts.moe() {
-        return estimate_moe(model_info, facts, &inputs, &parts, env, notes);
-    }
     let measured = env.measured.as_ref().filter(|m| {
         m.model_path == model.to_string_lossy()
             && file_stamp(model).map(|s| s.0) == Some(m.file_bytes)
     });
+    if facts.moe() {
+        return estimate_moe(model_info, facts, &inputs, &parts, env, measured, notes);
+    }
     let calibration = measured.and_then(|m| calibrate(facts, m));
     let (source, basis) = match (&calibration, measured) {
         (Some(c), Some(m)) => {
@@ -1759,6 +1783,7 @@ fn estimate_moe(
     inputs: &Inputs,
     parts: &Parts,
     env: &Environment,
+    measured: Option<&MeasuredLoad>,
     mut notes: Vec<String>,
 ) -> Estimate {
     let trained = facts.trained_context.max(1);
@@ -1799,10 +1824,37 @@ fn estimate_moe(
     let far = (kv_total - near) as u64;
     // What the slots get: the room less the context, step buffers beyond the
     // base, the drafter's experts and the plan's own overhead.
-    let slot_bytes = room.map_or(0.0, |r| {
+    let mut slot_bytes = room.map_or(0.0, |r| {
         (r - near - indexer - (parts.buffers - base_step) - drafter_experts - MOE_SLOT_OVERHEAD)
             .max(0.0)
     });
+    // A load of this file with the same K/V format, parallel requests,
+    // drafter and step rows: Ares' own room for slots, moved by what the
+    // budget and the context's share in VRAM changed since.
+    let calibrated = measured.and_then(|m| {
+        let same = m.kv.as_ref() == Some(&inputs.kv)
+            && m.parallel.unwrap_or(1) == inputs.parallel
+            && m.mtp.unwrap_or(false) == (inputs.mtp || inputs.drafter_expert_bytes > 0)
+            && m.moe_ubatch.unwrap_or(512) == inputs.ubatch.max(64);
+        let (room_then, may_take, u) =
+            (m.moe_slot_room?, m.plan_may_take?, budget.as_ref().ok()?.0);
+        if !same {
+            return None;
+        }
+        let ctx_then = m.context.unwrap_or(context) as f64;
+        let share =
+            |ctx: f64| (parts.kv_per_token * ctx).min(near_cap) + parts.indexer_per_token * ctx;
+        // The MoE budget already has the unreserved part back: it is what
+        // Ares calls "a plan may take".
+        let budget_now = u as f64;
+        Some(
+            (room_then as f64 + (budget_now - may_take as f64) - (share(ctx) - share(ctx_then)))
+                .max(0.0),
+        )
+    });
+    if let Some(bytes) = calibrated {
+        slot_bytes = bytes;
+    }
     let slot_count = (slot_bytes / slot_size.max(1.0)) as u64;
     let in_vram = ((slot_count as f64 * expert_size) as u64).min(facts.expert_bytes);
     let experts_left = facts.expert_bytes.saturating_sub(in_vram);
@@ -2121,9 +2173,22 @@ fn estimate_moe(
         ));
     }
 
+    let (source, basis) = match (calibrated, measured) {
+        (Some(_), Some(m)) => (
+            "measured",
+            format!(
+                "Calibrated by the room for expert slots Ares planned when it loaded this file with these settings{}, moved by what the VRAM budget and context changed since.",
+                if m.measured_at > 0 { format!(" ({})", ago(m.measured_at)) } else { String::new() }
+            ),
+        ),
+        _ => (
+            "rough",
+            "Worked out from the model file and Ares' placement rules for Flash-Next, checked against eight real Flash-Next loads (docs/research/memory-measurements.md). A load with the same K/V format, parallel requests, drafter and step rows makes it measured.".to_owned(),
+        ),
+    };
     Estimate {
-        source: "rough",
-        basis: "Worked out from the model file and Ares' placement rules for Flash-Next, checked against eight real Flash-Next loads (docs/research/memory-measurements.md). Unlike a dense model, it is not corrected by each new load.".into(),
+        source,
+        basis,
         status,
         headline,
         model: Some(model_info),
@@ -2313,7 +2378,15 @@ mod tests {
         let parts = formula(&facts, &inputs);
         let mut machine = env(vec![rtx4080(800 * MIB, 0)], Some("14.8G"));
         machine.host.ram_available = 60 * GIB;
-        estimate_moe(Value::Null, &facts, &inputs, &parts, &machine, Vec::new())
+        estimate_moe(
+            Value::Null,
+            &facts,
+            &inputs,
+            &parts,
+            &machine,
+            None,
+            Vec::new(),
+        )
     }
 
     #[test]
@@ -2366,7 +2439,15 @@ mod tests {
         let others = 15995 - 240 - may_take_mib;
         let mut machine = env(vec![rtx4080(others * MIB, 0)], Some("14.8G"));
         machine.host.ram_available = 60 * GIB;
-        estimate_moe(Value::Null, &facts, &inputs, &parts, &machine, Vec::new())
+        estimate_moe(
+            Value::Null,
+            &facts,
+            &inputs,
+            &parts,
+            &machine,
+            None,
+            Vec::new(),
+        )
     }
 
     fn near(actual: u64, measured: u64, share: f64) {
@@ -2400,6 +2481,109 @@ mod tests {
     }
 
     #[test]
+    fn a_flash_next_load_is_read_from_its_plan_and_calibrates_the_slots() {
+        // Ares 192928b's own lines for Flash-Next IQ4_XS (2026-12-03).
+        let line = |message: &str| {
+            serde_json::json!({ "level": "INFO", "fields": { "message": message } }).to_string()
+        };
+        let mut recorder = LoadRecorder::default();
+        let opened = serde_json::json!({ "fields": { "message": "opened the model file", "path": "/m/fn.gguf" } }).to_string();
+        let log = [
+            opened,
+            line(
+                "device 0: NVIDIA GeForce RTX 4080 on CUDA, compute capability 8.9, 14.95 GiB of 15.62 GiB free, memory interface 256 bit at 11201 MHz, PCI 0000:01:00.0 (16.0 GT/s PCIe x16); a cap of 14.80 GiB (--vram), of which the engine holds 238.0 MiB there already: a plan may take 14.57 GiB",
+            ),
+            line(
+                "steps of up to 512 rows in the parts' own memory, and a prompt read alone layer by layer in steps of up to 32768 rows, its rows kept on VRAM the expert slots lend for the step",
+            ),
+            line(
+                "plan: context of 131072 tokens for all sequences together (as asked; K and V of the first 21376 tokens in VRAM, of the rest in RAM as sequences grow into it, and the indexer's keys of all of it in VRAM), 1025 pages; a request holds at most 131072 tokens; 1 sequence at once (as asked)",
+            ),
+            line(
+                "plan: K in q8, V in q8; the model's MTP block (/m/mtp-q2_0.gguf) drafts, on the device that holds the output head: windows of up to 4 rows a sequence, 8 rows a step, as long as they pay; the n-gram drafter joins",
+            ),
+            line(
+                "estimate, device 0: dense weights 3.73 GiB, recurrent state 225.2 MiB, K and V 2.5 MiB per 1000 tokens, step buffers 513.2 MiB; room for expert slots 7.76 GiB, 16.6 % of the 46.84 GiB of experts it owns; of the 14.38 GiB a plan may take",
+            ),
+        ];
+        for l in &log {
+            assert!(recorder.observe(l).is_none());
+        }
+        let load = recorder
+            .observe(&line("loaded in 19.0 s (19.3 s since the start)"))
+            .expect("a load");
+        assert_eq!(load.context, Some(131_072));
+        assert_eq!(load.parallel, Some(1));
+        assert_eq!(load.moe_ubatch, Some(512));
+        assert_eq!(load.mtp, Some(true));
+        let room = load.moe_slot_room.unwrap();
+        assert!((room as f64 / GIB as f64 - 7.76).abs() < 0.01);
+
+        // The same settings on a machine with the same budget: the slots
+        // fill what Ares planned for them.
+        let facts = flash_next();
+        let inputs = flash_inputs(131_072, 50 * GIB);
+        let parts = formula(&facts, &inputs);
+        let may_take = load.plan_may_take.unwrap() / MIB;
+        let others = 15995 - 240 - may_take;
+        let mut machine = env(vec![rtx4080(others * MIB, 0)], Some("14.8G"));
+        machine.host.ram_available = 60 * GIB;
+        let rough = estimate_moe(
+            Value::Null,
+            &facts,
+            &inputs,
+            &parts,
+            &machine,
+            None,
+            Vec::new(),
+        );
+        let measured = estimate_moe(
+            Value::Null,
+            &facts,
+            &inputs,
+            &parts,
+            &machine,
+            Some(&load),
+            Vec::new(),
+        );
+        assert_eq!(rough.source, "rough");
+        assert_eq!(measured.source, "measured");
+        let slot = facts.expert_size() * MOE_SLOT_PADDING;
+        let slots = measured.experts.as_ref().unwrap().in_vram as f64 / facts.expert_size();
+        assert!(
+            (slots - (room as f64 / slot).floor()).abs() <= 3.0,
+            "{slots} slots; Ares planned {:.3} GiB = {:.1} slots; rough {}",
+            room as f64 / GIB as f64,
+            room as f64 / slot,
+            rough.experts.as_ref().unwrap().in_vram as f64 / facts.expert_size()
+        );
+        // A shorter context leaves more for the slots; other settings make it rough again.
+        let mut shorter = flash_inputs(32_768, 50 * GIB);
+        let e = estimate_moe(
+            Value::Null,
+            &facts,
+            &shorter,
+            &formula(&facts, &shorter),
+            &machine,
+            Some(&load),
+            Vec::new(),
+        );
+        assert_eq!(e.source, "measured");
+        assert!(e.experts.as_ref().unwrap().in_vram > measured.experts.as_ref().unwrap().in_vram);
+        shorter.parallel = 4;
+        let e = estimate_moe(
+            Value::Null,
+            &facts,
+            &shorter,
+            &formula(&facts, &shorter),
+            &machine,
+            Some(&load),
+            Vec::new(),
+        );
+        assert_eq!(e.source, "rough");
+    }
+
+    #[test]
     fn flash_next_context_is_limited_by_ram() {
         // 1.29 GiB of the context is kept in RAM: a 1 GiB budget cannot run it.
         let e = flash_estimate(131_072, GIB);
@@ -2418,7 +2602,15 @@ mod tests {
         let others = usable - (free_gib * 1024.0) as u64;
         let mut machine = env(vec![rtx4080(others * MIB, 0)], None);
         machine.host.ram_available = 60 * GIB;
-        estimate_moe(Value::Null, &facts, &inputs, &parts, &machine, Vec::new())
+        estimate_moe(
+            Value::Null,
+            &facts,
+            &inputs,
+            &parts,
+            &machine,
+            None,
+            Vec::new(),
+        )
     }
 
     fn ram_floor(e: &Estimate) -> u64 {
