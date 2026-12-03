@@ -547,6 +547,27 @@ back to `--help` parsing otherwise.
    validate a preset against the target build **before** stopping the running
    Ares, which removes most rollback restarts.
 
+Found while running Easy-Ares on Ares `192928b` (2026-12-03):
+
+3. **Reads are not use.** `GET /metrics?model=` and `/props?model=` take a
+   hold on a loaded model, and releasing it sets its `last_used`
+   (`crates/server/src/models.rs`, `Hold::drop`), so a monitor that polls
+   them keeps `idle-unload` from ever running out. Easy-Ares works around
+   it by unloading idle models itself (`src/idle.rs`); if reads stopped
+   counting, the preset's `idle-unload` would do it.
+4. **VRAM back at once after an unload.** After unloading Flash-Next, Ares
+   logged "8.07 GiB of what the model took did not come back", and the 27B
+   it loaded next was refused twice ("the devices hold about 0 tokens", 503
+   `model_load_failed`); a minute later it loaded. Easy-Ares now retries
+   such a refusal after 10 and 20 s. Either waiting for the memory inside
+   Ares before planning the next load, or a 503 that says to retry
+   (`Retry-After`), would make that unnecessary.
+5. **Unknown metadata keys.** A GGUF merge (Qwen3.8-27B Omnimerge v6) adds
+   `qwen35.attention.recurrent_layers`, which Ares refuses as an unknown
+   key of the architecture. When its values match the layout Ares already
+   derives from `full_attention_interval`, Ares could accept it, and refuse
+   it only when it differs.
+
 ## 16. Testing
 
 All in Rust; no Python.

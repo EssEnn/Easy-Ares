@@ -33,7 +33,7 @@ overwrites a configuration.
 
 | # | Piece | Why | Where |
 |---|---|---|---|
-| 1 | Ares upstream asks: `ares --help-json`, `ares --check-preset`, reads of `/metrics` and `/props` not counted as use, and VRAM given back at once when Flash-Next unloads (8.07 GiB did not come back on 192928b; the next load was refused) | Parsing human help text is the weakest part of build detection; a preset check would avoid most rollback restarts; Easy-Ares unloads idle models itself because its own polling keeps Ares' idle timer from running out | [ares-builds.md](ares-builds.md) §15 |
+| 1 | Ares upstream asks: [ares-builds.md](ares-builds.md) §15 lists five (help in JSON, a preset check, reads not counted as use, VRAM back at once after an unload, unknown metadata keys) | Parsing human help text is the weakest part of build detection; a preset check would avoid most rollback restarts; Easy-Ares unloads idle models itself because its own polling keeps Ares' idle timer from running out | [ares-builds.md](ares-builds.md) §15 |
 | 2 | Recommendations for several models sharing RAM, multi-GPU splits | Not needed on the development machine (one GPU) | `src/recommend.rs`; [auto-tune.md](auto-tune.md) §17 Phase 1 |
 
 ## Parked, not planned
