@@ -280,22 +280,65 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
     );
 
     let guard = ActiveGuard::new(state.active_requests.clone());
-    let response = match client
-        .http
-        .request(method, &url)
-        .headers(upstream_headers)
-        .body(bytes)
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            state.proxy_error();
-            return openai_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream_unavailable",
-                &format!("Ares is not reachable: {error}"),
-            );
+    let mut waits = ROOM_RETRY_WAITS.iter();
+    let response = loop {
+        let response = match client
+            .http
+            .request(method.clone(), &url)
+            .headers(upstream_headers.clone())
+            .body(bytes.clone())
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                state.proxy_error();
+                return openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_unavailable",
+                    &format!("Ares is not reachable: {error}"),
+                );
+            }
+        };
+        // A model Ares refused for want of room may load a moment later,
+        // when the one before it has given its VRAM back.
+        if response.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE
+            || method != reqwest::Method::POST
+        {
+            break response;
+        }
+        let status = response.status();
+        let headers = response.headers().clone();
+        let text = response.text().await.unwrap_or_default();
+        match waits.next() {
+            Some(wait) if is_room_refusal(&text) => {
+                state.supervisor.append_log(
+                    "easy-ares",
+                    format!(
+                        "Ares refused a request for want of room ({}); trying again in {wait} s",
+                        refusal_reason(&text)
+                    ),
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(*wait)).await;
+            }
+            _ => {
+                let mut out = HeaderMap::new();
+                for (name, value) in headers.iter() {
+                    if HOP_BY_HOP.contains(&name.as_str().to_ascii_lowercase().as_str()) {
+                        continue;
+                    }
+                    if let (Ok(name), Ok(value)) = (
+                        HeaderName::from_bytes(name.as_str().as_bytes()),
+                        HeaderValue::from_bytes(value.as_bytes()),
+                    ) {
+                        out.append(name, value);
+                    }
+                }
+                drop(guard);
+                let status = StatusCode::from_u16(status.as_u16())
+                    .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                return (status, out, text).into_response();
+            }
         }
     };
 
@@ -317,6 +360,33 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
         chunk
     });
     (status, headers, Body::from_stream(stream)).into_response()
+}
+
+/// Seconds to wait before each retry of a request Ares refused for want of
+/// room: Ares gives VRAM back from an unloaded model with a delay
+/// (8 GiB came back after about a minute on 192928b, 2026-12-03).
+const ROOM_RETRY_WAITS: &[u64] = &[10, 20];
+
+/// Whether a 503 says the model could not load for want of room, which a
+/// later try may find (not a model Ares cannot load at all).
+fn is_room_refusal(body: &str) -> bool {
+    body.contains("model_load_failed")
+        && ["hold about", "no room", "do not fit", "does not fit"]
+            .iter()
+            .any(|words| body.contains(words))
+}
+
+/// The start of Ares' message, for the log.
+fn refusal_reason(body: &str) -> String {
+    let message = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| body.to_owned());
+    message.chars().take(160).collect()
 }
 
 fn api_key_error(state: &AppState, headers: &HeaderMap) -> Option<Response> {
@@ -388,3 +458,21 @@ impl Drop for ActiveGuard {
 
 #[allow(dead_code)]
 fn _method_is_used(_: Method) {}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_refusal_for_want_of_room_is_tried_again() {
+        // Ares 192928b's bodies (2026-12-03).
+        let room = r#"{"error":{"message":"the model 'qwen38-27b' could not be loaded: --context 90112: the devices hold about 0 tokens of context for 1 sequence with this plan","type":"server_error","code":"model_load_failed"}}"#;
+        let never = r#"{"error":{"message":"the model 'qwen3.8-27b-omnimerge-v6' could not be loaded: the model cannot be set up: metadata key 'qwen35.attention.recurrent_layers' is not a key of the qwen35 architecture that this implementation knows","code":"model_load_failed"}}"#;
+        let busy = r#"{"error":{"message":"Easy-Ares is tuning","code":"tuning"}}"#;
+        assert!(is_room_refusal(room));
+        assert!(!is_room_refusal(never));
+        assert!(!is_room_refusal(busy));
+        assert!(refusal_reason(room).starts_with("the model 'qwen38-27b' could not be loaded"));
+        assert_eq!(ROOM_RETRY_WAITS.iter().sum::<u64>(), 30);
+    }
+}
