@@ -157,17 +157,17 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Load the model as soon as Ares starts, instead of at its first request.",
         "Saves the first request from waiting for the load, which can take tens of seconds, at the cost of holding memory from the start."
     ),
-    opt!(
+    basic!(opt!(
         "idle-unload",
         "idle-unload",
         "Unload when idle",
         "Identity",
         Preset,
         Text,
-        "never",
-        "Unload the model after it has gone this long without a request.",
-        "Seconds, or a number with s, m or h (90s, 30m, 2h), or never. Unloading frees the model's memory for other models; the next request loads it again."
-    ),
+        "10m",
+        "Unload the model after it has gone this many minutes without a request.",
+        "Unloading frees the model's VRAM and RAM for other programs and models; the next request loads it again, which takes a few seconds to a minute. A new configuration starts at 10 minutes; Never keeps it loaded until Ares stops."
+    )),
     // GPU placement.
     opt!(
         "devices",
@@ -1326,6 +1326,7 @@ OPTIONS:
                 "cache",
                 "context",
                 "drafters",
+                "idle-unload",
                 "kv",
                 "max-tokens",
                 "min-p",

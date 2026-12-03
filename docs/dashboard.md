@@ -206,6 +206,11 @@ default, which the field shows in grey.
   costs VRAM for its state, so 1 suits a single user.
 - Settings with a few short choices, such as **Context precision**, show them
   as buttons. **Default** uses the Ares default.
+- **Unload when idle** frees the model's VRAM and RAM after it has gone that
+  many minutes without a request; the next request loads it again, which
+  takes a few seconds to a minute. A new configuration starts at 10 minutes;
+  tick **Never** to keep the model loaded. The Logs page says when a model
+  was unloaded for being idle.
 
 At the bottom of the page, **Shared server settings** lists the server-wide
 values that every configuration uses (change them in Settings), and **What

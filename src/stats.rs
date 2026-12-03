@@ -115,6 +115,7 @@ impl Stats {
         let history = stats.history.clone();
         tokio::spawn(async move {
             let mut previous: HashMap<String, Prev> = HashMap::new();
+            let mut idle = crate::idle::IdleWatch::default();
             let mut sys = sysinfo::System::new().ok();
             let mut tick = 0u64;
             let mut gpu_cache: Option<(u64, Vec<GpuStats>, Option<String>)> = None;
@@ -224,6 +225,29 @@ impl Stats {
                                 ..ModelStats::default()
                             });
                         }
+                    }
+                }
+
+                // Unload models that went their idle time without a request.
+                if snapshot.ares.healthy {
+                    let limits = crate::idle::limits(&data.configs);
+                    for (id, idle) in idle.observe(now_secs(), &snapshot.models, &limits) {
+                        let message = format!(
+                            "unloading '{id}': no request for {} min (its idle unload)",
+                            idle / 60
+                        );
+                        tracing::info!("{message}");
+                        supervisor.append_log("easy-ares", message);
+                        let client = client.clone();
+                        let supervisor = supervisor.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = client.unload(&id).await {
+                                supervisor.append_log(
+                                    "easy-ares",
+                                    format!("unloading idle '{id}' failed: {error:#}"),
+                                );
+                            }
+                        });
                     }
                 }
 

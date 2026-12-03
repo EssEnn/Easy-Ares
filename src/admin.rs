@@ -409,7 +409,11 @@ impl ConfigInput {
             favorite: self.favorite,
             aliases: self.aliases,
             load_on_startup: self.load_on_startup,
-            idle_unload: self.idle_unload,
+            idle_unload: if self.idle_unload.trim().is_empty() {
+                crate::store::DEFAULT_IDLE_UNLOAD.into()
+            } else {
+                self.idle_unload
+            },
             exclusive_vram: self.exclusive_vram,
             ares_build: self.ares_build.unwrap_or(default_build),
             options: self.options,

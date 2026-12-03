@@ -377,6 +377,16 @@ mod tests {
     }
 
     #[test]
+    fn a_new_configuration_unloads_after_ten_idle_minutes() {
+        let mut data = data();
+        let preset = render_preset_for_ares(&data).unwrap();
+        assert!(preset.contains("idle-unload = 10m"), "{preset}");
+        data.configs[0].idle_unload = "never".into();
+        let preset = render_preset_for_ares(&data).unwrap();
+        assert!(!preset.contains("idle-unload"), "{preset}");
+    }
+
+    #[test]
     fn an_exclusive_vram_becomes_a_server_argument() {
         let mut data = data();
         data.configs[0].exclusive_vram = "10G".into();

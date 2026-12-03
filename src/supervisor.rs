@@ -123,7 +123,7 @@ impl Supervisor {
         self.inner.events.send("process", value);
     }
 
-    fn append_log(&self, stream: &str, line: String) {
+    pub fn append_log(&self, stream: &str, line: String) {
         let entry = LogLine {
             at: now_secs(),
             stream: stream.to_owned(),

@@ -77,7 +77,7 @@ model = "/models/Qwen3.8-27B-UD-Q4_K_S.gguf"
 favorite = true
 aliases = ["default"]
 load_on_startup = false
-idle_unload = "30m"
+idle_unload = "10m"              # unload after this long without a request; "never" keeps it loaded
 exclusive_vram = ""
 ares_build = "4b5ba3c0c963"     # kept Ares build it runs on; "" follows Settings
 

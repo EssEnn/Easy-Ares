@@ -46,6 +46,14 @@ Ares has no release. Treat this as a snapshot, not a version guarantee.
 4. **Models are loaded on demand.**
    - Switching between already-applied configurations does not need a restart.
    - Ares unloads idle models or makes room for a requested model.
+   - Ares' own `idle-unload` counts every call that names a loaded model as
+     a use, including `GET /metrics?model=` and `/props?model=`, which the
+     statistics collector makes every second, so Ares never sees the model
+     idle. Easy-Ares therefore unloads idle models itself (`src/idle.rs`):
+     a model whose request counters and running requests stand still for its
+     `idle-unload` is unloaded through `POST /models/unload`. The preset
+     still carries `idle-unload`. Upstream ask: do not count reads of
+     `/metrics` and `/props` as use.
    - `/v1/models` status is used as the source of truth for loaded/loading/
      failed.
 

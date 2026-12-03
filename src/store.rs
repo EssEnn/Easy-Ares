@@ -280,6 +280,9 @@ impl Default for ModelSettings {
     }
 }
 
+/// How long a new configuration's model stays loaded without a request.
+pub const DEFAULT_IDLE_UNLOAD: &str = "10m";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -319,7 +322,7 @@ impl Default for Config {
             favorite: false,
             aliases: Vec::new(),
             load_on_startup: false,
-            idle_unload: "never".into(),
+            idle_unload: DEFAULT_IDLE_UNLOAD.into(),
             exclusive_vram: String::new(),
             ares_build: String::new(),
             options: BTreeMap::new(),

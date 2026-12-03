@@ -1083,7 +1083,7 @@ function configEditorHtml(config) {
         ${field('Favorite', `<label class="check"><input id="cfg-favorite" type="checkbox" ${config.favorite ? 'checked' : ''}> Offer to clients</label>`, 'Favorites are the models clients see in /v1/models, once applied.', 'Only favorite configurations are listed in the public /v1/models. Takes effect when you save, without restarting Ares.')}
         ${specField('aliases', `<input id="cfg-aliases" value="${esc((config.aliases || []).join(', '))}" placeholder="none">`, identityClass('aliases', config))}
         ${specField('load-on-startup', `<select id="cfg-load-on-startup"><option value="false" ${!config.load_on_startup ? 'selected' : ''}>No</option><option value="true" ${config.load_on_startup ? 'selected' : ''}>Yes</option></select>`, identityClass('load-on-startup', config))}
-        ${specField('idle-unload', `<input id="cfg-idle-unload" value="${esc(config.idle_unload || 'never')}">`, identityClass('idle-unload', config))}
+        ${specField('idle-unload', idleUnloadControl(config.idle_unload), identityClass('idle-unload', config))}
         ${specField('exclusive_vram', `<input id="cfg-exclusive-vram" value="${esc(config.exclusive_vram || '')}" placeholder="none (server limit)">`, identityClass('exclusive_vram', config))}
         ${field('Ares build', `<span id="cfg-build-box">${buildSelectHtml(config)}</span>`, 'The Ares build this configuration runs on.', 'A new configuration stays on the build it was made on; choose Follow Settings to move with the build chosen in Settings → Ares builds. Builds that have run before are kept there. Activating a configuration on another build restarts Ares on that build, with only the configurations that run on it.')}
       </div>
@@ -1874,7 +1874,7 @@ function bindConfigsPage() {
       favorite: false,
       aliases: [],
       load_on_startup: false,
-      idle_unload: 'never',
+      idle_unload: '10m',
       exclusive_vram: '',
       options: {},
     };
@@ -1941,7 +1941,41 @@ function watchEdits(input) {
   });
 }
 
+// "Unload when idle" as minutes, or Never. Ares takes seconds or a number
+// with s, m or h; a value that is not whole minutes is kept in seconds.
+function idleSeconds(value) {
+  const text = String(value || '').trim();
+  if (!text || text === 'never') return null;
+  const match = text.match(/^(\d+)([smh]?)$/);
+  if (!match) return null;
+  return Number(match[1]) * ({ s: 1, '': 1, m: 60, h: 3600 }[match[2]]);
+}
+
+function idleUnloadControl(value) {
+  const seconds = idleSeconds(value);
+  const never = seconds == null;
+  const minutes = never ? 10 : Math.round((seconds / 60) * 100) / 100;
+  return `<div class="input-row idle-row">
+    <input id="cfg-idle-minutes" type="number" min="1" step="1" value="${minutes}" ${never ? 'disabled' : ''} aria-label="Minutes without a request">
+    <span class="muted">minutes</span>
+    <label class="check"><input id="cfg-idle-never" type="checkbox" ${never ? 'checked' : ''}> Never</label>
+  </div>`;
+}
+
+function idleUnloadValue(fallback) {
+  const never = $('#cfg-idle-never');
+  if (!never) return fallback || '10m';
+  if (never.checked) return 'never';
+  const minutes = Number($('#cfg-idle-minutes')?.value);
+  if (!(minutes > 0)) return '10m';
+  return Number.isInteger(minutes) ? `${minutes}m` : `${Math.round(minutes * 60)}s`;
+}
+
 function fillConfigEditor(config) {
+  $('#cfg-idle-never')?.addEventListener('change', (event) => {
+    const minutes = $('#cfg-idle-minutes');
+    if (minutes) minutes.disabled = event.target.checked;
+  });
   // Inputs are already populated by the template. Keep this hook for future
   // live validation and dirty-state tracking.
   $$('#config-fields input, #config-fields select, #config-fields textarea').forEach((input) => {
@@ -1990,7 +2024,7 @@ function collectConfig() {
     favorite: $('#cfg-favorite')?.checked ?? false,
     aliases: ($('#cfg-aliases')?.value || '').split(',').map((s) => s.trim()).filter(Boolean),
     load_on_startup: $('#cfg-load-on-startup')?.value === 'true',
-    idle_unload: $('#cfg-idle-unload')?.value.trim() || 'never',
+    idle_unload: idleUnloadValue(existing.idle_unload),
     exclusive_vram: $('#cfg-exclusive-vram')?.value.trim() || '',
     // Left out until the builds are known: the server keeps the build.
     ares_build: $('#cfg-ares-build') ? $('#cfg-ares-build').value : existing.ares_build,

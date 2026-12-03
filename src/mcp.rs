@@ -213,7 +213,7 @@ fn config_fields(include_id: bool) -> Value {
         "favorite": { "type": "boolean", "description": "List it in the public /v1/models once applied." },
         "aliases": { "type": "array", "items": { "type": "string" }, "description": "Extra model names clients may request." },
         "load_on_startup": { "type": "boolean" },
-        "idle_unload": { "type": "string", "description": "For example 30m, 2h or never." },
+        "idle_unload": { "type": "string", "description": "How long the model stays loaded without a request, for example 10m, 2h or never. Default 10m." },
         "exclusive_vram": { "type": "string", "description": "VRAM cap such as 20G; activation then restarts Ares with this cap. Empty for none." },
         "ares_build": { "type": "string", "description": "Stored Ares build id it runs on (see list_builds); empty to follow the build chosen in Settings. Left out, a new configuration takes the build Ares runs now. Activating a configuration on another build restarts Ares on it." },
         "options": {

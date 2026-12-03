@@ -51,6 +51,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/relocate.rs` | Files configurations name that moved, found again by file name in the model folders |
 | `src/sampling.rs` | Built-in sampling templates per model (its makers' recommended settings per mode) |
 | `src/history.rs` | Saved revisions, trash and earlier applies, for undo |
+| `src/idle.rs` | Unloads a model that went its configuration's idle time without a request |
 | `src/supervisor.rs` | Child process lifecycle, health, logs, restart, apply/rollback |
 | `src/gateway.rs` | Public proxy, `/v1/models`, API-key enforcement |
 | `src/admin.rs` | Admin API, auth middleware, SSE, apply operations, filesystem browser |

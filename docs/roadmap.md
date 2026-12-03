@@ -61,7 +61,7 @@ Check by hand with the real Ares (`handoff.md` → Testing on this machine).
 | 2 | Flash-Next estimate corrected by each measured load | Dense models are; the MoE estimate is fixed rules checked against eight loads, marked *rough* | `src/memory.rs` `estimate_moe`; [memory.md](memory.md) |
 | 3 | `GET /profiles` and a view of the measured profiles | Today they are only read by recommendations (`state/tuning-profiles.json`) | `src/search.rs` `Profiles` |
 | 4 | A context margin option for tuned configurations | A "longest context" result loads with no VRAM to spare and can fail another day when the desktop takes more (seen on the RTX 4080: room for the 27B moved from 100,480 to 89,984 tokens in a day) | `src/admin.rs` `create_tuned_config` |
-| 5 | Ares upstream asks: `ares --help-json` and `ares --check-preset` | Parsing human help text is the weakest part of build detection; a preset check would avoid most rollback restarts | [ares-builds.md](ares-builds.md) §15 |
+| 5 | Ares upstream asks: `ares --help-json`, `ares --check-preset`, and reads of `/metrics` and `/props` not counted as use | Parsing human help text is the weakest part of build detection; a preset check would avoid most rollback restarts; Easy-Ares unloads idle models itself because its own polling keeps Ares' idle timer from running out | [ares-builds.md](ares-builds.md) §15 |
 | 6 | Request-level statistics | Per-request timings and queue depth on the Overview | `src/stats.rs` |
 | 7 | Packaging and a systemd unit | Today Easy-Ares is started by hand (see handoff) | new |
 | 8 | Recommendations for several models sharing RAM, multi-GPU splits | Not needed on the development machine (one GPU) | `src/recommend.rs`; [auto-tune.md](auto-tune.md) §17 Phase 1 |
