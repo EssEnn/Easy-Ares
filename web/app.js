@@ -683,11 +683,12 @@ function recentRequestsHtml(requests) {
   const rows = list.map((r) => {
     const cached = r.prompt_tokens && r.cached_tokens != null ? ` <span class="muted small">${Math.round((100 * r.cached_tokens) / r.prompt_tokens)} % cached</span>` : '';
     const generated = r.generated != null ? `${Number(r.generated).toLocaleString()}${r.thinking ? ` <span class="muted small">${Number(r.thinking).toLocaleString()} thinking</span>` : ''}` : '—';
-    const status = r.status === 'done' ? (r.finish || 'done') : r.status;
+    const status = r.status === 'done' || r.status === 'failed' ? (r.finish || r.status) : r.status;
+    const statusClass = r.status === 'failed' ? 'failed' : r.status === 'done' ? (r.finish === 'stop' || r.finish === 'length' ? 'loaded' : '') : 'loading';
     return `<tr>
       <td class="mono">${esc(time(r.taken_at))}</td>
       <td><strong>${esc(r.model)}</strong></td>
-      <td><span class="status ${r.status === 'done' ? (r.finish === 'stop' || r.finish === 'length' ? 'loaded' : '') : 'loading'}">${esc(status)}</span></td>
+      <td><span class="status ${statusClass}">${esc(status)}</span>${r.error ? `<div class="error small">${esc(r.error)}</div>` : ''}</td>
       <td class="mono right">${r.prompt_tokens != null ? Number(r.prompt_tokens).toLocaleString() : '—'}${cached}</td>
       <td class="mono right">${esc(secs(r.first_token_ms))}</td>
       <td class="mono right">${r.decode_tps != null ? `${r.decode_tps.toFixed(1)}` : '—'}</td>

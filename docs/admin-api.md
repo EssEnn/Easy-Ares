@@ -117,7 +117,7 @@ second after startup.
 ```
 
 `requests` comes from the lines Ares logs for each request (`src/requests.rs`):
-the newest 12, newest first (`status` `waiting`, `running` or `done`), and how
+the newest 12, newest first (`status` `waiting`, `running`, `done` or `failed`; a failed one has `finish` "503 model_load_failed" and Ares' reason in `error`), and how
 many wait or run now; Easy-Ares keeps the last 100. They hold counts and
 timings only. TTFT percentiles are approximated from Ares' fixed histogram buckets. Counter
 rates become zero rather than negative when Ares resets counters at a load.

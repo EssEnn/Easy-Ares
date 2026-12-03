@@ -33,8 +33,11 @@ pub struct Request {
     pub thinking: Option<u64>,
     pub decode_tps: Option<f64>,
     pub drafts_accepted: Option<f64>,
-    /// stop, length, cancelled, …
+    /// stop, length, cancelled, …, or the HTTP status and code of a refusal
+    /// ("503 model_load_failed").
     pub finish: Option<String>,
+    /// Ares' reason for a refusal or a failure.
+    pub error: Option<String>,
     #[serde(skip)]
     last_seen: u64,
 }
@@ -90,7 +93,7 @@ impl Requests {
 
     /// Reads one log line, json or text, logged at `at` (seconds).
     pub fn observe(&self, line: &str, at: u64) {
-        if !line.contains("request ") {
+        if !line.contains("request ") && !line.contains(" /v1/") {
             return;
         }
         let message = if line.trim_start().starts_with('{') {
@@ -105,6 +108,10 @@ impl Requests {
         } else {
             line.to_owned()
         };
+        if let Some(refusal) = Refusal::parse(&message) {
+            self.refused(refusal, at);
+            return;
+        }
         let Some(rest) = message.trim_start().strip_prefix("request ") else {
             return;
         };
@@ -167,6 +174,44 @@ impl Requests {
         }
     }
 
+    /// A request Ares refused or that failed: the one it names, or a new
+    /// entry when it was refused before it had an id (a model that would not
+    /// load, a bad request).
+    fn refused(&self, refusal: Refusal, at: u64) {
+        let mut list = self.list.lock().unwrap();
+        let known = refusal
+            .request
+            .as_deref()
+            .and_then(|id| list.iter_mut().rev().find(|r| r.id == id));
+        let finish = format!("{} {}", refusal.status, refusal.code);
+        match known {
+            Some(request) => {
+                request.status = "failed".into();
+                request.finish = Some(finish);
+                request.error = Some(refusal.message);
+                request.finished_at = Some(at);
+                request.last_seen = at;
+            }
+            None => {
+                list.push_back(Request {
+                    id: refusal.request.unwrap_or_default(),
+                    model: refusal.model.unwrap_or_default(),
+                    kind: refusal.route,
+                    status: "failed".into(),
+                    taken_at: at,
+                    finished_at: Some(at),
+                    finish: Some(finish),
+                    error: Some(refusal.message),
+                    last_seen: at,
+                    ..Request::default()
+                });
+                while list.len() > KEPT {
+                    list.pop_front();
+                }
+            }
+        }
+    }
+
     /// The newest `count` requests first, and how many wait and run now.
     pub fn summary(&self, count: usize, now: u64) -> Summary {
         let list = self.list.lock().unwrap();
@@ -188,6 +233,47 @@ impl Requests {
                 })
                 .collect(),
         }
+    }
+}
+
+/// Ares' line for a refused or failed request: "POST /v1/chat/completions:
+/// 503 model_load_failed (request ID): the model 'x' could not be loaded: …".
+struct Refusal {
+    route: String,
+    status: u16,
+    code: String,
+    request: Option<String>,
+    model: Option<String>,
+    message: String,
+}
+
+impl Refusal {
+    fn parse(message: &str) -> Option<Self> {
+        let (route, rest) = message.split_once(": ")?;
+        let (method, path) = route.split_once(' ')?;
+        if !matches!(method, "GET" | "POST") || !path.starts_with('/') {
+            return None;
+        }
+        let (head, reason) = rest.split_once(": ")?;
+        let mut words = head.splitn(2, ' ');
+        let status: u16 = words.next()?.parse().ok()?;
+        let tail = words.next()?;
+        let (code, request) = match tail.split_once(" (request ") {
+            Some((code, id)) => (code, Some(id.trim_end_matches(')').to_owned())),
+            None => (tail, None),
+        };
+        let model = reason
+            .split_once("model '")
+            .and_then(|(_, rest)| rest.split_once('\''))
+            .map(|(model, _)| model.to_owned());
+        Some(Self {
+            route: path.to_owned(),
+            status,
+            code: code.to_owned(),
+            request,
+            model,
+            message: reason.to_owned(),
+        })
     }
 }
 
@@ -276,6 +362,32 @@ mod tests {
         let quick = requests.summary(1, 150);
         assert!((quick.recent[0].first_token_ms.unwrap() - 166.652).abs() < 0.001);
         assert_eq!(duration_ms("2.5 s"), Some(2500.0));
+        // A refusal before the request had an id is listed as failed, with
+        // Ares' reason (Ares 192928b, 2026-12-03).
+        requests.observe(&line("POST /v1/chat/completions: 503 model_load_failed: the model 'qwen38-27b' could not be loaded: --context 90112: the devices hold about 0 tokens of context"), 160);
+        let refused = &requests.summary(1, 160).recent[0].request;
+        assert_eq!(refused.status, "failed");
+        assert_eq!(refused.model, "qwen38-27b");
+        assert_eq!(refused.finish.as_deref(), Some("503 model_load_failed"));
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("hold about 0 tokens")
+        );
+        // One that names its request marks that request failed.
+        requests.observe(&line("request cccc taken: chat, model x"), 170);
+        requests.observe(
+            &line("POST /v1/chat/completions: 500 internal (request cccc): the engine failed"),
+            171,
+        );
+        let failed = &requests.summary(1, 171).recent[0].request;
+        assert_eq!(
+            (failed.id.as_str(), failed.status.as_str()),
+            ("cccc", "failed")
+        );
+        assert_eq!(failed.error.as_deref(), Some("the engine failed"));
         // A request that never finishes stops counting as open after an hour.
         requests.observe(&line("request aaaa taken: chat, model x"), 200);
         assert_eq!(requests.summary(10, 200).waiting, 1);
