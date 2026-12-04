@@ -54,6 +54,11 @@ pub struct GpuStats {
     pub ares_memory: Option<u64>,
     /// What the driver reserves; not available to any program.
     pub reserved_memory: Option<u64>,
+    /// PCIe traffic to the GPU, bytes a second (the driver's short sample,
+    /// from `nvidia-smi dmon`).
+    pub pcie_rx: Option<u64>,
+    /// PCIe traffic from the GPU, bytes a second.
+    pub pcie_tx: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -66,6 +71,10 @@ pub struct HostStats {
     pub load1: f64,
     /// RAM the running Ares process holds.
     pub ares_ram: Option<u64>,
+    /// Bytes a second read from the physical disks, all of them together.
+    pub disk_read: Option<u64>,
+    /// Bytes a second written to the physical disks.
+    pub disk_write: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,6 +108,10 @@ pub struct HistoryPoint {
     pub gpu_utilization: f64,
     pub vram_used: u64,
     pub active_requests: u64,
+    pub pcie_rx: u64,
+    pub pcie_tx: u64,
+    pub disk_read: u64,
+    pub disk_write: u64,
 }
 
 /// Requests the Overview lists.
@@ -125,6 +138,8 @@ impl Stats {
             let mut sys = sysinfo::System::new().ok();
             let mut tick = 0u64;
             let mut gpu_cache: Option<(u64, Vec<GpuStats>, Option<String>)> = None;
+            let mut disks: Option<(std::time::Instant, (u64, u64))> = None;
+            let mut disk_rates: Option<(u64, u64)> = None;
             loop {
                 let data = store.snapshot();
                 let process = supervisor.state();
@@ -330,7 +345,22 @@ impl Stats {
                             .pid
                             .and_then(|pid| sys.process(sysinfo::Pid::from_u32(pid)))
                             .map(|p| p.memory()),
+                        ..HostStats::default()
                     };
+                }
+
+                // Disk traffic: a procfs read, cheap enough for every tick.
+                if let Some(sectors) = disk_sectors() {
+                    let now = std::time::Instant::now();
+                    if let Some((at, before)) = disks {
+                        disk_rates =
+                            disk_rate(before, sectors, now.duration_since(at).as_secs_f64());
+                    }
+                    disks = Some((now, sectors));
+                }
+                if let Some((read, write)) = disk_rates {
+                    snapshot.host.disk_read = Some(read);
+                    snapshot.host.disk_write = Some(write);
                 }
 
                 let point = HistoryPoint {
@@ -352,6 +382,10 @@ impl Stats {
                         .fold(0.0, f64::max),
                     vram_used: snapshot.gpus.iter().filter_map(|g| g.memory_used).sum(),
                     active_requests: snapshot.models.iter().map(|m| m.sequences).sum(),
+                    pcie_rx: snapshot.gpus.iter().filter_map(|g| g.pcie_rx).sum(),
+                    pcie_tx: snapshot.gpus.iter().filter_map(|g| g.pcie_tx).sum(),
+                    disk_read: snapshot.host.disk_read.unwrap_or(0),
+                    disk_write: snapshot.host.disk_write.unwrap_or(0),
                 };
                 {
                     let mut history = history.write().unwrap();
@@ -606,7 +640,95 @@ fn sample_gpus_with_ares(ares_pid: Option<u32>) -> (Vec<GpuStats>, Option<String
             }
         }
     }
+    if !gpus.is_empty() {
+        let pcie = sample_pcie();
+        for gpu in &mut gpus {
+            if let Some((_, rx, tx)) = pcie.iter().find(|(index, _, _)| *index == gpu.index) {
+                gpu.pcie_rx = Some(*rx);
+                gpu.pcie_tx = Some(*tx);
+            }
+        }
+    }
     (gpus, error)
+}
+
+/// PCIe traffic per GPU as (index, rx, tx) in bytes a second. Blocking;
+/// empty when `nvidia-smi dmon` is missing or says nothing.
+fn sample_pcie() -> Vec<(u32, u64, u64)> {
+    let output = std::process::Command::new("nvidia-smi")
+        .args(["dmon", "-s", "t", "-c", "1"])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            parse_dmon_pcie(&String::from_utf8_lossy(&output.stdout))
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Reads `nvidia-smi dmon -s t`: a `# gpu rxpci txpci` header, a units line
+/// (MB/s), then one row per GPU. Columns are found by name.
+fn parse_dmon_pcie(text: &str) -> Vec<(u32, u64, u64)> {
+    let mut columns: Option<(usize, usize, usize)> = None;
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.trim_start_matches('#').split_whitespace().collect();
+        if line.starts_with('#') {
+            let find = |name: &str| fields.iter().position(|f| f.eq_ignore_ascii_case(name));
+            if let (Some(gpu), Some(rx), Some(tx)) = (find("gpu"), find("rxpci"), find("txpci")) {
+                columns = Some((gpu, rx, tx));
+            }
+            continue;
+        }
+        let Some((gpu, rx, tx)) = columns else {
+            continue;
+        };
+        let number = |i: usize| fields.get(i).and_then(|v| v.parse::<f64>().ok());
+        if let (Some(index), Some(rx), Some(tx)) = (number(gpu), number(rx), number(tx)) {
+            rows.push((index as u32, (rx * 1e6) as u64, (tx * 1e6) as u64));
+        }
+    }
+    rows
+}
+
+/// Sectors read and written so far, summed over the physical disks
+/// (whole disks only: no partitions, no zram, loop or device-mapper).
+fn disk_sectors() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/diskstats").ok()?;
+    let physical = |name: &str| {
+        std::fs::canonicalize(format!("/sys/block/{name}"))
+            .is_ok_and(|path| !path.to_string_lossy().contains("/virtual/"))
+    };
+    Some(parse_diskstats(&text, physical))
+}
+
+/// (sectors read, sectors written) over the disks `keep` accepts. Sectors
+/// in /proc/diskstats are 512 bytes whatever the disk's own sector size.
+fn parse_diskstats(text: &str, keep: impl Fn(&str) -> bool) -> (u64, u64) {
+    let mut read = 0;
+    let mut written = 0;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10 || !keep(fields[2]) {
+            continue;
+        }
+        read += fields[5].parse::<u64>().unwrap_or(0);
+        written += fields[9].parse::<u64>().unwrap_or(0);
+    }
+    (read, written)
+}
+
+/// Bytes a second from two sector readings `seconds` apart; none across a
+/// reset (a disk removed).
+fn disk_rate(before: (u64, u64), after: (u64, u64), seconds: f64) -> Option<(u64, u64)> {
+    if seconds <= 0.0 {
+        return None;
+    }
+    let rate = |a: u64, b: u64| {
+        b.checked_sub(a)
+            .map(|d| (d as f64 * 512.0 / seconds) as u64)
+    };
+    Some((rate(before.0, after.0)?, rate(before.1, after.1)?))
 }
 
 pub(crate) fn sample_gpus() -> (Vec<GpuStats>, Option<String>) {
@@ -645,6 +767,8 @@ pub(crate) fn sample_gpus() -> (Vec<GpuStats>, Option<String>) {
             clock_mhz: number(fields[8]),
             ares_memory: None,
             reserved_memory: None,
+            pcie_rx: None,
+            pcie_tx: None,
         });
     }
     (gpus, None)
@@ -682,5 +806,25 @@ ares_time_to_first_token_seconds_count 2
     fn rate_handles_a_counter_reset() {
         assert_eq!(rate(10.0, Some(20.0), Some(100), 110), 0.0);
         assert_eq!(rate(20.0, Some(10.0), Some(100), 110), 1.0);
+    }
+
+    #[test]
+    fn parses_pcie_from_dmon() {
+        let text = "# gpu  rxpci  txpci \n# Idx   MB/s   MB/s \n    0   1200     40 \n    1      -      3 \n";
+        assert_eq!(parse_dmon_pcie(text), vec![(0, 1_200_000_000, 40_000_000)]);
+        assert!(parse_dmon_pcie("no header\n0 1 2\n").is_empty());
+    }
+
+    #[test]
+    fn disk_traffic_counts_whole_disks_only() {
+        let text = "\
+   8       0 sda 73 0 100 18 0 0 50 0 0 12 18
+   8       1 sda1 37 0 90 163 0 0 40 0 0 117 163
+ 259       0 nvme0n1 225 0 200 109 0 0 10 0 0 32 109
+ 252       0 zram0 1 0 999 0 0 0 999 0 0 0 0";
+        let disks = parse_diskstats(text, |name| matches!(name, "sda" | "nvme0n1"));
+        assert_eq!(disks, (300, 60));
+        assert_eq!(disk_rate((0, 0), (300, 60), 2.0), Some((76_800, 15_360)));
+        assert_eq!(disk_rate((300, 60), (100, 60), 1.0), None);
     }
 }

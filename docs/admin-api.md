@@ -97,10 +97,13 @@ second after startup.
       "temperature": 65.0,
       "power_w": 280.0,
       "ares_memory": 14537457664,
-      "reserved_memory": 399507456
+      "reserved_memory": 399507456,
+      "pcie_rx": 1200000000,
+      "pcie_tx": 40000000
     }
   ],
-  "host": { "ram_used": 6883336192, "ram_total": 67224457216, "cpu_usage": 3.4, "ares_ram": 3971350528 },
+  "host": { "ram_used": 6883336192, "ram_total": 67224457216, "cpu_usage": 3.4, "ares_ram": 3971350528,
+            "disk_read": 850000000, "disk_write": 2000000 },
   "warnings": [],
   "requests": {
     "waiting": 0,
@@ -122,6 +125,12 @@ many wait or run now; Easy-Ares keeps the last 100. They hold counts and
 timings only. TTFT percentiles are approximated from Ares' fixed histogram buckets. Counter
 rates become zero rather than negative when Ares resets counters at a load.
 
+`pcie_rx` and `pcie_tx` are bytes a second over PCIe to and from each GPU,
+the driver's short sample from `nvidia-smi dmon -s t` (taken every two
+seconds; absent when it gives none). `disk_read` and `disk_write` are bytes a
+second over all physical disks together (whole disks from `/proc/diskstats`;
+no partitions, zram, loop or device-mapper devices).
+
 ### `GET /stats/history?window=300`
 
 Returns the in-memory history points (maximum 900):
@@ -130,7 +139,8 @@ Returns the in-memory history points (maximum 900):
 {
   "points": [
     { "at": 1795887633, "generated_tokens_per_s": 0, "prompt_tokens_per_s": 0,
-      "gpu_utilization": 27, "vram_used": 1048576000, "active_requests": 1 }
+      "gpu_utilization": 27, "vram_used": 1048576000, "active_requests": 1,
+      "pcie_rx": 1200000000, "pcie_tx": 40000000, "disk_read": 850000000, "disk_write": 2000000 }
   ]
 }
 ```

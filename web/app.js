@@ -376,6 +376,10 @@ function connectEvents() {
         prompt: event.data.models.reduce((sum, m) => sum + (m.prompt_tokens_per_s || 0), 0),
         gpu: Math.max(0, ...event.data.gpus.map((g) => g.utilization || 0)),
         vram: event.data.gpus.reduce((sum, g) => sum + (g.memory_used || 0), 0),
+        pcie_rx: event.data.gpus.reduce((sum, g) => sum + (g.pcie_rx || 0), 0),
+        pcie_tx: event.data.gpus.reduce((sum, g) => sum + (g.pcie_tx || 0), 0),
+        disk_read: event.data.host?.disk_read || 0,
+        disk_write: event.data.host?.disk_write || 0,
       };
       state.history.push(point);
       // Enough points for the longest chart window (one a second).
@@ -426,6 +430,10 @@ async function loadHistory() {
       prompt: p.prompt_tokens_per_s || 0,
       gpu: p.gpu_utilization || 0,
       vram: p.vram_used || 0,
+      pcie_rx: p.pcie_rx || 0,
+      pcie_tx: p.pcie_tx || 0,
+      disk_read: p.disk_read || 0,
+      disk_write: p.disk_write || 0,
     }));
     if (!points.length) return;
     const first = points[0].at;
@@ -504,20 +512,31 @@ function renderOverview() {
   }
   view.innerHTML = overviewHtml();
   bindOverview();
+  bindConfigSwitch();
   drawAllCharts();
 }
 
+// Refreshes the live parts every sample. The configuration switcher is left
+// alone (an open menu would close) unless the configurations changed and it
+// is not in use.
 function renderOverviewLive() {
   if (state.page !== '/') return;
   const view = $('#view');
   if (!view) return;
-  // Only refresh the dynamic cards and charts; leave the rest of the DOM alone.
   if (!$('#overview-root')) {
     renderOverview();
     return;
   }
   const scroll = window.scrollY;
-  view.innerHTML = overviewHtml();
+  const parts = overviewParts();
+  $('#overview-banner').innerHTML = parts.banner;
+  $('#now-serving-live').innerHTML = parts.serving;
+  $('#overview-live').innerHTML = parts.live;
+  const switcher = $('#config-switch');
+  if (switcher && switcher.dataset.key !== configSwitchKey() && !switcher.contains(document.activeElement)) {
+    switcher.outerHTML = configSwitchHtml();
+    bindConfigSwitch();
+  }
   bindOverview();
   drawAllCharts();
   window.scrollTo(0, scroll);
@@ -542,8 +561,6 @@ function overviewActions() {
   }));
 }
 
-// The configuration Ares serves, with the settings that shape it and the
-// controls for the process, so the Overview says in one place what is running.
 // The model Ares is serving: the active configuration when it is loaded,
 // otherwise one a request loaded (Ares loads any applied configuration a
 // request names), otherwise the active one.
@@ -554,6 +571,8 @@ function servedModel(stats) {
   return models.find((m) => m.loaded) || models.find((m) => m.status === 'loading') || active;
 }
 
+// The configuration Ares serves, with the settings that shape it and the
+// controls for the process, so the Overview says in one place what is running.
 function nowServingHtml(shownId, process, model, stats) {
   const config = state.configs.find((c) => c.id === shownId);
   const running = process.status === 'running';
@@ -562,18 +581,19 @@ function nowServingHtml(shownId, process, model, stats) {
     <button type="button" id="restart-ares">Restart Ares</button>
     ${model?.loaded ? `<button type="button" id="unload-active" data-id="${esc(model.id)}">Unload</button>` : ''}`;
   const activeId = stats?.active_config;
-  const others = (stats?.models || []).filter((m) => m.loaded && m.id !== shownId).map((m) => m.id);
+  const models = stats?.models || [];
+  const others = models.filter((m) => m.loaded && m.id !== shownId).map((m) => m.id);
+  const failed = models.filter((m) => m.status === 'failed' || m.error).map((m) => `${m.id}: ${m.reason || m.error || 'failed to load'}`);
   const notes = [
     activeId && activeId !== shownId ? `Loaded by a request; the active configuration is ${activeId}.` : null,
     others.length ? `Also loaded: ${others.join(', ')}.` : null,
   ].filter(Boolean);
+  const failures = failed.length ? `<span class="error small">${esc(failed.join(' · '))}</span>` : '';
   if (!config) {
-    return `<section class="card now-serving" aria-label="Ares">
-      <div><span class="eyebrow">Ares ${esc(process.status || 'stopped')}</span>
+    return `<div><span class="eyebrow">Ares ${esc(process.status || 'stopped')}</span>
         <strong class="now-name">No active configuration</strong>
-        <span class="muted small">Pick one on the Configurations page and press Activate.</span></div>
-      <div class="actions">${controls}<a class="button-link" href="/configs" data-link>Configurations</a></div>
-    </section>`;
+        <span class="muted small">Pick one with Switch configuration, or on the Configurations page.</span>${failures}</div>
+      <div class="actions">${controls}<a class="button-link" href="/configs" data-link>Configurations</a></div>`;
   }
   const o = config.options || {};
   const list = (v) => (Array.isArray(v) ? v.join(',') : v);
@@ -588,38 +608,143 @@ function nowServingHtml(shownId, process, model, stats) {
     o.mmproj ? 'images on' : null,
   ].filter(Boolean);
   const label = running ? (model?.loaded ? 'Now serving' : `Active · ${model?.status || 'not loaded'}`) : `Ares ${process.status || 'stopped'}`;
-  return `<section class="card now-serving" aria-label="Now serving">
-    <div>
+  return `<div>
       <span class="eyebrow">${esc(label)}</span>
       <strong class="now-name">${esc(config.name || config.id)}</strong>
       <span class="mono muted small">${esc(facts.join(' · '))}</span>
       ${notes.length ? `<span class="muted small">${esc(notes.join(' '))}</span>` : ''}
+      ${failures}
     </div>
-    <div class="actions">${controls}<a class="button-link" href="/configs" data-link>Edit configuration</a></div>
-  </section>`;
+    <div class="actions">${controls}<a class="button-link" href="/configs" data-link>Edit configuration</a></div>`;
 }
 
-function tile(label, value, unit, note) {
+// What the switcher lists; it is rebuilt only when this changes.
+function configSwitchKey() {
+  return JSON.stringify([state.stats?.active_config, state.configs.map((c) => [c.id, c.name, c.applied])]);
+}
+
+// Activates another configuration from the Overview: the same call as
+// Activate on the Configurations page. Only applied configurations can run.
+function configSwitchHtml() {
+  const active = state.stats?.active_config;
+  const configs = [...state.configs].sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
+  const options = configs.map((c) => {
+    const notes = [c.id === active ? 'active' : '', c.applied ? '' : 'not applied'].filter(Boolean).join(', ');
+    return `<option value="${esc(c.id)}" ${c.id === active ? 'selected' : ''} ${c.applied ? '' : 'disabled'}>${esc(c.name || c.id)}${notes ? ` (${esc(notes)})` : ''}</option>`;
+  }).join('');
+  return `<div id="config-switch" class="config-switch" data-key="${esc(configSwitchKey())}">
+    <label for="switch-config" class="muted small">Switch configuration</label>
+    <div class="switch-row">
+      <select id="switch-config" ${configs.length ? '' : 'disabled'}>${options || '<option>No configurations yet</option>'}</select>
+      <button type="button" id="switch-activate" ${configs.length ? '' : 'disabled'}>Activate</button>
+    </div>
+    <span class="muted small">Loads it now. Ares restarts when it runs on another Ares build.</span>
+  </div>`;
+}
+
+function bindConfigSwitch() {
+  $('#switch-activate')?.addEventListener('click', async () => {
+    const id = $('#switch-config')?.value;
+    if (!id) return;
+    if (id === state.stats?.active_config && servedModel(state.stats)?.loaded) {
+      toast(`${id} is already active and loaded`);
+      return;
+    }
+    try {
+      const result = await api(`/_easy/api/v1/configs/${encodeURIComponent(id)}/activate`, {
+        method: 'POST',
+        body: { unload_others: false },
+      });
+      toast(result.restarted ? 'Ares restarted for this configuration' : 'Model loading');
+      await refreshAll();
+    } catch (error) { toast(error.message, 'error'); }
+  });
+}
+
+// A tile with a big live value and, on the right, a second value (the
+// request's own average, or the other half of a pair).
+function tile(label, value, unit, note, side) {
+  const sideHtml = side ? `<span class="tile-side${side.big ? ' big' : ''}">
+      <span class="tile-side-value">${side.value}${side.unit ? ` <small>${esc(side.unit)}</small>` : ''}</span>
+      ${side.label ? `<span class="muted small">${esc(side.label)}</span>` : ''}
+    </span>` : '';
   return `<div class="card tile">
     <span class="tile-label">${esc(label)}</span>
-    <span class="tile-value">${value}${unit ? ` <small>${esc(unit)}</small>` : ''}</span>
+    <div class="tile-row">
+      <span class="tile-value">${value}${unit ? ` <small>${esc(unit)}</small>` : ''}</span>
+      ${sideHtml}
+    </div>
     <span class="muted small">${esc(note)}</span>
   </div>`;
 }
 
-function speedTilesHtml(models, active) {
+// Prompt reading speed of one request: the tokens not taken from the cache
+// over the time Ares spent reading them.
+function prefillSpeed(r) {
+  if (!r || !(r.prompt_ms > 0) || r.prompt_tokens == null) return null;
+  const read = r.prompt_tokens - (r.cached_tokens || 0);
+  return read > 0 ? (read * 1000) / r.prompt_ms : null;
+}
+
+function mean(values) {
+  const known = values.filter((v) => v != null && Number.isFinite(v));
+  return known.length ? known.reduce((a, b) => a + b, 0) / known.length : null;
+}
+
+// The speeds the tiles show on their right: the running request's average
+// so far (from the chart samples since it was taken; its reading speed from
+// Ares' log once the prompt is read), or the last finished request's.
+function requestSpeeds(stats) {
+  const recent = stats.requests?.recent || [];
+  const running = recent.filter((r) => r.status === 'running');
+  if (running.length) {
+    const since = Math.min(...running.map((r) => r.taken_at)) * 1000;
+    const points = state.history.filter((p) => p.at >= since);
+    const average = (key) => mean(points.map((p) => p[key]).filter((v) => v > 0));
+    const one = running.length === 1 ? running[0] : null;
+    return {
+      label: one ? 'this request, average' : `${running.length} running, average`,
+      generated: average('generated'),
+      prompt: prefillSpeed(one) ?? average('prompt'),
+      request: one,
+    };
+  }
+  const last = recent.find((r) => r.status === 'done');
+  return { label: 'last request', generated: last?.decode_tps ?? null, prompt: prefillSpeed(last), request: last };
+}
+
+function speedTilesHtml(models, active, stats) {
   const sum = (key) => models.reduce((total, m) => total + (m[key] || 0), 0);
   const m = active || {};
   const config = state.configs.find((c) => c.id === m.id);
   const slots = config?.options?.parallel ?? 4;
   const pct = (v) => (v == null ? '—' : (v * 100).toFixed(0));
-  return `<section class="tiles" aria-label="Speed">
-    ${tile('Generating', sum('generated_tokens_per_s').toFixed(1), 'tok/s', m.draft_acceptance != null ? `drafts ${pct(m.draft_acceptance)} % accepted` : 'tokens written per second')}
-    ${tile('Reading prompts', sum('prompt_tokens_per_s').toFixed(0), 'tok/s', 'prompt tokens processed per second')}
-    ${tile('First token', m.ttft_ms != null ? (m.ttft_ms / 1000).toFixed(2) : '—', 's', 'time to the first token, recent requests')}
-    ${tile('Prompt reuse', pct(m.cache_hit_ratio), '%', 'of prompt tokens taken from the cache')}
+  const speeds = requestSpeeds(stats);
+  const r = speeds.request;
+  const promptNote = r?.prompt_tokens != null
+    ? `${Number(r.prompt_tokens).toLocaleString()} tokens${r.cached_tokens ? `, ${Number(r.cached_tokens).toLocaleString()} cached` : ''}`
+    : 'prompt tokens processed per second';
+  return `<section class="tiles four" aria-label="Speed">
+    ${tile('Generating', sum('generated_tokens_per_s').toFixed(1), 'tok/s',
+      m.draft_acceptance != null ? `drafts ${pct(m.draft_acceptance)} % accepted` : 'tokens written per second',
+      { value: speeds.generated != null ? speeds.generated.toFixed(1) : '—', label: speeds.label })}
+    ${tile('Reading prompts', sum('prompt_tokens_per_s').toFixed(0), 'tok/s', promptNote,
+      { value: speeds.prompt != null ? Math.round(speeds.prompt).toLocaleString() : '—', label: speeds.label })}
+    ${tile('First token · reuse', m.ttft_ms != null ? (m.ttft_ms / 1000).toFixed(2) : '—', 's',
+      'time to the first token · prompt taken from the cache',
+      { value: pct(m.cache_hit_ratio), unit: '%', big: true })}
     ${tile('Requests', String(sum('sequences')), 'running', `${plural(slots, 'parallel slot')} · ${sum('requests_per_min').toFixed(1)} a minute`)}
   </section>`;
+}
+
+// Bytes a second, in decimal units as disks and nvidia-smi give them.
+function rateText(n) {
+  if (n == null) return '—';
+  const units = ['B/s', 'kB/s', 'MB/s', 'GB/s'];
+  let value = Number(n);
+  let i = 0;
+  while (value >= 1000 && i < units.length - 1) { value /= 1000; i++; }
+  return `${value.toFixed(value >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
 // GPU memory by owner (Ares, other programs, the driver), from nvidia-smi.
@@ -659,6 +784,7 @@ function computerHtml(stats) {
   const aresRam = host.ares_ram ?? null;
   const other = Math.max(0, (host.ram_used || 0) - (aresRam || 0));
   const pct = (v) => (ramTotal ? `${((100 * v) / ramTotal).toFixed(2)}%` : '0%');
+  const pcie = (key) => (gpus.some((g) => g[key] != null) ? gpus.reduce((sum, g) => sum + (g[key] || 0), 0) : null);
   return `<section class="card computer" aria-label="This computer">
     <div class="card-head"><h2>This computer</h2><span class="muted small">${stats.gpu_error ? esc(stats.gpu_error) : `CPU ${(host.cpu_usage ?? 0).toFixed(0)} % · load ${(host.load1 ?? 0).toFixed(2)}`}</span></div>
     ${gpus.map(gpuMemoryHtml).join('') || '<p class="muted small">No GPU data. Is nvidia-smi installed?</p>'}
@@ -670,7 +796,43 @@ function computerHtml(stats) {
       </div>
       <span class="muted small">${aresRam != null ? `Ares holds ${esc(bytes(aresRam))}, including its prompt cache, which it gives back when other programs need RAM.` : 'Ares is not running.'}${host.swap_used ? ` Swap in use: ${esc(bytes(host.swap_used))}.` : ''}</span>
     </div>
+    <div class="mini-stats two">
+      <div title="Traffic over PCIe to and from the GPU${gpus.length > 1 ? 's, all together' : ''}"><span class="muted small">PCIe in / out</span><strong class="mono">${esc(rateText(pcie('pcie_rx')))} · ${esc(rateText(pcie('pcie_tx')))}</strong></div>
+      <div title="All physical disks together"><span class="muted small">SSD read / write</span><strong class="mono">${esc(rateText(host.disk_read))} · ${esc(rateText(host.disk_write))}</strong></div>
+    </div>
   </section>`;
+}
+
+// Averages over the last ten finished requests, from Ares' log.
+function lastRequestsHtml(requests) {
+  const finished = (requests?.recent || []).filter((r) => r.status === 'done' || r.status === 'failed').slice(0, 10);
+  const done = finished.filter((r) => r.status === 'done');
+  const failed = finished.length - done.length;
+  const withCache = done.filter((r) => r.prompt_tokens && r.cached_tokens != null);
+  const prompts = withCache.reduce((sum, r) => sum + r.prompt_tokens, 0);
+  const reuse = prompts ? withCache.reduce((sum, r) => sum + r.cached_tokens, 0) / prompts : null;
+  const writing = mean(done.map((r) => r.decode_tps));
+  const reading = mean(done.map(prefillSpeed));
+  const first = mean(done.map((r) => r.first_token_ms));
+  const drafts = mean(done.map((r) => r.drafts_accepted));
+  const promptTokens = mean(done.map((r) => r.prompt_tokens));
+  const generated = mean(done.map((r) => r.generated));
+  const cell = (label, value) => `<div><span class="muted small">${esc(label)}</span><strong class="mono">${value}</strong></div>`;
+  const body = finished.length
+    ? `<div class="mini-stats six">
+        ${cell('Writing', writing != null ? `${writing.toFixed(1)} tok/s` : '—')}
+        ${cell('Reading', reading != null ? `${Math.round(reading).toLocaleString()} tok/s` : '—')}
+        ${cell('First token', first != null ? `${(first / 1000).toFixed(2)} s` : '—')}
+        ${cell('Prompt reuse', reuse != null ? `${Math.round(reuse * 100)} %` : '—')}
+        ${cell('Drafts accepted', drafts != null ? `${Math.round(drafts * 100)} %` : '—')}
+        ${cell('Failed', `${failed} of ${finished.length}`)}
+      </div>
+      <span class="muted small">On average ${promptTokens != null ? `${Math.round(promptTokens).toLocaleString()} prompt tokens` : '— prompt tokens'} and ${generated != null ? `${Math.round(generated).toLocaleString()} tokens written` : '— tokens written'} a request.</span>`
+    : '<p class="muted small">No finished requests since Easy-Ares started.</p>';
+  return `<div class="card">
+    <div class="card-head"><h2>Last ${finished.length === 1 ? 'request' : `${finished.length || 10} requests`}</h2><span class="muted small">averages, from Ares' log</span></div>
+    ${body}
+  </div>`;
 }
 
 // The newest requests, from Ares' log: counts and timings, never text.
@@ -705,63 +867,58 @@ function recentRequestsHtml(requests) {
   </div>`;
 }
 
-function overviewHtml() {
+const chartLegend = (items) => `<span class="chart-legend">${items.map(([cls, label]) => `<span><i class="${cls}"></i>${esc(label)}</span>`).join('')}</span>`;
+
+// The parts of the page that change with every sample.
+function overviewParts() {
   const stats = state.stats || {};
   const process = stats.process || state.status?.process || {};
   const models = stats.models || [];
   const served = servedModel(stats);
-  const pending = stats.pending;
-  const legend = (items) => `<span class="chart-legend">${items.map(([cls, label]) => `<span><i class="${cls}"></i>${esc(label)}</span>`).join('')}</span>`;
-  return `
-    <div id="overview-root" class="page-stack">
-      ${pending ? `<div class="banner warn">There are configuration changes not applied to Ares. <button class="primary" id="apply-pending">Apply &amp; restart</button></div>` : ''}
-      ${nowServingHtml(served?.id || stats.active_config, process, served, stats)}
-      ${speedTilesHtml(models, served)}
+  return {
+    banner: stats.pending ? `<div class="banner warn">There are configuration changes not applied to Ares. <button class="primary" id="apply-pending">Apply &amp; restart</button></div>` : '',
+    serving: nowServingHtml(served?.id || stats.active_config, process, served, stats),
+    live: `
+      ${speedTilesHtml(models, served, stats)}
 
       <div class="grid two">
-        <div class="card chart-card">
-          <div class="card-head"><h2>Tokens per second</h2>${legend([['line-accent', 'generating'], ['line-green dashed', 'reading prompts']])}</div>
-          <canvas id="chart-tokens" height="180"></canvas>
-          <span class="muted small">${chartWindowLabel()}</span>
+        <div class="card chart-card fill">
+          <div class="card-head"><h2>Tokens per second</h2>${chartLegend([['line-green dashed', 'reading prompts (left)'], ['line-accent', 'generating (right)']])}</div>
+          <div class="chart-box"><canvas id="chart-tokens"></canvas></div>
+          <span class="muted small">${chartWindowLabel()} · each axis scales to its own line</span>
         </div>
         ${computerHtml(stats)}
       </div>
 
       <div class="grid two">
         <div class="card chart-card">
-          <div class="card-head"><h2>GPU busy</h2><span class="muted small">${chartWindowLabel()}</span></div>
-          <canvas id="chart-gpu" height="150"></canvas>
+          <div class="card-head"><h2>GPU busy and VRAM</h2>${chartLegend([['line-amber', 'busy (left)'], ['line-green', 'VRAM in use (right)']])}</div>
+          <canvas id="chart-gpu" height="170"></canvas>
+          <span class="muted small">${chartWindowLabel()}</span>
         </div>
         <div class="card chart-card">
-          <div class="card-head"><h2>VRAM in use</h2><span class="muted small">${chartWindowLabel()}</span></div>
-          <canvas id="chart-vram" height="150"></canvas>
+          <div class="card-head"><h2>PCIe and SSD</h2>${chartLegend([['line-accent', 'PCIe in'], ['line-accent faint', 'out'], ['line-pink dashed', 'SSD read'], ['line-pink dashed faint', 'write']])}</div>
+          <canvas id="chart-io" height="170"></canvas>
+          <span class="muted small">${chartWindowLabel()} · PCIe is the driver's short sample, every 2 s</span>
         </div>
       </div>
 
+      ${lastRequestsHtml(stats.requests)}
       ${recentRequestsHtml(stats.requests)}
+      ${(stats.warnings || []).length ? `<div class="card warnings">${stats.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}`,
+  };
+}
 
-      <div class="card">
-        <div class="card-head"><h2>Models in Ares</h2><span class="muted small">status and live metrics</span></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Model</th><th>Status</th><th class="right">Gen tok/s</th><th class="right">Prompt tok/s</th><th class="right">First token</th><th class="right">Reuse</th><th class="right">Drafts</th><th class="right">Running</th></tr></thead>
-            <tbody>
-              ${models.map((model) => `
-                <tr>
-                  <td><strong>${esc(model.id)}</strong>${model.error ? `<div class="error small">${esc(model.error)}</div>` : ''}</td>
-                  <td><span class="status ${esc(model.status)}">${esc(model.status)}</span>${model.reason ? `<div class="muted small">${esc(model.reason)}</div>` : ''}</td>
-                  <td class="mono right">${(model.generated_tokens_per_s || 0).toFixed(1)}</td>
-                  <td class="mono right">${(model.prompt_tokens_per_s || 0).toFixed(0)}</td>
-                  <td class="mono right">${model.ttft_ms != null ? `${(model.ttft_ms / 1000).toFixed(2)} s` : '—'}</td>
-                  <td class="mono right">${model.cache_hit_ratio != null ? `${(model.cache_hit_ratio * 100).toFixed(0)} %` : '—'}</td>
-                  <td class="mono right">${model.draft_acceptance != null ? `${(model.draft_acceptance * 100).toFixed(0)} %` : '—'}</td>
-                  <td class="mono right">${model.sequences ?? 0}</td>
-                </tr>`).join('') || `<tr><td colspan="8" class="empty">No models listed.</td></tr>`}
-            </tbody>
-          </table>
-        </div>
-      </div>
-      ${(stats.warnings || []).length ? `<div class="card warnings">${stats.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}
+function overviewHtml() {
+  const parts = overviewParts();
+  return `
+    <div id="overview-root" class="page-stack">
+      <div id="overview-banner">${parts.banner}</div>
+      <section class="card now-serving" aria-label="Now serving">
+        <div id="now-serving-live">${parts.serving}</div>
+        ${configSwitchHtml()}
+      </section>
+      <div id="overview-live" class="page-stack">${parts.live}</div>
     </div>`;
 }
 
@@ -787,18 +944,31 @@ function drawAllCharts() {
   if (state.page !== '/') return;
   const since = Date.now() - (state.chartWindow || 300) * 1000;
   const history = state.history.filter((point) => point.at >= since);
+  const values = (key) => history.map((p) => p[key] || 0);
   drawChart($('#chart-tokens'), [
-    { values: history.map((p) => p.generated), color: 'var(--accent)' },
-    { values: history.map((p) => p.prompt), color: 'var(--accent-2)', dashed: true },
-  ], { min: 0 });
+    { values: values('prompt'), color: 'var(--accent-2)', dashed: true },
+    { values: values('generated'), color: 'var(--accent)', axis: 'right' },
+  ], { min: 0, color: 'var(--accent-2)', right: { min: 0, color: 'var(--accent)' } });
+  const vramTotal = (state.stats?.gpus || []).reduce((sum, g) => sum + (g.memory_total || 0), 0);
   drawChart($('#chart-gpu'), [
-    { values: history.map((p) => p.gpu), color: 'var(--accent-3)' },
-  ], { min: 0, max: 100, suffix: '%' });
-  drawChart($('#chart-vram'), [
-    { values: history.map((p) => p.vram), color: 'var(--accent-2)', fill: true },
-  ], { min: 0, format: humanBytes });
+    { values: values('vram'), color: 'var(--accent-2)', fill: true, axis: 'right' },
+    { values: values('gpu'), color: 'var(--accent-3)' },
+  ], { min: 0, max: 100, suffix: '%', color: 'var(--accent-3)', right: { min: 0, max: vramTotal || undefined, format: humanBytes, color: 'var(--accent-2)' } });
+  drawChart($('#chart-io'), [
+    { values: values('pcie_tx'), color: 'var(--accent)', alpha: 0.4 },
+    { values: values('disk_write'), color: 'var(--seg-images)', dashed: true, alpha: 0.4 },
+    { values: values('pcie_rx'), color: 'var(--accent)' },
+    { values: values('disk_read'), color: 'var(--seg-images)', dashed: true },
+  ], { min: 0, format: rateText });
 }
 
+function cssColor(color) {
+  const name = color.startsWith('var(') ? color.slice(4, -1) : null;
+  return (name && getComputedStyle(document.documentElement).getPropertyValue(name).trim()) || color;
+}
+
+// A line chart. Series with `axis: 'right'` use their own scale, labelled on
+// the right (options.right); each axis grows to fit its own lines.
 function drawChart(canvas, series, options = {}) {
   if (!canvas) return;
   const dpr = window.devicePixelRatio || 1;
@@ -809,51 +979,64 @@ function drawChart(canvas, series, options = {}) {
   const ctx = canvas.getContext('2d');
   ctx.scale(dpr, dpr);
   ctx.clearRect(0, 0, width, height);
-  const style = getComputedStyle(document.documentElement);
-  const grid = style.getPropertyValue('--grid').trim() || '#333';
-  const muted = style.getPropertyValue('--muted').trim() || '#888';
-  const pad = { left: 48, right: 10, top: 10, bottom: 20 };
+  const grid = cssColor('var(--grid)') || '#333';
+  const muted = cssColor('var(--muted)') || '#888';
+  const right = options.right;
+  const pad = { left: 56, right: right ? 60 : 10, top: 10, bottom: 20 };
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
-  const all = series.flatMap((s) => s.values).filter((v) => Number.isFinite(v));
-  let max = options.max ?? Math.max(1, ...all) * 1.15;
-  if (options.min != null) max = Math.max(max, options.min + 1);
+  const scaleOf = (axis) => {
+    const opts = axis === 'right' ? right : options;
+    const all = series.filter((s) => (s.axis || 'left') === axis).flatMap((s) => s.values).filter((v) => Number.isFinite(v));
+    let max = opts.max ?? Math.max(1, ...all) * 1.15;
+    if (opts.min != null) max = Math.max(max, opts.min + 1);
+    return max;
+  };
+  const maxes = { left: scaleOf('left'), right: right ? scaleOf('right') : 1 };
+  const label = (opts, value) => (opts.format ? opts.format(value) : `${value.toFixed(value >= 100 ? 0 : 1)}${opts.suffix || ''}`);
   ctx.strokeStyle = grid;
   ctx.lineWidth = 1;
   ctx.font = '11px system-ui, sans-serif';
-  ctx.fillStyle = muted;
   for (let i = 0; i <= 4; i++) {
     const y = pad.top + (plotH * i) / 4;
     ctx.beginPath();
     ctx.moveTo(pad.left, y);
     ctx.lineTo(width - pad.right, y);
     ctx.stroke();
-    const value = max - (max * i) / 4;
-    const label = options.format ? options.format(value) : `${value.toFixed(value >= 100 ? 0 : 1)}${options.suffix || ''}`;
-    ctx.fillText(label, 4, y + 4);
+    ctx.fillStyle = right && options.color ? cssColor(options.color) : muted;
+    ctx.textAlign = 'left';
+    ctx.fillText(label(options, maxes.left - (maxes.left * i) / 4), 4, y + 4);
+    if (right) {
+      ctx.fillStyle = right.color ? cssColor(right.color) : muted;
+      ctx.textAlign = 'right';
+      ctx.fillText(label(right, maxes.right - (maxes.right * i) / 4), width - 4, y + 4);
+    }
   }
+  ctx.textAlign = 'left';
   const count = historyLength(series);
   for (const s of series) {
     if (s.values.length === 0) continue;
+    const max = maxes[s.axis || 'left'];
     ctx.beginPath();
-    ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue(s.color.replace('var(', '').replace(')', '')).trim() || s.color;
+    ctx.strokeStyle = cssColor(s.color);
     ctx.lineWidth = 2;
+    ctx.globalAlpha = s.alpha ?? 1;
     if (s.dashed) ctx.setLineDash([4, 3]); else ctx.setLineDash([]);
     s.values.forEach((value, index) => {
       const x = pad.left + (count <= 1 ? 0 : (plotW * index) / (count - 1));
       const y = pad.top + plotH - (Math.max(0, Math.min(max, value || 0)) / max) * plotH;
       if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     });
+    ctx.stroke();
     if (s.fill) {
-      ctx.lineTo(width - pad.right, pad.top + plotH);
+      ctx.lineTo(pad.left + (count <= 1 ? 0 : (plotW * (s.values.length - 1)) / (count - 1)), pad.top + plotH);
       ctx.lineTo(pad.left, pad.top + plotH);
       ctx.closePath();
       ctx.globalAlpha = 0.12;
       ctx.fillStyle = ctx.strokeStyle;
       ctx.fill();
-      ctx.globalAlpha = 1;
     }
-    ctx.stroke();
+    ctx.globalAlpha = 1;
   }
   ctx.setLineDash([]);
 }

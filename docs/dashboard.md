@@ -44,7 +44,8 @@ for the admin token (`easy-ares token` prints it).
 shape it: context, parallel requests, K/V format, drafters, RAM budget, the
 VRAM limit and whether images are on. That is the active configuration when it
 is loaded; when a request named another one, Ares loads that one and the card
-shows it, with a note naming the active configuration. Its buttons:
+shows it, with a note naming the active configuration. A model that failed to
+load is named there in red, with Ares' reason. Its buttons:
 
 | Button | Does |
 |---|---|
@@ -53,28 +54,44 @@ shows it, with a note naming the active configuration. Its buttons:
 | **Unload** | Frees the model's memory; it loads again at the next request. |
 | **Edit configuration** | Opens the Configurations page. |
 
+**Switch configuration**, on the right of the card, makes another
+configuration the active one and loads it: pick it and press **Activate**. It
+is the same as **Activate** on the Configurations page. Only applied
+configurations can be picked; the others are listed as *not applied*. When the
+configuration runs on another Ares build, Ares restarts on that build.
+
 The tiles below it:
 
 | Tile | Shows |
 |---|---|
-| **Generating** | Tokens written per second, and how many drafted tokens were accepted |
-| **Reading prompts** | Prompt tokens processed per second |
-| **First token** | Time from a request to its first token, over recent requests |
-| **Prompt reuse** | Share of prompt tokens taken from the prompt cache instead of being read again |
+| **Generating** | Tokens written per second now and, on the right, the running request's average so far, or the last request's speed when none is running. Below: how many drafted tokens were accepted |
+| **Reading prompts** | Prompt tokens processed per second now and, on the right, the running or last request's reading speed (the tokens not taken from the cache over the time spent reading them). Below: that request's prompt tokens and how many were cached |
+| **First token · reuse** | Time from a request to its first token over recent requests, and the share of prompt tokens taken from the prompt cache instead of being read again |
 | **Requests** | Requests running now, the parallel slots and requests per minute |
 
-**Tokens per second** charts generation (solid) and prompt reading (dashed).
+With two or more requests running, the right-hand figures are their combined
+average since the first of them was taken.
+
+**Tokens per second** charts prompt reading (dashed, scale on the left) and
+generation (solid, scale on the right); each scale grows to fit its own line,
+so a slow generation is not flattened by a fast prompt read.
 **This computer** splits each GPU's memory by owner (Ares, other programs, the
-driver, free) and shows GPU load, temperature, power and RAM. Ares' RAM
-includes its prompt cache, which Ares gives back when other programs need
-memory. **GPU busy** and **VRAM in use** chart the same GPU readings over time.
+driver, free) and shows GPU load, temperature, power, RAM, PCIe traffic to and
+from the GPU, and SSD reads and writes (all physical disks together). Ares'
+RAM includes its prompt cache, which Ares gives back when other programs need
+memory. **GPU busy and VRAM** charts GPU load (left scale) and VRAM in use
+(right scale, up to the card's total). **PCIe and SSD** charts PCIe traffic in
+and out and disk reads and writes; *out* and *write* are the fainter lines.
+PCIe is the driver's short sample taken every two seconds, so it is spiky.
+**Last 10 requests** averages the ten newest finished requests: writing and
+reading speed, time to the first token, prompt reuse, drafts accepted, how
+many failed, and the average prompt and reply length.
 **Recent requests** lists the newest requests from Ares' own log, with how
 many are running or waiting now: when each was taken, the model, how it
 finished (`stop`, `length`, …), its prompt tokens and how many came from the
 prompt cache, the time to its first token (its wait plus reading what was not
 cached), writing speed, tokens generated (and how many were thinking) and
 drafts accepted. A request Ares refused or that failed is listed as **failed** with its HTTP status and Ares' reason, such as `503 model_load_failed` when the model could not be loaded. Ares logs only counts and timings here, never the text.
-**Models in Ares** lists every model Ares knows with its live figures.
 
 The **1 min / 5 min / 30 min** switch beside the title sets how much history
 the charts show. The default comes from **Settings → Appearance → Chart
