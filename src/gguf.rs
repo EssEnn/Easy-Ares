@@ -35,6 +35,8 @@ pub struct ScannedModel {
     pub split_count: u32,
     pub kind: String,
     pub modified: u64,
+    /// A model (not a drafter or projector) whose architecture Ares runs.
+    pub ares_runs: bool,
 }
 
 pub fn read_info(path: &Path) -> Result<GgufInfo> {
@@ -568,6 +570,8 @@ pub fn scan(settings: &ModelSettings) -> Vec<ScannedModel> {
         });
         let quant = quant_from_name(first)
             .or_else(|| info.file_type.and_then(file_type_name).map(str::to_owned));
+        let ares_runs =
+            kind == "model" && arch.as_deref().is_some_and(crate::companions::ares_runs);
         out.push(ScannedModel {
             key,
             path: first.to_string_lossy().into_owned(),
@@ -577,6 +581,7 @@ pub fn scan(settings: &ModelSettings) -> Vec<ScannedModel> {
             quant,
             size_bytes,
             split_count,
+            ares_runs,
             kind: kind.into(),
             modified,
         });

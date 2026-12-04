@@ -108,7 +108,9 @@ its **Apply & restart** applies them.
 ### Choosing a configuration
 
 - **Model** narrows the **Configuration** list to the configurations of one
-  model file. **All models** shows every configuration.
+  model file. **All models** shows every configuration. Model files whose
+  architecture Ares does not run (for example `inkling2`) are listed last,
+  grey and struck through, and cannot be picked.
 - **New configuration** (beside the title) starts a configuration for the
   selected model, or the first model found when **All models** is selected;
   change **Model file** to use another. It is not saved until you press

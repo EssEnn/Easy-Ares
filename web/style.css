@@ -530,3 +530,6 @@ html[data-density="compact"] .topbar { padding-top: 14px; padding-bottom: 8px; }
 .small-heading { font-size: 14px; margin: 14px 0 4px; }
 .field.wide { grid-column: 1 / -1; }
 .profiles-table td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 220px; }
+
+/* Models Ares cannot run, in the Model menu. */
+#model-select option.unsupported { color: var(--faint); }

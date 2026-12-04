@@ -44,6 +44,11 @@ const DFLASH: &str = "dflash";
 const CLIP: &str = "clip";
 const PROJECTOR_TYPE: &str = "qwen3vl_merger";
 
+/// Whether Ares runs models of `architecture` (a GGUF `general.architecture`).
+pub fn ares_runs(architecture: &str) -> bool {
+    matches!(architecture, QWEN35 | QWEN4EXP)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Companions {
     /// The model file's architecture, when it could be read.
@@ -138,7 +143,7 @@ impl ModelShape {
     }
 
     fn runs(&self) -> bool {
-        matches!(self.architecture.as_str(), QWEN35 | QWEN4EXP)
+        ares_runs(&self.architecture)
     }
 }
 
@@ -724,6 +729,15 @@ mod tests {
             bytes: 1,
         });
         assert!(!is_drafter_file(&full));
+    }
+
+    #[test]
+    fn ares_runs_only_the_architectures_it_has_code_for() {
+        assert!(ares_runs("qwen35"));
+        assert!(ares_runs("qwen4exp"));
+        assert!(!ares_runs("inkling2"));
+        assert!(!ares_runs("qwen35-mtp"));
+        assert!(!ares_runs(""));
     }
 
     #[test]

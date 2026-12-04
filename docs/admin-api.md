@@ -468,7 +468,8 @@ Scans the configured directories and returns GGUF models:
       "size_bytes": 16000000000,
       "split_count": 1,
       "kind": "model",
-      "modified": 1760000000
+      "modified": 1760000000,
+      "ares_runs": true
     }
   ]
 }
@@ -477,6 +478,9 @@ Scans the configured directories and returns GGUF models:
 `kind`: `model`, `projector` or `drafter`. A Flash-Next MTP file as its
 makers publish it (architecture `qwen4exp`, holding only the block) is a
 `drafter`.
+
+`ares_runs` is true for a `model` whose architecture Ares runs (`qwen35`,
+`qwen4exp`); false for other models and for drafters and projectors.
 
 ### `GET /models/companions?model=/models/model.gguf`
 

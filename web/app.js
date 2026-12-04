@@ -1085,8 +1085,23 @@ function renderConfigsPage() {
   renderConfigs();
 }
 
+// Text struck through with U+0336, since a native <select> ignores CSS
+// text-decoration on its options.
+function struck(text) {
+  return [...text].map((c) => (c === ' ' ? c : `${c}̶`)).join('');
+}
+
+// The Model menu. Models whose architecture Ares does not run come last,
+// grey and struck through; one stays pickable only while it is selected.
 function modelSelectOptions(models, selected) {
-  return `<option value="">All models</option>${models.map((m) => `<option value="${esc(m.path)}" ${samePath(m.path, selected) ? 'selected' : ''}>${esc(m.name)} ${m.quant ? `· ${esc(m.quant)}` : ''}${m.context_length ? ` · ${m.context_length}` : ''}</option>`).join('')}`;
+  const sorted = [...models].sort((a, b) => Number(b.ares_runs) - Number(a.ares_runs));
+  return `<option value="">All models</option>${sorted.map((m) => {
+    const label = `${m.name}${m.quant ? ` · ${m.quant}` : ''}${m.context_length ? ` · ${m.context_length}` : ''}`;
+    const isSelected = samePath(m.path, selected);
+    if (m.ares_runs) return `<option value="${esc(m.path)}" ${isSelected ? 'selected' : ''}>${esc(label)}</option>`;
+    const why = `Ares does not run ${m.architecture || 'this'} models`;
+    return `<option value="${esc(m.path)}" class="unsupported" title="${esc(why)}" ${isSelected ? 'selected' : 'disabled'}>${esc(struck(label))} — ${esc(why)}</option>`;
+  }).join('')}`;
 }
 
 function modelPathOptions() {
