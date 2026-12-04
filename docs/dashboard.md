@@ -66,7 +66,7 @@ The tiles below it:
 |---|---|
 | **Generating** | Tokens written per second now and, on the right, the running request's average so far, or the last request's speed when none is running. Below: how many drafted tokens were accepted |
 | **Reading prompts** | Prompt tokens processed per second now and, on the right, the running or last request's reading speed (the tokens not taken from the cache over the time spent reading them). Below: that request's prompt tokens and how many were cached |
-| **First token · reuse** | Time from a request to its first token over recent requests, and the share of prompt tokens taken from the prompt cache instead of being read again |
+| **First token · reuse** | Time from a request to its first token over recent requests and, on the right, the share of prompt tokens taken from the prompt cache instead of being read again |
 | **Requests** | Requests running now, the parallel slots and requests per minute |
 
 With two or more requests running, the right-hand figures are their combined

@@ -664,7 +664,7 @@ function bindConfigSwitch() {
 // A tile with a big live value and, on the right, a second value (the
 // request's own average, or the other half of a pair).
 function tile(label, value, unit, note, side) {
-  const sideHtml = side ? `<span class="tile-side${side.big ? ' big' : ''}">
+  const sideHtml = side ? `<span class="tile-side">
       <span class="tile-side-value">${side.value}${side.unit ? ` <small>${esc(side.unit)}</small>` : ''}</span>
       ${side.label ? `<span class="muted small">${esc(side.label)}</span>` : ''}
     </span>` : '';
@@ -731,8 +731,8 @@ function speedTilesHtml(models, active, stats) {
     ${tile('Reading prompts', sum('prompt_tokens_per_s').toFixed(0), 'tok/s', promptNote,
       { value: speeds.prompt != null ? Math.round(speeds.prompt).toLocaleString() : '—', label: speeds.label })}
     ${tile('First token · reuse', m.ttft_ms != null ? (m.ttft_ms / 1000).toFixed(2) : '—', 's',
-      'time to the first token · prompt taken from the cache',
-      { value: pct(m.cache_hit_ratio), unit: '%', big: true })}
+      'time to the first token, recent requests',
+      { value: pct(m.cache_hit_ratio), unit: '%', label: 'prompt taken from the cache' })}
     ${tile('Requests', String(sum('sequences')), 'running', `${plural(slots, 'parallel slot')} · ${sum('requests_per_min').toFixed(1)} a minute`)}
   </section>`;
 }
