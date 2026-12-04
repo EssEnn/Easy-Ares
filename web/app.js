@@ -184,7 +184,7 @@ function shell() {
     <div class="shell">
       <aside class="sidebar">
         <a class="brand" href="/" data-link>
-          <span class="brand-mark">A</span>
+          <img class="brand-mark" src="/_easy/static/logo.png" alt="">
           <span><strong>Easy-Ares</strong><small>Ares control plane</small></span>
         </a>
         <nav aria-label="Main">

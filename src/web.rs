@@ -19,16 +19,11 @@ pub fn router() -> Router<AppState> {
         .route("/settings", get(index))
         .route("/logs", get(index))
         .route("/setup", get(index))
-        .route("/favicon.svg", get(favicon))
         .route("/_easy/static/{*path}", get(asset))
 }
 
 async fn index() -> Response {
     serve("index.html")
-}
-
-async fn favicon() -> Response {
-    serve("favicon.svg")
 }
 
 async fn asset(Path(path): Path<String>) -> Response {

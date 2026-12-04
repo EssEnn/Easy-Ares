@@ -137,10 +137,7 @@ html[data-theme="dark"] .segmented button.on { background: #2a3550; color: #fff;
 }
 .brand { display: flex; gap: 10px; align-items: center; color: var(--text); padding: 0 4px; }
 .brand:hover { text-decoration: none; }
-.brand-mark {
-  width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center;
-  background: var(--accent); color: var(--on-accent); font-family: var(--heading); font-weight: 700; font-size: 17px;
-}
+.brand-mark { width: 40px; height: 40px; border-radius: 10px; display: block; object-fit: cover; flex: none; }
 .brand strong { display: block; font-family: var(--heading); font-size: 16px; }
 .brand small { display: block; color: var(--muted); font-size: 12px; }
 .sidebar nav { display: grid; gap: 4px; }
