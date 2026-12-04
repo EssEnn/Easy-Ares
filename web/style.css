@@ -230,6 +230,7 @@ tr:last-child td { border-bottom: 0; }
 @media (max-width: 560px) { .tiles.four { grid-template-columns: minmax(0, 1fr); } }
 .tile { display: grid; gap: 6px; padding: 16px; border-radius: 14px; align-content: start; }
 .tile-label { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; }
+.tile-head { display: flex; justify-content: space-between; gap: 10px; }
 .tile-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; }
 .tile-value { font-family: var(--heading); font-size: 28px; font-weight: 700; line-height: 1.1; white-space: nowrap; }
 .tile-value small, .tile-side-value small { font-family: var(--font); font-size: 13px; color: var(--muted); font-weight: 500; }

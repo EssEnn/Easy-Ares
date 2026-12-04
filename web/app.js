@@ -669,7 +669,7 @@ function tile(label, value, unit, note, side) {
       ${side.label ? `<span class="muted small">${esc(side.label)}</span>` : ''}
     </span>` : '';
   return `<div class="card tile">
-    <span class="tile-label">${esc(label)}</span>
+    <div class="tile-head"><span class="tile-label">${esc(label)}</span>${side?.heading ? `<span class="tile-label">${esc(side.heading)}</span>` : ''}</div>
     <div class="tile-row">
       <span class="tile-value">${value}${unit ? ` <small>${esc(unit)}</small>` : ''}</span>
       ${sideHtml}
@@ -730,9 +730,9 @@ function speedTilesHtml(models, active, stats) {
       { value: speeds.generated != null ? speeds.generated.toFixed(1) : '—', label: speeds.label })}
     ${tile('Reading prompts', sum('prompt_tokens_per_s').toFixed(0), 'tok/s', promptNote,
       { value: speeds.prompt != null ? Math.round(speeds.prompt).toLocaleString() : '—', label: speeds.label })}
-    ${tile('First token · reuse', m.ttft_ms != null ? (m.ttft_ms / 1000).toFixed(2) : '—', 's',
+    ${tile('First token', m.ttft_ms != null ? (m.ttft_ms / 1000).toFixed(2) : '—', 's',
       'time to the first token, recent requests',
-      { value: pct(m.cache_hit_ratio), unit: '%', label: 'prompt taken from the cache' })}
+      { heading: 'Reuse', value: pct(m.cache_hit_ratio), unit: '%', label: 'prompt taken from the cache' })}
     ${tile('Requests', String(sum('sequences')), 'running', `${plural(slots, 'parallel slot')} · ${sum('requests_per_min').toFixed(1)} a minute`)}
   </section>`;
 }
