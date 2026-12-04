@@ -1,3 +1,5 @@
+<p align="center"><img src="web/logo.png" alt="Easy-Ares logo" width="160"></p>
+
 # Easy-Ares
 
 Easy-Ares runs the [Ares](https://github.com/prometheion/ares) inference
