@@ -626,8 +626,10 @@ async fn run(
         job.winner = ranking.first().map(|r| r.n);
         job.ranking = ranking;
         job.verdict = verdict;
-        if job.winner.is_none() && planner.as_ref().is_some_and(|p| p.hopeless.is_some()) {
-            job.verdict = "Nothing loads, and a shorter context would not help: the model itself needs more VRAM than this card gives. A smaller quantization or a larger card is needed.".into();
+        if job.winner.is_none()
+            && let Some(error) = planner.as_ref().and_then(|p| p.hopeless.as_deref())
+        {
+            job.verdict = hopeless_verdict(error);
         }
     }
     save_profile(state, &job, &base);
@@ -1329,6 +1331,32 @@ mod bench_tests {
         let unique: std::collections::BTreeSet<&str> = lines.iter().copied().collect();
         assert!(unique.len() * 10 >= lines.len() * 9, "sentences repeat");
     }
+
+    #[test]
+    fn only_a_lack_of_room_is_blamed_on_the_card() {
+        let room = "the model takes 15.20 GiB and a plan may take 13.98 GiB";
+        assert!(hopeless_verdict(room).contains("needs more VRAM"));
+        // Seen with Qwen4-35B-A3B and its MTP drafter on Ares e67c0cd.
+        let other = "the model could not be loaded onto the devices: measuring the price of a step: device 0: NVIDIA GeForce RTX 4080 (CUDA 0): no outcome for the window of slot 0";
+        let verdict = hopeless_verdict(other);
+        assert!(!verdict.contains("VRAM"), "{verdict}");
+        assert!(verdict.contains("no outcome for the window of slot 0"));
+    }
+}
+
+/// The verdict when nothing loaded and no context could help. Only an error
+/// about room means the card is too small; any other is Ares' own refusal
+/// or failure, quoted.
+fn hopeless_verdict(error: &str) -> String {
+    let about_room = (error.contains("the model takes ") && error.contains("a plan may take "))
+        || (error.contains("MiB of weights") && error.contains("MiB to give"));
+    if about_room {
+        "Nothing loads, and a shorter context would not help: the model itself needs more VRAM than this card gives. A smaller quantization or a larger card is needed.".into()
+    } else {
+        format!(
+            "Nothing loads, and a shorter context would not help: Ares failed for another reason than room. Its error: {error}"
+        )
+    }
 }
 
 /// When Ares says a context does not fit and how much does ("the devices
@@ -1441,10 +1469,19 @@ async fn search_start(state: &AppState, base: &Config) -> crate::search::Start {
             .unwrap_or(0),
         moe: facts.as_ref().is_some_and(|f| f.is_moe()),
         has_mtp: facts.as_ref().is_some_and(|f| f.mtp_bytes > 0),
-        moe_ram_need: facts
-            .as_ref()
-            .filter(|f| f.is_moe())
-            .map(|f| (f.expert_bytes + 3 * GIB).div_ceil(GIB) * GIB),
+        // Every expert, the K and V of the base's context (in RAM since Ares
+        // e67c0cd) and what the engine needs, as the recommendation counts.
+        moe_ram_need: facts.as_ref().filter(|f| f.is_moe()).map(|f| {
+            let kv = base
+                .options
+                .get("kv")
+                .and_then(Value::as_str)
+                .unwrap_or("q8");
+            let tokens = crate::search::context_of(base, &BTreeMap::new())
+                .unwrap_or(f.trained_context.min(131_072));
+            let kv_bytes = (tokens as f64 * crate::recommend::moe_kv_per_token(f, kv)) as u64;
+            (f.expert_bytes + kv_bytes + 3 * GIB).div_ceil(GIB) * GIB
+        }),
         // What the machine can spare now that Ares is stopped, less the
         // sixteenth Ares keeps for other programs: the recommender's rule.
         // The total alone would offer RAM that other programs hold.

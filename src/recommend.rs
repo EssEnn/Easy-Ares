@@ -191,7 +191,7 @@ fn moe_ram(facts: &ModelFacts, hw: &Hardware, ares_ram: u64, kv: &str) -> (u64, 
 const MOE_LONGEST_CONTEXT: u64 = 131_072;
 
 /// A mixture's K and V of one token in `kv`, which lie in RAM.
-fn moe_kv_per_token(facts: &ModelFacts, kv: &str) -> f64 {
+pub(crate) fn moe_kv_per_token(facts: &ModelFacts, kv: &str) -> f64 {
     let (k, v) = kv.split_once(',').unwrap_or((kv, kv));
     (facts.attention_layers * facts.kv_heads) as f64
         * (facts.key_length as f64 * memory::kv_element_bytes(k.trim())
@@ -352,7 +352,18 @@ pub fn recommend_facts(
     // Drafters: the MTP block in the model file, or a file of the block made
     // for this model (companions.rs checks it as Ares does).
     let block_file = matching(model, &inputs.companions.drafters, "mtp");
-    let drafting = if inputs.companions.mtp_block.is_some() {
+    // Qwen4-35B-A3B (a mixture with its MTP block in the model file): on
+    // Ares e67c0cd about 3 loads in 8 with the drafter failed while the step
+    // price was measured, and on one card it gave little. Off until that is
+    // fixed (the owner, 2026-12-06).
+    let drafting = if moe && inputs.companions.mtp_block.is_some() {
+        plan.set(
+            "drafters",
+            json!(["none"]),
+            "Off: the MTP drafter of Qwen4 mixtures has a known issue in Ares (some loads fail), and on one card it made writing little faster and reading slower.".into(),
+        );
+        false
+    } else if inputs.companions.mtp_block.is_some() {
         plan.set(
             "drafters",
             json!(["mtp"]),
@@ -1033,6 +1044,19 @@ mod tests {
             json!(["/m/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf"])
         );
         assert_eq!(plan.options["mmproj"], "/s/mmproj-flash.gguf");
+    }
+
+    #[test]
+    fn a_mixture_with_its_own_mtp_block_drafts_nothing() {
+        // As Qwen4-35B-A3B: the block in the model file is left off.
+        let packed = Companions {
+            mtp_block: Some(companions::MtpBlock { bytes: 351_008_768 }),
+            ..Default::default()
+        };
+        let plan = flash_plan_with(15, 64, &packed);
+        assert_eq!(plan.options["drafters"], json!(["none"]));
+        assert!(plan.reasons["drafters"].contains("known issue"));
+        assert!(!plan.options.contains_key("draft-vocab"));
     }
 
     #[test]
