@@ -109,6 +109,48 @@ tiers from the expert profile read 49.18 GiB in 20.6 s. One decode step of
 one row 15.6 to 16.6 ms once the tiers were filled (24.5 ms on the first
 load).
 
+## Mixtures on Ares e67c0cd: K and V in RAM (2026-12-06)
+
+Ares `e67c0cd` (prometheion/ares#201) keeps a mixture's K and V in RAM and
+only page 0's and the indexer keys of every page in VRAM; the MTP block's K
+and V go to RAM too. The table above was measured before that, on
+`192928b`. Six loads on the RTX 4080 under the 14.8G cap, K/V in q8, one
+sequence, from Ares' own lines (`estimate, device 0` and the load's device
+line):
+
+| Model | Context | MTP | Images | Plan may take | Room for slots | Context in VRAM | Step buffers | Slots (GiB) | Estimate |
+|---|---|---|---|---|---|---|---|---|---|
+| Qwen4-35B-A3B UD-Q4_K_M | 90,112 | no | yes | 14.54 GiB | 11.37 GiB | 111.5 MiB | 352.5 MiB | 6,000 (11.00) | 5,989 |
+| Qwen4-35B-A3B UD-Q4_K_M | 131,072 | no | yes | 14.31 | 11.26 | 161.5 | 362.5 | 5,960 (10.92) | 5,831 |
+| Qwen4-35B-A3B UD-Q4_K_M | 131,072 | yes | yes | 14.32 | 10.25 | 161.5 | 389.5 | 5,440 (10.48) | 5,504 |
+| Qwen4-35B-A3B UD-Q4_K_M | 262,144 | no | no | 14.53 | 11.12 | 321.5 | 394.5 | 5,960 (10.92) | 5,947 |
+| Qwen4-35B-A3B UD-Q4_K_M | 1,048,576 | no | yes | 14.05 | 9.69 | 1,280 | 586.5 | 5,120 (9.38) | 4,953 |
+| Flash-Next UD-IQ3_XXS | 131,072 | no | no | 14.34 | 9.63 | 193.8 | 458.0 | 4,752 (9.06) | 4,869 |
+
+What follows for the estimate:
+
+- **A slot holds an average expert.** 10.92 GiB for 5,960 slots is 1.967 MB
+  a slot, the 35B's average expert; 9.06 GiB for 4,752 is 2.047 MB,
+  Flash-Next IQ3_XXS's average (its largest layer's experts are 2.66 MB).
+  On `192928b` a Flash-Next IQ4_XS slot held 9.3 % more than its average.
+- **Step buffers** grow by 256 bytes a token of context (Flash-Next: 471.7
+  MiB at 32,768 tokens and 495.7 at 131,072 on `192928b`; the 35B: 362.5 to
+  586.5 MiB from 131,072 to 1,048,576) and otherwise with the model's width
+  (458 MiB for Flash-Next, 2,560 wide, and 330 for the 35B, 2,048 wide, at
+  131,072 tokens less the context's share).
+- **The context costs VRAM only for its keys:** 1.25 GiB for 1,048,576
+  tokens of the 35B, which leaves it 5,120 slots against 5,960 at 131,072.
+- **The 35B's MTP block is its layer 40.** Its 528 MiB of experts are the
+  drafter's, not the model's: Ares counts 18.77 GiB of experts and 2.38 GiB
+  of dense weights, and so does the estimate now.
+- **The plan's overhead** (room for slots the slots do not take) is 0.2 to
+  0.57 GiB; the estimate takes 0.58 GiB at Flash-Next's width, scaled like
+  the step buffers.
+
+RAM, from the 35B runs: Ares held 25.3 to 26.7 GiB after 120,000-token
+prompts at 131,072 tokens with `ram 26G`, and 27.5 GiB (36.0 at its peak)
+after 255,683-token prompts at 1,048,576 tokens with `ram 36G`.
+
 ## RAM headroom
 
 Ares leaves the machine a headroom below its RAM limit (Ares

@@ -147,37 +147,55 @@ pub(crate) fn tokens(n: u64) -> String {
     out
 }
 
-/// `ram`: all experts and what the engine needs, within what the machine can
-/// spare: what is available less the most Ares itself keeps free for other
-/// programs, a sixteenth of RAM (Ares `crates/runtime/src/ram/machine.rs`).
+/// `ram`: all experts, the K and V of the longest context the recommendation
+/// takes (a mixture keeps them in RAM, page 0 aside) and what the engine
+/// needs, within what the machine can spare: what is available less the most
+/// Ares itself keeps free for other programs, a sixteenth of RAM (Ares
+/// `crates/runtime/src/ram/machine.rs`).
 /// Its expert tier gives memory back when they need more, so a larger
 /// reserve only sends experts to the SSD (owner, 2026-11-29: 41G with 15 %
 /// held back ran 19 tok/s, 50G ran 21.5).
 /// `ares_ram` is what the running Ares holds of its own: it gives that back
 /// when it unloads a model to load this one, so it counts as free.
-fn moe_ram(facts: &ModelFacts, hw: &Hardware, ares_ram: u64) -> (u64, String) {
-    let need = (facts.expert_bytes + 3 * GIB).div_ceil(GIB) * GIB;
+fn moe_ram(facts: &ModelFacts, hw: &Hardware, ares_ram: u64, kv: &str) -> (u64, String) {
+    let context = facts.trained_context.min(MOE_LONGEST_CONTEXT);
+    let kv_bytes = (context as f64 * moe_kv_per_token(facts, kv)) as u64;
+    let need = (facts.expert_bytes + kv_bytes + 3 * GIB).div_ceil(GIB) * GIB;
     let reserve = hw.ram.total / 16;
     let spare = (hw.ram.available + ares_ram).saturating_sub(reserve) / GIB * GIB;
     if need <= spare {
         (
             need,
             format!(
-                "Holds all {} of experts in RAM, plus about 3 GiB the engine needs, so none is read from the SSD.",
-                gib(facts.expert_bytes)
+                "Holds all {} of experts in RAM, the {} of K and V of {} tokens of context, and about 3 GiB the engine needs, so none is read from the SSD.",
+                gib(facts.expert_bytes),
+                gib(kv_bytes),
+                tokens(context)
             ),
         )
     } else {
         (
             spare.max(4 * GIB),
             format!(
-                "All experts need {}; the machine can spare {} (what is free less the {} Ares keeps free for other programs), so the rest is read from the SSD.",
+                "All experts, the K and V of {} tokens and the engine need {}; the machine can spare {} (what is free less the {} Ares keeps free for other programs), so the rest is read from the SSD.",
+                tokens(context),
                 gib(need),
                 gib(spare),
                 gib(reserve)
             ),
         )
     }
+}
+
+/// The longest context the recommendation gives a mixture.
+const MOE_LONGEST_CONTEXT: u64 = 131_072;
+
+/// A mixture's K and V of one token in `kv`, which lie in RAM.
+fn moe_kv_per_token(facts: &ModelFacts, kv: &str) -> f64 {
+    let (k, v) = kv.split_once(',').unwrap_or((kv, kv));
+    (facts.attention_layers * facts.kv_heads) as f64
+        * (facts.key_length as f64 * memory::kv_element_bytes(k.trim())
+            + facts.value_length as f64 * memory::kv_element_bytes(v.trim()))
 }
 
 /// `cache-size`: at most 48 GiB and 40 % of the free space, leaving 20 GiB.
@@ -198,7 +216,7 @@ fn safe_context(estimate: &memory::Estimate) -> Option<u64> {
     Some((fit.saturating_sub(margin).min(c.trained) / 1024) * 1024)
 }
 
-/// Flash-Next's context: the longest up to 131,072 tokens whose K and V fit
+/// A mixture's context: the longest up to 131,072 tokens whose K and V fit
 /// in the RAM budget with 512 MiB to spare, then halved while the estimate
 /// says it does not load (the indexer keys of every page are in VRAM), down
 /// to the shortest useful one; then the same without the drafter, which is
@@ -209,7 +227,7 @@ fn moe_context(
     trial: &mut BTreeMap<String, Value>,
     estimate: &dyn Fn(&BTreeMap<String, Value>) -> memory::Estimate,
 ) -> Result<(u64, bool), String> {
-    let longest = facts.trained_context.min(131_072) / 1024 * 1024;
+    let longest = facts.trained_context.min(MOE_LONGEST_CONTEXT) / 1024 * 1024;
     let mut why = String::new();
     let had_drafter = trial.contains_key("drafters");
     for drafter in [true, false] {
@@ -316,7 +334,13 @@ pub fn recommend_facts(
         "parallel",
         json!(1),
         if moe {
-            "One request at a time: each more takes 113 MiB of recurrent state from the expert slots (about 45 experts).".into()
+            let state = facts.recurrent_layers * facts.recurrent_bytes_per_layer;
+            let expert = facts.expert_bytes / (facts.expert_count * facts.moe_layers).max(1);
+            format!(
+                "One request at a time: each more takes {} of recurrent state from the expert slots (about {} experts).",
+                gib(state),
+                state / expert.max(1)
+            )
         } else {
             format!(
                 "One request at a time suits a single user: each more needs about {} of recurrent state and step scratch, which comes out of the context.",
@@ -346,7 +370,7 @@ pub fn recommend_facts(
         if moe {
             omitted.insert(
                 "drafters".into(),
-                "No MTP block made for this model was found in the model folders; Flash-Next drafts only with one, so name one to draft.".into(),
+                "No MTP block made for this model was found in the model file or the model folders; a mixture of experts drafts only with one, so name one to draft.".into(),
             );
         }
         false
@@ -430,7 +454,8 @@ pub fn recommend_facts(
     }
 
     if moe {
-        let (ram, reason) = moe_ram(facts, hw, inputs.env.host.ares_ram);
+        let kv = inputs.kv.as_deref().unwrap_or("q8");
+        let (ram, reason) = moe_ram(facts, hw, inputs.env.host.ares_ram, kv);
         plan.set("ram", json!(format!("{}G", ram / GIB)), reason);
     }
     plan.set(
@@ -452,7 +477,7 @@ pub fn recommend_facts(
     // What the model takes before context, and what Ares may plan, from the
     // last format tried: for the warning when nothing fits.
     let mut fixed_and_budget: Option<(u64, u64)> = None;
-    // Why nothing loads, when the estimate says so (Flash-Next).
+    // Why nothing loads, when the estimate says so (a mixture).
     let mut too_large: Option<String> = None;
     if hw.gpus.is_empty() {
         omitted.insert(
@@ -475,7 +500,7 @@ pub fn recommend_facts(
                     plan.reasons.remove("drafters");
                     omitted.insert(
                         "drafters".into(),
-                        "With the MTP block Flash-Next does not load on this card at any useful context; without it, it does.".into(),
+                        "With the MTP block this model does not load on this card at any useful context; without it, it does.".into(),
                     );
                 }
                 let reason = if ram_bound {
@@ -490,7 +515,7 @@ pub fn recommend_facts(
                     )
                 } else {
                     format!(
-                        "Flash-Next keeps the first pages of K and V in VRAM and the rest in RAM, so RAM sets the length; {} tokens leaves the expert tier most of the RAM budget.",
+                        "A mixture of experts keeps its K and V in RAM and only their indexer keys in VRAM, so RAM sets the length; {} tokens leaves the expert tier most of the RAM budget.",
                         tokens(context)
                     )
                 };
@@ -869,10 +894,10 @@ mod tests {
         };
         // 41 GiB free, less the 4 GiB Ares keeps free on 64 GiB; and 10 GiB more
         // when another model gives back what it holds.
-        assert_eq!(moe_ram(&facts, &hw, 0).0, 37 * GIB);
-        assert_eq!(moe_ram(&facts, &hw, 10 * GIB).0, 47 * GIB);
+        assert_eq!(moe_ram(&facts, &hw, 0, "q8").0, 37 * GIB);
+        assert_eq!(moe_ram(&facts, &hw, 10 * GIB, "q8").0, 47 * GIB);
         // Enough for every expert: exactly what they need.
-        assert_eq!(moe_ram(&facts, &hw, 30 * GIB).0, 60 * GIB);
+        assert_eq!(moe_ram(&facts, &hw, 30 * GIB, "q8").0, 60 * GIB);
     }
 
     #[test]

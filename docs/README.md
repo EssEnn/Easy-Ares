@@ -13,11 +13,12 @@ This page lists the rest of the documentation.
 | [MCP server](mcp.md) | `easy-ares mcp` setup, tools and limits |
 | [Memory estimate](memory.md) | How the VRAM/RAM fit is worked out, measured and shown |
 | [Research](research/tuners-and-dashboards.md) | How Strata, qwfnfer and LM Studio tune, estimate and show memory |
-| [Memory measurements](research/memory-measurements.md) | Real loads of the 27B and Flash-Next by K/V format, context, parallel requests and RAM |
+| [Memory measurements](research/memory-measurements.md) | Real loads of the 27B, Flash-Next and Qwen4-35B-A3B by K/V format, context, parallel requests and RAM |
 | [Auto-tune results](research/auto-tune-results.md) | Five 27B and four Flash-Next quants tuned on real Ares: context, speed, the drafter |
 | [Auto-tune on smaller machines](research/auto-tune-small-machines.md) | 6, 8 and 12 GB cards with 16 to 32 GB RAM, and what batch and micro-batch do |
 | [Ares and llama.cpp](research/llama-cpp-comparison.md) | The usual 27B on both: context, reading and writing speed on the 16 GB card |
 | [Flash-Next with less RAM](research/flash-next-ram-levels.md) | IQ4_XS at 90K on Ares 192928b with 64, 48, 32, 24 and 16 GB of RAM, with and without the drafter |
+| [Qwen4-35B-A3B](research/qwen4-35b.md) | UD-Q4_K_M on Ares e67c0cd at 90K, 128K and 1M tokens of context: reading, writing, the MTP block, VRAM and RAM |
 | [Ares compatibility](ares-compatibility.md) | Exactly what Easy-Ares depends on and how to adapt it |
 | [Development](development.md) | Build, test, fake Ares, manual testing, debugging |
 | [Auto-tune and safe defaults](auto-tune.md) | Hardware detection, recommended settings, undo, tuning jobs, search and measured profiles (done) |

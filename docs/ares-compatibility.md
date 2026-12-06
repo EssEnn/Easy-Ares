@@ -8,6 +8,13 @@ changes.
 
 Developed against Ares `main` at commit
 `192928b85a6bb0446422dcb7517733395000fdc9` (2026-11-30); `0a8ffef` (2026-11-28) before it.
+Tested with `e67c0cd` (2026-12-06), the first build that runs Qwen4-35B-A3B
+and keeps a mixture's K and V in RAM (page 0 and the indexer keys of every
+page in VRAM, prometheion/ares#201): the memory estimate follows that
+placement, and a load recorded on an earlier build is translated to it. Its
+options are those of `192928b` with only help texts changed; the reasoning
+effort follows one rule (`none` and `off` switch thinking off, `medium` or
+`high` that a template does not know is its default, prometheion/ares#202).
 
 Ares has no release. Treat this as a snapshot, not a version guarantee.
 

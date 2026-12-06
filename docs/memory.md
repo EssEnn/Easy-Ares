@@ -25,10 +25,10 @@ A measured load calibrates the formula part by part (the difference between
 what Ares took and what the formula gives for the same settings), so the
 estimate still moves as you change context, parallel requests, K/V format,
 drafters or the image settings. The panel says which source it rests on.
-Mixtures of experts (Flash-Next) are worked out from Ares' placement rules
-instead, checked against eight real Flash-Next loads
+Mixtures of experts (Flash-Next, Qwen4-35B-A3B) are worked out from Ares'
+placement rules instead, checked against six real loads on Ares `e67c0cd`
 ([research/memory-measurements.md](research/memory-measurements.md)) and
-marked *rough*. Flash-Next does not log what it took, only its plan; the
+marked *rough*. A mixture does not log what it took, only its plan; the
 recorder keeps that plan (dense weights, K/V per 1000 tokens, the room for
 expert slots, the step rows) when Ares says the model loaded. A later
 estimate with the same K/V format, parallel requests, drafter and step rows
@@ -36,39 +36,48 @@ takes that room for expert slots, moved by the change in the VRAM budget
 ("a plan may take") and in the context's share of VRAM, and is marked
 *measured*; see below.
 
-## Flash-Next (mixture of experts)
+## Mixtures of experts (Flash-Next, Qwen4-35B-A3B)
 
-Flash-Next does not have to fit in VRAM. Ares places it by these rules
-(Ares `docs/dev/architecture/flash-next.md`, `weights.md`,
-`docs/user/hardware.md`), and the estimate follows them:
+A mixture of experts does not have to fit in VRAM. Ares places it by these
+rules (Ares `docs/dev/architecture/flash-next.md`, `host-memory.md`,
+`docs/user/hardware.md`, prometheion/ares#201), and the estimate follows
+them:
 
 | Part | Where |
 |---|---|
 | Dense layers (attention, routers, shared experts, token table, output) | VRAM |
-| Drafter (an MTP block file and the head rows it drafts from) | VRAM |
-| Indexer keys of every page of context | VRAM |
-| K and V of the first pages, up to a thirty-second of the room for expert slots | VRAM |
-| K and V of the rest of the context | RAM, booked before the expert tier |
-| Expert tier floor: the experts a decode step can pick (8 rows of 10, and 8 free slots a layer) that the VRAM slots do not hold | RAM, never given back (Ares `expert_store::Floors`); on a 12 GB card 6 to 8 GiB |
-| Experts | VRAM slots with what the GPU has left, then the RAM tier with what the RAM budget has left, then read from the model file on the SSD while it runs |
-| N-gram embedding table (`per_layer_token_embd`, 26.8 GiB for IQ4_XS) | read from the SSD row by row through a cache; neither VRAM nor locked RAM |
+| Drafter (an MTP block file, or the model's own block such as Qwen4-35B-A3B's layer 40, and the head rows it drafts from); its experts take slots of their own | VRAM |
+| Indexer keys of every page of context, the model's and its MTP block's | VRAM |
+| K and V of page 0 (128 tokens) | VRAM |
+| K and V of every other page, the model's and its MTP block's | RAM, booked before the expert tier |
+| Step buffers: a base that grows with the model's width, and 256 bytes per token of context | VRAM |
+| Expert tier floor: the experts a decode step can pick (8 rows of a row's picks, and 8 free slots a layer) that the VRAM slots do not hold | RAM, never given back (Ares `expert_store::Floors`); on a 12 GB card 6 to 8 GiB |
+| Experts | VRAM slots of an average expert each with what the GPU has left, then the RAM tier with what the RAM budget has left, then read from the model file on the SSD while it runs |
+| N-gram embedding table (`per_layer_token_embd`, 26.8 GiB for Flash-Next IQ4_XS) | read from the SSD row by row through a cache; neither VRAM nor locked RAM |
+
+Without a context Ares takes the model's own, as far as its indexer keys
+fit in half of the VRAM above the slots a step needs, in whole thousands of
+tokens; when that is fewer than 8,192 tokens it refuses to load, and so
+does the estimate. A context that is named is taken as it is.
 
 The panel shows how the experts divide between VRAM, RAM and the SSD,
 which is what decides the speed: *fits* when no expert is read from the
 SSD, *tight* (it loads, slower) when some are, and *won't load* when the
 GPU has no room left for the experts one step needs, or the RAM budget
-cannot hold what the engine needs, the expert tier's floor and the context
-beyond VRAM. The context is limited by RAM, not VRAM, and every token of it
-in RAM is one less for experts. On a small card the floor is large: few
-slots fit in VRAM, so RAM keeps the rest of what a step can pick. Without it
-the estimate let UD-IQ3_XXS and UD-Q3_K_XL run with a 9G budget on a 12 GB
-card, where Ares refused long prompts (507, "the tier of experts as small as
-it goes").
+cannot hold what the engine needs, the expert tier's floor and the context's
+K and V. The context costs little VRAM (Qwen4-35B-A3B: 1.25 GiB of keys for
+1,048,576 tokens) but RAM: every token of K and V in RAM is one less for
+experts. On a small card the floor is large: few slots fit in VRAM, so RAM
+keeps the rest of what a step can pick. Without it the estimate let
+UD-IQ3_XXS and UD-Q3_K_XL run with a 9G budget on a 12 GB card, where Ares
+refused long prompts (507, "the tier of experts as small as it goes").
 
-Calibrated on eight real loads of the IQ4_XS files (K/V formats, context
-lengths, parallel requests, RAM budgets): the estimate gives the expert
-slots and the context kept in VRAM within 3 % and 5 % of what Ares placed.
-The measurements are in
+Checked on six real loads on Ares `e67c0cd` (Flash-Next UD-IQ3_XXS and
+Qwen4-35B-A3B UD-Q4_K_M, 90,112 to 1,048,576 tokens, with and without the
+MTP block): the estimate gives the expert slots within 3.5 % and the VRAM
+the context takes within 4 % of what Ares placed. A load recorded before
+Ares moved K and V to RAM still calibrates: the K and V it kept in VRAM are
+added back to its room for slots. The measurements are in
 [research/memory-measurements.md](research/memory-measurements.md).
 
 Checked on an RTX 4080 with Qwen3.8 27B IQ3_XXS, 90,112 tokens of q8

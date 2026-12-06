@@ -107,9 +107,15 @@ impl ModelShape {
         let architecture = layout.architecture().unwrap_or_default().to_owned();
         let nextn = get("nextn_predict_layers");
         let n_layer = get("block_count").saturating_sub(nextn);
-        let mtp_block = if architecture == QWEN35 && nextn == 1 {
-            let bytes = block_tensors(layout, n_layer).map(|t| t.bytes).sum::<u64>();
-            (bytes > 0).then_some(MtpBlock { bytes })
+        // The block as the model's last layer: the 27B's, and a mixture's
+        // such as Qwen4-35B-A3B's layer 40 (Ares `MtpForm::Named { in_model }`).
+        let in_model = if matches!(architecture.as_str(), QWEN35 | QWEN4EXP) && nextn == 1 {
+            block_tensors(layout, n_layer).map(|t| t.bytes).sum::<u64>()
+        } else {
+            0
+        };
+        let mtp_block = if in_model > 0 {
+            Some(MtpBlock { bytes: in_model })
         } else if architecture == QWEN4EXP && layout.tensor("mtp.fc_embedding.weight").is_some() {
             let bytes = layout
                 .tensors
@@ -667,6 +673,29 @@ mod tests {
         assert_eq!(
             ModelShape::from_layout(&with_block).mtp_block,
             Some(MtpBlock { bytes: 5000 })
+        );
+        // Qwen4-35B-A3B: a qwen4exp file with the block as its last layer.
+        let q35 = layout(
+            &[
+                ("general.architecture", json!("qwen4exp")),
+                ("qwen4exp.block_count", json!(41)),
+                ("qwen4exp.nextn_predict_layers", json!(1)),
+                ("qwen4exp.embedding_length", json!(2048)),
+                ("qwen4exp.expert_count", json!(256)),
+            ],
+            &[],
+            &[
+                ("token_embd.weight", &[2048, 248320]),
+                ("blk.0.ffn_gate_inp.weight", &[2048, 256]),
+                ("blk.40.nextn.eh_proj.weight", &[4096, 2048]),
+            ],
+        );
+        let s = ModelShape::from_layout(&q35);
+        assert_eq!(s.n_layer, 40);
+        assert!(
+            s.mtp_block.as_ref().is_some_and(|b| b.bytes > 0),
+            "{:?}",
+            s.mtp_block
         );
         // nextn_predict_layers without the block's tensors is no block.
         let mut empty = qwen27b();
