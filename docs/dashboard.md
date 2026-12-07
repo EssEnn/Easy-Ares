@@ -540,6 +540,30 @@ this machine and Ares build use these instead of the estimate; one marked
 **other machine or build** is not used here. **Forget** drops one that no
 longer holds, for example after the desktop started taking more VRAM.
 
+## Tests
+
+**Tests** measures configurations and keeps the results to compare later
+(the full description is in [tests.md](tests.md)).
+
+- **New test run:** choose **Standard test** (the same fixed plan every
+  time, so runs compare across models, builds and dates) or **My own test**
+  (prompt sizes from 1K to 1M, repeats, cold or cold and warm, recall sizes
+  and depths, questions, sampling). Tick the tests you need: **Speed**,
+  **Several at once**, **Recall** and **Answers**. Load time and memory are
+  always recorded. Tick the configurations, give the run a name and press
+  **Start test run**. Ares stops serving while the run goes; a banner on
+  every page shows what it is doing, with **Cancel**.
+- **Runs:** every run is kept. Tick one to see its details, or several to
+  compare them. **Run again** fills the form with that run's plan,
+  **Rename** changes its name and notes, **Delete** removes it, and **Export
+  CSV** downloads the rows of the runs ticked.
+- **Comparison:** speeds with bars and their range (the best of each column
+  in bold), first token cold and warm, drafts accepted, load and memory; the
+  recall grid (✓ or ✗ per prompt size and depth, the reply on hover); the
+  answers side by side; **What differs** between the configurations
+  compared; and per configuration its build, peaks, notes, preset and
+  command line, and Ares log.
+
 ## Logs
 
 The Logs page streams Ares and Easy-Ares output. **Filter** keeps the lines

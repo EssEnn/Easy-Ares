@@ -111,7 +111,17 @@ settings** (or run `easy-ares tune <configuration> --goal speed` in a terminal).
 speed, and offers the best as a new configuration. Your configuration is not
 changed. Ares is put back afterwards.
 
-### 8. Optional: let an AI agent manage it
+### 8. Optional: measure and compare
+
+Open **Tests**, tick the configurations to compare and the tests you need
+(speed at prompt sizes from 1K to 1M tokens, several requests at once,
+recall of a fact hidden at 0 to 100 % of a long prompt, and answers to fixed
+questions), and press **Start test run**. Every run is kept, with each
+configuration as it was, its Ares build and the machine, so you can compare
+runs side by side later. Ares stops serving while a run goes and is put
+back afterwards. See [docs/tests.md](docs/tests.md).
+
+### 9. Optional: let an AI agent manage it
 
 `easy-ares mcp` is an MCP server, so an agent can check status, edit
 configurations and apply them. For Claude Code:
@@ -192,7 +202,7 @@ The [dashboard guide](docs/dashboard.md) explains every page and button.
 
 ```text
 ~/.config/easy-ares/easy-ares.toml   settings and configurations
-~/.config/easy-ares/state/           the Ares preset, history, trash, measurements, tuning reports
+~/.config/easy-ares/state/           the Ares preset, history, trash, measurements, tuning reports, test runs
 ~/.config/easy-ares/logs/            logs
 ~/.local/share/easy-ares/builds/     the kept Ares builds
 ```

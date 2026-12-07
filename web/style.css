@@ -562,3 +562,32 @@ body:not(.show-advanced) .advanced-card { display: none; }
   #config-savebar #dirty-note { flex: 1 1 0; min-width: 0; text-align: center; }
 }
 @media (max-width: 560px) { #config-savebar #dirty-note { display: none; } }
+
+/* Tests page */
+.test-checks { display: flex; flex-wrap: wrap; gap: 4px 18px; }
+.test-configs { display: grid; gap: 2px; max-height: 280px; overflow-y: auto; padding-right: 6px; }
+.test-configs .check { align-items: flex-start; min-height: 0; padding: 4px 0; }
+.test-configs .check input { margin-top: 3px; }
+.test-sampling { margin-top: 8px; flex-wrap: wrap; }
+.test-sampling label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.test-sampling input { width: 84px; }
+.test-table td { white-space: nowrap; }
+.test-table td:nth-child(2), .test-table td:last-child { white-space: normal; }
+.test-table td.best, .recall-table td.best { font-weight: 700; color: var(--ok-fg); }
+.test-bar { height: 5px; width: 90px; background: var(--surface-2); border-radius: 3px; overflow: hidden; margin-bottom: 3px; }
+.test-bar span { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+.test-table td.best .test-bar span { background: var(--accent-2); }
+.recall-table td, .recall-table th.center { text-align: center; }
+.recall-table td:first-child { text-align: left; }
+.recall-hit { color: var(--ok-fg); background: var(--ok-bg); font-weight: 700; }
+.recall-miss { color: var(--over-fg); background: var(--over-bg); font-weight: 700; }
+.recall-half { color: var(--tight-fg); background: var(--tight-bg); font-size: 12px; }
+.answer-group { margin: 10px 0; }
+.answer-group > summary { cursor: pointer; padding: 6px 0; }
+.answer-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 8px; }
+.answer { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--surface-2); min-width: 0; }
+.answer-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.answer-text { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; margin: 6px 0 0; max-height: 360px; overflow-y: auto; }
+.test-detail { border-top: 1px solid var(--border); padding: 8px 0; }
+.test-detail > summary { cursor: pointer; }
+.nowrap { white-space: nowrap; }

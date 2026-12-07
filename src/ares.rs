@@ -130,29 +130,40 @@ impl AresClient {
         Ok(())
     }
 
-    /// One fixed generation for measuring speed: the chat `messages`,
-    /// `temperature 0`, a reply of exactly `max_tokens` (`ignore_eos`). `cache_prompt` decides whether
-    /// the prompt may start from, and is kept in, the prompt cache. Returns
-    /// Ares' reply, whose `timings` hold the token counts and rates.
+    /// One fixed generation for measuring speed: the chat `messages`, the
+    /// `sampling` fields (`{"temperature": 0}` for greedy, `{}` for the
+    /// configuration's own), a reply of exactly `max_tokens` (`ignore_eos`).
+    /// `cache_prompt` decides whether the prompt may start from, and is kept
+    /// in, the prompt cache. Returns Ares' reply, whose `timings` hold the
+    /// token counts and rates.
     pub async fn benchmark(
         &self,
         model: &str,
         messages: &Value,
         max_tokens: u32,
         cache_prompt: bool,
+        sampling: &Value,
     ) -> Result<Value> {
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "ignore_eos": true,
+            "cache_prompt": cache_prompt,
+        });
+        merge(&mut body, sampling);
+        self.chat(&body).await
+    }
+
+    /// A non-streaming chat completion with `body` as given (model,
+    /// messages, sampling, `max_tokens`). Returns Ares' reply.
+    pub async fn chat(&self, body: &Value) -> Result<Value> {
+        let mut body = body.clone();
+        merge(&mut body, &serde_json::json!({ "stream": false }));
         let response = self
             .post("/v1/chat/completions")
-            .json(&serde_json::json!({
-                "model": model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": 0,
-                "ignore_eos": true,
-                "cache_prompt": cache_prompt,
-                "stream": false,
-            }))
-            .timeout(Duration::from_secs(1800))
+            .json(&body)
+            .timeout(Duration::from_secs(3600))
             .send()
             .await
             .context("calling Ares /v1/chat/completions")?;
@@ -342,6 +353,15 @@ pub fn detect_binaries(data: &FileData) -> Vec<String> {
     candidates.sort();
     candidates.dedup();
     candidates
+}
+
+/// Copies the fields of `extra` (an object) into `body`.
+fn merge(body: &mut Value, extra: &Value) {
+    if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            body.insert(key.clone(), value.clone());
+        }
+    }
 }
 
 #[cfg(test)]

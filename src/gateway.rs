@@ -220,7 +220,7 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
         let mut response = openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "tuning",
-            "Easy-Ares is tuning a model configuration; Ares is back when the job finishes",
+            "Easy-Ares is tuning or testing a model configuration; Ares is back when it finishes",
         );
         response.headers_mut().insert(
             axum::http::header::RETRY_AFTER,

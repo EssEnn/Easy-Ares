@@ -24,6 +24,7 @@ pub mod state;
 pub mod stats;
 pub mod store;
 pub mod supervisor;
+pub mod testbench;
 pub mod tune_cli;
 pub mod tuning;
 pub mod util;

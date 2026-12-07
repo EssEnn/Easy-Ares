@@ -417,12 +417,18 @@ async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
     };
     let cache_n = ((shared / 4) as u64).min(prompt_n - 1);
     if use_cache {
-        app.cached.lock().unwrap().insert(text);
+        app.cached.lock().unwrap().insert(text.clone());
     }
     app.requests.fetch_add(1, Ordering::Relaxed);
     app.prompt_tokens.fetch_add(5, Ordering::Relaxed);
     app.generated_tokens.fetch_add(4, Ordering::Relaxed);
     let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("fake");
+    // The test bench hides a vault code in long prompts and asks for it.
+    let reply = text
+        .split("vault code is ")
+        .nth(1)
+        .and_then(|rest| rest.split('.').next())
+        .map_or_else(|| "hello from fake ares".to_owned(), str::to_owned);
     if body.get("stream").and_then(|v| v.as_bool()) == Some(true) {
         let events = "data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"}}]}\n\n\
                       data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"from fake ares\"}}]}\n\n\
@@ -442,7 +448,7 @@ async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
         "model": model,
         "choices": [{
             "index": 0,
-            "message": { "role": "assistant", "content": "hello from fake ares" },
+            "message": { "role": "assistant", "content": reply },
             "finish_reason": "stop"
         }],
         "usage": { "prompt_tokens": prompt_n, "completion_tokens": 4, "total_tokens": prompt_n + 4 },

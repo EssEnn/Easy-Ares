@@ -692,6 +692,71 @@ fn tools() -> &'static [ToolSpec] {
             },
         },
         ToolSpec {
+            name: "start_test_run",
+            title: "Start a test run",
+            description: "Load configurations (any models, settings and Ares builds) one after another on an Ares of their own and run the tests chosen on each, keeping everything in a test run that can be compared later. Tests: speed (per prompt size, from 256 tokens to 1,048,576: reading speed and first token cold, the warm next turn, writing speed and drafts accepted, repeated with median and range), concurrent (parallel requests at once), recall (a fact hidden at depths 0 to 100 % of a long prompt, then asked for) and answers (fixed questions, replies kept). Load time, memory and GPU peaks are always recorded. kind standard (default) follows the fixed, versioned plan with temperature 0.6, top-p 0.95, top-k 20, seed 42; kind custom takes the plan fields. Prompt sizes a configuration's context cannot hold are left out for it, with a note. Stops Ares while it runs (clients get 503) and puts it back; set allow_downtime to true to confirm. Returns the run id at once; follow it with test_run.",
+            effect: Destructive,
+            input: || {
+                object(
+                    json!({
+                        "config_ids": { "type": "array", "items": { "type": "string" }, "description": "The configurations to test, in order (up to 16)." },
+                        "name": { "type": "string", "description": "A name for the run." },
+                        "notes": { "type": "string", "description": "Notes kept with the run." },
+                        "kind": { "type": "string", "enum": ["standard", "custom"], "description": "standard (default): the fixed plan, comparable across runs; custom: the fields below." },
+                        "tests": { "type": "object", "properties": { "speed": { "type": "boolean" }, "concurrent": { "type": "boolean" }, "recall": { "type": "boolean" }, "answers": { "type": "boolean" } }, "description": "Which tests to run; all by default. A test left out of the object is not run." },
+                        "prompt_sizes": { "type": "array", "items": { "type": "integer" }, "description": "Custom: prompt tokens for the speed test, 256 to 1048576 (default 4096, 16384)." },
+                        "reply_tokens": { "type": "integer", "description": "Custom: tokens each timed reply writes (default 256)." },
+                        "repeats": { "type": "integer", "description": "Custom: timed repeats per size, 1 to 10 (default 3)." },
+                        "long_repeats": { "type": "integer", "description": "Custom: repeats for sizes over 131072 tokens (default 1)." },
+                        "warm": { "type": "boolean", "description": "Custom: also time the next turn from the prompt cache (default true)." },
+                        "recall_sizes": { "type": "array", "items": { "type": "integer" }, "description": "Custom: prompt tokens for the recall test (default 16384)." },
+                        "recall_depths": { "type": "array", "items": { "type": "integer" }, "description": "Custom: per cent of the prompt before the hidden fact (default 0, 25, 50, 75, 100)." },
+                        "questions": { "type": "array", "items": { "type": "string" }, "description": "Custom: the answer test's questions." },
+                        "sampling": { "type": "object", "description": "Custom: {\"mode\": \"fixed\", \"temperature\": 0.6, \"top_p\": 0.95, \"top_k\": 20, \"seed\": 42}, {\"mode\": \"config\"} for each configuration's own, or {\"mode\": \"greedy\"}." },
+                        "allow_downtime": { "type": "boolean", "description": "Must be true: Ares is stopped while the run goes." },
+                        "load_timeout_seconds": { "type": "integer", "description": "Longest wait for one load (default 900)." }
+                    }),
+                    &["config_ids", "allow_downtime"],
+                )
+            },
+        },
+        ToolSpec {
+            name: "test_run",
+            title: "Test run",
+            description: "One test run in full: its plan, the machine, and per configuration its settings as they were, preset, Ares build, load, memory, GPU peaks and every measurement, recall result and answer. With no id, the list of runs and the one running.",
+            effect: Read,
+            input: || {
+                object(
+                    json!({ "id": { "type": "string", "description": "A run id from start_test_run; leave out for the list." } }),
+                    &[],
+                )
+            },
+        },
+        ToolSpec {
+            name: "compare_test_runs",
+            title: "Compare test runs",
+            description: "Rows of one or more test runs side by side (a configuration at one prompt size per row: reading and writing speed with their range, first token cold and warm, drafts accepted, load time, VRAM, RAM, recall found), the settings and environments that differ between them, and warnings when the runs followed different plans, sampling or machines.",
+            effect: Read,
+            input: || {
+                object(
+                    json!({ "runs": { "type": "array", "items": { "type": "string" }, "description": "Run ids." } }),
+                    &["runs"],
+                )
+            },
+        },
+        ToolSpec {
+            name: "cancel_test_run",
+            title: "Cancel a test run",
+            description: "Stop a running test run after its current step; what was measured is kept and Ares is put back.",
+            effect: Write,
+            input: || {
+                object(
+                    json!({ "id": { "type": "string", "description": "The running run's id." } }),
+                    &["id"],
+                )
+            },
+        },
+        ToolSpec {
             name: "start_ares",
             title: "Start Ares",
             description: "Start Ares with the applied preset.",
@@ -1049,6 +1114,32 @@ impl McpServer {
                         .await
                 }
                 _ => Err("job must be a tuning job id".into()),
+            },
+            "start_test_run" => client.post("/tests", Value::Object(args.clone())).await,
+            "test_run" => match args.get("id").and_then(Value::as_str) {
+                Some(id) if crate::util::valid_id(id) => client.get(&format!("/tests/{id}")).await,
+                Some(_) => Err("id must be a run id from start_test_run".into()),
+                None => client.get("/tests").await,
+            },
+            "compare_test_runs" => {
+                let ids: Vec<&str> = args
+                    .get("runs")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                if ids.is_empty() || !ids.iter().all(|id| crate::util::valid_id(id)) {
+                    Err("runs must be run ids from start_test_run".into())
+                } else {
+                    client
+                        .get(&format!("/tests/compare?runs={}", ids.join(",")))
+                        .await
+                }
+            }
+            "cancel_test_run" => match args.get("id").and_then(Value::as_str) {
+                Some(id) if crate::util::valid_id(id) => {
+                    client.post(&format!("/tests/{id}/cancel"), json!({})).await
+                }
+                _ => Err("id must be the running run's id".into()),
             },
             "cancel_tuning" => match args.get("id").and_then(Value::as_str) {
                 Some(id) if crate::util::valid_id(id) => {

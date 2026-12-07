@@ -110,6 +110,7 @@ only used for that check here, never as a build step).
 | Sampling templates | `src/sampling.rs` |
 | Revisions, trash, earlier applies | `src/history.rs` |
 | Tuning jobs, benchmark, heat safeguard | `src/tuning.rs` |
+| Test runs: speed, several at once, recall, answers; kept and compared | `src/testbench.rs` |
 | Auto-tune search, ranking, measured profiles | `src/search.rs` |
 | Dashboard | `web/index.html`, `web/app.js`, `web/style.css` (embedded by `src/web.rs`) |
 | Fake Ares for tests | `src/bin/fake-ares.rs` |

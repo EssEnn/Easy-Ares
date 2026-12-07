@@ -82,6 +82,15 @@ pub fn router() -> Router<AppState> {
         .route("/tuning/jobs/{id}", get(get_tuning_job))
         .route("/tuning/jobs/{id}/cancel", post(cancel_tuning_job))
         .route("/tuning/jobs/{id}/configs", post(create_tuned_config))
+        .route("/tests", get(list_test_runs).post(start_test_run))
+        .route("/tests/compare", get(compare_test_runs))
+        .route(
+            "/tests/{id}",
+            get(get_test_run)
+                .patch(edit_test_run)
+                .delete(delete_test_run),
+        )
+        .route("/tests/{id}/cancel", post(cancel_test_run))
         .route("/ares/builds/{id}", put(edit_build).delete(delete_build))
         .route("/ares/builds/{id}/activate", post(activate_build))
         .route("/ares/builds/{id}/compat", get(build_compat))
@@ -222,6 +231,7 @@ async fn status(State(state): State<AppState>) -> Response {
         "active": data.active,
         "pending": data.pending(),
         "tuning": state.tuning.running().map(|j| json!({ "id": j.id, "stage": j.stage, "base_config_id": j.base_config_id })),
+        "testing": state.tests.running().map(|r| json!({ "id": r.id, "name": r.name, "stage": r.stage })),
         "configs": data.configs.len(),
         "favorites": data.configs.iter().filter(|c| c.favorite).count(),
         "applied_at": data.applied.as_ref().map(|a| a.at),
@@ -2886,7 +2896,7 @@ fn tuning_busy(state: &AppState) -> Option<Response> {
     state.tuning.busy().then(|| {
         json_error(
             StatusCode::CONFLICT,
-            "a tuning job is using Ares; wait for it or cancel it first",
+            "a tuning job or test run is using Ares; wait for it or cancel it first",
         )
     })
 }
@@ -3099,4 +3109,133 @@ async fn create_tuned_config(
         state.tuning.note_created(&state, &job.id, &id);
     }
     response
+}
+
+// ---------------------------------------------------------------------------
+// Test runs (docs/tests.md)
+
+async fn start_test_run(
+    State(state): State<AppState>,
+    Json(request): Json<crate::testbench::RunRequest>,
+) -> Response {
+    match crate::testbench::start(&state, request).await {
+        Ok(id) => (StatusCode::ACCEPTED, Json(json!({ "run_id": id }))).into_response(),
+        Err(error) => {
+            let message = format!("{error:#}");
+            let code = if message.contains("already running") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_error(code, &message)
+        }
+    }
+}
+
+async fn list_test_runs(State(state): State<AppState>) -> Response {
+    Json(json!({
+        "runs": state.tests.runs().iter().map(crate::testbench::Run::summary).collect::<Vec<_>>(),
+        "running": state.tests.running().map(|r| r.id),
+        "standard": crate::testbench::Plan::standard(crate::testbench::Tests::default()),
+    }))
+    .into_response()
+}
+
+async fn get_test_run(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.tests.run(&id) {
+        Some(run) => Json(run).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "test run not found"),
+    }
+}
+
+#[derive(Deserialize)]
+struct TestRunEdit {
+    name: Option<String>,
+    notes: Option<String>,
+}
+
+async fn edit_test_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(edit): Json<TestRunEdit>,
+) -> Response {
+    match state.tests.edit(&state, &id, edit.name, edit.notes) {
+        Ok(run) => Json(run.summary()).into_response(),
+        Err(error) if state.tests.run(&id).is_none() => {
+            json_error(StatusCode::NOT_FOUND, &format!("{error:#}"))
+        }
+        Err(error) => json_error(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+    }
+}
+
+async fn delete_test_run(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.tests.delete(&id) {
+        Ok(()) => Json(json!({ "success": true })).into_response(),
+        Err(error) if state.tests.run(&id).is_none() => {
+            json_error(StatusCode::NOT_FOUND, &format!("{error:#}"))
+        }
+        Err(error) => json_error(StatusCode::CONFLICT, &format!("{error:#}")),
+    }
+}
+
+async fn cancel_test_run(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if state.tests.cancel(&id) {
+        Json(json!({ "success": true, "note": "the run stops after the current step and puts Ares back" }))
+            .into_response()
+    } else {
+        json_error(StatusCode::CONFLICT, "that run is not running")
+    }
+}
+
+#[derive(Deserialize)]
+struct CompareQuery {
+    /// Run ids separated by commas.
+    runs: String,
+    /// `json` (the default) or `csv`.
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn compare_test_runs(
+    State(state): State<AppState>,
+    Query(query): Query<CompareQuery>,
+) -> Response {
+    let mut runs = Vec::new();
+    for id in query
+        .runs
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match state.tests.run(id) {
+            Some(run) => runs.push(run),
+            None => {
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    &format!("test run '{id}' does not exist"),
+                );
+            }
+        }
+    }
+    if runs.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "name at least one run in runs");
+    }
+    match query.format.as_deref() {
+        Some("csv") => (
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"easy-ares-tests.csv\"",
+                ),
+            ],
+            crate::testbench::compare_csv(&runs),
+        )
+            .into_response(),
+        None | Some("json") => Json(crate::testbench::compare(&runs)).into_response(),
+        Some(other) => json_error(
+            StatusCode::BAD_REQUEST,
+            &format!("format '{other}' is not known; use json or csv"),
+        ),
+    }
 }

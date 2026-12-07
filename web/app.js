@@ -170,6 +170,7 @@ const NAV_ICONS = {
   overview: svg('<path d="M3 12h4l3-8 4 16 3-8h4"></path>'),
   configs: svg('<path d="M4 6h16M4 12h16M4 18h10"></path>'),
   settings: svg('<circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"></path>'),
+  tests: svg('<path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3M7.5 14h9"></path>'),
   logs: svg('<path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5"></path>'),
 };
 
@@ -191,6 +192,7 @@ function shell() {
         <nav aria-label="Main">
           <a href="/" data-link data-nav="/">${NAV_ICONS.overview}Overview</a>
           <a href="/configs" data-link data-nav="/configs">${NAV_ICONS.configs}Configurations</a>
+          <a href="/tests" data-link data-nav="/tests">${NAV_ICONS.tests}Tests</a>
           <a href="/settings" data-link data-nav="/settings">${NAV_ICONS.settings}Settings</a>
           <a href="/logs" data-link data-nav="/logs">${NAV_ICONS.logs}Logs</a>
         </nav>
@@ -239,6 +241,7 @@ function setActiveNav() {
   const titles = {
     '/': ['Overview', 'Live state of Ares, the active configuration and your GPUs'],
     '/configs': ['Configurations', 'Each configuration is one model with its own settings'],
+    '/tests': ['Tests', 'Measure configurations, keep the results and compare them'],
     '/settings': ['Settings', 'Shared by every configuration, and Easy-Ares itself'],
     '/logs': ['Logs', 'Ares and Easy-Ares process output'],
     '/setup': ['Setup', 'Get Ares running'],
@@ -250,7 +253,7 @@ function setActiveNav() {
 }
 
 function navigate(path, push = true) {
-  if (!['/', '/configs', '/settings', '/logs', '/setup'].includes(path)) path = '/';
+  if (!['/', '/configs', '/tests', '/settings', '/logs', '/setup'].includes(path)) path = '/';
   if (push && location.pathname !== path) history.pushState({}, '', path);
   state.page = path;
   setActiveNav();
@@ -271,6 +274,13 @@ async function refreshAll() {
     state.status = await api('/_easy/api/v1/status');
     if (state.status.tuning && state.tuningJob?.status !== 'running') {
       state.tuningJob = { ...state.status.tuning, status: 'running', candidates: [] };
+    }
+    if (state.status.testing) {
+      const t = testsState();
+      if (t.current?.id !== state.status.testing.id || t.current?.status !== 'running') {
+        t.current = { ...state.status.testing, status: 'running', results: [] };
+        t.running = state.status.testing.id;
+      }
     }
     updateSideStatus();
     if (state.page === '/') await loadConfigs().catch(() => {});
@@ -303,15 +313,18 @@ function updateSideStatus() {
   if (version) version.textContent = `Easy-Ares ${state.bootstrap?.version || ''}`;
   const banner = $('#setup-banner');
   if (banner) {
-    if (state.bootstrap?.setup_required) {
+    // A run holding Ares comes first: clients are refused until it ends.
+    if (state.tuningJob?.status === 'running') {
+      banner.innerHTML = tuningBannerHtml(state.tuningJob);
+    } else if (state.tests?.current?.status === 'running') {
+      banner.innerHTML = testBannerHtml(state.tests.current);
+    } else if (state.bootstrap?.setup_required) {
       banner.innerHTML = `<div class="banner">
         <strong>Setup needed.</strong>
         ${!state.bootstrap.binary_found ? 'Ares binary was not found. Check <a href="/settings" data-link>Settings → Ares binary</a>.' : ''}
         ${!state.bootstrap.has_configs ? ' Create your first <a href="/configs" data-link>configuration</a>.' : ''}
         ${!state.bootstrap.has_applied ? ' Then press <em>Apply &amp; restart</em>.' : ''}
       </div>`;
-    } else if (state.tuningJob?.status === 'running') {
-      banner.innerHTML = tuningBannerHtml(state.tuningJob);
     } else if (state.newBuild && state.newBuild.id !== state.dismissedBuild) {
       banner.innerHTML = newBuildBannerHtml(state.newBuild);
     } else {
@@ -403,6 +416,8 @@ function connectEvents() {
       }
       updateSideStatus();
       renderTuning();
+    } else if (event.kind === 'tests') {
+      onTestEvent(event.data);
     } else if (event.kind === 'builds') {
       if (event.data.new_build) { state.newBuild = event.data.new_build; updateSideStatus(); }
       if (state.page === '/settings') loadBuilds();
@@ -496,6 +511,7 @@ function render() {
   updateSideStatus();
   if (state.page === '/') renderOverview();
   else if (state.page === '/configs') renderConfigsPage();
+  else if (state.page === '/tests') renderTestsPage();
   else if (state.page === '/settings') renderSettingsPage();
   else if (state.page === '/logs') renderLogsPage();
   else if (state.page === '/setup') renderSetupPage();
@@ -3443,7 +3459,7 @@ async function boot() {
   } catch {
     state.bootstrap = null;
   }
-  state.page = ['/', '/configs', '/settings', '/logs', '/setup'].includes(location.pathname) ? location.pathname : '/';
+  state.page = ['/', '/configs', '/tests', '/settings', '/logs', '/setup'].includes(location.pathname) ? location.pathname : '/';
   setActiveNav();
   try {
     state.status = await api('/_easy/api/v1/status');
@@ -3958,4 +3974,599 @@ async function labelBuild(id, current) {
     await api(`/_easy/api/v1/ares/builds/${encodeURIComponent(id)}`, { method: 'PUT', body: { label: label.trim() } });
     loadBuilds();
   } catch (error) { toast(error.message, 'error'); }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: test runs of chosen configurations, kept and compared
+// (`src/testbench.rs`, docs/tests.md)
+
+const TEST_SIZES = [1024, 4096, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
+const TEST_KINDS = {
+  speed: ['Speed', 'Reading, first token cold and warm, writing and drafts at each prompt size.'],
+  concurrent: ['Several at once', 'As many requests together as the configuration\'s parallel; left out when it is 1.'],
+  recall: ['Recall', 'A fact hidden at chosen depths of a long prompt, then asked for.'],
+  answers: ['Answers', 'Fixed questions; the replies are kept to read side by side.'],
+};
+
+function tokensLabel(n) {
+  if (n === null || n === undefined) return '';
+  if (n >= 1048576 && n % 1048576 === 0) return `${n / 1048576}M`;
+  if (n >= 1024 && n % 1024 === 0) return `${n / 1024}K`;
+  return Number(n).toLocaleString();
+}
+
+function num(value, digits = 0) {
+  if (value === null || value === undefined || Number.isNaN(value)) return '';
+  return Number(value).toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+function secs(s) {
+  if (s === null || s === undefined) return '';
+  return `${s < 10 ? s.toFixed(2) : s < 100 ? s.toFixed(1) : Math.round(s)} s`;
+}
+
+function testsState() {
+  if (!state.tests) {
+    state.tests = {
+      runs: [],
+      standard: null,
+      running: null,
+      current: null,
+      selected: new Set(),
+      full: new Map(),
+      compare: null,
+      form: {
+        kind: 'standard',
+        tests: { speed: true, concurrent: true, recall: true, answers: true },
+        configs: new Set(),
+        sizes: new Set([4096, 16384]),
+        recallSizes: new Set([16384]),
+      },
+    };
+  }
+  return state.tests;
+}
+
+async function renderTestsPage() {
+  const t = testsState();
+  const view = $('#view');
+  setPageActions('');
+  view.innerHTML = `<div class="page-stack">
+      <div id="tests-progress"></div>
+      <div class="card" id="tests-form-card"></div>
+      <div class="card" id="tests-runs"></div>
+      <div id="tests-compare"></div>
+    </div>`;
+  try {
+    await Promise.all([loadConfigs().catch(() => {}), loadTestRuns()]);
+  } catch (error) {
+    view.innerHTML = `<div class="error">${esc(error.message)}</div>`;
+    return;
+  }
+  renderTestForm();
+  renderTestProgress();
+  renderTestRuns();
+  if (t.selected.size) compareTestRuns();
+}
+
+async function loadTestRuns() {
+  const t = testsState();
+  const list = await api('/_easy/api/v1/tests');
+  t.runs = list.runs || [];
+  t.standard = list.standard;
+  t.running = list.running;
+  if (t.running && t.current?.id !== t.running) {
+    t.current = await api(`/_easy/api/v1/tests/${encodeURIComponent(t.running)}`).catch(() => null);
+  }
+  for (const id of [...t.selected]) if (!t.runs.some((r) => r.id === id)) t.selected.delete(id);
+}
+
+function sizeChips(set, name) {
+  return `<div class="chips" data-chips="${name}">${TEST_SIZES.map((n) => `<button type="button" class="chip ${set.has(n) ? 'on' : ''}" data-size="${n}" aria-pressed="${set.has(n)}">${tokensLabel(n)}</button>`).join('')}</div>`;
+}
+
+function standardSummary(plan) {
+  if (!plan) return '';
+  const s = plan.sampling || {};
+  return `<p class="muted small"><strong>${esc(plan.version)}:</strong>
+    speed at ${plan.prompt_sizes.map(tokensLabel).join(', ')} tokens (each only where the context holds it),
+    ${plan.reply_tokens}-token replies, ${plan.repeats} repeats (${plan.long_repeats} over 128K), cold and warm;
+    recall at ${plan.recall_sizes.map(tokensLabel).join(', ')} tokens, ${plan.recall_depths.join(', ')} % deep;
+    ${plan.questions.length} questions; sampling temperature ${s.temperature}, top-p ${s.top_p}, top-k ${s.top_k}, seed ${s.seed}.
+    The same plan every time, so runs compare across models, builds and days.</p>`;
+}
+
+function renderTestForm() {
+  const t = testsState();
+  const f = t.form;
+  const box = $('#tests-form-card');
+  if (!box) return;
+  const custom = f.kind === 'custom';
+  const configs = [...(state.configs || [])].sort((a, b) => a.id.localeCompare(b.id));
+  const sampling = f.sampling || 'fixed';
+  const questions = f.questions ?? (t.standard?.questions || []).join('\n');
+  box.innerHTML = `
+    <h2>New test run</h2>
+    <p class="group-note muted small">Loads each configuration you pick on an Ares of its own and runs the tests you pick. Ares stops serving while it runs (clients get "503, try again") and is put back afterwards. Load time and memory are always recorded.</p>
+    <div class="segmented" role="group" aria-label="Plan">
+      <button type="button" data-test-kind="standard" class="${custom ? '' : 'on'}">Standard test</button>
+      <button type="button" data-test-kind="custom" class="${custom ? 'on' : ''}">My own test</button>
+    </div>
+    ${custom ? '' : standardSummary(t.standard)}
+    <div class="form-grid">
+      ${field('Tests', `<div class="test-checks">${Object.entries(TEST_KINDS).map(([key, [label, tip]]) => `<label class="check" title="${esc(tip)}"><input type="checkbox" data-test="${key}" ${f.tests[key] ? 'checked' : ''}> ${esc(label)}</label>`).join('')}</div>`, 'Pick only what you need to check; each test takes time on every configuration.', Object.values(TEST_KINDS).map(([l, d]) => `${l}: ${d}`).join(' '))}
+      ${field('Configurations', configs.length ? `<div class="test-configs">${configs.map((c) => `<label class="check"><input type="checkbox" data-test-config="${esc(c.id)}" ${f.configs.has(c.id) ? 'checked' : ''}> <span><strong>${esc(c.name || c.id)}</strong> <span class="muted small">${esc(c.id)} · ${esc((c.model || '').split('/').pop())}${c.options?.context ? ` · ${tokensLabel(Number(c.options.context))} context` : ''}</span></span></label>`).join('')}</div>` : '<p class="muted">No configurations yet.</p>', 'Any saved configuration, any model or build; they are tested in this order.', '')}
+    </div>
+    ${custom ? `<div class="form-grid">
+      ${field('Prompt sizes', sizeChips(f.sizes, 'sizes'), 'Speed test prompt lengths in tokens.', 'A size larger than a configuration\'s context is left out for it, with a note; one up to 5 % larger is trimmed to fit (1M on a 1,048,576 context).')}
+      ${field('Reply tokens', `<input id="test-reply" type="number" min="16" max="4096" value="${esc(f.reply ?? 256)}">`, 'Tokens each timed reply writes.', '')}
+      ${field('Repeats', `<div class="input-row"><input id="test-repeats" type="number" min="1" max="10" value="${esc(f.repeats ?? 3)}"><span class="muted">over 128K:</span><input id="test-long-repeats" type="number" min="1" max="10" value="${esc(f.longRepeats ?? 1)}"></div>`, 'Times each size is timed; the middle value and the range are kept.', 'Long prompts take minutes each, so they have their own count.')}
+      ${field('Runs', `<select id="test-warm"><option value="true" ${f.warm !== false ? 'selected' : ''}>Cold and warm</option><option value="false" ${f.warm === false ? 'selected' : ''}>Cold only</option></select>`, 'Warm is the conversation\'s next turn, from the prompt cache.', '')}
+      ${field('Recall sizes', sizeChips(f.recallSizes, 'recall'), 'Prompt lengths the fact is hidden in.', 'Each size is read in full once per depth.')}
+      ${field('Recall depths', `<input id="test-depths" value="${esc(f.depths ?? '0, 25, 50, 75, 100')}">`, 'Per cent of the prompt before the fact: 0 is its start, 100 its end.', '')}
+      ${field('Recall reply tokens', `<input id="test-recall-reply" type="number" min="16" max="16384" value="${esc(f.recallReply ?? 2048)}">`, 'Room for the answer, and for thinking on models that think first.', '')}
+      ${field('Sampling', `<select id="test-sampling"><option value="fixed" ${sampling === 'fixed' ? 'selected' : ''}>Fixed for every configuration</option><option value="config" ${sampling === 'config' ? 'selected' : ''}>Each configuration's own</option><option value="greedy" ${sampling === 'greedy' ? 'selected' : ''}>Greedy (temperature 0)</option></select>
+        ${sampling === 'fixed' ? `<div class="input-row test-sampling"><label>temp <input id="test-temp" type="number" step="0.05" min="0" max="2" value="${esc(f.temp ?? 0.6)}"></label><label>top-p <input id="test-top-p" type="number" step="0.01" min="0" max="1" value="${esc(f.topP ?? 0.95)}"></label><label>top-k <input id="test-top-k" type="number" min="0" value="${esc(f.topK ?? 20)}"></label><label>seed <input id="test-seed" type="number" min="0" value="${esc(f.seed ?? 42)}"></label></div>` : ''}`, 'Writing speed with a drafter depends on sampling.', 'Fixed compares models like for like; each configuration\'s own measures what you would get.')}
+      ${field('Questions', `<textarea id="test-questions" rows="5">${esc(questions)}</textarea>`, 'One question a line, for the answer test.', '')}
+    </div>` : ''}
+    <div class="form-grid">
+      ${field('Name', `<input id="test-name" value="${esc(f.name || '')}" placeholder="e.g. 35B: MTP on and off">`, 'Shown in the list of runs.', '')}
+      ${field('Notes', `<input id="test-notes" value="${esc(f.notes || '')}" placeholder="what you are checking">`, 'Kept with the run.', '')}
+    </div>
+    <div class="actions"><button type="button" id="start-test" class="primary" ${t.running ? 'disabled' : ''}>Start test run</button>
+      <span class="muted small" id="test-estimate"></span></div>`;
+  bindTestForm();
+}
+
+function readTestForm() {
+  const f = testsState().form;
+  const value = (id) => $(id)?.value;
+  if ($('#test-name')) f.name = value('#test-name');
+  if ($('#test-notes')) f.notes = value('#test-notes');
+  if ($('#test-reply')) {
+    f.reply = value('#test-reply');
+    f.repeats = value('#test-repeats');
+    f.longRepeats = value('#test-long-repeats');
+    f.warm = value('#test-warm') !== 'false';
+    f.depths = value('#test-depths');
+    f.recallReply = value('#test-recall-reply');
+    f.sampling = value('#test-sampling');
+    f.questions = value('#test-questions');
+    if ($('#test-temp')) {
+      f.temp = value('#test-temp');
+      f.topP = value('#test-top-p');
+      f.topK = value('#test-top-k');
+      f.seed = value('#test-seed');
+    }
+  }
+  return f;
+}
+
+function bindTestForm() {
+  const t = testsState();
+  const f = t.form;
+  $$('[data-test-kind]').forEach((b) => b.addEventListener('click', () => { readTestForm(); f.kind = b.dataset.testKind; renderTestForm(); }));
+  $$('[data-test]').forEach((c) => c.addEventListener('change', () => { f.tests[c.dataset.test] = c.checked; }));
+  $$('[data-test-config]').forEach((c) => c.addEventListener('change', () => {
+    if (c.checked) f.configs.add(c.dataset.testConfig); else f.configs.delete(c.dataset.testConfig);
+  }));
+  $$('[data-chips]').forEach((group) => {
+    const set = group.dataset.chips === 'sizes' ? f.sizes : f.recallSizes;
+    $$('[data-size]', group).forEach((b) => b.addEventListener('click', () => {
+      const n = Number(b.dataset.size);
+      if (set.has(n)) set.delete(n); else set.add(n);
+      b.classList.toggle('on', set.has(n));
+      b.setAttribute('aria-pressed', set.has(n));
+    }));
+  });
+  $('#test-sampling')?.addEventListener('change', () => { readTestForm(); renderTestForm(); });
+  $('#start-test')?.addEventListener('click', startTestRun);
+}
+
+function testRequest() {
+  const f = readTestForm();
+  const configs = [...(state.configs || [])].map((c) => c.id).filter((id) => f.configs.has(id));
+  if (!configs.length) throw new Error('Pick at least one configuration.');
+  if (!Object.values(f.tests).some(Boolean) && !confirm('No test is ticked: only load each configuration and record its load time and memory?')) return null;
+  const body = {
+    config_ids: configs,
+    allow_downtime: true,
+    kind: f.kind,
+    tests: { ...f.tests },
+    name: f.name || undefined,
+    notes: f.notes || undefined,
+  };
+  if (f.kind === 'custom') {
+    const n = (v, d) => (v === undefined || v === '' ? d : Number(v));
+    if (f.tests.speed && !f.sizes.size) throw new Error('Pick at least one prompt size.');
+    if (f.tests.recall && !f.recallSizes.size) throw new Error('Pick at least one recall size.');
+    const depths = String(f.depths ?? '0, 25, 50, 75, 100').split(',').map((s) => s.trim()).filter(Boolean).map(Number);
+    if (depths.some((d) => !Number.isInteger(d) || d < 0 || d > 100)) throw new Error('Recall depths are whole per cents from 0 to 100.');
+    Object.assign(body, {
+      prompt_sizes: [...f.sizes].sort((a, b) => a - b),
+      reply_tokens: n(f.reply, 256),
+      repeats: n(f.repeats, 3),
+      long_repeats: n(f.longRepeats, 1),
+      warm: f.warm !== false,
+      recall_sizes: [...f.recallSizes].sort((a, b) => a - b),
+      recall_depths: depths,
+      recall_reply_tokens: n(f.recallReply, 2048),
+      questions: String(f.questions ?? '').split('\n').map((q) => q.trim()).filter(Boolean),
+      sampling: (f.sampling || 'fixed') === 'fixed'
+        ? { mode: 'fixed', temperature: n(f.temp, 0.6), top_p: n(f.topP, 0.95), top_k: n(f.topK, 20), seed: n(f.seed, 42) }
+        : { mode: f.sampling },
+    });
+  }
+  return body;
+}
+
+async function startTestRun() {
+  const t = testsState();
+  let body;
+  try { body = testRequest(); } catch (error) { toast(error.message, 'error'); return; }
+  if (!body) return;
+  const long = (body.kind === 'standard' ? t.standard?.prompt_sizes || [] : body.prompt_sizes || []).some((n) => n > 131072);
+  const question = `Test ${body.config_ids.length === 1 ? `"${body.config_ids[0]}"` : `${body.config_ids.length} configurations`}? Ares stops serving while this runs (clients get "503, try again") and is put back afterwards. Each load takes a minute or more${long && (body.tests.speed || body.tests.recall) ? '; prompts over 128K tokens take several minutes each' : ''}.`;
+  if (!confirm(question)) return;
+  try {
+    const { run_id: id } = await api('/_easy/api/v1/tests', { method: 'POST', body });
+    t.running = id;
+    t.current = await api(`/_easy/api/v1/tests/${encodeURIComponent(id)}`);
+    renderTestProgress();
+    renderTestForm();
+    updateSideStatus();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function cancelTestRun() {
+  const run = testsState().current;
+  if (!run) return;
+  try {
+    await api(`/_easy/api/v1/tests/${encodeURIComponent(run.id)}/cancel`, { method: 'POST', body: {} });
+    toast('Stopping after the current step; what was measured is kept and Ares is put back.');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+function renderTestProgress() {
+  const box = $('#tests-progress');
+  if (!box) return;
+  const run = testsState().current;
+  if (!run || run.status !== 'running') { box.innerHTML = ''; return; }
+  box.innerHTML = `<div class="card">
+    <div class="tuning-head"><strong>Running: ${esc(run.name)}</strong> <span class="muted small">${esc(run.stage || '')}</span>
+      <button type="button" id="cancel-test" class="small ghost danger">Cancel</button></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Configuration</th><th>Status</th><th>Now</th><th>Load</th><th>Measured</th></tr></thead>
+      <tbody>${(run.results || []).map((r) => `<tr>
+        <td><strong>${esc(r.config_name || r.config_id)}</strong><br><span class="muted small">${esc(r.config_id)}</span></td>
+        <td><span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span></td>
+        <td class="small">${esc(r.stage || '')}</td>
+        <td>${r.load_seconds ? `${r.load_seconds.toFixed(0)} s` : ''}</td>
+        <td class="small">${[
+          r.speed?.length ? `${r.speed.length} size${r.speed.length === 1 ? '' : 's'}` : '',
+          r.concurrent ? 'together' : '',
+          r.recall?.length ? `recall ${r.recall.filter((x) => x.found).length}/${r.recall.length}` : '',
+          r.answers?.length ? `${r.answers.length} answer${r.answers.length === 1 ? '' : 's'}` : '',
+          r.error ? `<span class="error">${esc(r.error)}</span>` : '',
+        ].filter(Boolean).join(' · ')}</td></tr>`).join('')}</tbody></table></div></div>`;
+  $('#cancel-test')?.addEventListener('click', cancelTestRun);
+}
+
+function testStatusClass(status) {
+  return { done: 'loaded', failed: 'failed', loading: 'loading', starting: 'starting', testing: 'loading', running: 'loading' }[status] || '';
+}
+
+function renderTestRuns() {
+  const t = testsState();
+  const box = $('#tests-runs');
+  if (!box) return;
+  if (!t.runs.length) {
+    box.innerHTML = '<h2>Runs</h2><p class="muted">No test runs yet. Every run is kept here until you delete it.</p>';
+    return;
+  }
+  const testsText = (tests) => Object.entries(TEST_KINDS).filter(([k]) => tests?.[k]).map(([, [l]]) => l).join(', ') || 'load only';
+  box.innerHTML = `<div class="card-head"><h2>Runs</h2>
+      <div class="actions"><button type="button" id="compare-runs" class="primary small" ${t.selected.size ? '' : 'disabled'}>Compare ${t.selected.size || ''}</button>
+      <button type="button" id="export-runs" class="ghost small" ${t.selected.size ? '' : 'disabled'}>Export CSV</button></div></div>
+    <p class="muted small">Tick runs to compare them; one run alone shows its details.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>Run</th><th>When</th><th>Plan</th><th>Configurations</th><th>Status</th><th></th></tr></thead>
+      <tbody>${t.runs.map((r) => `<tr>
+        <td><input type="checkbox" data-run-pick="${esc(r.id)}" ${t.selected.has(r.id) ? 'checked' : ''} aria-label="Select ${esc(r.name)}"></td>
+        <td><strong>${esc(r.name)}</strong>${r.notes ? `<br><span class="muted small">${esc(r.notes)}</span>` : ''}</td>
+        <td class="small">${esc(when(r.created_at))}</td>
+        <td class="small">${esc(r.version || 'own plan')}<br><span class="muted">${esc(testsText(r.tests))}</span></td>
+        <td class="small">${(r.configs || []).map((c) => `${esc(c.config_name || c.config_id)}${c.decode_tps ? ` <span class="muted">${num(c.decode_tps, 1)} tok/s</span>` : ''}${c.status !== 'done' ? ` <span class="tag ${c.status === 'failed' ? 'bad' : ''}">${esc(c.status)}</span>` : ''}`).join('<br>')}</td>
+        <td><span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span></td>
+        <td class="small nowrap"><button type="button" class="link-button" data-run-again="${esc(r.id)}">Run again</button> · <button type="button" class="link-button" data-run-edit="${esc(r.id)}">Rename</button> · <button type="button" class="link-button danger" data-run-delete="${esc(r.id)}" ${r.status === 'running' ? 'disabled' : ''}>Delete</button></td>
+      </tr>`).join('')}</tbody></table></div>`;
+  $$('[data-run-pick]', box).forEach((c) => c.addEventListener('change', () => {
+    if (c.checked) t.selected.add(c.dataset.runPick); else t.selected.delete(c.dataset.runPick);
+    renderTestRuns();
+    compareTestRuns();
+  }));
+  $('#compare-runs')?.addEventListener('click', compareTestRuns);
+  $('#export-runs')?.addEventListener('click', exportTestRuns);
+  $$('[data-run-again]', box).forEach((b) => b.addEventListener('click', () => runAgain(b.dataset.runAgain)));
+  $$('[data-run-edit]', box).forEach((b) => b.addEventListener('click', () => editTestRun(b.dataset.runEdit)));
+  $$('[data-run-delete]', box).forEach((b) => b.addEventListener('click', () => deleteTestRun(b.dataset.runDelete)));
+}
+
+async function fullRun(id) {
+  const t = testsState();
+  const cached = t.full.get(id);
+  if (cached && cached.status !== 'running') return cached;
+  const run = await api(`/_easy/api/v1/tests/${encodeURIComponent(id)}`);
+  t.full.set(id, run);
+  return run;
+}
+
+async function runAgain(id) {
+  const t = testsState();
+  try {
+    const run = await fullRun(id);
+    const p = run.plan;
+    const f = t.form;
+    f.kind = p.kind;
+    f.tests = { ...p.tests };
+    f.configs = new Set(run.results.map((r) => r.config_id));
+    f.sizes = new Set(p.prompt_sizes);
+    f.recallSizes = new Set(p.recall_sizes);
+    Object.assign(f, {
+      reply: p.reply_tokens, repeats: p.repeats, longRepeats: p.long_repeats, warm: p.warm,
+      depths: p.recall_depths.join(', '), recallReply: p.recall_reply_tokens,
+      questions: p.questions.join('\n'), sampling: p.sampling.mode,
+      temp: p.sampling.temperature, topP: p.sampling.top_p, topK: p.sampling.top_k, seed: p.sampling.seed,
+      name: `${run.name} (again)`, notes: run.notes,
+    });
+    renderTestForm();
+    $('#tests-form-card')?.scrollIntoView({ behavior: 'smooth' });
+    const missing = run.results.filter((r) => !(state.configs || []).some((c) => c.id === r.config_id));
+    if (missing.length) toast(`No longer saved: ${missing.map((r) => r.config_id).join(', ')}`, 'error');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function editTestRun(id) {
+  const t = testsState();
+  const run = t.runs.find((r) => r.id === id);
+  if (!run) return;
+  const name = prompt('Name of the run', run.name);
+  if (name === null) return;
+  const notes = prompt('Notes', run.notes || '');
+  if (notes === null) return;
+  try {
+    await api(`/_easy/api/v1/tests/${encodeURIComponent(id)}`, { method: 'PATCH', body: { name, notes } });
+    t.full.delete(id);
+    await loadTestRuns();
+    renderTestRuns();
+    if (t.selected.has(id)) compareTestRuns();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function deleteTestRun(id) {
+  const t = testsState();
+  const run = t.runs.find((r) => r.id === id);
+  if (!confirm(`Delete the run "${run?.name || id}" and everything it measured? This cannot be undone.`)) return;
+  try {
+    await api(`/_easy/api/v1/tests/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    t.selected.delete(id);
+    t.full.delete(id);
+    await loadTestRuns();
+    renderTestRuns();
+    compareTestRuns();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function exportTestRuns() {
+  const t = testsState();
+  const ids = [...t.selected].join(',');
+  try {
+    const headers = state.token ? { Authorization: `Bearer ${state.token}` } : {};
+    const response = await fetch(`/_easy/api/v1/tests/compare?runs=${encodeURIComponent(ids)}&format=csv`, { headers });
+    if (!response.ok) throw new Error(`Export failed: ${response.status}`);
+    const blob = await response.blob();
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'easy-ares-tests.csv';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function compareTestRuns() {
+  const t = testsState();
+  const box = $('#tests-compare');
+  if (!box) return;
+  if (!t.selected.size) { box.innerHTML = ''; return; }
+  const ids = [...t.selected];
+  try {
+    const [compared, runs] = await Promise.all([
+      api(`/_easy/api/v1/tests/compare?runs=${encodeURIComponent(ids.join(','))}`),
+      Promise.all(ids.map(fullRun)),
+    ]);
+    box.innerHTML = compareHtml(compared, runs);
+  } catch (error) {
+    box.innerHTML = `<div class="card error">${esc(error.message)}</div>`;
+  }
+}
+
+// The best value of a column: highest for speeds, lowest for times.
+function bestOf(rows, key, low) {
+  const values = rows.map((r) => r[key]).filter((v) => typeof v === 'number');
+  if (values.length < 2) return null;
+  return low ? Math.min(...values) : Math.max(...values);
+}
+
+function compareHtml(compared, runs) {
+  const rows = compared.rows || [];
+  const many = runs.length > 1;
+  const maxOf = (key) => Math.max(0, ...rows.map((r) => r[key] || 0));
+  const scale = { reading_tps: maxOf('reading_high') || maxOf('reading_tps'), writing_tps: maxOf('writing_high') || maxOf('writing_tps') };
+  const best = {
+    reading_tps: bestOf(rows, 'reading_tps'), writing_tps: bestOf(rows, 'writing_tps'),
+    first_token: bestOf(rows, 'first_token', true), warm_first_token: bestOf(rows, 'warm_first_token', true),
+    load_seconds: bestOf(rows, 'load_seconds', true), together_tps: bestOf(rows, 'together_tps'),
+  };
+  const mark = (key, v) => (best[key] !== null && best[key] !== undefined && v === best[key] ? ' class="best"' : '');
+  const bar = (key, v, low, high) => (typeof v === 'number'
+    ? `<div class="test-bar"><span style="width:${Math.max(2, Math.round((100 * v) / (scale[key] || v)))}%"></span></div>${num(v, key === 'writing_tps' ? 1 : 0)}${typeof low === 'number' && typeof high === 'number' && high - low > 0.05 * v ? ` <span class="muted small">${num(low, key === 'writing_tps' ? 1 : 0)}–${num(high, key === 'writing_tps' ? 1 : 0)}</span>` : ''}`
+    : '');
+  const speedRows = rows.map((r) => `<tr>
+      ${many ? `<td class="small">${esc(r.run_name)}</td>` : ''}
+      <td><strong>${esc(r.config_name || r.config_id)}</strong><br><span class="muted small">${esc(r.model)}${r.build ? ` · ${esc(r.build)}` : ''}</span></td>
+      <td>${r.prompt_tokens ? tokensLabel(r.prompt_tokens) : '<span class="muted">—</span>'}</td>
+      <td${mark('reading_tps', r.reading_tps)}>${bar('reading_tps', r.reading_tps, r.reading_low, r.reading_high)}</td>
+      <td${mark('first_token', r.first_token)}>${secs(r.first_token)}</td>
+      <td${mark('warm_first_token', r.warm_first_token)}>${secs(r.warm_first_token)}</td>
+      <td${mark('writing_tps', r.writing_tps)}>${bar('writing_tps', r.writing_tps, r.writing_low, r.writing_high)}</td>
+      <td>${typeof r.drafts_accepted === 'number' ? `${Math.round(r.drafts_accepted * 100)} %` : ''}</td>
+      <td${mark('together_tps', r.together_tps)}>${typeof r.together_tps === 'number' ? `${num(r.together_tps, 1)} tok/s` : ''}</td>
+      <td${mark('load_seconds', r.load_seconds)}>${r.load_seconds ? `${num(r.load_seconds)} s` : ''}</td>
+      <td class="small">${r.vram_taken ? esc(bytes(r.vram_taken)) : ''}${r.ram_peak ? `<br><span class="muted">RAM ${esc(bytes(r.ram_peak))}</span>` : ''}</td>
+      <td>${typeof r.recall_total === 'number' ? `${r.recall_found}/${r.recall_total}` : ''}</td>
+      <td class="small">${r.status !== 'done' ? `<span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span> ` : ''}${r.error ? `<span class="error">${esc(r.error)}</span>` : ''}</td>
+    </tr>`).join('');
+  const results = runs.flatMap((run) => (run.results || []).map((r) => ({ run, r })));
+  const label = ({ run, r }) => `${esc(r.config_name || r.config_id)}${many ? `<br><span class="muted small">${esc(run.name)}</span>` : ''}`;
+  return `<div class="card">
+      <div class="card-head"><h2>${many ? `Comparing ${runs.length} runs` : esc(runs[0].name)}</h2></div>
+      ${(compared.warnings || []).map((w) => `<p class="banner warn small">${esc(w)}</p>`).join('')}
+      ${runs.map((run) => `<p class="muted small"><strong>${esc(run.name)}</strong>: ${esc(when(run.created_at))} · ${esc(run.plan.version || 'own plan')} · sampling ${esc(samplingText(run.plan.sampling))} · ${esc(machineText(run))}${run.vram_limit ? ` · VRAM limit ${esc(run.vram_limit)}` : ''}${run.notes ? ` · ${esc(run.notes)}` : ''}</p>`).join('')}
+      <div class="table-wrap"><table class="test-table">
+        <thead><tr>${many ? '<th>Run</th>' : ''}<th>Configuration</th><th>Prompt</th><th title="Prompt tokens read per second, cold (middle of the repeats, then the range)">Reading tok/s</th><th title="Time to the first token reading the whole prompt">First token</th><th title="The conversation's next turn, from the prompt cache">Warm</th><th title="Tokens written per second after the first (middle, then the range)">Writing tok/s</th><th>Drafts</th><th title="All parallel requests at once, their writing speeds added up">Together</th><th>Load</th><th title="VRAM Ares took, as it logged; most RAM the test Ares held">Memory</th><th title="Hidden facts found">Recall</th><th></th></tr></thead>
+        <tbody>${speedRows}</tbody></table></div>
+    </div>
+    ${recallHtml(results, label)}
+    ${answersHtml(results, label)}
+    ${differencesHtml(compared.differences, runs)}
+    ${detailsHtml(results, label)}`;
+}
+
+function samplingText(s) {
+  if (!s) return '';
+  if (s.mode === 'fixed') return `temperature ${s.temperature}, top-p ${s.top_p}, top-k ${s.top_k}, seed ${s.seed}`;
+  return s.mode === 'config' ? 'each configuration\'s own' : 'greedy';
+}
+
+function machineText(run) {
+  const gpu = (run.hardware?.gpus || []).map((g) => g.name).join(' + ');
+  const ram = run.hardware?.ram?.total;
+  return [gpu, ram ? `${bytes(ram)} RAM` : ''].filter(Boolean).join(', ') || 'machine unknown';
+}
+
+function recallHtml(results, label) {
+  const withRecall = results.filter(({ r }) => (r.recall || []).length);
+  if (!withRecall.length) return '';
+  const keys = [];
+  for (const { r } of withRecall) {
+    for (const x of r.recall) {
+      const key = `${x.target}@${x.depth}`;
+      if (!keys.some((k) => k.key === key)) keys.push({ key, target: x.target, depth: x.depth });
+    }
+  }
+  keys.sort((a, b) => a.target - b.target || a.depth - b.depth);
+  const cell = (x) => {
+    if (!x) return '<td class="muted">—</td>';
+    if (x.error) return `<td class="recall-miss" title="${esc(x.error)}">error</td>`;
+    const title = `Expected ${x.expected}; replied: ${x.reply || '(nothing)'}${x.prompt_seconds ? `; read in ${secs(x.prompt_seconds)}` : ''}`;
+    if (x.found) return `<td class="recall-hit" title="${esc(title)}">✓</td>`;
+    if (x.found_in_reasoning) return `<td class="recall-half" title="${esc(`Found only while thinking: the reply ran out of tokens or lost it. ${title}`)}">thinking</td>`;
+    return `<td class="recall-miss" title="${esc(title)}">✗</td>`;
+  };
+  return `<div class="card">
+    <h2>Recall</h2>
+    <p class="muted small">A code hidden at each depth of a prompt of each size, then asked for at the end. ✓ the reply named it, ✗ it did not; hover for the reply.</p>
+    <div class="table-wrap"><table class="recall-table">
+      <thead><tr><th></th>${keys.map((k) => `<th class="center">${tokensLabel(k.target)}<br><span class="muted">${k.depth} %</span></th>`).join('')}<th>Found</th></tr></thead>
+      <tbody>${withRecall.map((item) => `<tr><td>${label(item)}</td>${keys.map((k) => cell(item.r.recall.find((x) => x.target === k.target && x.depth === k.depth))).join('')}<td>${item.r.recall.filter((x) => x.found).length}/${item.r.recall.length}</td></tr>`).join('')}</tbody>
+    </table></div></div>`;
+}
+
+function answersHtml(results, label) {
+  const withAnswers = results.filter(({ r }) => (r.answers || []).length);
+  if (!withAnswers.length) return '';
+  const questions = [...new Set(withAnswers.flatMap(({ r }) => r.answers.map((a) => a.question)))];
+  return `<div class="card">
+    <h2>Answers</h2>
+    <p class="muted small">The same questions to each configuration; read them side by side. Thinking, where a model wrote any, is folded away.</p>
+    ${questions.map((q) => `<details class="answer-group" open><summary><strong>${esc(q)}</strong></summary>
+      <div class="answer-grid">${withAnswers.map((item) => {
+        const a = item.r.answers.find((x) => x.question === q);
+        if (!a) return '';
+        return `<div class="answer"><div class="answer-head">${label(item)}<span class="muted small">${a.generated ? `${a.generated} tokens` : ''}${a.decode_tps ? ` · ${num(a.decode_tps, 1)} tok/s` : ''}${a.finish_reason === 'length' ? ' · <span class="tag warn">cut off</span>' : ''}</span></div>
+          ${a.error ? `<p class="error small">${esc(a.error)}</p>` : ''}
+          ${a.reasoning ? `<details><summary class="muted small">Thinking</summary><pre class="answer-text muted">${esc(a.reasoning)}</pre></details>` : ''}
+          <pre class="answer-text">${esc(a.reply || '')}</pre></div>`;
+      }).join('')}</div></details>`).join('')}
+  </div>`;
+}
+
+function differencesHtml(diff, runs) {
+  if (!diff || !(diff.rows || []).length) return '';
+  const columns = diff.columns || [];
+  const many = runs.length > 1;
+  const show = (v) => (v === null || v === undefined ? '<span class="muted">default</span>' : esc(typeof v === 'object' ? JSON.stringify(v) : String(v)));
+  return `<div class="card">
+    <h2>What differs</h2>
+    <p class="muted small">Only the settings, builds and machines that are not the same for every configuration compared.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Setting</th>${columns.map((c) => `<th>${esc(c.config_id)}${many ? `<br><span class="muted small">${esc(c.run_name)}</span>` : ''}</th>`).join('')}</tr></thead>
+      <tbody>${diff.rows.map((row) => `<tr><td><code>${esc(row.key)}</code></td>${row.values.map((v) => `<td class="small">${show(v)}</td>`).join('')}</tr>`).join('')}</tbody>
+    </table></div></div>`;
+}
+
+function detailsHtml(results, label) {
+  return `<div class="card">
+    <h2>Details</h2>
+    ${results.map((item) => {
+      const r = item.r;
+      const m = r.measured || {};
+      const p = r.peaks || {};
+      return `<details class="test-detail"><summary>${label(item)} <span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span></summary>
+        <dl class="hardware-list">
+          <dt>Model</dt><dd>${esc(r.model)}${r.model_size ? ` (${esc(bytes(r.model_size))})` : ''}${r.quant ? ` · ${esc(r.quant)}` : ''}${r.architecture ? ` · ${esc(r.architecture)}` : ''}</dd>
+          <dt>Ares build</dt><dd>${r.build ? `${esc(r.build.version || r.build.commit || '')} <code>${esc((r.build.sha256 || '').slice(0, 16))}</code>` : ''}</dd>
+          <dt>Context</dt><dd>${r.context ? Number(r.context).toLocaleString() : ''}${r.parallel > 1 ? ` · ${r.parallel} in parallel` : ''}</dd>
+          <dt>Load</dt><dd>${r.load_seconds ? secs(r.load_seconds) : ''}${m.taken ? ` · Ares took ${esc(bytes(m.taken))} of VRAM` : ''}${r.vram_after_load ? ` · ${esc(bytes(r.vram_after_load))} in use after the load` : ''}${r.ram_after_load ? ` · ${esc(bytes(r.ram_after_load))} RAM` : ''}</dd>
+          <dt>Peaks</dt><dd>${[p.temperature ? `${num(p.temperature)} °C` : '', p.power_w ? `${num(p.power_w)} W` : '', p.vram_used ? `${esc(bytes(p.vram_used))} VRAM` : '', p.ares_ram ? `${esc(bytes(p.ares_ram))} RAM` : ''].filter(Boolean).join(' · ')}</dd>
+          ${r.concurrent ? `<dt>Together</dt><dd>${r.concurrent.completed}/${r.concurrent.requests} requests of ${tokensLabel(r.concurrent_tokens)} tokens: ${num(r.concurrent.delivered_tps, 1)} tok/s together, slowest first token ${secs(r.concurrent.slowest_first_token)}</dd>` : ''}
+        </dl>
+        ${(r.notes || []).map((n) => `<p class="muted small">${esc(n)}</p>`).join('')}
+        ${r.error ? `<p class="error small">${esc(r.error)}</p>` : ''}
+        <details><summary class="muted small">Preset and command line</summary><pre class="preview">${esc(r.preset || '')}\n\n${esc((r.args || []).join(' '))}</pre></details>
+        ${(r.log_tail || []).length ? `<details><summary class="muted small">Ares log</summary><pre class="preview">${esc(r.log_tail.join('\n'))}</pre></details>` : ''}
+      </details>`;
+    }).join('')}
+  </div>`;
+}
+
+function testBannerHtml(run) {
+  return `<div class="banner warn">
+    <span><strong>Test run "${esc(run.name || run.id)}":</strong> ${esc(run.stage || 'running')}. Clients get "503, try again" until it finishes; Ares is then put back.</span>
+    <a href="/tests" data-link class="button-link small">Open</a>
+    <button type="button" class="small ghost" id="banner-cancel-test">Cancel</button>
+  </div>`;
+}
+
+document.addEventListener('click', (event) => {
+  if (event.target?.id === 'banner-cancel-test') cancelTestRun();
+});
+
+function onTestEvent(run) {
+  const t = testsState();
+  const was = t.current?.id === run.id ? t.current.status : null;
+  t.current = run;
+  t.full.set(run.id, run);
+  if (run.status === 'running') t.running = run.id;
+  if (was === 'running' && run.status !== 'running') {
+    t.running = null;
+    toast(`Test run ${run.status}${run.error ? `: ${run.error}` : ''}`, run.status === 'done' ? 'success' : 'error');
+    refreshAll();
+    if (state.page === '/tests') {
+      t.selected.add(run.id);
+      loadTestRuns().then(() => { renderTestRuns(); renderTestForm(); compareTestRuns(); }).catch(() => {});
+    }
+  }
+  updateSideStatus();
+  if (state.page === '/tests') renderTestProgress();
 }
