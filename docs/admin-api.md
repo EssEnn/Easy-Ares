@@ -766,7 +766,7 @@ the tests asked for and keeps everything; see [tests.md](tests.md).
 | `PATCH` | `/tests/{id}` | `{"name", "notes"}`, either optional |
 | `DELETE` | `/tests/{id}` | deletes a finished run and its file; 409 while it runs |
 | `POST` | `/tests/{id}/cancel` | stops after the current step, keeps what was measured and puts Ares back |
-| `PUT` | `/tests/{id}/challenge/{config}/{attempt}` | your verdict on one coding-challenge attempt: `{"score": 0-5 or null, "works": {"seesaw": true, "pulley": false, ...}, "note"}`; the element keys are `seesaw`, `pulley`, `swing`, `trapdoor`, `finale`; 404 for an unknown run or attempt, 400 otherwise |
+| `PUT` | `/tests/{id}/challenge/{config}/{attempt}` | your verdict on one coding-challenge attempt: `{"score": 0-5 or null, "works": {"ramps": true, "seesaw": false, ...}, "note"}`; the element keys are `ramps`, `seesaw`, `string`, `trapdoor`, `finale`; 404 for an unknown run or attempt, 400 otherwise |
 | `GET` | `/tests/compare?runs=a,b&format=json\|csv` | `rows` (a configuration at one prompt size each), `differences` (settings and environments not the same for all) and `warnings`; `format=csv` gives the rows as a CSV download |
 
 Request (only `config_ids` and `allow_downtime` are needed; a `standard`

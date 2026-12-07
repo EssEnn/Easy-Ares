@@ -401,6 +401,7 @@ function connectEvents() {
       updateSideStatus();
       if (state.page === '/') renderOverviewLive();
       if (state.page === '/logs') updateStatusOnly();
+      if (state.page === '/tests') renderTestLive();
     } else if (event.kind === 'process') {
       if (state.stats) state.stats.process = event.data;
       if (state.status) state.status.process = event.data;
@@ -697,6 +698,13 @@ function tile(label, value, unit, note, side) {
 
 // Prompt reading speed of one request: the tokens not taken from the cache
 // over the time Ares spent reading them.
+// 30812 → "30.8K", for token counts in tiles.
+function tokensShort(n) {
+  if (n >= 1e6) return `${(n / 1048576).toFixed(n >= 1e7 ? 0 : 2)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(n >= 1e5 ? 0 : 1)}K`;
+  return String(n);
+}
+
 function prefillSpeed(r) {
   if (!r || !(r.prompt_ms > 0) || r.prompt_tokens == null) return null;
   const read = r.prompt_tokens - (r.cached_tokens || 0);
@@ -750,7 +758,10 @@ function speedTilesHtml(models, active, stats) {
     ${tile('First token', m.ttft_ms != null ? (m.ttft_ms / 1000).toFixed(2) : '—', 's',
       'time to the first token, recent requests',
       { heading: 'Reuse', value: pct(m.cache_hit_ratio), unit: '%', label: 'prompt taken from the cache' })}
-    ${tile('Requests', String(sum('sequences')), 'running', `${plural(slots, 'parallel slot')} · ${sum('requests_per_min').toFixed(1)} a minute`)}
+    ${tile('Context in use', m.context_used != null ? tokensShort(m.context_used) : '—',
+      m.context_room ? `of ${tokensShort(m.context_room)}` : '',
+      `${plural(slots, 'parallel slot')} · ${sum('requests_per_min').toFixed(1)} requests a minute`,
+      { heading: 'Requests', value: String(sum('sequences')), label: 'running' })}
   </section>`;
 }
 
@@ -3986,7 +3997,7 @@ const TEST_KINDS = {
   concurrent: ['Several at once', 'As many requests together as the configuration\'s parallel; left out when it is 1.'],
   recall: ['Recall', 'A fact hidden at chosen depths of a long prompt, then asked for.'],
   answers: ['Answers', 'Fixed questions; the replies are kept to read side by side.'],
-  challenge: ['Coding challenge', 'One HTML file of a 2D Rube Goldberg machine (see-saw, pulley, swing, trap door, finale); minutes per attempt; you watch and judge it.'],
+  challenge: ['Coding challenge', 'One HTML file of a 2D Rube Goldberg machine (three ramps, a see-saw pulling a string, a trap door, a finale); minutes per attempt; you watch and judge it.'],
 };
 
 function tokensLabel(n) {
@@ -4109,7 +4120,7 @@ function renderTestForm() {
       ${field('Sampling', `<select id="test-sampling"><option value="fixed" ${sampling === 'fixed' ? 'selected' : ''}>Fixed for every configuration</option><option value="config" ${sampling === 'config' ? 'selected' : ''}>Each configuration's own</option><option value="greedy" ${sampling === 'greedy' ? 'selected' : ''}>Greedy (temperature 0)</option></select>
         ${sampling === 'fixed' ? `<div class="input-row test-sampling"><label>temp <input id="test-temp" type="number" step="0.05" min="0" max="2" value="${esc(f.temp ?? 0.6)}"></label><label>top-p <input id="test-top-p" type="number" step="0.01" min="0" max="1" value="${esc(f.topP ?? 0.95)}"></label><label>top-k <input id="test-top-k" type="number" min="0" value="${esc(f.topK ?? 20)}"></label><label>seed <input id="test-seed" type="number" min="0" value="${esc(f.seed ?? 42)}"></label></div>` : ''}`, 'Writing speed with a drafter depends on sampling.', 'Fixed compares models like for like; each configuration\'s own measures what you would get.')}
       ${field('Questions', `<textarea id="test-questions" rows="5">${esc(questions)}</textarea>`, 'One question a line, for the answer test.', '')}
-      ${field('Coding challenge', `<div class="input-row"><input id="test-attempts" type="number" min="1" max="3" value="${esc(f.attempts ?? 1)}"><span class="muted">attempts, room</span><input id="test-room" type="number" min="4096" step="1024" placeholder="auto" value="${esc(f.room ?? '')}"><span class="muted">tokens</span></div>`, 'Attempts per configuration, and the tokens a reply may take with its thinking.', 'Auto is the larger of 32,768 tokens and a quarter of the context, cut to what the context holds.')}
+      ${field('Coding challenge', `<div class="input-row"><input id="test-attempts" type="number" min="1" max="3" value="${esc(f.attempts ?? 1)}"><span class="muted">attempts, room</span><input id="test-room" type="number" min="4096" step="1024" placeholder="auto" value="${esc(f.room ?? '')}"><span class="muted">tokens, thinking</span><select id="test-thinking">${[['', "model's own"], ['on', 'on'], ['off', 'off']].map(([v, l]) => `<option value="${v}" ${(f.thinking ?? '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`, 'Attempts per configuration, the tokens a reply may take with its thinking, and whether the model thinks first.', 'Auto is the larger of 32,768 tokens and a quarter of the context, cut to what the context holds.')}
     </div>` : ''}
     <div class="form-grid">
       ${field('Name', `<input id="test-name" value="${esc(f.name || '')}" placeholder="e.g. 35B: MTP on and off">`, 'Shown in the list of runs.', '')}
@@ -4136,6 +4147,7 @@ function readTestForm() {
     f.questions = value('#test-questions');
     f.attempts = value('#test-attempts');
     f.room = value('#test-room');
+    f.thinking = value('#test-thinking');
     if ($('#test-temp')) {
       f.temp = value('#test-temp');
       f.topP = value('#test-top-p');
@@ -4198,6 +4210,7 @@ function testRequest() {
       questions: String(f.questions ?? '').split('\n').map((q) => q.trim()).filter(Boolean),
       challenge_attempts: n(f.attempts, 1),
       challenge_tokens: f.room ? Number(f.room) : undefined,
+      challenge_thinking: f.thinking === 'on' ? true : f.thinking === 'off' ? false : undefined,
       sampling: (f.sampling || 'fixed') === 'fixed'
         ? { mode: 'fixed', temperature: n(f.temp, 0.6), top_p: n(f.topP, 0.95), top_k: n(f.topK, 20), seed: n(f.seed, 42) }
         : { mode: f.sampling },
@@ -4241,6 +4254,7 @@ function renderTestProgress() {
   box.innerHTML = `<div class="card">
     <div class="tuning-head"><strong>Running: ${esc(run.name)}</strong> <span class="muted small">${esc(run.stage || '')}</span>
       <button type="button" id="cancel-test" class="small ghost danger">Cancel</button></div>
+    <div id="test-live" class="mini-stats test-live">${testLiveHtml(run)}</div>
     <div class="table-wrap"><table>
       <thead><tr><th>Configuration</th><th>Status</th><th>Now</th><th>Load</th><th>Measured</th></tr></thead>
       <tbody>${(run.results || []).map((r) => `<tr>
@@ -4256,6 +4270,33 @@ function renderTestProgress() {
           r.error ? `<span class="error">${esc(r.error)}</span>` : '',
         ].filter(Boolean).join(' · ')}</td></tr>`).join('')}</tbody></table></div></div>`;
   $('#cancel-test')?.addEventListener('click', cancelTestRun);
+}
+
+// Live figures of a running test, from the test Ares the stats now follow.
+let testLiveReading = null;
+function testLiveHtml(run) {
+  const s = state.stats;
+  const live = s?.testing ? (s.models || []).find((m) => m.loaded) : null;
+  const elapsed = Math.max(0, Math.floor(Date.now() / 1000) - (run.created_at || 0));
+  const clock = `${Math.floor(elapsed / 3600) ? `${Math.floor(elapsed / 3600)}:` : ''}${String(Math.floor(elapsed / 60) % 60).padStart(Math.floor(elapsed / 3600) ? 2 : 1, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
+  if (live?.prompt_tokens_per_s > 0) testLiveReading = live.prompt_tokens_per_s;
+  const gpu = (s?.gpus || [])[0];
+  const cell = (label, value) => `<div><span class="muted small">${label}</span><strong>${value}</strong></div>`;
+  return [
+    cell('Running for', clock),
+    cell('Model', live ? esc(live.id) : 'loading…'),
+    cell('Reading', live && testLiveReading ? `${Math.round(testLiveReading).toLocaleString()} tok/s` : '—'),
+    cell('Writing', live ? `${(live.generated_tokens_per_s || 0).toFixed(1)} tok/s` : '—'),
+    cell('Written', live ? `${Number(live.generated_tokens_total || 0).toLocaleString()} tokens` : '—'),
+    cell('Context in use', live?.context_used != null ? `${tokensShort(live.context_used)} of ${tokensShort(live.context_room || 0)}` : '—'),
+    cell('GPU', gpu ? `${gpu.utilization != null ? `${gpu.utilization.toFixed(0)} %` : '—'} · ${gpu.temperature != null ? `${gpu.temperature.toFixed(0)} °C` : '—'} · ${gpu.power_w != null ? `${gpu.power_w.toFixed(0)} W` : '—'}` : '—'),
+  ].join('');
+}
+
+function renderTestLive() {
+  const box = $('#test-live');
+  const run = testsState().current;
+  if (box && run?.status === 'running') box.innerHTML = testLiveHtml(run);
 }
 
 function testStatusClass(status) {
@@ -4322,7 +4363,7 @@ async function runAgain(id) {
       reply: p.reply_tokens, repeats: p.repeats, longRepeats: p.long_repeats, warm: p.warm,
       depths: p.recall_depths.join(', '), recallReply: p.recall_reply_tokens,
       questions: p.questions.join('\n'), sampling: p.sampling.mode,
-      attempts: p.challenge_attempts || 1, room: p.challenge_tokens || '',
+      attempts: p.challenge_attempts || 1, room: p.challenge_tokens || '', thinking: p.challenge_thinking == null ? '' : p.challenge_thinking ? 'on' : 'off',
       temp: p.sampling.temperature, topP: p.sampling.top_p, topK: p.sampling.top_k, seed: p.sampling.seed,
       name: `${run.name} (again)`, notes: run.notes,
     });
@@ -4585,7 +4626,7 @@ function onTestEvent(run) {
 // (scripts only: no same origin, so it cannot reach the dashboard or its
 // token) with a CSP that blocks every network request.
 
-const CHALLENGE_ELEMENTS = [['seesaw', 'See-saw'], ['pulley', 'Pulley'], ['swing', 'Swing'], ['trapdoor', 'Trap door'], ['finale', 'Finale']];
+const CHALLENGE_ELEMENTS = [['ramps', 'Ramps'], ['seesaw', 'See-saw'], ['string', 'String and pulleys'], ['trapdoor', 'Trap door'], ['finale', 'Finale']];
 const CHALLENGE_CSP = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; media-src data: blob:">';
 const challengeFiles = new Map();
 
@@ -4614,13 +4655,15 @@ function challengeHtml(results, label) {
         !c.html ? '<span class="tag bad">no HTML</span>' : '',
         c.html && !c.complete ? '<span class="tag warn">incomplete</span>' : '',
         c.finish_reason === 'length' ? '<span class="tag warn">cut off</span>' : '',
+        c.from_thinking ? '<span class="tag warn" title="The reply had no file; this one was written while thinking and never handed over.">taken from thinking</span>' : '',
+        c.thinking === false ? '<span class="tag">thinking off</span>' : c.thinking === true ? '<span class="tag">thinking on</span>' : '',
       ].join(' ');
       return `<div class="challenge" data-key="${esc(key)}">
         <div class="answer-head"><span>${label(item)} <span class="muted small">attempt ${c.attempt}</span></span><span>${tags}</span></div>
         <div class="challenge-stage">${c.html ? '<button type="button" class="ghost" data-challenge-play>▶ Play</button>' : `<p class="muted small">${esc(c.error || 'The reply had no HTML file.')}</p>`}</div>
         <p class="muted small">${esc(facts)}</p>
         <div class="actions">${c.html ? '<button type="button" class="small ghost" data-challenge-play>Replay</button><button type="button" class="small ghost" data-challenge-big>Full size</button><button type="button" class="small ghost" data-challenge-save>Download</button>' : ''}
-          ${c.reasoning || c.reply ? `<details><summary class="muted small">Reply text</summary><pre class="answer-text muted">${esc([c.reasoning && `Thinking:\n${c.reasoning}`, c.reply].filter(Boolean).join('\n\n'))}</pre></details>` : ''}</div>
+          ${c.reasoning || c.reply ? `<details><summary class="muted small">Reply text</summary><pre class="answer-text muted">${esc([c.reasoning && `Thinking${c.reasoning.length > 20000 ? `, the last 20,000 of ${c.reasoning.length.toLocaleString()} characters (all of it is in the run's file)` : ''}:\n${c.reasoning.length > 20000 ? `…${c.reasoning.slice(-20000)}` : c.reasoning}`, c.reply].filter(Boolean).join('\n\n'))}</pre></details>` : ''}</div>
         <div class="challenge-verdict">
           <label>Score <select data-v-score><option value="">–</option>${[0, 1, 2, 3, 4, 5].map((s) => `<option ${v.score === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
           ${CHALLENGE_ELEMENTS.map(([k, l]) => `<label class="check"><input type="checkbox" data-v-works="${k}" ${v.works?.[k] ? 'checked' : ''}> ${l}</label>`).join('')}

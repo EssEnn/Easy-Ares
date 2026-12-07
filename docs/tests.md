@@ -30,7 +30,9 @@ several repeats with the median kept.
    starting Ares again, or leaving it stopped if it was stopped before.
 
 The run is saved to `state/tests/<run>.json` after every step and sent as
-a `tests` event, so the page shows progress live. A configuration that
+a `tests` event, so the page shows progress live. The live statistics (Overview
+and the running test: speeds, context in use, GPU) follow the test Ares
+while it runs. A configuration that
 fails to load is recorded as failed, with its error and log tail, and the
 run goes on to the next one. **Cancel** stops after the current step and
 keeps what was measured. The heat safeguard of Settings → Tuning stops a
@@ -67,13 +69,19 @@ as Settings has it.
 ## The coding challenge
 
 The challenge asks for one self-contained HTML file: a 2D side-view
-animation of a working Rube Goldberg machine with at least five elements,
-including a see-saw, a pulley, a swing, a trap door and a big finale of
-the model's choice, last. A ball rolling into the first element starts it,
-and each element must set off the next by visible contact, with simple
-physics computed every frame, no randomness, labels and a Replay button.
+animation of a working Rube Goldberg machine built in a set order: a ball
+starts at the top left and rolls down three ramps, right, left and right
+again, onto a see-saw; the see-saw pulls a string over pulleys that
+releases a second ball, which rolls down a ramp and through a trap door
+into a big finale of the model's choice. Each step must set off the next by
+visible contact, with simple physics computed every frame, no randomness,
+labels and a Replay button. [research/rube-goldberg-reference.html](research/rube-goldberg-reference.html)
+is a working example of that machine, about 270 lines.
+
+The elements you tick are ramps, see-saw, string and pulleys, trap door
+and finale.
 The full prompt is `CHALLENGE_PROMPT` in `src/testbench.rs`; its version,
-`rube-goldberg-v1`, is kept with every attempt and changes whenever the
+`rube-goldberg-v2`, is kept with every attempt and changes whenever the
 prompt does.
 
 - **Room:** each reply may use the larger of 32,768 tokens and a quarter of

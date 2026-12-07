@@ -67,7 +67,7 @@ The tiles below it:
 | **Generating** | Tokens written per second now and, on the right, the running request's average so far, or the last request's speed when none is running. Below: how many drafted tokens were accepted |
 | **Reading prompts** | Prompt tokens processed per second now and, on the right, the running or last request's reading speed (the tokens not taken from the cache over the time spent reading them). Below: that request's prompt tokens and how many were cached |
 | **First token** and **Reuse** | Time from a request to its first token over recent requests and, under **Reuse** on the right, the share of prompt tokens taken from the prompt cache instead of being read again |
-| **Requests** | Requests running now, the parallel slots and requests per minute |
+| **Context in use** and **Requests** | Tokens the running requests hold, of what the model's pages hold (its context times `parallel`; counted in whole pages of 128 tokens), and, under **Requests**, the requests running now, with the parallel slots and requests per minute |
 
 With two or more requests running, the right-hand figures are their combined
 average since the first of them was taken.
@@ -553,7 +553,9 @@ longer holds, for example after the desktop started taking more VRAM.
   challenge** (My own test also sets its attempts, 1 to 3, and token room). Load time and memory are
   always recorded. Tick the configurations, give the run a name and press
   **Start test run**. Ares stops serving while the run goes; a banner on
-  every page shows what it is doing, with **Cancel**.
+  every page shows what it is doing, with **Cancel**. While it runs, the page shows how long it has been going, the model
+  loaded, reading and writing speed, tokens written, context in use and the
+  GPU, live; the Overview's figures come from the test Ares too.
 - **Runs:** every run is kept. Tick one to see its details, or several to
   compare them. **Run again** fills the form with that run's plan,
   **Rename** changes its name and notes, **Delete** removes it, and **Export

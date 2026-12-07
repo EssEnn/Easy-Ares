@@ -270,6 +270,8 @@ tr:last-child td { border-bottom: 0; }
 .mini-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .mini-stats div { display: grid; gap: 2px; padding: 10px; border-radius: 10px; background: var(--surface-2); }
 .mini-stats strong { font-size: 18px; }
+.test-live { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); margin: 10px 0 12px; }
+.test-live strong { font-size: 16px; }
 .mini-stats.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .mini-stats.six { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
 .mini-stats strong.mono { font-size: 15px; }

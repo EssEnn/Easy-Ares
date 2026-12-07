@@ -48,14 +48,16 @@ pub const MAX_CONFIGS: usize = 16;
 /// The largest prompt size offered: 1,048,576 tokens.
 pub const MAX_PROMPT: u64 = 1 << 20;
 /// The coding challenge's version. Change it with `CHALLENGE_PROMPT`.
-pub const CHALLENGE_VERSION: &str = "rube-goldberg-v1";
+pub const CHALLENGE_VERSION: &str = "rube-goldberg-v2";
 /// The coding challenge: one HTML file, judged by the user.
-pub const CHALLENGE_PROMPT: &str = "Create a single, self-contained HTML file that shows a 2D side-view animation of a working Rube Goldberg machine.\n\nThe machine has at least five elements and must include all of these:\n- a see-saw\n- a pulley\n- a swing\n- a trap door\n- a big finale of your choice that is clearly the climax (for example fireworks, a bell with confetti, or a flag going up)\n\nYou may add more elements and put them in any order, but the finale comes last. Everything must link together into one chain: the machine starts with a ball rolling into the first element, and each element after that is set off by the one before it through visible contact (something falls on it, hits it, pulls it or rolls into it). Nothing else starts on a timer by itself.\n\nMotion:\n- Use simple physics computed every frame: gravity, speed, rolling, tipping, swinging and collisions between the moving parts. Do not use a fixed keyframe script.\n- The machine must actually work: every element sets off the next and the finale happens.\n- Use no randomness, so every replay is the same.\n\nRequirements:\n- Everything in one HTML file: inline CSS and JavaScript, no external libraries, images, fonts or network requests.\n- Draw on a canvas, seen from the side, scaled to fit the window.\n- The animation starts by itself when the page opens, and a Replay button starts it again from the beginning.\n- Label each element.\n\nReply with only the complete HTML file in one ```html code block, with no explanation before or after it.";
+pub const CHALLENGE_PROMPT: &str = "Create a single, self-contained HTML file that shows a 2D side-view animation of a working Rube Goldberg machine. Build it in exactly this order:\n\n1. A ball starts at the top left and rolls down a gentle ramp to the right.\n2. It drops onto a second ramp that slopes back to the left.\n3. It drops onto a third ramp that slopes to the right again.\n4. At the end of the third ramp it lands on one end of a see-saw, which tips.\n5. The see-saw pulls a string that runs over pulleys and releases a second ball held at the top of another ramp.\n6. The second ball rolls down that ramp onto a trap door, which opens under it, and the ball falls through.\n7. The falling ball sets off a big finale of your choice that is clearly the climax (for example fireworks, a bell with confetti, or a flag going up).\n\nEach step must be set off by the one before it through visible contact; nothing starts on a timer by itself. Once set off, the finale may play out on its own.\n\nMotion:\n- Use simple physics computed every frame: gravity, speed, rolling, tipping, swinging and collisions between the moving parts. Do not use a fixed keyframe script.\n- The machine must actually work: every step sets off the next and the finale happens.\n- Use no randomness, so every replay is the same.\n\nRequirements:\n- Everything in one HTML file: inline CSS and JavaScript, no external libraries, images, fonts or network requests.\n- Draw on a canvas, seen from the side, scaled to fit the window.\n- The animation starts by itself when the page opens, and a Replay button starts it again from the beginning.\n- Label each element.\n\nReply with only the complete HTML file in one ```html code block, with no explanation before or after it.";
 /// The elements the user ticks as working.
-pub const CHALLENGE_ELEMENTS: &[&str] = &["seesaw", "pulley", "swing", "trapdoor", "finale"];
+pub const CHALLENGE_ELEMENTS: &[&str] = &["ramps", "seesaw", "string", "trapdoor", "finale"];
 const LOG_TAIL_KEPT: usize = 40;
 /// Reply text kept per answer or recall reply, in characters.
 const REPLY_KEPT: usize = 6000;
+/// A challenge attempt's thinking kept, in bytes: all of a 256K-token reply.
+const CHALLENGE_THINKING_KEPT: usize = 2 << 20;
 /// A prompt size at most this much over the room a configuration has is
 /// trimmed to the room ("1M" on a 1,048,576-token context) instead of
 /// skipped.
@@ -212,6 +214,10 @@ pub struct RunRequest {
     /// Coding challenge reply room in tokens, thinking included.
     #[serde(default)]
     pub challenge_tokens: Option<u32>,
+    /// Coding challenge thinking: true on, false off, absent the model's
+    /// own (its chat template's `enable_thinking`).
+    #[serde(default)]
+    pub challenge_thinking: Option<bool>,
     #[serde(default)]
     pub sampling: Option<Sampling>,
     #[serde(default)]
@@ -250,6 +256,10 @@ pub struct Plan {
     pub challenge_tokens: Option<u32>,
     #[serde(default)]
     pub challenge_sampling: Option<Sampling>,
+    /// `enable_thinking` sent with the challenge; `None` leaves it to the
+    /// model.
+    #[serde(default)]
+    pub challenge_thinking: Option<bool>,
 }
 
 fn one() -> u32 {
@@ -280,6 +290,7 @@ impl Plan {
             challenge_tokens: None,
             // Code is written with the model's own recommended sampling.
             challenge_sampling: Some(Sampling::Config),
+            challenge_thinking: None,
         }
     }
 
@@ -341,6 +352,7 @@ impl Plan {
             }
             plan.challenge_attempts = attempts;
         }
+        plan.challenge_thinking = request.challenge_thinking;
         if let Some(room) = request.challenge_tokens {
             plan.challenge_tokens = Some(tokens(Some(room), "challenge_tokens", 4096, 262_144)?);
         }
@@ -1324,7 +1336,8 @@ async fn run_tests(
                     plan.challenge_attempts.max(1)
                 );
                 state.tests.put(state, run);
-                let result = challenge(client, &id, attempt, room, &fields).await;
+                let result =
+                    challenge(client, &id, attempt, room, &fields, plan.challenge_thinking).await;
                 run.results[index].challenge.push(result);
                 state.tests.put(state, run);
             }
@@ -1411,10 +1424,14 @@ fn message_text(reply: &Value, key: &str) -> String {
 }
 
 fn clip(text: &str) -> String {
-    if text.len() <= REPLY_KEPT {
+    clip_to(text, REPLY_KEPT)
+}
+
+fn clip_to(text: &str, kept: usize) -> String {
+    if text.len() <= kept {
         return text.to_owned();
     }
-    let mut end = REPLY_KEPT;
+    let mut end = kept;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -1521,6 +1538,12 @@ pub struct ChallengeResult {
     pub html: String,
     /// A closing `</html>`: the file was not cut off.
     pub complete: bool,
+    /// The file was found in the thinking, not the reply.
+    #[serde(default)]
+    pub from_thinking: bool,
+    /// `enable_thinking` as sent; `None` was the model's own.
+    #[serde(default)]
+    pub thinking: Option<bool>,
     /// The reply around the file and the thinking, cut to 6,000 characters.
     pub reply: String,
     pub reasoning: String,
@@ -1572,6 +1595,24 @@ pub fn extract_html(text: &str) -> Option<String> {
 /// The reply room for the challenge on a context: as asked, or the larger
 /// of 32,768 tokens and a quarter of the context; never more than the
 /// context holds beside the prompt.
+/// The HTML file of a challenge reply, whether it came from the thinking,
+/// and the reply with the file replaced by a marker.
+fn split_challenge_reply(content: &str, reasoning: &str) -> (String, bool, String) {
+    if let Some(html) = extract_html(content) {
+        let reply = content.replace(&html, "[the HTML file]").trim().to_owned();
+        return (html, false, reply);
+    }
+    // A model that drafts the file while thinking and never hands it over:
+    // keep it, marked, so it can still be watched.
+    let html = extract_html(reasoning);
+    let from_thinking = html.is_some();
+    (
+        html.unwrap_or_default(),
+        from_thinking,
+        content.trim().to_owned(),
+    )
+}
+
 fn challenge_room(asked: Option<u32>, context: u64) -> (u32, bool) {
     let wanted = asked.map_or_else(|| 32_768u64.max(context / 4), u64::from);
     let holds = context.saturating_sub(1024);
@@ -1584,6 +1625,7 @@ async fn challenge(
     attempt: u32,
     room: u32,
     sampling: &Value,
+    thinking: Option<bool>,
 ) -> ChallengeResult {
     let mut body = json!({
         "model": id,
@@ -1594,21 +1636,28 @@ async fn challenge(
     if let (Some(body), Some(fields)) = (body.as_object_mut(), sampling.as_object()) {
         body.extend(fields.clone());
     }
+    if let Some(on) = thinking {
+        body["chat_template_kwargs"] = json!({ "enable_thinking": on });
+    }
     let started = std::time::Instant::now();
     let mut result = ChallengeResult {
         attempt,
         version: CHALLENGE_VERSION.into(),
         room,
+        thinking,
         ..ChallengeResult::default()
     };
     match client.chat(&body).await {
         Ok(reply) => {
             let content = message_text(&reply, "content");
-            let html = extract_html(&content).unwrap_or_default();
+            let reasoning = message_text(&reply, "reasoning_content");
+            let (html, from_thinking, reply_text) = split_challenge_reply(&content, &reasoning);
             result.complete = html.to_ascii_lowercase().contains("</html>");
-            result.reply = clip(content.replace(&html, "[the HTML file]").trim());
+            result.reply = clip(&reply_text);
+            result.from_thinking = from_thinking;
             result.html = html;
-            result.reasoning = clip(message_text(&reply, "reasoning_content").trim());
+            // All of it: where a long attempt's tokens went is the point.
+            result.reasoning = clip_to(reasoning.trim(), CHALLENGE_THINKING_KEPT);
             result.finish_reason = reply
                 .pointer("/choices/0/finish_reason")
                 .and_then(Value::as_str)
@@ -2043,6 +2092,23 @@ mod tests {
         let cut = "```html\n<html><body><script>let a = 1;";
         assert_eq!(extract_html(cut).unwrap(), "<html><body><script>let a = 1;");
         assert!(extract_html("no file here").is_none());
+    }
+
+    #[test]
+    fn an_empty_reply_stays_empty_and_a_file_in_the_thinking_is_kept() {
+        let (html, from_thinking, reply) = split_challenge_reply("", "planning only");
+        assert_eq!(
+            (html.as_str(), from_thinking, reply.as_str()),
+            ("", false, "")
+        );
+        let thinking = "draft:\n```html\n<!DOCTYPE html><html><body></body></html>\n```";
+        let (html, from_thinking, reply) = split_challenge_reply("", thinking);
+        assert!(from_thinking && html.starts_with("<!DOCTYPE html>"));
+        assert_eq!(reply, "");
+        let (html, from_thinking, reply) =
+            split_challenge_reply("Here:\n```html\n<html></html>\n```", thinking);
+        assert_eq!((html.as_str(), from_thinking), ("<html></html>", false));
+        assert!(reply.contains("[the HTML file]"));
     }
 
     #[test]

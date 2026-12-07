@@ -857,6 +857,17 @@ impl TestAres {
                 }
             });
         }
+        let client = AresClient::from_settings(&data).at(&address);
+        let purpose = if state.tests.running().is_some() {
+            "test run"
+        } else {
+            "tuning job"
+        };
+        state.stats.set_side(crate::stats::SideAres {
+            client: client.clone(),
+            pid,
+            purpose: purpose.into(),
+        });
         Ok(Self {
             child,
             pid,
@@ -865,7 +876,7 @@ impl TestAres {
             recorder: LoadRecorder::default(),
             grace: data.ares.graceful_stop_seconds,
             id: config.id.clone(),
-            client: AresClient::from_settings(&data).at(&address),
+            client,
             measured: None,
             log_tail: Vec::new(),
             preset,
@@ -950,6 +961,7 @@ impl TestAres {
         if self.exited.is_none() {
             stop_child(&mut self.child, self.pid, self.grace).await;
         }
+        state.stats.clear_side(self.pid);
         wait_gpu_released(gpu_baseline).await;
         self.drain(state);
     }

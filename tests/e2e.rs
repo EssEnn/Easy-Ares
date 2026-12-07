@@ -2463,7 +2463,7 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
             .starts_with("<!DOCTYPE html>")
     );
     assert_eq!(attempts[0]["complete"], true);
-    assert_eq!(attempts[0]["version"], "rube-goldberg-v1");
+    assert_eq!(attempts[0]["version"], "rube-goldberg-v2");
     assert_eq!(attempts[1]["room"], 15360);
     assert!(
         run["results"][0]["notes"]
