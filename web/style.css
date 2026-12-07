@@ -337,7 +337,8 @@ button.tier:hover { border-color: var(--accent); }
 .option-head .reset-option { margin-left: auto; opacity: 0; }
 .option-row:hover .reset-option, .option-row:focus-within .reset-option, .option-head .reset-option:focus-visible { opacity: 1; }
 .option-control { display: flex; flex-direction: column; gap: 6px; }
-.option-summary { color: var(--muted); font-size: 12px; line-height: 1.4; }
+.quick-switch { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-top: 14px; }
+.quick-switch .chips { margin-left: 6px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { min-width: 48px; min-height: var(--control); padding: 0 12px; border-radius: 10px; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--muted); font-weight: 500; font-size: 13px; }
 .chip .muted { font-family: var(--mono); font-size: 12px; }
@@ -367,7 +368,7 @@ html[data-theme="dark"] .chip.on { color: #fff; }
 .fit-marker span { position: absolute; top: 1px; left: 7px; font-size: 11px; color: var(--warn); white-space: nowrap; }
 .fit-marker.flip span { left: auto; right: 7px; }
 .option-row.advanced .option-name::after { content: ""; }
-#config-fields:not(.show-advanced) .advanced:not(.set),
+#config-fields:not(.show-advanced) .advanced:not(.attention),
 #config-fields:not(.show-advanced) .option-group.only-advanced { display: none; }
 #config-fields.filtering .option-row.advanced:not(.filtered-out) { display: flex; }
 #config-fields.filtering .option-group.only-advanced:not(.filtered-out) { display: block; }
@@ -497,7 +498,6 @@ html[data-density="compact"] .topbar { padding-top: 14px; padding-bottom: 8px; }
 /* Recommended settings. */
 .tag.rec { color: var(--ok-fg); border-color: var(--ok-border); background: var(--ok-bg); }
 .tag.changed-tag { color: var(--tight-fg); border-color: var(--tight-border); background: var(--tight-bg); }
-.option-reason { color: var(--faint); font-size: 12px; line-height: 1.4; }
 .recommend-actions { margin-left: auto; display: inline-flex; flex-wrap: wrap; gap: 8px; }
 .recommend-notes p { margin: 2px 0; }
 #recommend-notes:empty { display: none; }
@@ -534,3 +534,31 @@ html[data-density="compact"] .topbar { padding-top: 14px; padding-bottom: 8px; }
 
 /* Models Ares cannot run, in the Model menu. */
 #model-select option.unsupported { color: var(--faint); }
+
+/* Tidy Everyday view: cards that only matter with advanced settings, and
+   groups whose everyday part is one control, two to a row. */
+body:not(.show-advanced) .advanced-card { display: none; }
+#options-root { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+#options-root > .option-group { grid-column: 1 / -1; }
+#config-fields:not(.show-advanced):not(.filtering) #options-root > .option-group.half { grid-column: auto; }
+@media (max-width: 820px) { #config-fields #options-root > .option-group.half { grid-column: 1 / -1; } }
+
+/* The slim memory strip, shown when the Memory fit panel drops below the
+   settings. */
+.memory-strip { display: none; }
+.strip-status { padding: 5px 12px; font-size: 13px; border-radius: 999px; min-height: 0; gap: 6px; cursor: pointer; }
+.strip-pool { display: flex; align-items: center; gap: 8px; flex: 1 1 180px; min-width: 150px; }
+.strip-pool .mem-bar { flex: 1; height: 10px; border-radius: 5px; }
+.strip-pool .budget-marker { top: -1px; bottom: -1px; }
+.strip-label { font-size: 12px; font-weight: 600; color: var(--muted); }
+.strip-pin { margin-left: auto; }
+@media (max-width: 1180px) {
+  .memory-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+  .savebar .memory-strip { flex-basis: 100%; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+  .editor-main > .memory-strip { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 14px; }
+}
+@media (max-width: 820px) { .savebar.pinned { position: sticky; bottom: 8px; } }
+@media (max-width: 1180px) {
+  #config-savebar #dirty-note { flex: 1 1 0; min-width: 0; text-align: center; }
+}
+@media (max-width: 560px) { #config-savebar #dirty-note { display: none; } }

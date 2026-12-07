@@ -20,6 +20,7 @@ const state = {
   configDraft: null,
   configIsNew: false,
   showAdvanced: readPref('easy-ares-show-advanced') === 'true',
+  memoryPinned: readPref('easy-ares-memory-pinned') !== 'false',
   selectedModel: '',
   selectedConfig: '',
   logs: [],
@@ -1290,7 +1291,7 @@ function configEditorHtml(config) {
     <div class="editor-main">
     ${hardwareCardHtml()}
     <section class="starting-points" aria-label="Starting points">
-      <div class="section-label"><h3>Starting points</h3><span class="muted small">Sets the context length; fine-tune below. The fit is for this GPU.</span></div>
+      <div class="section-label"><h3>Starting points</h3>${helpIcon('Sets the context length; fine-tune below. The fit is for this GPU.')}</div>
       <div id="tier-cards" class="tier-cards">${tierCardsHtml(config)}</div>
     </section>
     <div id="config-fields" class="${state.showAdvanced ? 'show-advanced' : ''}">
@@ -1299,7 +1300,6 @@ function configEditorHtml(config) {
         <button type="button" id="show-everyday" class="${state.showAdvanced ? '' : 'on'}" aria-pressed="${!state.showAdvanced}">Everyday</button>
         <button type="button" id="show-all" class="${state.showAdvanced ? 'on' : ''}" aria-pressed="${state.showAdvanced}">Everyday + advanced</button>
       </div>
-      <span id="advanced-summary" class="muted small">${esc(advancedSummary(config))}</span>
       <span class="recommend-actions">
         <button type="button" id="use-recommended" class="small" title="Work out the runtime settings that suit this machine and show what would change. Sampling and chat settings are left alone.">Recommended settings</button>
         ${config.recommended ? '<button type="button" id="reset-runtime" class="small ghost" title="Put every recommended setting back to its recommended value.">Reset runtime to recommended</button>' : ''}
@@ -1309,16 +1309,17 @@ function configEditorHtml(config) {
     <div class="card">
       <h2>Identity</h2>
       <div class="form-grid">
-        ${field('Config id', `<input id="cfg-id" value="${esc(config.id)}" ${state.configIsNew ? '' : 'readonly'}>`, 'The model name clients send in their requests.', 'Letters, digits, ".", "_" and "-". It cannot be changed once the configuration is created; duplicate the configuration to get a new id.')}
-        ${field('Display name', `<input id="cfg-name" value="${esc(config.name)}">`, 'A name for this dashboard only; clients never see it.', 'Takes effect when you save.')}
-        ${specField('model', `<input id="cfg-model" list="model-paths" value="${esc(config.model)}"><datalist id="model-paths">${modelPathOptions()}</datalist>`)}
-        ${field('Favorite', `<label class="check"><input id="cfg-favorite" type="checkbox" ${config.favorite ? 'checked' : ''}> Offer to clients</label>`, 'Favorites are the models clients see in /v1/models, once applied.', 'Only favorite configurations are listed in the public /v1/models. Takes effect when you save, without restarting Ares.')}
-        ${specField('aliases', `<input id="cfg-aliases" value="${esc((config.aliases || []).join(', '))}" placeholder="none">`, identityClass('aliases', config))}
-        ${specField('load-on-startup', `<select id="cfg-load-on-startup"><option value="false" ${!config.load_on_startup ? 'selected' : ''}>No</option><option value="true" ${config.load_on_startup ? 'selected' : ''}>Yes</option></select>`, identityClass('load-on-startup', config))}
-        ${specField('idle-unload', idleUnloadControl(config.idle_unload), identityClass('idle-unload', config))}
-        ${specField('exclusive_vram', `<input id="cfg-exclusive-vram" value="${esc(config.exclusive_vram || '')}" placeholder="none (server limit)">`, identityClass('exclusive_vram', config))}
-        ${field('Ares build', `<span id="cfg-build-box">${buildSelectHtml(config)}</span>`, 'The Ares build this configuration runs on.', 'A new configuration stays on the build it was made on; choose Follow Settings to move with the build chosen in Settings → Ares builds. Builds that have run before are kept there. Activating a configuration on another build restarts Ares on that build, with only the configurations that run on it.')}
-        ${state.configIsNew ? '' : field('Compatibility', '<div id="cfg-compat" class="compat-box muted small">Checking…</div>', 'Whether the build this configuration runs on can run it as saved.', 'Verified: it has loaded on that build. Not loaded yet: the build takes every option it uses. When Ares renamed or removed an option it uses, the changes are listed to accept one by one; each accepted set is a saved version that Undo reverses.', 'wide')}
+        ${tipSpecField('model', `<input id="cfg-model" list="model-paths" value="${esc(config.model)}"><datalist id="model-paths">${modelPathOptions()}</datalist>`)}
+        ${tipField('Display name', `<input id="cfg-name" value="${esc(config.name)}">`, 'A name for this dashboard only; clients never see it.', 'Takes effect when you save.')}
+        ${tipField('Favorite', `<label class="check"><input id="cfg-favorite" type="checkbox" ${config.favorite ? 'checked' : ''}> Offer to clients</label>`, 'Favorites are the models clients see in /v1/models, once applied.', 'Only favorite configurations are listed in the public /v1/models. Takes effect when you save, without restarting Ares.')}
+        ${switchFieldHtml(SWITCHES.Images)}
+        ${tipField('Config id', `<input id="cfg-id" value="${esc(config.id)}" ${state.configIsNew ? '' : 'readonly'}>`, 'The model name clients send in their requests.', 'Letters, digits, ".", "_" and "-". It cannot be changed once the configuration is created; duplicate the configuration to get a new id.', state.configIsNew ? '' : 'advanced')}
+        ${tipSpecField('aliases', `<input id="cfg-aliases" value="${esc((config.aliases || []).join(', '))}" placeholder="none">`, 'advanced')}
+        ${tipSpecField('load-on-startup', `<select id="cfg-load-on-startup"><option value="false" ${!config.load_on_startup ? 'selected' : ''}>No</option><option value="true" ${config.load_on_startup ? 'selected' : ''}>Yes</option></select>`, 'advanced')}
+        ${tipSpecField('idle-unload', idleUnloadControl(config.idle_unload), 'advanced')}
+        ${tipSpecField('exclusive_vram', `<input id="cfg-exclusive-vram" value="${esc(config.exclusive_vram || '')}" placeholder="none (server limit)">`, 'advanced')}
+        ${tipField('Ares build', `<span id="cfg-build-box">${buildSelectHtml(config)}</span>`, 'The Ares build this configuration runs on.', 'A new configuration stays on the build it was made on; choose Follow Settings to move with the build chosen in Settings → Ares builds. Builds that have run before are kept there. Activating a configuration on another build restarts Ares on that build, with only the configurations that run on it.', 'advanced')}
+        ${state.configIsNew ? '' : tipField('Compatibility', '<div id="cfg-compat" class="compat-box muted small">Checking…</div>', 'Whether the build this configuration runs on can run it as saved.', 'Verified: it has loaded on that build. Not loaded yet: the build takes every option it uses. When Ares renamed or removed an option it uses, the changes are listed to accept one by one; each accepted set is a saved version that Undo reverses.', 'wide advanced compat-field')}
       </div>
     </div>
     <div id="options-root">${optionsHtml(config)}</div>
@@ -1330,29 +1331,30 @@ function configEditorHtml(config) {
       <p class="muted small">Working out how much memory this configuration needs…</p>
     </aside>
     </div>
-    <div class="card">
+    <div class="card advanced-card">
       <details>
-        <summary><strong>Shared server settings</strong> <span class="muted small">shared by every configuration; change them in Settings</span></summary>
+        <summary><strong>Shared server settings</strong>${helpIcon('Shared by every configuration; change them in Settings.')}</summary>
         <div class="form-grid readonly-grid">
           ${serverOptionsHtml()}
         </div>
       </details>
     </div>
-    <div class="card">
+    <div class="card advanced-card">
       <details>
-        <summary><strong>What Ares receives</strong> <span class="muted small">the preset section and command line</span></summary>
+        <summary><strong>What Ares receives</strong>${helpIcon('The preset section and command line.')}</summary>
         <pre id="effective-preview" class="preview">Press Preview to see what Ares gets for the saved version of this configuration.</pre>
         <button id="preview-config" class="ghost">Preview</button>
       </details>
     </div>
-    <div class="card">
+    <div class="card advanced-card">
       <details id="history-card">
-        <summary><strong>History</strong> <span class="muted small">every saved version of this configuration; restore puts one back as a draft save</span></summary>
+        <summary><strong>History</strong>${helpIcon('Every saved version of this configuration; restore puts one back as a draft save.')}</summary>
         <div id="history-list" class="history-list"><p class="muted small">Open to load.</p></div>
       </details>
     </div>
     ${tuningCardHtml()}
-    <div class="savebar">
+    <div class="savebar" id="config-savebar">
+      <div id="memory-strip" class="memory-strip" aria-label="Memory fit" aria-live="polite"></div>
       <span class="draft-undo">
         <button type="button" id="draft-undo" class="small ghost" title="Undo the last change to this draft (Ctrl+Z)" disabled>Undo</button>
         <button type="button" id="draft-redo" class="small ghost" title="Redo (Ctrl+Shift+Z)" disabled>Redo</button>
@@ -1400,6 +1402,11 @@ function plural(count, word) {
   return `${count} ${word}${count === 1 ? '' : 's'}`;
 }
 
+// A "?" in a folding heading shows its tip without folding the section.
+document.addEventListener('click', (event) => {
+  if (event.target.closest('summary .help')) event.preventDefault();
+});
+
 // The "?" tooltip. It uses data-tip, not title, so the browser does not show
 // its own tooltip on top of the styled one.
 function helpIcon(text) {
@@ -1431,6 +1438,17 @@ function specTip(spec) {
 function specField(key, control, extraClass = '') {
   const spec = state.options.find((s) => s.key === key) || { key, label: key };
   return field(spec.label || key, control, spec.summary || '', specTip(spec), extraClass);
+}
+
+// The configuration editor keeps its descriptions in the tooltip, so the
+// page shows only labels and controls.
+function tipField(label, control, summary = '', tip = '', extraClass = '') {
+  return field(label, control, '', [summary, takesEffect(tip) || tip].filter(Boolean).join('\n\n'), extraClass);
+}
+
+function tipSpecField(key, control, extraClass = '') {
+  const spec = state.options.find((s) => s.key === key) || { key, label: key };
+  return tipField(spec.label || key, control, spec.summary || '', specTip(spec), extraClass);
 }
 
 // ---------------------------------------------------------------------------
@@ -1512,11 +1530,13 @@ async function runEstimate() {
     if (seq !== estimateSeq) return;
     state.estimate = estimate;
     panel.innerHTML = memoryPanelHtml(estimate);
+    renderMemoryStrip();
     updateContextFit(estimate);
     const tiers = $('#tier-cards');
     if (tiers) tiers.innerHTML = tierCardsHtml();
     $('#use-max-context')?.addEventListener('click', () => setContextValue(estimate.context.max_fit));
   } catch (error) {
+    if (seq === estimateSeq) renderMemoryStrip(error.message);
     if (seq === estimateSeq) panel.innerHTML = `<div class="memory-head"><h2>Memory fit</h2></div><p class="error small">${esc(error.message)}</p>`;
   } finally {
     if (seq === estimateSeq) panel.classList.remove('busy');
@@ -1592,6 +1612,55 @@ function memoryPanelHtml(e) {
     <p class="muted small memory-basis">${esc(e.experts ? e.basis : (sourceText || e.basis || ''))} Ares plans for itself at load; this is a forecast.</p>`;
 }
 
+// The slim memory strip, for windows too narrow for the panel beside the
+// settings: the fit, VRAM and RAM in one line. Pinned, it rides along in the
+// save bar at the bottom; unpinned, it sits at the top of the settings.
+function memoryStripHtml(e) {
+  const pool = (label, p, opts) => (p ? `<span class="strip-pool"><span class="strip-label">${label}</span>${memoryBar(p, opts)}<span class="mono small">${esc(bytes(p.used))}${p.budget ? ` / ${esc(bytes(p.budget))}` : ''}</span></span>` : '');
+  return `<button type="button" class="fit-status strip-status ${esc(e.status)}" data-strip-details title="Show the memory details">${esc(e.headline)}</button>
+    ${pool('VRAM', e.vram)}${pool('RAM', e.ram, { elasticScale: true })}
+    ${stripPinHtml()}`;
+}
+
+function stripPinHtml() {
+  const pinned = state.memoryPinned;
+  return `<button type="button" class="small ghost strip-pin" data-strip-pin aria-pressed="${pinned}" title="${pinned ? 'Let the memory strip scroll with the page, at the top of the settings' : 'Keep the memory strip in view, at the bottom of the window'}">${pinned ? 'Unpin' : 'Pin'}</button>`;
+}
+
+function renderMemoryStrip(text) {
+  const strip = $('#memory-strip');
+  if (!strip) return;
+  strip.innerHTML = text !== undefined
+    ? `<span class="muted small">${esc(text)}</span>${stripPinHtml()}`
+    : state.estimate ? memoryStripHtml(state.estimate) : `<span class="muted small">Working out memory…</span>${stripPinHtml()}`;
+}
+
+function placeMemoryStrip() {
+  const strip = $('#memory-strip');
+  const bar = $('#config-savebar');
+  if (!strip || !bar) return;
+  if (state.memoryPinned) bar.prepend(strip);
+  else $('.editor-main')?.prepend(strip);
+  bar.classList.toggle('pinned', state.memoryPinned);
+}
+
+function bindMemoryStrip() {
+  const strip = $('#memory-strip');
+  if (!strip) return;
+  placeMemoryStrip();
+  renderMemoryStrip();
+  strip.addEventListener('click', (event) => {
+    if (event.target.closest('[data-strip-details]')) {
+      $('#memory-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (event.target.closest('[data-strip-pin]')) {
+      state.memoryPinned = !state.memoryPinned;
+      writePref('easy-ares-memory-pinned', String(state.memoryPinned));
+      placeMemoryStrip();
+      renderMemoryStrip();
+    }
+  });
+}
+
 // A mixture of experts: how its experts divide between VRAM slots, the RAM
 // tier and the SSD, which is what decides its speed.
 function expertPlacementHtml(x) {
@@ -1639,9 +1708,8 @@ function applyOptionFilter(text) {
   if (empty) empty.hidden = !query || shown > 0;
 }
 
-// Advanced settings are hidden unless "Show advanced settings" is on. One that
-// this configuration sets is always shown, so nothing hidden changes what Ares
-// does. Hidden fields stay in the page, so saving keeps their values.
+// Advanced settings are hidden unless "Everyday + advanced" is on. Hidden
+// fields stay in the page, so saving keeps their values.
 function isAdvanced(key) {
   return state.options.find((spec) => spec.key === key)?.advanced === true;
 }
@@ -1651,21 +1719,6 @@ function optionIsSet(value) {
   if (typeof value === 'string') return value !== '';
   if (Array.isArray(value)) return value.length > 0;
   return true;
-}
-
-function identityIsSet(key, config) {
-  switch (key) {
-    case 'aliases': return (config.aliases || []).length > 0;
-    case 'load-on-startup': return config.load_on_startup === true;
-    case 'idle-unload': return !!config.idle_unload && config.idle_unload !== 'never';
-    case 'exclusive_vram': return !!config.exclusive_vram;
-    default: return false;
-  }
-}
-
-function identityClass(key, config) {
-  if (!isAdvanced(key)) return '';
-  return `advanced${identityIsSet(key, config) ? ' set' : ''}`;
 }
 
 // Options the installed Ares build does not take are left out, except one
@@ -1681,16 +1734,139 @@ function buildLabel(build) {
   return `Ares ${build.commit || build.version || 'build'} (${build.id})`;
 }
 
-function advancedSummary(config) {
-  const advanced = configOptionSpecs().filter((spec) => spec.advanced);
-  const changed = advanced.filter((spec) => optionIsSet(config.options?.[spec.key])).length
-    + ['aliases', 'load-on-startup', 'idle-unload', 'exclusive_vram']
-      .filter((key) => isAdvanced(key) && identityIsSet(key, config)).length;
-  const count = plural(advanced.length, 'advanced setting');
-  if (state.showAdvanced) return `Showing all ${count}. Empty ones use the Ares default.`;
-  if (!changed) return `${count} hidden; they use the Ares defaults.`;
-  return `${count} hidden; they use the Ares defaults, except the ${changed} this configuration sets, which ${changed === 1 ? 'stays' : 'stay'} visible.`;
+// ---------------------------------------------------------------------------
+// Quick switches: one Auto / Yes / No choice that stands for a few advanced
+// settings. Auto is the recommended value for this machine (or the Ares
+// default without a recommendation); the switch writes the advanced inputs,
+// which stay what is saved.
+
+const DEFAULT_PROMPT_CACHE = '~/.cache/easy-ares/prompts';
+
+const SWITCHES = {
+  'Memory and prompt cache': {
+    id: 'cache',
+    advanced: true,
+    label: 'Prompt cache',
+    tip: 'Saves processed prompts on disk, so a long conversation resumes without being read again after an unload or a restart.\n\nAuto: the recommended folder and size for this machine. Yes: a cache in the folder set under advanced settings. No: no cache.\n\nThe folder and its size are advanced settings.',
+    keys: ['cache', 'cache-size'],
+    choices: ['auto', 'yes', 'no'],
+    current: (o) => (optionIsSet(o.cache) ? 'yes' : 'no'),
+    yes: (o, rec) => ({ cache: o.cache || rec.cache || DEFAULT_PROMPT_CACHE, 'cache-size': o['cache-size'] ?? rec['cache-size'] }),
+    no: () => ({ cache: undefined, 'cache-size': undefined }),
+  },
+  'Speculative decoding and batching': {
+    id: 'drafting',
+    label: 'Speculative decoding',
+    tip: 'A drafter guesses the next tokens and the model checks them, so replies come faster with the same text.\n\nAuto: the recommended drafter for this model, or Ares decides. Yes: draft with the MTP block in the model file, or a drafter made for it. No: no model drafter.\n\nThe drafter file, its vocabulary and the batch sizes are advanced settings.',
+    keys: ['drafters', 'draft-vocab'],
+    choices: ['auto', 'yes', 'no'],
+    current: (o) => (sameValue(o.drafters, ['none']) ? 'no' : 'yes'),
+    yes: (o, rec) => {
+      const on = (v) => optionIsSet(v) && !sameValue(v, ['none']);
+      if (on(o.drafters)) return { drafters: o.drafters, 'draft-vocab': o['draft-vocab'] };
+      if (on(rec.drafters)) return { drafters: rec.drafters, 'draft-vocab': rec['draft-vocab'] };
+      const made = state.companions?.drafters?.find((f) => f.matches);
+      return { drafters: state.companions?.mtp_block || !made ? ['mtp'] : [made.path], 'draft-vocab': undefined };
+    },
+    no: () => ({ drafters: ['none'], 'draft-vocab': undefined }),
+  },
+  Images: {
+    id: 'images',
+    inIdentity: true,
+    label: 'Images',
+    tip: 'Lets the model read images, with the image projector made for it and the model\'s own image settings.\n\nThe projector file, where it is kept and the tokens per image are advanced settings.',
+    keys: ['mmproj', 'mmproj-weights', 'image-max-tokens'],
+    choices: ['yes', 'no'],
+    current: (o) => (optionIsSet(o.mmproj) ? 'yes' : 'no'),
+    yes: (o, rec) => {
+      const made = state.companions?.projectors?.find((f) => f.matches);
+      const mmproj = o.mmproj || rec.mmproj || made?.path;
+      if (!mmproj) return null;
+      return { mmproj, 'mmproj-weights': o['mmproj-weights'] ?? rec['mmproj-weights'], 'image-max-tokens': o['image-max-tokens'] ?? rec['image-max-tokens'] };
+    },
+    no: () => ({ mmproj: undefined, 'mmproj-weights': undefined, 'image-max-tokens': undefined }),
+  },
+};
+
+const SWITCH_LABELS = { auto: 'Auto', yes: 'Yes', no: 'No' };
+
+function switchAuto(sw) {
+  const rec = recommendedOptions();
+  return Object.fromEntries(sw.keys.map((key) => [key, rec[key]]));
 }
+
+function switchState(sw) {
+  const options = collectOptions();
+  if (sw.choices.includes('auto')) {
+    const auto = switchAuto(sw);
+    if (sw.keys.every((key) => sameValue(options[key], auto[key]))) return 'auto';
+  }
+  return sw.current(options);
+}
+
+function switchHtml(sw) {
+  return `<div class="quick-switch${sw.advanced ? ' advanced' : ''}" data-switch="${esc(sw.id)}">
+    <span class="option-name">${esc(sw.label)}</span>${helpIcon(sw.tip)}
+    <div class="chips" role="group" aria-label="${esc(sw.label)}">
+      ${sw.choices.map((c) => `<button type="button" class="chip" data-switch-choice="${c}" aria-pressed="false">${SWITCH_LABELS[c]}</button>`).join('')}
+    </div>
+  </div>`;
+}
+
+// A switch shown in the Identity card, as a field beside Favorite.
+function switchFieldHtml(sw) {
+  return `<div class="field" data-switch="${esc(sw.id)}">
+    <span class="field-label">${esc(sw.label)} ${helpIcon(sw.tip)}</span>
+    <div class="chips" role="group" aria-label="${esc(sw.label)}">
+      ${sw.choices.map((c) => `<button type="button" class="chip" data-switch-choice="${c}" aria-pressed="false">${SWITCH_LABELS[c]}</button>`).join('')}
+    </div>
+  </div>`;
+}
+
+function updateSwitches() {
+  for (const sw of Object.values(SWITCHES)) {
+    const box = $(`[data-switch="${sw.id}"]`);
+    if (!box) continue;
+    const on = switchState(sw);
+    $$('.chip', box).forEach((chip) => {
+      chip.classList.toggle('on', chip.dataset.switchChoice === on);
+      chip.setAttribute('aria-pressed', String(chip.dataset.switchChoice === on));
+    });
+  }
+}
+
+function setSwitch(sw, choice) {
+  const options = collectOptions();
+  const values = choice === 'auto' ? switchAuto(sw) : choice === 'yes' ? sw.yes(options, recommendedOptions()) : sw.no(options);
+  if (!values) {
+    toast(`No ${sw.label.toLowerCase()} file was found for this model. Choose one under advanced settings.`, 'error');
+    return;
+  }
+  draftCheckpoint();
+  for (const key of sw.keys) {
+    const input = $(`#opt-${CSS.escape(key)}`);
+    if (!input) continue;
+    const value = values[key];
+    input.value = value === undefined || value === null ? '' : inputText(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    syncOptionWidgets(input.closest('.option-row'));
+  }
+  updateSwitches();
+}
+
+function bindSwitches() {
+  for (const sw of Object.values(SWITCHES)) {
+    $(`[data-switch="${sw.id}"]`)?.addEventListener('click', (event) => {
+      const chip = event.target.closest('[data-switch-choice]');
+      if (chip) setSwitch(sw, chip.dataset.switchChoice);
+    });
+  }
+  updateSwitches();
+}
+
+// Groups whose everyday part is one short control share a row in the
+// Everyday view.
+const HALF_GROUPS = new Set(['Speculative decoding and batching', 'Thinking']);
 
 function optionsHtml(config) {
   const grouped = new Map();
@@ -1704,20 +1880,17 @@ function optionsHtml(config) {
     const items = grouped.get(group) || [];
     if (!items.length) return '';
     const basic = items.filter((spec) => !spec.advanced).length;
-    const advanced = items.length - basic;
-    const advancedSet = items.filter((spec) => spec.advanced && optionIsSet(config.options?.[spec.key])).length;
     // The model's sampling templates sit at the top of the sampling group,
-    // which then always shows.
+    // which then always shows; so does a group with an everyday quick switch.
     const templates = group === SAMPLING_GROUP;
-    const onlyAdvanced = basic === 0 && advancedSet === 0 && !(templates && hasTemplates());
-    const counts = advanced
-      ? `${plural(items.length, 'setting')} · ${advanced} advanced`
-      : plural(items.length, 'setting');
+    const sw = SWITCHES[group]?.inIdentity ? null : SWITCHES[group];
+    const onlyAdvanced = basic === 0 && !(sw && !sw.advanced) && !(templates && hasTemplates());
     const note = state.groupNotes?.[group] || '';
-    return `<div class="card option-group ${onlyAdvanced ? 'only-advanced' : ''}">
+    const half = HALF_GROUPS.has(group) ? 'half' : '';
+    return `<div class="card option-group ${onlyAdvanced ? 'only-advanced' : ''} ${half}">
       <details open>
-        <summary><h2>${esc(group)}</h2><span class="muted small">${esc(counts)}</span></summary>
-        ${note ? `<p class="group-note muted small">${esc(note)}</p>` : ''}
+        <summary><h2>${esc(group)}</h2>${helpIcon(note)}</summary>
+        ${sw ? switchHtml(sw) : ''}
         ${templates ? `<div id="sampling-templates">${samplingTemplatesHtml()}</div>` : ''}
         <div class="option-list">
           ${items.map((spec) => optionRow(spec, config)).join('')}
@@ -1759,9 +1932,13 @@ function optionControl(spec, value, present) {
     const chips = chipChoices(spec);
     if (!chips) return select;
     const current = present ? String(value) : '';
+    // When the default is one of the choices, that choice stands for it,
+    // marked "default", instead of a separate Default button.
+    const own = chips.includes(spec.default);
+    const isOn = (choice) => current === choice || (own && current === '' && choice === spec.default);
     return `<div class="chips" role="group" aria-label="${esc(spec.label || spec.key)}">
-      <button type="button" class="chip ${current === '' ? 'on' : ''}" data-chip="" aria-pressed="${current === ''}">Default <span class="muted">${esc(spec.default)}</span></button>
-      ${chips.map((choice) => `<button type="button" class="chip mono ${current === choice ? 'on' : ''}" data-chip="${esc(choice)}" aria-pressed="${current === choice}">${esc(choice)}</button>`).join('')}
+      ${own ? '' : `<button type="button" class="chip ${current === '' ? 'on' : ''}" data-chip="" aria-pressed="${current === ''}">Default <span class="muted">${esc(spec.default)}</span></button>`}
+      ${chips.map((choice) => `<button type="button" class="chip mono ${isOn(choice) ? 'on' : ''}" data-chip="${esc(choice)}" ${own && choice === spec.default ? 'data-default' : ''} aria-pressed="${isOn(choice)}">${esc(choice)}${own && choice === spec.default ? ' <span class="muted">default</span>' : ''}</button>`).join('')}
     </div><span hidden>${select}</span>`;
   }
   if (spec.control === 'number' || spec.control === 'float') {
@@ -1974,21 +2151,20 @@ function optionRow(spec, config) {
   const present = optionIsSet(value);
   const wide = spec.key === 'context' || ['chat-var', 'json'].includes(spec.control);
   const unsupported = spec.available === false;
-  const rowClass = [spec.advanced ? `advanced${present ? ' set' : ''}` : '', wide ? 'wide' : '', unsupported ? 'unsupported' : ''].filter(Boolean).join(' ');
-  const tip = [specTip(spec), spec.flag ? `Ares option: ${spec.flag}` : ''].filter(Boolean).join('\n\n');
-  return `<div class="option-row ${rowClass}" data-key="${esc(spec.key)}" data-search="${esc(`${spec.key} ${spec.flag || ''}`)}">
+  // An option the build does not take shows even when advanced, to be cleared.
+  const rowClass = [spec.advanced ? 'advanced' : '', wide ? 'wide' : '', unsupported ? 'unsupported attention' : ''].filter(Boolean).join(' ');
+  const reason = recommendedReasons()[spec.key];
+  const tip = [spec.summary, specTip(spec), reason ? `Why recommended: ${reason}` : '', spec.flag ? `Ares option: ${spec.flag}` : ''].filter(Boolean).join('\n\n');
+  return `<div class="option-row ${rowClass}" data-key="${esc(spec.key)}" data-search="${esc(`${spec.key} ${spec.flag || ''} ${spec.summary || ''}`)}">
     <div class="option-head">
       <label class="option-name" for="opt-${esc(spec.key)}">${esc(spec.label || spec.key)}</label>
       ${helpIcon(tip)}
-      ${spec.advanced ? '<span class="tag">advanced</span>' : ''}
       ${spec.restart === 'Ares restart' ? '<span class="tag warn">restart</span>' : ''}
       ${unsupported ? '<span class="tag bad">not in this build</span>' : ''}
       ${markerHtml(spec.key, value)}
       <button type="button" class="reset-option link-button" data-reset="${esc(spec.key)}" title="${recommendedOptions()[spec.key] === undefined ? 'Clear this setting so Ares uses its default' : 'Back to the recommended value'}">Reset</button>
     </div>
     <div class="option-control">${optionControl(spec, value, present)}</div>
-    ${spec.summary ? `<span class="option-summary">${esc(spec.summary)}</span>` : ''}
-    ${recommendedReasons()[spec.key] ? `<span class="option-reason">Why recommended: ${esc(recommendedReasons()[spec.key])}</span>` : ''}
   </div>`;
 }
 
@@ -2157,7 +2333,7 @@ function syncOptionWidgets(row) {
   const input = row.querySelector('[data-option]');
   if (!input) return;
   $$('.chip', row).forEach((chip) => {
-    const on = chip.dataset.chip === input.value;
+    const on = chip.dataset.chip === input.value || (input.value === '' && chip.dataset.default !== undefined);
     chip.classList.toggle('on', on);
     chip.setAttribute('aria-pressed', String(on));
   });
@@ -2195,6 +2371,7 @@ function bindOptionWidgets() {
   });
   contextInput()?.addEventListener('input', () => syncOptionWidgets(contextInput().closest('.option-row')));
   bindFileMenus();
+  bindSwitches();
 }
 
 // The "fits up to" marker under the context slider, from the last estimate.
@@ -2248,6 +2425,8 @@ function serverOptionsHtml() {
 }
 
 function bindConfigsPage() {
+  document.body.classList.toggle('show-advanced', state.showAdvanced);
+  bindMemoryStrip();
   $('#model-select')?.addEventListener('change', (e) => {
     state.selectedModel = e.target.value;
     state.selectedConfig = '';
@@ -2298,12 +2477,11 @@ function bindConfigsPage() {
     state.showAdvanced = on;
     writePref('easy-ares-show-advanced', String(on));
     $('#config-fields')?.classList.toggle('show-advanced', on);
+    document.body.classList.toggle('show-advanced', on);
     $('#show-everyday')?.classList.toggle('on', !on);
     $('#show-all')?.classList.toggle('on', on);
     $('#show-everyday')?.setAttribute('aria-pressed', String(!on));
     $('#show-all')?.setAttribute('aria-pressed', String(on));
-    const summary = $('#advanced-summary');
-    if (summary && state.configDraft) summary.textContent = advancedSummary(state.configDraft);
   };
   $('#show-everyday')?.addEventListener('click', () => setAdvanced(false));
   $('#show-all')?.addEventListener('click', () => setAdvanced(true));
@@ -2343,6 +2521,7 @@ function watchEdits(input) {
     if (note) note.textContent = 'You have unsaved changes.';
     scheduleEstimate();
     updateMarkers();
+    updateSwitches();
     scheduleCheckpoint();
   });
 }
@@ -2422,6 +2601,8 @@ async function loadCompat(id) {
     }
     box.classList.remove('muted');
     box.innerHTML = `${compatTag(compat)}${lines.join('')}`;
+    // Hidden with the advanced settings unless it needs attention.
+    box.closest('.compat-field')?.classList.toggle('attention', lines.length > 0);
     $('#apply-migration', box)?.addEventListener('click', () => applyMigration(id, compat.build));
   } catch (error) {
     box.textContent = error.message;
@@ -2779,15 +2960,15 @@ async function undoLastApply() {
 }
 
 function trashAndAppliedHtml() {
-  return `<div class="card">
+  return `<div class="card advanced-card">
       <details id="trash-card">
-        <summary><strong>Trash</strong> <span class="muted small">deleted configurations, kept 30 days</span></summary>
+        <summary><strong>Trash</strong>${helpIcon('Deleted configurations, kept 30 days.')}</summary>
         <div id="trash-list"><p class="muted small">Open to load.</p></div>
       </details>
     </div>
-    <div class="card">
+    <div class="card advanced-card">
       <details id="applied-card">
-        <summary><strong>Earlier applies</strong> <span class="muted small">the last 5 configurations Ares ran; go back to one if an apply made things worse</span></summary>
+        <summary><strong>Earlier applies</strong>${helpIcon('The last 5 configurations Ares ran; go back to one if an apply made things worse.')}</summary>
         <div id="applied-list"><p class="muted small">Open to load.</p></div>
       </details>
     </div>`;
@@ -3487,9 +3668,9 @@ async function deleteBuild(id, force = false) {
 // Tuning jobs: test loads of a configuration with other runtime settings
 
 function tuningCardHtml() {
-  return `<div class="card">
+  return `<div class="card advanced-card">
       <details id="tuning-card">
-        <summary><strong>Test loads and auto-tune</strong> <span class="muted small">load the saved configuration on Ares with other settings, measure memory and speed, and keep the best as a new configuration</span></summary>
+        <summary><strong>Test loads and auto-tune</strong>${helpIcon('Load the saved configuration on Ares with other settings, measure memory and speed, and keep the best as a new configuration.')}</summary>
         <p class="muted small">Ares stops serving while this runs and is put back afterwards. The K/V format and sampling always stay as the configuration sets them.</p>
         <div class="segmented" role="group" aria-label="What to try">
           <button type="button" id="tune-mode-search" class="${state.tuneMode !== 'list' ? 'on' : ''}">Find the best settings</button>
