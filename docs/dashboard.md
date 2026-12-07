@@ -67,7 +67,7 @@ The tiles below it:
 | **Generating** | Tokens written per second now and, on the right, the running request's average so far, or the last request's speed when none is running. Below: how many drafted tokens were accepted |
 | **Reading prompts** | Prompt tokens processed per second now and, on the right, the running or last request's reading speed (the tokens not taken from the cache over the time spent reading them). Below: that request's prompt tokens and how many were cached |
 | **First token** and **Reuse** | Time from a request to its first token over recent requests and, under **Reuse** on the right, the share of prompt tokens taken from the prompt cache instead of being read again |
-| **Requests** | Requests running now, the parallel slots and requests per minute |
+| **Context in use** and **Requests** | Tokens the running requests hold, of what the model's pages hold (its context times `parallel`; counted in whole pages of 128 tokens), and, under **Requests**, the requests running now, with the parallel slots and requests per minute |
 
 With two or more requests running, the right-hand figures are their combined
 average since the first of them was taken.
@@ -157,14 +157,14 @@ reply length (a quarter of the context). Sampling comes from the model's
 first [sampling template](#sampling-templates) when it has one; chat settings
 stay at Ares' defaults.
 
-![Recommended settings with their reasons](assets/recommended.jpg)
+![Recommended and changed settings; the ? says why](assets/recommended.jpg)
 
 - **Context precision** (the K/V format) is q8 unless you choose another:
   fewer bits fit more context but change how the model answers, so Easy-Ares
   never picks them. When they would give a much longer context, a note says
   how much, for you to decide.
 - Each such field is marked **recommended**, or **changed** once you edit
-  it, and says why it was recommended.
+  it; its **?** says why it was recommended.
 - **Reset** on a field goes back to its recommended value.
 - **Reset runtime to recommended** puts them all back.
 - **Recommended settings** works the recommendation out again (for an
@@ -182,8 +182,8 @@ Ares build. **Read again** after changing hardware or Ares.
 ![Sampling templates of the Qwen3.8 27B](assets/templates.jpg)
 
 For models whose makers publish recommended settings, **Templates** at the
-top of the **Sampling defaults** settings offers them as buttons; the group
-is shown in the Everyday view too when the model has templates. The
+top of the **Sampling defaults** settings offers them as buttons; they are
+all the Everyday view shows of that group. The
 Qwen3.8 27B and the Qwen3.8 Flash-Next have the same two, from their model
 cards:
 
@@ -213,15 +213,44 @@ trained for. **Custom** is selected when you set your own length.
 
 ### Settings
 
-**Everyday** shows the settings most people change. **Everyday + advanced**
-shows all of them. An advanced setting that this configuration sets is always
-shown, so nothing hidden changes what Ares does. Empty fields use the Ares
-default, which the field shows in grey.
+**Everyday** shows only what most people change:
+
+| Group | Everyday |
+|---|---|
+| Identity | **Model file**, **Display name**, **Favorite**, **Images**: Yes or No |
+| Context and parallel requests | **Context length**, **Parallel requests**, **Default reply limit** |
+| Speculative decoding and batching | **Speculative decoding**: Auto, Yes or No |
+| Thinking | **Thinking** (beside speculative decoding) |
+| Sampling defaults | the model's [sampling templates](#sampling-templates) |
+
+**Everyday + advanced** shows every setting, among them the config id,
+aliases, load on startup, unload when idle, the exclusive VRAM limit, the
+Ares build, **Context precision** (q8 unless you choose another), the RAM
+budget, the whole prompt cache (its Auto, Yes or No switch, folder and
+size), the drafter files, the batch sizes, the image projector file
+and its settings, GPU placement, the request queue, the chat template and
+the other sampling settings. **Compatibility** and a setting the installed
+Ares does not take show in Everyday too, when there is something to fix.
+Empty fields use the Ares default, which the field shows in grey.
+
+The switches stand for a few advanced settings each, and set them:
+
+- **Auto** is the recommended value for this machine and model (without a
+  recommendation, the Ares default). It is marked whenever those settings
+  match the recommendation.
+- **Prompt cache**: **Yes** keeps the folder set under advanced settings
+  (else the recommended one, else `~/.cache/easy-ares/prompts`); **No**
+  clears the folder and its size.
+- **Speculative decoding**: **Yes** drafts with the MTP block in the model
+  file, or a drafter made for the model; **No** sets the drafters to none.
+- **Images**: **Yes** uses the image projector made for the model, with the
+  recommended image settings; **No** clears the projector and its settings.
 
 ![Context and parallel requests](assets/context.jpg)
 
-- Point at **?** for when to change a setting, its units and limits, its
-  default, when a change takes effect and its Ares flag.
+- Descriptions are in the **?** beside each setting and group: what it
+  does, when to change it, its units and limits, its default, why it was
+  recommended, when a change takes effect and its Ares flag.
 - **restart** marks settings that take effect only when Ares restarts.
 - **Reset** (shown when you point at a setting) clears it, so Ares uses its
   default.
@@ -231,7 +260,9 @@ default, which the field shows in grey.
 - **Parallel requests** has **−** and **+** buttons. Each parallel request
   costs VRAM for its state, so 1 suits a single user.
 - Settings with a few short choices, such as **Context precision**, show them
-  as buttons. **Default** uses the Ares default.
+  as buttons. The choice that is the Ares default is marked **default**;
+  where the default is not one of the choices, a **Default** button leaves
+  the setting to Ares.
 - **Drafters** and **Image projector** are menus with one choice each, from
   the files in the model folders. They list only the files made for this
   model, checked the way Ares checks them when it loads the model (for a
@@ -251,17 +282,26 @@ default, which the field shows in grey.
   tick **Never** to keep the model loaded. The Logs page says when a model
   was unloaded for being idle.
 
-At the bottom of the page, **Shared server settings** lists the server-wide
-values that every configuration uses (change them in Settings), and **What
-Ares receives** previews the preset section and command line for the saved
-version.
+With **Everyday + advanced**, the bottom of the page also has **Shared
+server settings**, the server-wide values that every configuration uses
+(change them in Settings), **What Ares receives**, a preview of the preset
+section and command line for the saved version, **History**, **Test loads
+and auto-tune**, **Trash** and **Earlier applies**. Everyday hides them.
 
 ### Memory fit
 
 ![Memory fit](assets/memory-fit.jpg)
 
+In a window too narrow for the panel beside the settings (a portrait screen
+or a phone), the panel moves below them and a slim strip shows the status,
+VRAM and RAM. Pinned (the default), the strip stays at the bottom of the
+window with the save bar; **Unpin** puts it at the top of the settings,
+where it scrolls with the page, and **Pin** brings it back. Pressing the
+status jumps to the full panel.
+
 The panel beside the settings estimates, while you type, how much VRAM and
 RAM the configuration needs and whether Ares can load it:
+
 
 - **Status:** **Fits**, **Fits, but tight** (less than 512 MiB to spare) or
   **Won't load**, with how much is missing and what to change, for example
@@ -499,6 +539,36 @@ fits and the writing speed, with when and which job. Recommendations for
 this machine and Ares build use these instead of the estimate; one marked
 **other machine or build** is not used here. **Forget** drops one that no
 longer holds, for example after the desktop started taking more VRAM.
+
+## Tests
+
+**Tests** measures configurations and keeps the results to compare later
+(the full description is in [tests.md](tests.md)).
+
+- **New test run:** choose **Standard test** (the same fixed plan every
+  time, so runs compare across models, builds and dates) or **My own test**
+  (prompt sizes from 1K to 1M, repeats, cold or cold and warm, recall sizes
+  and depths, questions, sampling). Tick the tests you need: **Speed**,
+  **Several at once**, **Recall**, **Answers** and the opt-in **Coding
+  challenge** (My own test also sets its attempts, 1 to 3, and token room). Load time and memory are
+  always recorded. Tick the configurations, give the run a name and press
+  **Start test run**. Ares stops serving while the run goes; a banner on
+  every page shows what it is doing, with **Cancel**. While it runs, the page shows how long it has been going, the model
+  loaded, reading and writing speed, tokens written, context in use and the
+  GPU, live; the Overview's figures come from the test Ares too.
+- **Runs:** every run is kept. Tick one to see its details, or several to
+  compare them. **Run again** fills the form with that run's plan,
+  **Rename** changes its name and notes, **Delete** removes it, and **Export
+  CSV** downloads the rows of the runs ticked.
+- **Comparison:** speeds with bars and their range (the best of each column
+  in bold), first token cold and warm, drafts accepted, load and memory; the
+  recall grid (✓ or ✗ per prompt size and depth, the reply on hover); the
+  answers side by side; the coding challenge, each attempt playing in a
+  sandboxed frame with **Play**, **Larger** and **Download**, and your
+  score (0 to 5), a tick per element that works and a note, saved with
+  **Save**; **What differs** between the configurations
+  compared; and per configuration its build, peaks, notes, preset and
+  command line, and Ares log.
 
 ## Logs
 

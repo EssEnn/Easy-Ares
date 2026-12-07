@@ -112,6 +112,10 @@ them.
 | `tuning_job` `{id}` | `GET /tuning/jobs/{id}`, or `/tuning/jobs` without an id | read |
 | `create_tuned_config` `{job, candidate, id, name, context_margin}` | `POST /tuning/jobs/{id}/configs` | write |
 | `cancel_tuning` `{id}` | `POST /tuning/jobs/{id}/cancel` | write |
+| `start_test_run` `{config_ids, allow_downtime, kind (standard, custom), tests {speed, concurrent, recall, answers, challenge}, challenge_attempts, challenge_tokens, name, notes, prompt_sizes, reply_tokens, repeats, long_repeats, warm, recall_sizes, recall_depths, questions, sampling, load_timeout_seconds}` | `POST /tests` | destructive |
+| `test_run` `{id}` | `GET /tests/{id}`, or `/tests` without an id | read |
+| `compare_test_runs` `{runs}` | `GET /tests/compare` | read |
+| `cancel_test_run` `{id}` | `POST /tests/{id}/cancel` | write |
 
 Details:
 

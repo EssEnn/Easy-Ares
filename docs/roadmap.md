@@ -21,6 +21,7 @@
 | Ares builds Phase D: a build per configuration | Done | [ares-builds.md](ares-builds.md) §17 |
 | Idle unload (10 minutes by default), moved model files, Flash-Next sampling templates | Done | [dashboard.md](dashboard.md) |
 | Auto-tune for several users: a concurrency benchmark and `parallel` 2 and 4 in the search | Done | [auto-tune.md](auto-tune.md) §17 |
+| Tests page: test runs of chosen configurations (speed 1K to 1M, several at once, recall at depths, answers), a versioned standard test, kept and compared | Done | [tests.md](tests.md) |
 | Search stops when no context helps, keeps a load for the drafter; measured profiles shown and forgettable; a context margin for tuned configurations; Flash-Next loads recorded and its estimate calibrated by them; a systemd user unit (`easy-ares systemd-unit`); recent requests on the Overview; `easy-ares tune` | Done | [auto-tune.md](auto-tune.md) §17 |
 
 Locked decisions (owner): [auto-tune.md](auto-tune.md) §2 and

@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rube Goldberg machine</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #10151f; color: #e8ecf3; font: 15px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  #bar { display: flex; gap: 16px; align-items: center; margin: 8px; }
+  #caption { min-width: 260px; font-weight: 600; }
+  button { font: inherit; padding: 6px 16px; border-radius: 6px; border: 1px solid #5a6b88; background: #24304a; color: #fff; cursor: pointer; }
+  button:hover { background: #2f3e60; }
+  canvas { background: #f6f1e4; border-radius: 8px; box-shadow: 0 4px 24px #0008; }
+</style>
+</head>
+<body>
+<div id="bar"><span id="caption">Starting…</span><button id="replay">Replay</button></div>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+// World units: a 1200 x 700 stage, y pointing down. Everything moves by a
+// fixed-step simulation (gravity, impulses at contacts, levers that turn
+// when pushed), so a replay is always the same.
+const W = 1200, H = 700, G = 900, DT = 1 / 240, R = 14, THICK = 4;
+const canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
+const caption = document.getElementById("caption");
+
+function fit() {
+  const s = Math.min((innerWidth - 24) / W, (innerHeight - 70) / H);
+  canvas.style.width = W * s + "px"; canvas.style.height = H * s + "px";
+  canvas.width = Math.round(W * s * devicePixelRatio); canvas.height = Math.round(H * s * devicePixelRatio);
+}
+addEventListener("resize", fit); fit();
+
+// ---- the machine's fixed parts --------------------------------------------
+const ramp4Y = x => 170 + (x - 700) * (60 / 260);         // ramp 4 surface
+const PIN_X = 748, PIN_H = 30, PULLEY_A = { x: 430, y: 662 }, PULLEY_B = { x: PIN_X, y: 662 };
+const STATIC = [
+  [40, 110, 430, 170],     // ramp 1, gentle, down to the right
+  [520, 150, 520, 238],    // backstop that turns the ball round
+  [512, 232, 120, 312],    // ramp 2, back to the left
+  [30, 300, 30, 392],      // backstop
+  [38, 386, 420, 446],     // ramp 3, to the right again
+  [478, 380, 478, 470],    // backstop above the see-saw: the ball drops onto it
+  [690, 120, 690, 175],    // wall behind ball 2
+  [700, 170, 960, 230],    // ramp 4
+  [1078, 170, 1078, 244],  // wall past the trap door
+  [0, 690, W, 690],        // floor
+  // bucket under the trap door
+  [930, 560, 945, 640], [1060, 560, 1045, 640], [945, 640, 1045, 640],
+];
+
+// A lever: a rigid body turning about a pivot, made of segments in its own
+// frame. Contacts push it with an impulse; `bias` is a steady torque (a
+// counterweight or spring) and the angle is held between two stops.
+function lever(px, py, angle, min, max, inertia, bias, segs) {
+  return { px, py, a: angle, w: 0, min, max, I: inertia, bias, segs };
+}
+function leverPoint(L, x, y) {
+  const c = Math.cos(L.a), s = Math.sin(L.a);
+  return { x: L.px + x * c - y * s, y: L.py + x * s + y * c };
+}
+
+let seesaw, door, balls, pinDrop, stage, t, finale, events, particles, rocket;
+
+function reset() {
+  // see-saw: right end resting down; ball 1 lands on the left half
+  seesaw = lever(560, 520, 0.25, -0.30, 0.25, 22000, 2500,
+    [[-130, 0, 130, 0], [-130, 0, -130, -16]]);
+  // trap door hinged on the right, held shut by a light spring
+  door = lever(1062, 234, Math.PI, Math.PI - 1.35, Math.PI, 900, 9000, [[0, 0, 98, 0]]);
+  balls = [
+    { x: 62, y: 110 - R - THICK - 2, vx: 0, vy: 0, spin: 0, color: "#d64541", name: "ball 1" },
+    { x: PIN_X - R - THICK - 1, y: ramp4Y(PIN_X - 18) - R - THICK, vx: 0, vy: 0, spin: 0, color: "#2b6cd4", name: "ball 2" },
+  ];
+  pinDrop = 0; stage = 1; t = 0; finale = null; events = []; particles = []; rocket = null;
+  setStage(1);
+}
+
+const STAGES = ["", "1 · Ramps", "2 · See-saw", "3 · String and pulleys", "4 · Ball 2 down the ramp",
+  "5 · Trap door", "6 · Big finale!"];
+function setStage(n) {
+  if (n < stage && events.length) return;
+  stage = n; caption.textContent = STAGES[n];
+  events.push({ stage: n, t: +t.toFixed(2) });
+}
+
+// ---- physics ---------------------------------------------------------------
+function collide(b, x1, y1, x2, y2, L) {
+  const dx = x2 - x1, dy = y2 - y1, len2 = dx * dx + dy * dy;
+  let u = ((b.x - x1) * dx + (b.y - y1) * dy) / len2;
+  u = Math.max(0, Math.min(1, u));
+  const cx = x1 + u * dx, cy = y1 + u * dy;
+  let nx = b.x - cx, ny = b.y - cy;
+  const d = Math.hypot(nx, ny), reach = R + THICK;
+  if (d >= reach || d === 0) return false;
+  nx /= d; ny /= d;
+  b.x += nx * (reach - d); b.y += ny * (reach - d);
+  // velocity of the surface at the contact (zero unless it is a lever)
+  let sx = 0, sy = 0, rx = 0, ry = 0;
+  if (L) { rx = cx - L.px; ry = cy - L.py; sx = -L.w * ry; sy = L.w * rx; }
+  const vn = (b.vx - sx) * nx + (b.vy - sy) * ny;
+  if (vn < 0) {
+    const e = vn < -120 ? 0.3 : 0;
+    const rxn = rx * ny - ry * nx;
+    const j = -(1 + e) * vn / (1 + (L ? rxn * rxn / L.I : 0));
+    b.vx += j * nx; b.vy += j * ny;
+    if (L) L.w -= j * rxn / L.I;
+    // rolling friction along the surface
+    const tx = -ny, ty = nx, vt = (b.vx - sx) * tx + (b.vy - sy) * ty;
+    b.vx -= tx * vt * 0.0015; b.vy -= ty * vt * 0.0015;
+  }
+  b.spin += ((b.vx * -ny + b.vy * nx) / R) * DT;
+  return true;
+}
+
+function segmentsOf(L) {
+  return L.segs.map(([ax, ay, bx, by]) => {
+    const p = leverPoint(L, ax, ay), q = leverPoint(L, bx, by);
+    return [p.x, p.y, q.x, q.y];
+  });
+}
+
+function step() {
+  t += DT;
+  for (const L of [seesaw, door]) {
+    L.w += (L.bias / L.I) * DT;
+    L.w *= 0.998;
+    L.a += L.w * DT;
+    if (L.a < L.min) { L.a = L.min; L.w = Math.max(0, -L.w * 0.2); }
+    if (L.a > L.max) { L.a = L.max; L.w = Math.min(0, -L.w * 0.2); }
+  }
+  // the string: the see-saw's left end pulls it down, which pulls the pin
+  // down through the ramp
+  const leftEnd = leverPoint(seesaw, -130, 0), rest = leverPoint({ ...seesaw, a: 0.25 }, -130, 0);
+  pinDrop = Math.max(0, Math.min(PIN_H + 6, (leftEnd.y - rest.y) - 12));
+  const pinTop = ramp4Y(PIN_X) - THICK - PIN_H + pinDrop;
+  const segs = STATIC.slice();
+  if (pinTop < ramp4Y(PIN_X) - THICK) segs.push([PIN_X, ramp4Y(PIN_X), PIN_X, pinTop]);
+
+  for (const b of balls) {
+    b.vy += G * DT;
+    b.x += b.vx * DT; b.y += b.vy * DT;
+    for (const s of segs) collide(b, ...s, null);
+    for (const L of [seesaw, door]) for (const s of segmentsOf(L)) collide(b, ...s, L);
+  }
+
+  const [b1, b2] = balls;
+  if (stage === 1 && b1.x > 430 && b1.y > 440) setStage(2);
+  if (stage === 2 && pinDrop > 0) setStage(3);
+  if (stage === 3 && b2.x > PIN_X + 4) setStage(4);
+  if (stage === 4 && door.a < Math.PI - 0.08) setStage(5);
+  if (stage === 5 && b2.y > 600 && b2.x > 930 && b2.x < 1060) { setStage(6); startFinale(); }
+  if (finale) finaleStep();
+}
+
+// ---- finale: plunger, fuse, rocket, fireworks, bell, confetti -------------
+function startFinale() { finale = { t: 0, fuse: 0, rang: 0, bell: 0, bellW: 0 }; }
+function finaleStep() {
+  const f = finale; f.t += DT;
+  f.fuse = Math.min(1, f.t / 1.2);                         // spark runs along the fuse
+  if (f.fuse === 1 && !rocket) rocket = { x: 1140, y: 640, vy: -620, burst: false };
+  if (rocket && !rocket.burst) {
+    rocket.vy += G * 0.35 * DT; rocket.y += rocket.vy * DT;
+    particles.push({ x: rocket.x, y: rocket.y + 16, vx: 0, vy: 60, life: 0.4, c: "#ffb347", s: 3 });
+    if (rocket.vy > -40) { rocket.burst = true; burst(rocket.x, rocket.y, 0); f.bellW = 4; }
+  }
+  if (rocket && rocket.burst) {
+    const k = Math.floor((f.t - 1.2) / 0.5);               // more bursts, each a set time apart
+    if (k > f.rang && k <= 5) { f.rang = k; burst(300 + k * 150, 140 + (k % 2) * 70, k); f.bellW += 3; }
+  }
+  // the bell swings as a damped pendulum each time it is struck
+  f.bellW += -9 * Math.sin(f.bell) * DT - f.bellW * 0.6 * DT; f.bell += f.bellW * DT;
+  for (const p of particles) { p.vy += (p.g ?? G * 0.25) * DT; p.x += p.vx * DT; p.y += p.vy * DT; p.life -= DT; }
+  particles = particles.filter(p => p.life > 0);
+}
+const COLORS = ["#ff4d6d", "#ffd23f", "#3bceac", "#5e60ce", "#ff9f1c", "#ee6c4d"];
+function burst(x, y, k) {
+  for (let i = 0; i < 48; i++) {
+    const a = (i / 48) * Math.PI * 2, v = 160 + (i % 3) * 70;
+    particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 1.6, c: COLORS[(i + k) % 6], s: 3 });
+  }
+  for (let i = 0; i < 30; i++)                              // confetti drifting down
+    particles.push({ x: x - 150 + i * 10, y: y - 30, vx: ((i * 37) % 11 - 5) * 8, vy: -80 - (i % 5) * 20,
+      life: 3, c: COLORS[i % 6], s: 5, g: 120, conf: true });
+}
+
+// ---- drawing ----------------------------------------------------------------
+function line(x1, y1, x2, y2, w, c) { ctx.strokeStyle = c; ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); }
+function label(text, x, y) { ctx.fillStyle = "#3a3f4b"; ctx.font = "bold 15px system-ui"; ctx.fillText(text, x, y); }
+
+function draw() {
+  const s = canvas.width / W;
+  ctx.setTransform(s, 0, 0, s, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.lineCap = "round";
+  for (const sg of STATIC) line(...sg, THICK * 2, "#7a5534");
+  // see-saw with its pivot
+  ctx.fillStyle = "#555"; ctx.beginPath(); ctx.moveTo(560, 520); ctx.lineTo(540, 560); ctx.lineTo(580, 560); ctx.fill();
+  for (const sg of segmentsOf(seesaw)) line(...sg, THICK * 2, "#b5651d");
+  // string over two pulleys to the pin
+  const end = leverPoint(seesaw, -126, 0), pinBottom = ramp4Y(PIN_X) + 30 + pinDrop;
+  ctx.strokeStyle = "#222"; ctx.lineWidth = 2; ctx.beginPath();
+  ctx.moveTo(end.x, end.y); ctx.lineTo(PULLEY_A.x - 10, PULLEY_A.y); ctx.lineTo(PULLEY_B.x + 10, PULLEY_B.y + 10);
+  ctx.lineTo(PIN_X + 10, PULLEY_B.y); ctx.lineTo(PIN_X, pinBottom); ctx.stroke();
+  for (const p of [PULLEY_A, PULLEY_B]) {
+    ctx.fillStyle = "#888"; ctx.beginPath(); ctx.arc(p.x, p.y, 12, 0, 7); ctx.fill();
+    ctx.fillStyle = "#333"; ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, 7); ctx.fill();
+  }
+  // the pin (pulled down through the ramp)
+  line(PIN_X, pinBottom, PIN_X, ramp4Y(PIN_X) - THICK - PIN_H + pinDrop, 5, "#c0392b");
+  // trap door and its hinge
+  for (const sg of segmentsOf(door)) line(...sg, THICK * 2, "#8e44ad");
+  ctx.fillStyle = "#222"; ctx.beginPath(); ctx.arc(door.px, door.py, 5, 0, 7); ctx.fill();
+  // finale: plunger, fuse, rocket stand, bell
+  const pressed = finale ? 8 : 0;
+  line(945, 640 + pressed, 1045, 640 + pressed, 6, "#444");
+  line(995, 646 + pressed, 995, 686, 6, "#444");
+  ctx.setLineDash([6, 4]); line(1045, 676, 1140, 676, 2, "#333"); line(1140, 676, 1140, 660, 2, "#333"); ctx.setLineDash([]);
+  if (finale && finale.fuse < 1) {
+    const fx = 1045 + finale.fuse * 95;
+    ctx.fillStyle = "#ff9f1c"; ctx.beginPath(); ctx.arc(fx, 676, 5 + (Math.floor(t * 30) % 2) * 2, 0, 7); ctx.fill();
+  }
+  if (!rocket || rocket.burst) drawRocket(1140, rocket ? 900 : 640);
+  if (rocket && !rocket.burst) drawRocket(rocket.x, rocket.y);
+  drawBell(1150, 60, finale ? finale.bell : 0);
+  for (const b of balls) {
+    ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.spin);
+    ctx.fillStyle = b.color; ctx.beginPath(); ctx.arc(0, 0, R, 0, 7); ctx.fill();
+    ctx.strokeStyle = "#fff8"; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(-R + 4, 0); ctx.lineTo(R - 4, 0); ctx.stroke();
+    ctx.restore();
+  }
+  for (const p of particles) {
+    ctx.globalAlpha = Math.min(1, p.life * 1.5); ctx.fillStyle = p.c;
+    if (p.conf) ctx.fillRect(p.x, p.y, p.s, p.s * 1.6); else { ctx.beginPath(); ctx.arc(p.x, p.y, p.s, 0, 7); ctx.fill(); }
+  }
+  ctx.globalAlpha = 1;
+  label("1 Ramp", 140, 118); label("2 Ramp", 300, 245); label("3 Ramp", 150, 396);
+  label("4 See-saw", 600, 590); label("5 String & pulleys", 470, 650); label("6 Pin", 760, 215);
+  label("7 Ramp", 820, 175); label("8 Trap door", 960, 280); label("9 Finale", 960, 590);
+  if (finale && finale.t > 1.5) {
+    ctx.fillStyle = "#c0392b"; ctx.font = "bold 64px system-ui"; ctx.textAlign = "center";
+    ctx.fillText("TA-DA!", 600, 90); ctx.textAlign = "left";
+  }
+}
+function drawRocket(x, y) {
+  ctx.fillStyle = "#e63946"; ctx.fillRect(x - 6, y - 26, 12, 26);
+  ctx.beginPath(); ctx.moveTo(x - 6, y - 26); ctx.lineTo(x, y - 38); ctx.lineTo(x + 6, y - 26); ctx.fill();
+}
+function drawBell(x, y, a) {
+  line(x - 30, y - 30, x + 30, y - 30, 4, "#555");
+  ctx.save(); ctx.translate(x, y - 30); ctx.rotate(a);
+  ctx.fillStyle = "#d4a017"; ctx.beginPath(); ctx.moveTo(-6, 4); ctx.quadraticCurveTo(-24, 30, -26, 50);
+  ctx.lineTo(26, 50); ctx.quadraticCurveTo(24, 30, 6, 4); ctx.fill();
+  ctx.restore();
+}
+
+// ---- run --------------------------------------------------------------------
+let last = null, acc = 0;
+function frame(now) {
+  if (last !== null) acc += Math.min(0.1, (now - last) / 1000);
+  last = now;
+  while (acc >= DT) { step(); acc -= DT; }
+  draw(); requestAnimationFrame(frame);
+}
+document.getElementById("replay").onclick = () => { reset(); acc = 0; };
+reset(); requestAnimationFrame(frame);
+// for checking: run the machine without drawing and report what happened
+window.__simulate = (seconds) => { reset(); for (let i = 0; i < seconds / DT; i++) step();
+  return { events, balls: balls.map(b => [Math.round(b.x), Math.round(b.y)]), pinDrop, door: door.a, seesaw: seesaw.a }; };
+</script>
+</body>
+</html>

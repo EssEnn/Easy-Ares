@@ -35,6 +35,11 @@ pub struct ModelStats {
     pub sequences: u64,
     pub pages_used: u64,
     pub pages_total: u64,
+    /// Tokens the running requests hold, from the pages they hold (whole
+    /// pages, so up to `ARES_PAGE_TOKENS - 1` over).
+    pub context_used: Option<u64>,
+    /// Tokens all the pages can hold: the context times `parallel`.
+    pub context_room: Option<u64>,
     pub expert: Option<Value>,
     pub error: Option<String>,
 }
@@ -98,6 +103,9 @@ pub struct Snapshot {
     pub warnings: Vec<String>,
     /// The newest requests and how many wait or run, from Ares' log.
     pub requests: crate::requests::Summary,
+    /// Set while a test run or tuning job holds Ares: the figures are its
+    /// test Ares'.
+    pub testing: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +129,17 @@ const RECENT_REQUESTS: usize = 12;
 pub struct Stats {
     latest: Arc<RwLock<Option<Snapshot>>>,
     history: Arc<RwLock<VecDeque<HistoryPoint>>>,
+    side: Arc<RwLock<Option<SideAres>>>,
+}
+
+/// An Ares started for a test run or tuning job, on a port of its own. While
+/// one runs, the overview's live stats come from it instead.
+#[derive(Clone)]
+pub struct SideAres {
+    pub client: AresClient,
+    pub pid: u32,
+    /// What it is for, shown on the overview: "test run" or "tuning job".
+    pub purpose: String,
 }
 
 impl Stats {
@@ -128,9 +147,11 @@ impl Stats {
         let stats = Self {
             latest: Arc::new(RwLock::new(None)),
             history: Arc::new(RwLock::new(VecDeque::new())),
+            side: Arc::new(RwLock::new(None)),
         };
         let latest = stats.latest.clone();
         let history = stats.history.clone();
+        let side_ares = stats.side.clone();
         let requests = crate::requests::Requests::spawn(supervisor.subscribe_logs());
         tokio::spawn(async move {
             let mut previous: HashMap<String, Prev> = HashMap::new();
@@ -143,7 +164,17 @@ impl Stats {
             loop {
                 let data = store.snapshot();
                 let process = supervisor.state();
-                let client = AresClient::from_settings(&data);
+                let side = side_ares
+                    .read()
+                    .unwrap()
+                    .clone()
+                    .filter(|s| process_alive(s.pid));
+                let client = side
+                    .as_ref()
+                    .map(|s| s.client.clone())
+                    .unwrap_or_else(|| AresClient::from_settings(&data));
+                // GPU and RAM figures follow the Ares that is running.
+                let ares_pid = side.as_ref().map(|s| s.pid).or(process.pid);
                 let mut snapshot = Snapshot {
                     at: now_secs(),
                     ares: AresStatus {
@@ -160,6 +191,7 @@ impl Stats {
                     host: HostStats::default(),
                     warnings: crate::preset::warnings(&data),
                     requests: requests.summary(RECENT_REQUESTS, now_secs()),
+                    testing: side.as_ref().map(|s| s.purpose.clone()),
                 };
 
                 match client.models().await {
@@ -251,7 +283,7 @@ impl Stats {
                 }
 
                 // Unload models that went their idle time without a request.
-                if snapshot.ares.healthy {
+                if snapshot.ares.healthy && side.is_none() {
                     let limits = crate::idle::limits(&data.configs);
                     for (id, idle) in idle.observe(now_secs(), &snapshot.models, &limits) {
                         let message = format!(
@@ -274,7 +306,7 @@ impl Stats {
                 }
 
                 // A build is proven once a model has run on it without a crash.
-                if snapshot.process.pid.is_some() {
+                if snapshot.process.pid.is_some() && side.is_none() {
                     let loaded: Vec<String> = snapshot
                         .models
                         .iter()
@@ -310,7 +342,7 @@ impl Stats {
                     .as_ref()
                     .is_none_or(|(at, _, _)| now.saturating_sub(*at) >= 2)
                 {
-                    let pid = snapshot.process.pid;
+                    let pid = ares_pid;
                     let (gpus, error) =
                         tokio::task::spawn_blocking(move || sample_gpus_with_ares(pid))
                             .await
@@ -326,7 +358,7 @@ impl Stats {
                     if tick.is_multiple_of(2) {
                         sys.refresh_memory();
                         sys.refresh_cpu_usage();
-                        if let Some(pid) = snapshot.process.pid {
+                        if let Some(pid) = ares_pid {
                             let pid = sysinfo::Pid::from_u32(pid);
                             sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
                         }
@@ -340,9 +372,7 @@ impl Stats {
                         load1: sysinfo::System::load_average()
                             .map(|l| l.one)
                             .unwrap_or(0.0),
-                        ares_ram: snapshot
-                            .process
-                            .pid
+                        ares_ram: ares_pid
                             .and_then(|pid| sys.process(sysinfo::Pid::from_u32(pid)))
                             .map(|p| p.memory()),
                         ..HostStats::default()
@@ -406,6 +436,18 @@ impl Stats {
         stats
     }
 
+    /// Points the live stats at a test Ares until `clear_side`.
+    pub fn set_side(&self, side: SideAres) {
+        *self.side.write().unwrap() = Some(side);
+    }
+
+    pub fn clear_side(&self, pid: u32) {
+        let mut side = self.side.write().unwrap();
+        if side.as_ref().is_some_and(|s| s.pid == pid) {
+            *side = None;
+        }
+    }
+
     pub fn latest(&self) -> Option<Snapshot> {
         self.latest.read().unwrap().clone()
     }
@@ -422,6 +464,17 @@ struct Prev {
     prompt: f64,
     generated: f64,
     finished: f64,
+}
+
+/// Tokens in one page of Ares' sequence state (its attention entries hold
+/// 128 cells each, on CUDA and Vulkan). Checked against a live Ares: 241
+/// pages held for 30,812 tokens.
+const ARES_PAGE_TOKENS: u64 = 128;
+
+/// Whether a process still runs (a test Ares dropped without `stop` must
+/// not keep the stats pointed at a dead port).
+fn process_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
 fn fill_model_stats(stat: &mut ModelStats, metrics: &Metrics, prev: Option<Prev>, at: u64) {
@@ -456,6 +509,13 @@ fn fill_model_stats(stat: &mut ModelStats, metrics: &Metrics, prev: Option<Prev>
     stat.pages_total = gauge(metrics, "ares_pages") as u64;
     let free = gauge(metrics, "ares_pages_free") as u64;
     stat.pages_used = stat.pages_total.saturating_sub(free);
+    if stat.pages_total > 0 {
+        // Pages the prefix cache keeps are not the running requests'.
+        let cached_pages = gauge(metrics, "ares_cached_pages") as u64;
+        let held = stat.pages_used.saturating_sub(cached_pages);
+        stat.context_used = Some(held * ARES_PAGE_TOKENS);
+        stat.context_room = Some(stat.pages_total * ARES_PAGE_TOKENS);
+    }
     let cached = counter(metrics, "ares_cached_cells_total");
     let prompt = stat.prompt_tokens_total as f64;
     stat.cache_hit_ratio = (prompt > 0.0).then_some((cached / prompt).clamp(0.0, 1.0));
@@ -792,6 +852,15 @@ ares_time_to_first_token_seconds_count 2
 "#;
         let metrics = parse_metrics(text);
         assert_eq!(counter(&metrics, "ares_prompt_tokens_total"), 100.0);
+        let mut stat = ModelStats::default();
+        fill_model_stats(
+            &mut stat,
+            &parse_metrics("ares_pages 705\nares_pages_free 464\nares_cached_pages 1\n"),
+            None,
+            0,
+        );
+        assert_eq!(stat.context_used, Some(240 * 128));
+        assert_eq!(stat.context_room, Some(705 * 128));
         assert_eq!(
             mean_ms(&metrics, "ares_time_to_first_token_seconds"),
             Some(175.0)

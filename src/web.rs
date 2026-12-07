@@ -19,6 +19,7 @@ pub fn router() -> Router<AppState> {
         .route("/settings", get(index))
         .route("/logs", get(index))
         .route("/setup", get(index))
+        .route("/tests", get(index))
         .route("/_easy/static/{*path}", get(asset))
 }
 

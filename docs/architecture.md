@@ -368,6 +368,21 @@ short replies and stops it by pid. The applied preset is never written, so
 restoring is starting the supervised Ares again. Jobs are saved to
 `state/tuning/<job>.json` after every step and sent as `tuning` events.
 
+The part that starts an Ares of its own for one configuration, waits for
+the load and stops it is `TestAres`, shared with test runs.
+
+## Test runs (`src/testbench.rs`)
+
+A run takes Ares the way a tuning job does: `Tuning::claim` sets the same
+maintenance flag, so only one of the two holds Ares at a time. It loads each
+chosen configuration on a `TestAres` from that configuration's build, runs
+the tests asked for (speed and several-at-once reuse the tuning benchmark;
+recall and answers send their own chats through `AresClient::chat`), samples
+GPU and process peaks every 2 s, and stops it. Runs are saved to
+`state/tests/<run>.json` after every step and sent as `tests` events.
+`compare` turns runs into rows, the settings that differ and warnings. See
+[tests.md](tests.md).
+
 ## Auto-tune search (`src/search.rs`)
 
 With `search`, a job asks `Search::next` for each candidate after the last

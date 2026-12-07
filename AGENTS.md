@@ -46,6 +46,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/compat.rs` | A configuration's status on a build (verified … failed) and migrations for renamed or removed options |
 | `src/builds.rs` | Stored Ares builds: the copy Ares runs, proven builds, retention, switching |
 | `src/tuning.rs` | Tuning jobs: load candidates on a real Ares, measure, put Ares back |
+| `src/testbench.rs` | Test runs: chosen configurations measured on a real Ares (speed, several at once, recall, answers), kept in `state/tests/` and compared |
 | `src/service.rs` | `easy-ares systemd-unit`: a systemd user unit for this binary |
 | `src/tune_cli.rs` | `easy-ares tune`: a tuning job from the command line, through the running Easy-Ares |
 | `src/search.rs` | Auto-tune search: next candidate, medians, ranking, measured profiles |
@@ -68,6 +69,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
 | `docs/auto-tune.md` | Auto-tune: safe defaults, undo, tuning jobs, search and profiles (done) |
+| `docs/tests.md` | Test runs: the tests, the standard plan, storage and comparison |
 | `docs/ares-builds.md` | Ares builds: identity, capabilities, the build store, config compatibility and a build per configuration (done) |
 | `docs/roadmap.md` | Status and the remaining work, in order |
 | `docs/handoff.md` | Current state and known issues for the next agent |
@@ -96,9 +98,9 @@ Ares is experimental. Keep its surface isolated.
    control, default, summary, help, choices, restart behavior).
    Configuration options are advanced (hidden by default) unless wrapped in
    `basic!`; keep `basic!` for settings most users change.
-   The dashboard shows the text as written: `summary` is one plain sentence
-   under the label, `help` (when to change it, units, limits) and `default`
-   go in the tooltip. Follow the rules at the top of `OPTIONS` and the Ares
+   The dashboard shows the text as written, in the tooltip: `summary` (one
+   plain sentence) first, then `help` (when to change it, units, limits) and
+   `default`; the Settings page also shows `summary` under the label. Follow the rules at the top of `OPTIONS` and the Ares
    option reference, not the clipped style of `ares --help`; a test checks
    the summary shape.
 2. If it has a non-trivial type, extend `options::validate_value`.
@@ -196,6 +198,11 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - an Ares build without some options (a copy of the fake with a marker
   appended): the dashboard marks them, save and apply refuse them before Ares
   is stopped, a start with an unsupported server flag is refused
+- test runs: two configurations (one that does not fit), all four tests, a
+  size left out for the context, 503 and a refused tuning job while it
+  runs, the run kept on disk, a standard run of one test, compare and CSV,
+  rename and delete, and the coding challenge (two attempts, its room
+  cut to the context, verdicts refused and saved, the mean score)
 - tuning jobs: a good and a failing candidate, 503 and refused restarts
   while a job runs, cancel, and Ares put back afterwards
 - the build store: Ares runs from a stored copy, a rebuild at the program

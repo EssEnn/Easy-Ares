@@ -20,6 +20,7 @@ const state = {
   configDraft: null,
   configIsNew: false,
   showAdvanced: readPref('easy-ares-show-advanced') === 'true',
+  memoryPinned: readPref('easy-ares-memory-pinned') !== 'false',
   selectedModel: '',
   selectedConfig: '',
   logs: [],
@@ -169,6 +170,7 @@ const NAV_ICONS = {
   overview: svg('<path d="M3 12h4l3-8 4 16 3-8h4"></path>'),
   configs: svg('<path d="M4 6h16M4 12h16M4 18h10"></path>'),
   settings: svg('<circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"></path>'),
+  tests: svg('<path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3M7.5 14h9"></path>'),
   logs: svg('<path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5"></path>'),
 };
 
@@ -190,6 +192,7 @@ function shell() {
         <nav aria-label="Main">
           <a href="/" data-link data-nav="/">${NAV_ICONS.overview}Overview</a>
           <a href="/configs" data-link data-nav="/configs">${NAV_ICONS.configs}Configurations</a>
+          <a href="/tests" data-link data-nav="/tests">${NAV_ICONS.tests}Tests</a>
           <a href="/settings" data-link data-nav="/settings">${NAV_ICONS.settings}Settings</a>
           <a href="/logs" data-link data-nav="/logs">${NAV_ICONS.logs}Logs</a>
         </nav>
@@ -238,6 +241,7 @@ function setActiveNav() {
   const titles = {
     '/': ['Overview', 'Live state of Ares, the active configuration and your GPUs'],
     '/configs': ['Configurations', 'Each configuration is one model with its own settings'],
+    '/tests': ['Tests', 'Measure configurations, keep the results and compare them'],
     '/settings': ['Settings', 'Shared by every configuration, and Easy-Ares itself'],
     '/logs': ['Logs', 'Ares and Easy-Ares process output'],
     '/setup': ['Setup', 'Get Ares running'],
@@ -249,7 +253,7 @@ function setActiveNav() {
 }
 
 function navigate(path, push = true) {
-  if (!['/', '/configs', '/settings', '/logs', '/setup'].includes(path)) path = '/';
+  if (!['/', '/configs', '/tests', '/settings', '/logs', '/setup'].includes(path)) path = '/';
   if (push && location.pathname !== path) history.pushState({}, '', path);
   state.page = path;
   setActiveNav();
@@ -270,6 +274,13 @@ async function refreshAll() {
     state.status = await api('/_easy/api/v1/status');
     if (state.status.tuning && state.tuningJob?.status !== 'running') {
       state.tuningJob = { ...state.status.tuning, status: 'running', candidates: [] };
+    }
+    if (state.status.testing) {
+      const t = testsState();
+      if (t.current?.id !== state.status.testing.id || t.current?.status !== 'running') {
+        t.current = { ...state.status.testing, status: 'running', results: [] };
+        t.running = state.status.testing.id;
+      }
     }
     updateSideStatus();
     if (state.page === '/') await loadConfigs().catch(() => {});
@@ -302,15 +313,18 @@ function updateSideStatus() {
   if (version) version.textContent = `Easy-Ares ${state.bootstrap?.version || ''}`;
   const banner = $('#setup-banner');
   if (banner) {
-    if (state.bootstrap?.setup_required) {
+    // A run holding Ares comes first: clients are refused until it ends.
+    if (state.tuningJob?.status === 'running') {
+      banner.innerHTML = tuningBannerHtml(state.tuningJob);
+    } else if (state.tests?.current?.status === 'running') {
+      banner.innerHTML = testBannerHtml(state.tests.current);
+    } else if (state.bootstrap?.setup_required) {
       banner.innerHTML = `<div class="banner">
         <strong>Setup needed.</strong>
         ${!state.bootstrap.binary_found ? 'Ares binary was not found. Check <a href="/settings" data-link>Settings → Ares binary</a>.' : ''}
         ${!state.bootstrap.has_configs ? ' Create your first <a href="/configs" data-link>configuration</a>.' : ''}
         ${!state.bootstrap.has_applied ? ' Then press <em>Apply &amp; restart</em>.' : ''}
       </div>`;
-    } else if (state.tuningJob?.status === 'running') {
-      banner.innerHTML = tuningBannerHtml(state.tuningJob);
     } else if (state.newBuild && state.newBuild.id !== state.dismissedBuild) {
       banner.innerHTML = newBuildBannerHtml(state.newBuild);
     } else {
@@ -387,6 +401,7 @@ function connectEvents() {
       updateSideStatus();
       if (state.page === '/') renderOverviewLive();
       if (state.page === '/logs') updateStatusOnly();
+      if (state.page === '/tests') renderTestLive();
     } else if (event.kind === 'process') {
       if (state.stats) state.stats.process = event.data;
       if (state.status) state.status.process = event.data;
@@ -402,6 +417,8 @@ function connectEvents() {
       }
       updateSideStatus();
       renderTuning();
+    } else if (event.kind === 'tests') {
+      onTestEvent(event.data);
     } else if (event.kind === 'builds') {
       if (event.data.new_build) { state.newBuild = event.data.new_build; updateSideStatus(); }
       if (state.page === '/settings') loadBuilds();
@@ -495,6 +512,7 @@ function render() {
   updateSideStatus();
   if (state.page === '/') renderOverview();
   else if (state.page === '/configs') renderConfigsPage();
+  else if (state.page === '/tests') renderTestsPage();
   else if (state.page === '/settings') renderSettingsPage();
   else if (state.page === '/logs') renderLogsPage();
   else if (state.page === '/setup') renderSetupPage();
@@ -680,6 +698,13 @@ function tile(label, value, unit, note, side) {
 
 // Prompt reading speed of one request: the tokens not taken from the cache
 // over the time Ares spent reading them.
+// 30812 → "30.8K", for token counts in tiles.
+function tokensShort(n) {
+  if (n >= 1e6) return `${(n / 1048576).toFixed(n >= 1e7 ? 0 : 2)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(n >= 1e5 ? 0 : 1)}K`;
+  return String(n);
+}
+
 function prefillSpeed(r) {
   if (!r || !(r.prompt_ms > 0) || r.prompt_tokens == null) return null;
   const read = r.prompt_tokens - (r.cached_tokens || 0);
@@ -733,7 +758,10 @@ function speedTilesHtml(models, active, stats) {
     ${tile('First token', m.ttft_ms != null ? (m.ttft_ms / 1000).toFixed(2) : '—', 's',
       'time to the first token, recent requests',
       { heading: 'Reuse', value: pct(m.cache_hit_ratio), unit: '%', label: 'prompt taken from the cache' })}
-    ${tile('Requests', String(sum('sequences')), 'running', `${plural(slots, 'parallel slot')} · ${sum('requests_per_min').toFixed(1)} a minute`)}
+    ${tile('Context in use', m.context_used != null ? tokensShort(m.context_used) : '—',
+      m.context_room ? `of ${tokensShort(m.context_room)}` : '',
+      `${plural(slots, 'parallel slot')} · ${sum('requests_per_min').toFixed(1)} requests a minute`,
+      { heading: 'Requests', value: String(sum('sequences')), label: 'running' })}
   </section>`;
 }
 
@@ -1290,7 +1318,7 @@ function configEditorHtml(config) {
     <div class="editor-main">
     ${hardwareCardHtml()}
     <section class="starting-points" aria-label="Starting points">
-      <div class="section-label"><h3>Starting points</h3><span class="muted small">Sets the context length; fine-tune below. The fit is for this GPU.</span></div>
+      <div class="section-label"><h3>Starting points</h3>${helpIcon('Sets the context length; fine-tune below. The fit is for this GPU.')}</div>
       <div id="tier-cards" class="tier-cards">${tierCardsHtml(config)}</div>
     </section>
     <div id="config-fields" class="${state.showAdvanced ? 'show-advanced' : ''}">
@@ -1299,7 +1327,6 @@ function configEditorHtml(config) {
         <button type="button" id="show-everyday" class="${state.showAdvanced ? '' : 'on'}" aria-pressed="${!state.showAdvanced}">Everyday</button>
         <button type="button" id="show-all" class="${state.showAdvanced ? 'on' : ''}" aria-pressed="${state.showAdvanced}">Everyday + advanced</button>
       </div>
-      <span id="advanced-summary" class="muted small">${esc(advancedSummary(config))}</span>
       <span class="recommend-actions">
         <button type="button" id="use-recommended" class="small" title="Work out the runtime settings that suit this machine and show what would change. Sampling and chat settings are left alone.">Recommended settings</button>
         ${config.recommended ? '<button type="button" id="reset-runtime" class="small ghost" title="Put every recommended setting back to its recommended value.">Reset runtime to recommended</button>' : ''}
@@ -1309,16 +1336,17 @@ function configEditorHtml(config) {
     <div class="card">
       <h2>Identity</h2>
       <div class="form-grid">
-        ${field('Config id', `<input id="cfg-id" value="${esc(config.id)}" ${state.configIsNew ? '' : 'readonly'}>`, 'The model name clients send in their requests.', 'Letters, digits, ".", "_" and "-". It cannot be changed once the configuration is created; duplicate the configuration to get a new id.')}
-        ${field('Display name', `<input id="cfg-name" value="${esc(config.name)}">`, 'A name for this dashboard only; clients never see it.', 'Takes effect when you save.')}
-        ${specField('model', `<input id="cfg-model" list="model-paths" value="${esc(config.model)}"><datalist id="model-paths">${modelPathOptions()}</datalist>`)}
-        ${field('Favorite', `<label class="check"><input id="cfg-favorite" type="checkbox" ${config.favorite ? 'checked' : ''}> Offer to clients</label>`, 'Favorites are the models clients see in /v1/models, once applied.', 'Only favorite configurations are listed in the public /v1/models. Takes effect when you save, without restarting Ares.')}
-        ${specField('aliases', `<input id="cfg-aliases" value="${esc((config.aliases || []).join(', '))}" placeholder="none">`, identityClass('aliases', config))}
-        ${specField('load-on-startup', `<select id="cfg-load-on-startup"><option value="false" ${!config.load_on_startup ? 'selected' : ''}>No</option><option value="true" ${config.load_on_startup ? 'selected' : ''}>Yes</option></select>`, identityClass('load-on-startup', config))}
-        ${specField('idle-unload', idleUnloadControl(config.idle_unload), identityClass('idle-unload', config))}
-        ${specField('exclusive_vram', `<input id="cfg-exclusive-vram" value="${esc(config.exclusive_vram || '')}" placeholder="none (server limit)">`, identityClass('exclusive_vram', config))}
-        ${field('Ares build', `<span id="cfg-build-box">${buildSelectHtml(config)}</span>`, 'The Ares build this configuration runs on.', 'A new configuration stays on the build it was made on; choose Follow Settings to move with the build chosen in Settings → Ares builds. Builds that have run before are kept there. Activating a configuration on another build restarts Ares on that build, with only the configurations that run on it.')}
-        ${state.configIsNew ? '' : field('Compatibility', '<div id="cfg-compat" class="compat-box muted small">Checking…</div>', 'Whether the build this configuration runs on can run it as saved.', 'Verified: it has loaded on that build. Not loaded yet: the build takes every option it uses. When Ares renamed or removed an option it uses, the changes are listed to accept one by one; each accepted set is a saved version that Undo reverses.', 'wide')}
+        ${tipSpecField('model', `<input id="cfg-model" list="model-paths" value="${esc(config.model)}"><datalist id="model-paths">${modelPathOptions()}</datalist>`)}
+        ${tipField('Display name', `<input id="cfg-name" value="${esc(config.name)}">`, 'A name for this dashboard only; clients never see it.', 'Takes effect when you save.')}
+        ${tipField('Favorite', `<label class="check"><input id="cfg-favorite" type="checkbox" ${config.favorite ? 'checked' : ''}> Offer to clients</label>`, 'Favorites are the models clients see in /v1/models, once applied.', 'Only favorite configurations are listed in the public /v1/models. Takes effect when you save, without restarting Ares.')}
+        ${switchFieldHtml(SWITCHES.Images)}
+        ${tipField('Config id', `<input id="cfg-id" value="${esc(config.id)}" ${state.configIsNew ? '' : 'readonly'}>`, 'The model name clients send in their requests.', 'Letters, digits, ".", "_" and "-". It cannot be changed once the configuration is created; duplicate the configuration to get a new id.', state.configIsNew ? '' : 'advanced')}
+        ${tipSpecField('aliases', `<input id="cfg-aliases" value="${esc((config.aliases || []).join(', '))}" placeholder="none">`, 'advanced')}
+        ${tipSpecField('load-on-startup', `<select id="cfg-load-on-startup"><option value="false" ${!config.load_on_startup ? 'selected' : ''}>No</option><option value="true" ${config.load_on_startup ? 'selected' : ''}>Yes</option></select>`, 'advanced')}
+        ${tipSpecField('idle-unload', idleUnloadControl(config.idle_unload), 'advanced')}
+        ${tipSpecField('exclusive_vram', `<input id="cfg-exclusive-vram" value="${esc(config.exclusive_vram || '')}" placeholder="none (server limit)">`, 'advanced')}
+        ${tipField('Ares build', `<span id="cfg-build-box">${buildSelectHtml(config)}</span>`, 'The Ares build this configuration runs on.', 'A new configuration stays on the build it was made on; choose Follow Settings to move with the build chosen in Settings → Ares builds. Builds that have run before are kept there. Activating a configuration on another build restarts Ares on that build, with only the configurations that run on it.', 'advanced')}
+        ${state.configIsNew ? '' : tipField('Compatibility', '<div id="cfg-compat" class="compat-box muted small">Checking…</div>', 'Whether the build this configuration runs on can run it as saved.', 'Verified: it has loaded on that build. Not loaded yet: the build takes every option it uses. When Ares renamed or removed an option it uses, the changes are listed to accept one by one; each accepted set is a saved version that Undo reverses.', 'wide advanced compat-field')}
       </div>
     </div>
     <div id="options-root">${optionsHtml(config)}</div>
@@ -1330,29 +1358,30 @@ function configEditorHtml(config) {
       <p class="muted small">Working out how much memory this configuration needs…</p>
     </aside>
     </div>
-    <div class="card">
+    <div class="card advanced-card">
       <details>
-        <summary><strong>Shared server settings</strong> <span class="muted small">shared by every configuration; change them in Settings</span></summary>
+        <summary><strong>Shared server settings</strong>${helpIcon('Shared by every configuration; change them in Settings.')}</summary>
         <div class="form-grid readonly-grid">
           ${serverOptionsHtml()}
         </div>
       </details>
     </div>
-    <div class="card">
+    <div class="card advanced-card">
       <details>
-        <summary><strong>What Ares receives</strong> <span class="muted small">the preset section and command line</span></summary>
+        <summary><strong>What Ares receives</strong>${helpIcon('The preset section and command line.')}</summary>
         <pre id="effective-preview" class="preview">Press Preview to see what Ares gets for the saved version of this configuration.</pre>
         <button id="preview-config" class="ghost">Preview</button>
       </details>
     </div>
-    <div class="card">
+    <div class="card advanced-card">
       <details id="history-card">
-        <summary><strong>History</strong> <span class="muted small">every saved version of this configuration; restore puts one back as a draft save</span></summary>
+        <summary><strong>History</strong>${helpIcon('Every saved version of this configuration; restore puts one back as a draft save.')}</summary>
         <div id="history-list" class="history-list"><p class="muted small">Open to load.</p></div>
       </details>
     </div>
     ${tuningCardHtml()}
-    <div class="savebar">
+    <div class="savebar" id="config-savebar">
+      <div id="memory-strip" class="memory-strip" aria-label="Memory fit" aria-live="polite"></div>
       <span class="draft-undo">
         <button type="button" id="draft-undo" class="small ghost" title="Undo the last change to this draft (Ctrl+Z)" disabled>Undo</button>
         <button type="button" id="draft-redo" class="small ghost" title="Redo (Ctrl+Shift+Z)" disabled>Redo</button>
@@ -1400,6 +1429,11 @@ function plural(count, word) {
   return `${count} ${word}${count === 1 ? '' : 's'}`;
 }
 
+// A "?" in a folding heading shows its tip without folding the section.
+document.addEventListener('click', (event) => {
+  if (event.target.closest('summary .help')) event.preventDefault();
+});
+
 // The "?" tooltip. It uses data-tip, not title, so the browser does not show
 // its own tooltip on top of the styled one.
 function helpIcon(text) {
@@ -1431,6 +1465,17 @@ function specTip(spec) {
 function specField(key, control, extraClass = '') {
   const spec = state.options.find((s) => s.key === key) || { key, label: key };
   return field(spec.label || key, control, spec.summary || '', specTip(spec), extraClass);
+}
+
+// The configuration editor keeps its descriptions in the tooltip, so the
+// page shows only labels and controls.
+function tipField(label, control, summary = '', tip = '', extraClass = '') {
+  return field(label, control, '', [summary, takesEffect(tip) || tip].filter(Boolean).join('\n\n'), extraClass);
+}
+
+function tipSpecField(key, control, extraClass = '') {
+  const spec = state.options.find((s) => s.key === key) || { key, label: key };
+  return tipField(spec.label || key, control, spec.summary || '', specTip(spec), extraClass);
 }
 
 // ---------------------------------------------------------------------------
@@ -1512,11 +1557,13 @@ async function runEstimate() {
     if (seq !== estimateSeq) return;
     state.estimate = estimate;
     panel.innerHTML = memoryPanelHtml(estimate);
+    renderMemoryStrip();
     updateContextFit(estimate);
     const tiers = $('#tier-cards');
     if (tiers) tiers.innerHTML = tierCardsHtml();
     $('#use-max-context')?.addEventListener('click', () => setContextValue(estimate.context.max_fit));
   } catch (error) {
+    if (seq === estimateSeq) renderMemoryStrip(error.message);
     if (seq === estimateSeq) panel.innerHTML = `<div class="memory-head"><h2>Memory fit</h2></div><p class="error small">${esc(error.message)}</p>`;
   } finally {
     if (seq === estimateSeq) panel.classList.remove('busy');
@@ -1592,6 +1639,55 @@ function memoryPanelHtml(e) {
     <p class="muted small memory-basis">${esc(e.experts ? e.basis : (sourceText || e.basis || ''))} Ares plans for itself at load; this is a forecast.</p>`;
 }
 
+// The slim memory strip, for windows too narrow for the panel beside the
+// settings: the fit, VRAM and RAM in one line. Pinned, it rides along in the
+// save bar at the bottom; unpinned, it sits at the top of the settings.
+function memoryStripHtml(e) {
+  const pool = (label, p, opts) => (p ? `<span class="strip-pool"><span class="strip-label">${label}</span>${memoryBar(p, opts)}<span class="mono small">${esc(bytes(p.used))}${p.budget ? ` / ${esc(bytes(p.budget))}` : ''}</span></span>` : '');
+  return `<button type="button" class="fit-status strip-status ${esc(e.status)}" data-strip-details title="Show the memory details">${esc(e.headline)}</button>
+    ${pool('VRAM', e.vram)}${pool('RAM', e.ram, { elasticScale: true })}
+    ${stripPinHtml()}`;
+}
+
+function stripPinHtml() {
+  const pinned = state.memoryPinned;
+  return `<button type="button" class="small ghost strip-pin" data-strip-pin aria-pressed="${pinned}" title="${pinned ? 'Let the memory strip scroll with the page, at the top of the settings' : 'Keep the memory strip in view, at the bottom of the window'}">${pinned ? 'Unpin' : 'Pin'}</button>`;
+}
+
+function renderMemoryStrip(text) {
+  const strip = $('#memory-strip');
+  if (!strip) return;
+  strip.innerHTML = text !== undefined
+    ? `<span class="muted small">${esc(text)}</span>${stripPinHtml()}`
+    : state.estimate ? memoryStripHtml(state.estimate) : `<span class="muted small">Working out memory…</span>${stripPinHtml()}`;
+}
+
+function placeMemoryStrip() {
+  const strip = $('#memory-strip');
+  const bar = $('#config-savebar');
+  if (!strip || !bar) return;
+  if (state.memoryPinned) bar.prepend(strip);
+  else $('.editor-main')?.prepend(strip);
+  bar.classList.toggle('pinned', state.memoryPinned);
+}
+
+function bindMemoryStrip() {
+  const strip = $('#memory-strip');
+  if (!strip) return;
+  placeMemoryStrip();
+  renderMemoryStrip();
+  strip.addEventListener('click', (event) => {
+    if (event.target.closest('[data-strip-details]')) {
+      $('#memory-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (event.target.closest('[data-strip-pin]')) {
+      state.memoryPinned = !state.memoryPinned;
+      writePref('easy-ares-memory-pinned', String(state.memoryPinned));
+      placeMemoryStrip();
+      renderMemoryStrip();
+    }
+  });
+}
+
 // A mixture of experts: how its experts divide between VRAM slots, the RAM
 // tier and the SSD, which is what decides its speed.
 function expertPlacementHtml(x) {
@@ -1639,9 +1735,8 @@ function applyOptionFilter(text) {
   if (empty) empty.hidden = !query || shown > 0;
 }
 
-// Advanced settings are hidden unless "Show advanced settings" is on. One that
-// this configuration sets is always shown, so nothing hidden changes what Ares
-// does. Hidden fields stay in the page, so saving keeps their values.
+// Advanced settings are hidden unless "Everyday + advanced" is on. Hidden
+// fields stay in the page, so saving keeps their values.
 function isAdvanced(key) {
   return state.options.find((spec) => spec.key === key)?.advanced === true;
 }
@@ -1651,21 +1746,6 @@ function optionIsSet(value) {
   if (typeof value === 'string') return value !== '';
   if (Array.isArray(value)) return value.length > 0;
   return true;
-}
-
-function identityIsSet(key, config) {
-  switch (key) {
-    case 'aliases': return (config.aliases || []).length > 0;
-    case 'load-on-startup': return config.load_on_startup === true;
-    case 'idle-unload': return !!config.idle_unload && config.idle_unload !== 'never';
-    case 'exclusive_vram': return !!config.exclusive_vram;
-    default: return false;
-  }
-}
-
-function identityClass(key, config) {
-  if (!isAdvanced(key)) return '';
-  return `advanced${identityIsSet(key, config) ? ' set' : ''}`;
 }
 
 // Options the installed Ares build does not take are left out, except one
@@ -1681,16 +1761,139 @@ function buildLabel(build) {
   return `Ares ${build.commit || build.version || 'build'} (${build.id})`;
 }
 
-function advancedSummary(config) {
-  const advanced = configOptionSpecs().filter((spec) => spec.advanced);
-  const changed = advanced.filter((spec) => optionIsSet(config.options?.[spec.key])).length
-    + ['aliases', 'load-on-startup', 'idle-unload', 'exclusive_vram']
-      .filter((key) => isAdvanced(key) && identityIsSet(key, config)).length;
-  const count = plural(advanced.length, 'advanced setting');
-  if (state.showAdvanced) return `Showing all ${count}. Empty ones use the Ares default.`;
-  if (!changed) return `${count} hidden; they use the Ares defaults.`;
-  return `${count} hidden; they use the Ares defaults, except the ${changed} this configuration sets, which ${changed === 1 ? 'stays' : 'stay'} visible.`;
+// ---------------------------------------------------------------------------
+// Quick switches: one Auto / Yes / No choice that stands for a few advanced
+// settings. Auto is the recommended value for this machine (or the Ares
+// default without a recommendation); the switch writes the advanced inputs,
+// which stay what is saved.
+
+const DEFAULT_PROMPT_CACHE = '~/.cache/easy-ares/prompts';
+
+const SWITCHES = {
+  'Memory and prompt cache': {
+    id: 'cache',
+    advanced: true,
+    label: 'Prompt cache',
+    tip: 'Saves processed prompts on disk, so a long conversation resumes without being read again after an unload or a restart.\n\nAuto: the recommended folder and size for this machine. Yes: a cache in the folder set under advanced settings. No: no cache.\n\nThe folder and its size are advanced settings.',
+    keys: ['cache', 'cache-size'],
+    choices: ['auto', 'yes', 'no'],
+    current: (o) => (optionIsSet(o.cache) ? 'yes' : 'no'),
+    yes: (o, rec) => ({ cache: o.cache || rec.cache || DEFAULT_PROMPT_CACHE, 'cache-size': o['cache-size'] ?? rec['cache-size'] }),
+    no: () => ({ cache: undefined, 'cache-size': undefined }),
+  },
+  'Speculative decoding and batching': {
+    id: 'drafting',
+    label: 'Speculative decoding',
+    tip: 'A drafter guesses the next tokens and the model checks them, so replies come faster with the same text.\n\nAuto: the recommended drafter for this model, or Ares decides. Yes: draft with the MTP block in the model file, or a drafter made for it. No: no model drafter.\n\nThe drafter file, its vocabulary and the batch sizes are advanced settings.',
+    keys: ['drafters', 'draft-vocab'],
+    choices: ['auto', 'yes', 'no'],
+    current: (o) => (sameValue(o.drafters, ['none']) ? 'no' : 'yes'),
+    yes: (o, rec) => {
+      const on = (v) => optionIsSet(v) && !sameValue(v, ['none']);
+      if (on(o.drafters)) return { drafters: o.drafters, 'draft-vocab': o['draft-vocab'] };
+      if (on(rec.drafters)) return { drafters: rec.drafters, 'draft-vocab': rec['draft-vocab'] };
+      const made = state.companions?.drafters?.find((f) => f.matches);
+      return { drafters: state.companions?.mtp_block || !made ? ['mtp'] : [made.path], 'draft-vocab': undefined };
+    },
+    no: () => ({ drafters: ['none'], 'draft-vocab': undefined }),
+  },
+  Images: {
+    id: 'images',
+    inIdentity: true,
+    label: 'Images',
+    tip: 'Lets the model read images, with the image projector made for it and the model\'s own image settings.\n\nThe projector file, where it is kept and the tokens per image are advanced settings.',
+    keys: ['mmproj', 'mmproj-weights', 'image-max-tokens'],
+    choices: ['yes', 'no'],
+    current: (o) => (optionIsSet(o.mmproj) ? 'yes' : 'no'),
+    yes: (o, rec) => {
+      const made = state.companions?.projectors?.find((f) => f.matches);
+      const mmproj = o.mmproj || rec.mmproj || made?.path;
+      if (!mmproj) return null;
+      return { mmproj, 'mmproj-weights': o['mmproj-weights'] ?? rec['mmproj-weights'], 'image-max-tokens': o['image-max-tokens'] ?? rec['image-max-tokens'] };
+    },
+    no: () => ({ mmproj: undefined, 'mmproj-weights': undefined, 'image-max-tokens': undefined }),
+  },
+};
+
+const SWITCH_LABELS = { auto: 'Auto', yes: 'Yes', no: 'No' };
+
+function switchAuto(sw) {
+  const rec = recommendedOptions();
+  return Object.fromEntries(sw.keys.map((key) => [key, rec[key]]));
 }
+
+function switchState(sw) {
+  const options = collectOptions();
+  if (sw.choices.includes('auto')) {
+    const auto = switchAuto(sw);
+    if (sw.keys.every((key) => sameValue(options[key], auto[key]))) return 'auto';
+  }
+  return sw.current(options);
+}
+
+function switchHtml(sw) {
+  return `<div class="quick-switch${sw.advanced ? ' advanced' : ''}" data-switch="${esc(sw.id)}">
+    <span class="option-name">${esc(sw.label)}</span>${helpIcon(sw.tip)}
+    <div class="chips" role="group" aria-label="${esc(sw.label)}">
+      ${sw.choices.map((c) => `<button type="button" class="chip" data-switch-choice="${c}" aria-pressed="false">${SWITCH_LABELS[c]}</button>`).join('')}
+    </div>
+  </div>`;
+}
+
+// A switch shown in the Identity card, as a field beside Favorite.
+function switchFieldHtml(sw) {
+  return `<div class="field" data-switch="${esc(sw.id)}">
+    <span class="field-label">${esc(sw.label)} ${helpIcon(sw.tip)}</span>
+    <div class="chips" role="group" aria-label="${esc(sw.label)}">
+      ${sw.choices.map((c) => `<button type="button" class="chip" data-switch-choice="${c}" aria-pressed="false">${SWITCH_LABELS[c]}</button>`).join('')}
+    </div>
+  </div>`;
+}
+
+function updateSwitches() {
+  for (const sw of Object.values(SWITCHES)) {
+    const box = $(`[data-switch="${sw.id}"]`);
+    if (!box) continue;
+    const on = switchState(sw);
+    $$('.chip', box).forEach((chip) => {
+      chip.classList.toggle('on', chip.dataset.switchChoice === on);
+      chip.setAttribute('aria-pressed', String(chip.dataset.switchChoice === on));
+    });
+  }
+}
+
+function setSwitch(sw, choice) {
+  const options = collectOptions();
+  const values = choice === 'auto' ? switchAuto(sw) : choice === 'yes' ? sw.yes(options, recommendedOptions()) : sw.no(options);
+  if (!values) {
+    toast(`No ${sw.label.toLowerCase()} file was found for this model. Choose one under advanced settings.`, 'error');
+    return;
+  }
+  draftCheckpoint();
+  for (const key of sw.keys) {
+    const input = $(`#opt-${CSS.escape(key)}`);
+    if (!input) continue;
+    const value = values[key];
+    input.value = value === undefined || value === null ? '' : inputText(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    syncOptionWidgets(input.closest('.option-row'));
+  }
+  updateSwitches();
+}
+
+function bindSwitches() {
+  for (const sw of Object.values(SWITCHES)) {
+    $(`[data-switch="${sw.id}"]`)?.addEventListener('click', (event) => {
+      const chip = event.target.closest('[data-switch-choice]');
+      if (chip) setSwitch(sw, chip.dataset.switchChoice);
+    });
+  }
+  updateSwitches();
+}
+
+// Groups whose everyday part is one short control share a row in the
+// Everyday view.
+const HALF_GROUPS = new Set(['Speculative decoding and batching', 'Thinking']);
 
 function optionsHtml(config) {
   const grouped = new Map();
@@ -1704,20 +1907,17 @@ function optionsHtml(config) {
     const items = grouped.get(group) || [];
     if (!items.length) return '';
     const basic = items.filter((spec) => !spec.advanced).length;
-    const advanced = items.length - basic;
-    const advancedSet = items.filter((spec) => spec.advanced && optionIsSet(config.options?.[spec.key])).length;
     // The model's sampling templates sit at the top of the sampling group,
-    // which then always shows.
+    // which then always shows; so does a group with an everyday quick switch.
     const templates = group === SAMPLING_GROUP;
-    const onlyAdvanced = basic === 0 && advancedSet === 0 && !(templates && hasTemplates());
-    const counts = advanced
-      ? `${plural(items.length, 'setting')} · ${advanced} advanced`
-      : plural(items.length, 'setting');
+    const sw = SWITCHES[group]?.inIdentity ? null : SWITCHES[group];
+    const onlyAdvanced = basic === 0 && !(sw && !sw.advanced) && !(templates && hasTemplates());
     const note = state.groupNotes?.[group] || '';
-    return `<div class="card option-group ${onlyAdvanced ? 'only-advanced' : ''}">
+    const half = HALF_GROUPS.has(group) ? 'half' : '';
+    return `<div class="card option-group ${onlyAdvanced ? 'only-advanced' : ''} ${half}">
       <details open>
-        <summary><h2>${esc(group)}</h2><span class="muted small">${esc(counts)}</span></summary>
-        ${note ? `<p class="group-note muted small">${esc(note)}</p>` : ''}
+        <summary><h2>${esc(group)}</h2>${helpIcon(note)}</summary>
+        ${sw ? switchHtml(sw) : ''}
         ${templates ? `<div id="sampling-templates">${samplingTemplatesHtml()}</div>` : ''}
         <div class="option-list">
           ${items.map((spec) => optionRow(spec, config)).join('')}
@@ -1759,9 +1959,13 @@ function optionControl(spec, value, present) {
     const chips = chipChoices(spec);
     if (!chips) return select;
     const current = present ? String(value) : '';
+    // When the default is one of the choices, that choice stands for it,
+    // marked "default", instead of a separate Default button.
+    const own = chips.includes(spec.default);
+    const isOn = (choice) => current === choice || (own && current === '' && choice === spec.default);
     return `<div class="chips" role="group" aria-label="${esc(spec.label || spec.key)}">
-      <button type="button" class="chip ${current === '' ? 'on' : ''}" data-chip="" aria-pressed="${current === ''}">Default <span class="muted">${esc(spec.default)}</span></button>
-      ${chips.map((choice) => `<button type="button" class="chip mono ${current === choice ? 'on' : ''}" data-chip="${esc(choice)}" aria-pressed="${current === choice}">${esc(choice)}</button>`).join('')}
+      ${own ? '' : `<button type="button" class="chip ${current === '' ? 'on' : ''}" data-chip="" aria-pressed="${current === ''}">Default <span class="muted">${esc(spec.default)}</span></button>`}
+      ${chips.map((choice) => `<button type="button" class="chip mono ${isOn(choice) ? 'on' : ''}" data-chip="${esc(choice)}" ${own && choice === spec.default ? 'data-default' : ''} aria-pressed="${isOn(choice)}">${esc(choice)}${own && choice === spec.default ? ' <span class="muted">default</span>' : ''}</button>`).join('')}
     </div><span hidden>${select}</span>`;
   }
   if (spec.control === 'number' || spec.control === 'float') {
@@ -1974,21 +2178,20 @@ function optionRow(spec, config) {
   const present = optionIsSet(value);
   const wide = spec.key === 'context' || ['chat-var', 'json'].includes(spec.control);
   const unsupported = spec.available === false;
-  const rowClass = [spec.advanced ? `advanced${present ? ' set' : ''}` : '', wide ? 'wide' : '', unsupported ? 'unsupported' : ''].filter(Boolean).join(' ');
-  const tip = [specTip(spec), spec.flag ? `Ares option: ${spec.flag}` : ''].filter(Boolean).join('\n\n');
-  return `<div class="option-row ${rowClass}" data-key="${esc(spec.key)}" data-search="${esc(`${spec.key} ${spec.flag || ''}`)}">
+  // An option the build does not take shows even when advanced, to be cleared.
+  const rowClass = [spec.advanced ? 'advanced' : '', wide ? 'wide' : '', unsupported ? 'unsupported attention' : ''].filter(Boolean).join(' ');
+  const reason = recommendedReasons()[spec.key];
+  const tip = [spec.summary, specTip(spec), reason ? `Why recommended: ${reason}` : '', spec.flag ? `Ares option: ${spec.flag}` : ''].filter(Boolean).join('\n\n');
+  return `<div class="option-row ${rowClass}" data-key="${esc(spec.key)}" data-search="${esc(`${spec.key} ${spec.flag || ''} ${spec.summary || ''}`)}">
     <div class="option-head">
       <label class="option-name" for="opt-${esc(spec.key)}">${esc(spec.label || spec.key)}</label>
       ${helpIcon(tip)}
-      ${spec.advanced ? '<span class="tag">advanced</span>' : ''}
       ${spec.restart === 'Ares restart' ? '<span class="tag warn">restart</span>' : ''}
       ${unsupported ? '<span class="tag bad">not in this build</span>' : ''}
       ${markerHtml(spec.key, value)}
       <button type="button" class="reset-option link-button" data-reset="${esc(spec.key)}" title="${recommendedOptions()[spec.key] === undefined ? 'Clear this setting so Ares uses its default' : 'Back to the recommended value'}">Reset</button>
     </div>
     <div class="option-control">${optionControl(spec, value, present)}</div>
-    ${spec.summary ? `<span class="option-summary">${esc(spec.summary)}</span>` : ''}
-    ${recommendedReasons()[spec.key] ? `<span class="option-reason">Why recommended: ${esc(recommendedReasons()[spec.key])}</span>` : ''}
   </div>`;
 }
 
@@ -2157,7 +2360,7 @@ function syncOptionWidgets(row) {
   const input = row.querySelector('[data-option]');
   if (!input) return;
   $$('.chip', row).forEach((chip) => {
-    const on = chip.dataset.chip === input.value;
+    const on = chip.dataset.chip === input.value || (input.value === '' && chip.dataset.default !== undefined);
     chip.classList.toggle('on', on);
     chip.setAttribute('aria-pressed', String(on));
   });
@@ -2195,6 +2398,7 @@ function bindOptionWidgets() {
   });
   contextInput()?.addEventListener('input', () => syncOptionWidgets(contextInput().closest('.option-row')));
   bindFileMenus();
+  bindSwitches();
 }
 
 // The "fits up to" marker under the context slider, from the last estimate.
@@ -2248,6 +2452,8 @@ function serverOptionsHtml() {
 }
 
 function bindConfigsPage() {
+  document.body.classList.toggle('show-advanced', state.showAdvanced);
+  bindMemoryStrip();
   $('#model-select')?.addEventListener('change', (e) => {
     state.selectedModel = e.target.value;
     state.selectedConfig = '';
@@ -2298,12 +2504,11 @@ function bindConfigsPage() {
     state.showAdvanced = on;
     writePref('easy-ares-show-advanced', String(on));
     $('#config-fields')?.classList.toggle('show-advanced', on);
+    document.body.classList.toggle('show-advanced', on);
     $('#show-everyday')?.classList.toggle('on', !on);
     $('#show-all')?.classList.toggle('on', on);
     $('#show-everyday')?.setAttribute('aria-pressed', String(!on));
     $('#show-all')?.setAttribute('aria-pressed', String(on));
-    const summary = $('#advanced-summary');
-    if (summary && state.configDraft) summary.textContent = advancedSummary(state.configDraft);
   };
   $('#show-everyday')?.addEventListener('click', () => setAdvanced(false));
   $('#show-all')?.addEventListener('click', () => setAdvanced(true));
@@ -2343,6 +2548,7 @@ function watchEdits(input) {
     if (note) note.textContent = 'You have unsaved changes.';
     scheduleEstimate();
     updateMarkers();
+    updateSwitches();
     scheduleCheckpoint();
   });
 }
@@ -2422,6 +2628,8 @@ async function loadCompat(id) {
     }
     box.classList.remove('muted');
     box.innerHTML = `${compatTag(compat)}${lines.join('')}`;
+    // Hidden with the advanced settings unless it needs attention.
+    box.closest('.compat-field')?.classList.toggle('attention', lines.length > 0);
     $('#apply-migration', box)?.addEventListener('click', () => applyMigration(id, compat.build));
   } catch (error) {
     box.textContent = error.message;
@@ -2779,15 +2987,15 @@ async function undoLastApply() {
 }
 
 function trashAndAppliedHtml() {
-  return `<div class="card">
+  return `<div class="card advanced-card">
       <details id="trash-card">
-        <summary><strong>Trash</strong> <span class="muted small">deleted configurations, kept 30 days</span></summary>
+        <summary><strong>Trash</strong>${helpIcon('Deleted configurations, kept 30 days.')}</summary>
         <div id="trash-list"><p class="muted small">Open to load.</p></div>
       </details>
     </div>
-    <div class="card">
+    <div class="card advanced-card">
       <details id="applied-card">
-        <summary><strong>Earlier applies</strong> <span class="muted small">the last 5 configurations Ares ran; go back to one if an apply made things worse</span></summary>
+        <summary><strong>Earlier applies</strong>${helpIcon('The last 5 configurations Ares ran; go back to one if an apply made things worse.')}</summary>
         <div id="applied-list"><p class="muted small">Open to load.</p></div>
       </details>
     </div>`;
@@ -3262,7 +3470,7 @@ async function boot() {
   } catch {
     state.bootstrap = null;
   }
-  state.page = ['/', '/configs', '/settings', '/logs', '/setup'].includes(location.pathname) ? location.pathname : '/';
+  state.page = ['/', '/configs', '/tests', '/settings', '/logs', '/setup'].includes(location.pathname) ? location.pathname : '/';
   setActiveNav();
   try {
     state.status = await api('/_easy/api/v1/status');
@@ -3487,9 +3695,9 @@ async function deleteBuild(id, force = false) {
 // Tuning jobs: test loads of a configuration with other runtime settings
 
 function tuningCardHtml() {
-  return `<div class="card">
+  return `<div class="card advanced-card">
       <details id="tuning-card">
-        <summary><strong>Test loads and auto-tune</strong> <span class="muted small">load the saved configuration on Ares with other settings, measure memory and speed, and keep the best as a new configuration</span></summary>
+        <summary><strong>Test loads and auto-tune</strong>${helpIcon('Load the saved configuration on Ares with other settings, measure memory and speed, and keep the best as a new configuration.')}</summary>
         <p class="muted small">Ares stops serving while this runs and is put back afterwards. The K/V format and sampling always stay as the configuration sets them.</p>
         <div class="segmented" role="group" aria-label="What to try">
           <button type="button" id="tune-mode-search" class="${state.tuneMode !== 'list' ? 'on' : ''}">Find the best settings</button>
@@ -3778,3 +3986,755 @@ async function labelBuild(id, current) {
     loadBuilds();
   } catch (error) { toast(error.message, 'error'); }
 }
+
+// ---------------------------------------------------------------------------
+// Tests: test runs of chosen configurations, kept and compared
+// (`src/testbench.rs`, docs/tests.md)
+
+const TEST_SIZES = [1024, 4096, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
+const TEST_KINDS = {
+  speed: ['Speed', 'Reading, first token cold and warm, writing and drafts at each prompt size.'],
+  concurrent: ['Several at once', 'As many requests together as the configuration\'s parallel; left out when it is 1.'],
+  recall: ['Recall', 'A fact hidden at chosen depths of a long prompt, then asked for.'],
+  answers: ['Answers', 'Fixed questions; the replies are kept to read side by side.'],
+  challenge: ['Coding challenge', 'One HTML file of a 2D Rube Goldberg machine (three ramps, a see-saw pulling a string, a trap door, a finale); minutes per attempt; you watch and judge it.'],
+};
+
+function tokensLabel(n) {
+  if (n === null || n === undefined) return '';
+  if (n >= 1048576 && n % 1048576 === 0) return `${n / 1048576}M`;
+  if (n >= 1024 && n % 1024 === 0) return `${n / 1024}K`;
+  return Number(n).toLocaleString();
+}
+
+function num(value, digits = 0) {
+  if (value === null || value === undefined || Number.isNaN(value)) return '';
+  return Number(value).toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+function secs(s) {
+  if (s === null || s === undefined) return '';
+  return `${s < 10 ? s.toFixed(2) : s < 100 ? s.toFixed(1) : Math.round(s)} s`;
+}
+
+function testsState() {
+  if (!state.tests) {
+    state.tests = {
+      runs: [],
+      standard: null,
+      running: null,
+      current: null,
+      selected: new Set(),
+      full: new Map(),
+      compare: null,
+      form: {
+        kind: 'standard',
+        tests: { speed: true, concurrent: true, recall: true, answers: true, challenge: false },
+        configs: new Set(),
+        sizes: new Set([4096, 16384]),
+        recallSizes: new Set([16384]),
+      },
+    };
+  }
+  return state.tests;
+}
+
+async function renderTestsPage() {
+  const t = testsState();
+  const view = $('#view');
+  setPageActions('');
+  view.innerHTML = `<div class="page-stack">
+      <div id="tests-progress"></div>
+      <div class="card" id="tests-form-card"></div>
+      <div class="card" id="tests-runs"></div>
+      <div id="tests-compare"></div>
+    </div>`;
+  try {
+    await Promise.all([loadConfigs().catch(() => {}), loadTestRuns()]);
+  } catch (error) {
+    view.innerHTML = `<div class="error">${esc(error.message)}</div>`;
+    return;
+  }
+  renderTestForm();
+  renderTestProgress();
+  renderTestRuns();
+  if (t.selected.size) compareTestRuns();
+}
+
+async function loadTestRuns() {
+  const t = testsState();
+  const list = await api('/_easy/api/v1/tests');
+  t.runs = list.runs || [];
+  t.standard = list.standard;
+  t.running = list.running;
+  if (t.running && t.current?.id !== t.running) {
+    t.current = await api(`/_easy/api/v1/tests/${encodeURIComponent(t.running)}`).catch(() => null);
+  }
+  for (const id of [...t.selected]) if (!t.runs.some((r) => r.id === id)) t.selected.delete(id);
+}
+
+function sizeChips(set, name) {
+  return `<div class="chips" data-chips="${name}">${TEST_SIZES.map((n) => `<button type="button" class="chip ${set.has(n) ? 'on' : ''}" data-size="${n}" aria-pressed="${set.has(n)}">${tokensLabel(n)}</button>`).join('')}</div>`;
+}
+
+function standardSummary(plan) {
+  if (!plan) return '';
+  const s = plan.sampling || {};
+  return `<p class="muted small"><strong>${esc(plan.version)}:</strong>
+    speed at ${plan.prompt_sizes.map(tokensLabel).join(', ')} tokens (each only where the context holds it),
+    ${plan.reply_tokens}-token replies, ${plan.repeats} repeats (${plan.long_repeats} over 128K), cold and warm;
+    recall at ${plan.recall_sizes.map(tokensLabel).join(', ')} tokens, ${plan.recall_depths.join(', ')} % deep;
+    ${plan.questions.length} questions; sampling temperature ${s.temperature}, top-p ${s.top_p}, top-k ${s.top_k}, seed ${s.seed}.
+    The same plan every time, so runs compare across models, builds and days.</p>`;
+}
+
+function renderTestForm() {
+  const t = testsState();
+  const f = t.form;
+  const box = $('#tests-form-card');
+  if (!box) return;
+  const custom = f.kind === 'custom';
+  const configs = [...(state.configs || [])].sort((a, b) => a.id.localeCompare(b.id));
+  const sampling = f.sampling || 'fixed';
+  const questions = f.questions ?? (t.standard?.questions || []).join('\n');
+  box.innerHTML = `
+    <h2>New test run</h2>
+    <p class="group-note muted small">Loads each configuration you pick on an Ares of its own and runs the tests you pick. Ares stops serving while it runs (clients get "503, try again") and is put back afterwards. Load time and memory are always recorded.</p>
+    <div class="segmented" role="group" aria-label="Plan">
+      <button type="button" data-test-kind="standard" class="${custom ? '' : 'on'}">Standard test</button>
+      <button type="button" data-test-kind="custom" class="${custom ? 'on' : ''}">My own test</button>
+    </div>
+    ${custom ? '' : standardSummary(t.standard)}
+    <div class="form-grid">
+      ${field('Tests', `<div class="test-checks">${Object.entries(TEST_KINDS).map(([key, [label, tip]]) => `<label class="check" title="${esc(tip)}"><input type="checkbox" data-test="${key}" ${f.tests[key] ? 'checked' : ''}> ${esc(label)}</label>`).join('')}</div>`, 'Pick only what you need to check; each test takes time on every configuration.', Object.values(TEST_KINDS).map(([l, d]) => `${l}: ${d}`).join(' '))}
+      ${field('Configurations', configs.length ? `<div class="test-configs">${configs.map((c) => `<label class="check"><input type="checkbox" data-test-config="${esc(c.id)}" ${f.configs.has(c.id) ? 'checked' : ''}> <span><strong>${esc(c.name || c.id)}</strong> <span class="muted small">${esc(c.id)} · ${esc((c.model || '').split('/').pop())}${c.options?.context ? ` · ${tokensLabel(Number(c.options.context))} context` : ''}</span></span></label>`).join('')}</div>` : '<p class="muted">No configurations yet.</p>', 'Any saved configuration, any model or build; they are tested in this order.', '')}
+    </div>
+    ${custom ? `<div class="form-grid">
+      ${field('Prompt sizes', sizeChips(f.sizes, 'sizes'), 'Speed test prompt lengths in tokens.', 'A size larger than a configuration\'s context is left out for it, with a note; one up to 5 % larger is trimmed to fit (1M on a 1,048,576 context).')}
+      ${field('Reply tokens', `<input id="test-reply" type="number" min="16" max="4096" value="${esc(f.reply ?? 256)}">`, 'Tokens each timed reply writes.', '')}
+      ${field('Repeats', `<div class="input-row"><input id="test-repeats" type="number" min="1" max="10" value="${esc(f.repeats ?? 3)}"><span class="muted">over 128K:</span><input id="test-long-repeats" type="number" min="1" max="10" value="${esc(f.longRepeats ?? 1)}"></div>`, 'Times each size is timed; the middle value and the range are kept.', 'Long prompts take minutes each, so they have their own count.')}
+      ${field('Runs', `<select id="test-warm"><option value="true" ${f.warm !== false ? 'selected' : ''}>Cold and warm</option><option value="false" ${f.warm === false ? 'selected' : ''}>Cold only</option></select>`, 'Warm is the conversation\'s next turn, from the prompt cache.', '')}
+      ${field('Recall sizes', sizeChips(f.recallSizes, 'recall'), 'Prompt lengths the fact is hidden in.', 'Each size is read in full once per depth.')}
+      ${field('Recall depths', `<input id="test-depths" value="${esc(f.depths ?? '0, 25, 50, 75, 100')}">`, 'Per cent of the prompt before the fact: 0 is its start, 100 its end.', '')}
+      ${field('Recall reply tokens', `<input id="test-recall-reply" type="number" min="16" max="16384" value="${esc(f.recallReply ?? 2048)}">`, 'Room for the answer, and for thinking on models that think first.', '')}
+      ${field('Sampling', `<select id="test-sampling"><option value="fixed" ${sampling === 'fixed' ? 'selected' : ''}>Fixed for every configuration</option><option value="config" ${sampling === 'config' ? 'selected' : ''}>Each configuration's own</option><option value="greedy" ${sampling === 'greedy' ? 'selected' : ''}>Greedy (temperature 0)</option></select>
+        ${sampling === 'fixed' ? `<div class="input-row test-sampling"><label>temp <input id="test-temp" type="number" step="0.05" min="0" max="2" value="${esc(f.temp ?? 0.6)}"></label><label>top-p <input id="test-top-p" type="number" step="0.01" min="0" max="1" value="${esc(f.topP ?? 0.95)}"></label><label>top-k <input id="test-top-k" type="number" min="0" value="${esc(f.topK ?? 20)}"></label><label>seed <input id="test-seed" type="number" min="0" value="${esc(f.seed ?? 42)}"></label></div>` : ''}`, 'Writing speed with a drafter depends on sampling.', 'Fixed compares models like for like; each configuration\'s own measures what you would get.')}
+      ${field('Questions', `<textarea id="test-questions" rows="5">${esc(questions)}</textarea>`, 'One question a line, for the answer test.', '')}
+      ${field('Coding challenge', `<div class="input-row"><input id="test-attempts" type="number" min="1" max="3" value="${esc(f.attempts ?? 1)}"><span class="muted">attempts, room</span><input id="test-room" type="number" min="4096" step="1024" placeholder="auto" value="${esc(f.room ?? '')}"><span class="muted">tokens, thinking</span><select id="test-thinking">${[['', "model's own"], ['on', 'on'], ['off', 'off']].map(([v, l]) => `<option value="${v}" ${(f.thinking ?? '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`, 'Attempts per configuration, the tokens a reply may take with its thinking, and whether the model thinks first.', 'Auto is the larger of 32,768 tokens and a quarter of the context, cut to what the context holds.')}
+    </div>` : ''}
+    <div class="form-grid">
+      ${field('Name', `<input id="test-name" value="${esc(f.name || '')}" placeholder="e.g. 35B: MTP on and off">`, 'Shown in the list of runs.', '')}
+      ${field('Notes', `<input id="test-notes" value="${esc(f.notes || '')}" placeholder="what you are checking">`, 'Kept with the run.', '')}
+    </div>
+    <div class="actions"><button type="button" id="start-test" class="primary" ${t.running ? 'disabled' : ''}>Start test run</button>
+      <span class="muted small" id="test-estimate"></span></div>`;
+  bindTestForm();
+}
+
+function readTestForm() {
+  const f = testsState().form;
+  const value = (id) => $(id)?.value;
+  if ($('#test-name')) f.name = value('#test-name');
+  if ($('#test-notes')) f.notes = value('#test-notes');
+  if ($('#test-reply')) {
+    f.reply = value('#test-reply');
+    f.repeats = value('#test-repeats');
+    f.longRepeats = value('#test-long-repeats');
+    f.warm = value('#test-warm') !== 'false';
+    f.depths = value('#test-depths');
+    f.recallReply = value('#test-recall-reply');
+    f.sampling = value('#test-sampling');
+    f.questions = value('#test-questions');
+    f.attempts = value('#test-attempts');
+    f.room = value('#test-room');
+    f.thinking = value('#test-thinking');
+    if ($('#test-temp')) {
+      f.temp = value('#test-temp');
+      f.topP = value('#test-top-p');
+      f.topK = value('#test-top-k');
+      f.seed = value('#test-seed');
+    }
+  }
+  return f;
+}
+
+function bindTestForm() {
+  const t = testsState();
+  const f = t.form;
+  $$('[data-test-kind]').forEach((b) => b.addEventListener('click', () => { readTestForm(); f.kind = b.dataset.testKind; renderTestForm(); }));
+  $$('[data-test]').forEach((c) => c.addEventListener('change', () => { f.tests[c.dataset.test] = c.checked; }));
+  $$('[data-test-config]').forEach((c) => c.addEventListener('change', () => {
+    if (c.checked) f.configs.add(c.dataset.testConfig); else f.configs.delete(c.dataset.testConfig);
+  }));
+  $$('[data-chips]').forEach((group) => {
+    const set = group.dataset.chips === 'sizes' ? f.sizes : f.recallSizes;
+    $$('[data-size]', group).forEach((b) => b.addEventListener('click', () => {
+      const n = Number(b.dataset.size);
+      if (set.has(n)) set.delete(n); else set.add(n);
+      b.classList.toggle('on', set.has(n));
+      b.setAttribute('aria-pressed', set.has(n));
+    }));
+  });
+  $('#test-sampling')?.addEventListener('change', () => { readTestForm(); renderTestForm(); });
+  $('#start-test')?.addEventListener('click', startTestRun);
+}
+
+function testRequest() {
+  const f = readTestForm();
+  const configs = [...(state.configs || [])].map((c) => c.id).filter((id) => f.configs.has(id));
+  if (!configs.length) throw new Error('Pick at least one configuration.');
+  if (!Object.values(f.tests).some(Boolean) && !confirm('No test is ticked: only load each configuration and record its load time and memory?')) return null;
+  const body = {
+    config_ids: configs,
+    allow_downtime: true,
+    kind: f.kind,
+    tests: { ...f.tests },
+    name: f.name || undefined,
+    notes: f.notes || undefined,
+  };
+  if (f.kind === 'custom') {
+    const n = (v, d) => (v === undefined || v === '' ? d : Number(v));
+    if (f.tests.speed && !f.sizes.size) throw new Error('Pick at least one prompt size.');
+    if (f.tests.recall && !f.recallSizes.size) throw new Error('Pick at least one recall size.');
+    const depths = String(f.depths ?? '0, 25, 50, 75, 100').split(',').map((s) => s.trim()).filter(Boolean).map(Number);
+    if (depths.some((d) => !Number.isInteger(d) || d < 0 || d > 100)) throw new Error('Recall depths are whole per cents from 0 to 100.');
+    Object.assign(body, {
+      prompt_sizes: [...f.sizes].sort((a, b) => a - b),
+      reply_tokens: n(f.reply, 256),
+      repeats: n(f.repeats, 3),
+      long_repeats: n(f.longRepeats, 1),
+      warm: f.warm !== false,
+      recall_sizes: [...f.recallSizes].sort((a, b) => a - b),
+      recall_depths: depths,
+      recall_reply_tokens: n(f.recallReply, 2048),
+      questions: String(f.questions ?? '').split('\n').map((q) => q.trim()).filter(Boolean),
+      challenge_attempts: n(f.attempts, 1),
+      challenge_tokens: f.room ? Number(f.room) : undefined,
+      challenge_thinking: f.thinking === 'on' ? true : f.thinking === 'off' ? false : undefined,
+      sampling: (f.sampling || 'fixed') === 'fixed'
+        ? { mode: 'fixed', temperature: n(f.temp, 0.6), top_p: n(f.topP, 0.95), top_k: n(f.topK, 20), seed: n(f.seed, 42) }
+        : { mode: f.sampling },
+    });
+  }
+  return body;
+}
+
+async function startTestRun() {
+  const t = testsState();
+  let body;
+  try { body = testRequest(); } catch (error) { toast(error.message, 'error'); return; }
+  if (!body) return;
+  const long = (body.kind === 'standard' ? t.standard?.prompt_sizes || [] : body.prompt_sizes || []).some((n) => n > 131072);
+  const question = `Test ${body.config_ids.length === 1 ? `"${body.config_ids[0]}"` : `${body.config_ids.length} configurations`}? Ares stops serving while this runs (clients get "503, try again") and is put back afterwards. Each load takes a minute or more${long && (body.tests.speed || body.tests.recall) ? '; prompts over 128K tokens take several minutes each' : ''}.`;
+  if (!confirm(question)) return;
+  try {
+    const { run_id: id } = await api('/_easy/api/v1/tests', { method: 'POST', body });
+    t.running = id;
+    t.current = await api(`/_easy/api/v1/tests/${encodeURIComponent(id)}`);
+    renderTestProgress();
+    renderTestForm();
+    updateSideStatus();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function cancelTestRun() {
+  const run = testsState().current;
+  if (!run) return;
+  try {
+    await api(`/_easy/api/v1/tests/${encodeURIComponent(run.id)}/cancel`, { method: 'POST', body: {} });
+    toast('Stopping after the current step; what was measured is kept and Ares is put back.');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+function renderTestProgress() {
+  const box = $('#tests-progress');
+  if (!box) return;
+  const run = testsState().current;
+  if (!run || run.status !== 'running') { box.innerHTML = ''; return; }
+  box.innerHTML = `<div class="card">
+    <div class="tuning-head"><strong>Running: ${esc(run.name)}</strong> <span class="muted small">${esc(run.stage || '')}</span>
+      <button type="button" id="cancel-test" class="small ghost danger">Cancel</button></div>
+    <div id="test-live" class="mini-stats test-live">${testLiveHtml(run)}</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Configuration</th><th>Status</th><th>Now</th><th>Load</th><th>Measured</th></tr></thead>
+      <tbody>${(run.results || []).map((r) => `<tr>
+        <td><strong>${esc(r.config_name || r.config_id)}</strong><br><span class="muted small">${esc(r.config_id)}</span></td>
+        <td><span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span></td>
+        <td class="small">${esc(r.stage || '')}</td>
+        <td>${r.load_seconds ? `${r.load_seconds.toFixed(0)} s` : ''}</td>
+        <td class="small">${[
+          r.speed?.length ? `${r.speed.length} size${r.speed.length === 1 ? '' : 's'}` : '',
+          r.concurrent ? 'together' : '',
+          r.recall?.length ? `recall ${r.recall.filter((x) => x.found).length}/${r.recall.length}` : '',
+          r.answers?.length ? `${r.answers.length} answer${r.answers.length === 1 ? '' : 's'}` : '',
+          r.error ? `<span class="error">${esc(r.error)}</span>` : '',
+        ].filter(Boolean).join(' · ')}</td></tr>`).join('')}</tbody></table></div></div>`;
+  $('#cancel-test')?.addEventListener('click', cancelTestRun);
+}
+
+// Live figures of a running test, from the test Ares the stats now follow.
+let testLiveReading = null;
+function testLiveHtml(run) {
+  const s = state.stats;
+  const live = s?.testing ? (s.models || []).find((m) => m.loaded) : null;
+  const elapsed = Math.max(0, Math.floor(Date.now() / 1000) - (run.created_at || 0));
+  const clock = `${Math.floor(elapsed / 3600) ? `${Math.floor(elapsed / 3600)}:` : ''}${String(Math.floor(elapsed / 60) % 60).padStart(Math.floor(elapsed / 3600) ? 2 : 1, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
+  if (live?.prompt_tokens_per_s > 0) testLiveReading = live.prompt_tokens_per_s;
+  const gpu = (s?.gpus || [])[0];
+  const cell = (label, value) => `<div><span class="muted small">${label}</span><strong>${value}</strong></div>`;
+  return [
+    cell('Running for', clock),
+    cell('Model', live ? esc(live.id) : 'loading…'),
+    cell('Reading', live && testLiveReading ? `${Math.round(testLiveReading).toLocaleString()} tok/s` : '—'),
+    cell('Writing', live ? `${(live.generated_tokens_per_s || 0).toFixed(1)} tok/s` : '—'),
+    cell('Written', live ? `${Number(live.generated_tokens_total || 0).toLocaleString()} tokens` : '—'),
+    cell('Context in use', live?.context_used != null ? `${tokensShort(live.context_used)} of ${tokensShort(live.context_room || 0)}` : '—'),
+    cell('GPU', gpu ? `${gpu.utilization != null ? `${gpu.utilization.toFixed(0)} %` : '—'} · ${gpu.temperature != null ? `${gpu.temperature.toFixed(0)} °C` : '—'} · ${gpu.power_w != null ? `${gpu.power_w.toFixed(0)} W` : '—'}` : '—'),
+  ].join('');
+}
+
+function renderTestLive() {
+  const box = $('#test-live');
+  const run = testsState().current;
+  if (box && run?.status === 'running') box.innerHTML = testLiveHtml(run);
+}
+
+function testStatusClass(status) {
+  return { done: 'loaded', failed: 'failed', loading: 'loading', starting: 'starting', testing: 'loading', running: 'loading' }[status] || '';
+}
+
+function renderTestRuns() {
+  const t = testsState();
+  const box = $('#tests-runs');
+  if (!box) return;
+  if (!t.runs.length) {
+    box.innerHTML = '<h2>Runs</h2><p class="muted">No test runs yet. Every run is kept here until you delete it.</p>';
+    return;
+  }
+  const testsText = (tests) => Object.entries(TEST_KINDS).filter(([k]) => tests?.[k]).map(([, [l]]) => l).join(', ') || 'load only';
+  box.innerHTML = `<div class="card-head"><h2>Runs</h2>
+      <div class="actions"><button type="button" id="compare-runs" class="primary small" ${t.selected.size ? '' : 'disabled'}>Compare ${t.selected.size || ''}</button>
+      <button type="button" id="export-runs" class="ghost small" ${t.selected.size ? '' : 'disabled'}>Export CSV</button></div></div>
+    <p class="muted small">Tick runs to compare them; one run alone shows its details.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th></th><th>Run</th><th>When</th><th>Plan</th><th>Configurations</th><th>Status</th><th></th></tr></thead>
+      <tbody>${t.runs.map((r) => `<tr>
+        <td><input type="checkbox" data-run-pick="${esc(r.id)}" ${t.selected.has(r.id) ? 'checked' : ''} aria-label="Select ${esc(r.name)}"></td>
+        <td><strong>${esc(r.name)}</strong>${r.notes ? `<br><span class="muted small">${esc(r.notes)}</span>` : ''}</td>
+        <td class="small">${esc(when(r.created_at))}</td>
+        <td class="small">${esc(r.version || 'own plan')}<br><span class="muted">${esc(testsText(r.tests))}</span></td>
+        <td class="small">${(r.configs || []).map((c) => `${esc(c.config_name || c.config_id)}${c.decode_tps ? ` <span class="muted">${num(c.decode_tps, 1)} tok/s</span>` : ''}${c.status !== 'done' ? ` <span class="tag ${c.status === 'failed' ? 'bad' : ''}">${esc(c.status)}</span>` : ''}`).join('<br>')}</td>
+        <td><span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span></td>
+        <td class="small nowrap"><button type="button" class="link-button" data-run-again="${esc(r.id)}">Run again</button> · <button type="button" class="link-button" data-run-edit="${esc(r.id)}">Rename</button> · <button type="button" class="link-button danger" data-run-delete="${esc(r.id)}" ${r.status === 'running' ? 'disabled' : ''}>Delete</button></td>
+      </tr>`).join('')}</tbody></table></div>`;
+  $$('[data-run-pick]', box).forEach((c) => c.addEventListener('change', () => {
+    if (c.checked) t.selected.add(c.dataset.runPick); else t.selected.delete(c.dataset.runPick);
+    renderTestRuns();
+    compareTestRuns();
+  }));
+  $('#compare-runs')?.addEventListener('click', compareTestRuns);
+  $('#export-runs')?.addEventListener('click', exportTestRuns);
+  $$('[data-run-again]', box).forEach((b) => b.addEventListener('click', () => runAgain(b.dataset.runAgain)));
+  $$('[data-run-edit]', box).forEach((b) => b.addEventListener('click', () => editTestRun(b.dataset.runEdit)));
+  $$('[data-run-delete]', box).forEach((b) => b.addEventListener('click', () => deleteTestRun(b.dataset.runDelete)));
+}
+
+async function fullRun(id) {
+  const t = testsState();
+  const cached = t.full.get(id);
+  if (cached && cached.status !== 'running') return cached;
+  const run = await api(`/_easy/api/v1/tests/${encodeURIComponent(id)}`);
+  t.full.set(id, run);
+  return run;
+}
+
+async function runAgain(id) {
+  const t = testsState();
+  try {
+    const run = await fullRun(id);
+    const p = run.plan;
+    const f = t.form;
+    f.kind = p.kind;
+    f.tests = { ...p.tests };
+    f.configs = new Set(run.results.map((r) => r.config_id));
+    f.sizes = new Set(p.prompt_sizes);
+    f.recallSizes = new Set(p.recall_sizes);
+    Object.assign(f, {
+      reply: p.reply_tokens, repeats: p.repeats, longRepeats: p.long_repeats, warm: p.warm,
+      depths: p.recall_depths.join(', '), recallReply: p.recall_reply_tokens,
+      questions: p.questions.join('\n'), sampling: p.sampling.mode,
+      attempts: p.challenge_attempts || 1, room: p.challenge_tokens || '', thinking: p.challenge_thinking == null ? '' : p.challenge_thinking ? 'on' : 'off',
+      temp: p.sampling.temperature, topP: p.sampling.top_p, topK: p.sampling.top_k, seed: p.sampling.seed,
+      name: `${run.name} (again)`, notes: run.notes,
+    });
+    renderTestForm();
+    $('#tests-form-card')?.scrollIntoView({ behavior: 'smooth' });
+    const missing = run.results.filter((r) => !(state.configs || []).some((c) => c.id === r.config_id));
+    if (missing.length) toast(`No longer saved: ${missing.map((r) => r.config_id).join(', ')}`, 'error');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function editTestRun(id) {
+  const t = testsState();
+  const run = t.runs.find((r) => r.id === id);
+  if (!run) return;
+  const name = prompt('Name of the run', run.name);
+  if (name === null) return;
+  const notes = prompt('Notes', run.notes || '');
+  if (notes === null) return;
+  try {
+    await api(`/_easy/api/v1/tests/${encodeURIComponent(id)}`, { method: 'PATCH', body: { name, notes } });
+    t.full.delete(id);
+    await loadTestRuns();
+    renderTestRuns();
+    if (t.selected.has(id)) compareTestRuns();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function deleteTestRun(id) {
+  const t = testsState();
+  const run = t.runs.find((r) => r.id === id);
+  if (!confirm(`Delete the run "${run?.name || id}" and everything it measured? This cannot be undone.`)) return;
+  try {
+    await api(`/_easy/api/v1/tests/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    t.selected.delete(id);
+    t.full.delete(id);
+    await loadTestRuns();
+    renderTestRuns();
+    compareTestRuns();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function exportTestRuns() {
+  const t = testsState();
+  const ids = [...t.selected].join(',');
+  try {
+    const headers = state.token ? { Authorization: `Bearer ${state.token}` } : {};
+    const response = await fetch(`/_easy/api/v1/tests/compare?runs=${encodeURIComponent(ids)}&format=csv`, { headers });
+    if (!response.ok) throw new Error(`Export failed: ${response.status}`);
+    const blob = await response.blob();
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = 'easy-ares-tests.csv';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function compareTestRuns() {
+  const t = testsState();
+  const box = $('#tests-compare');
+  if (!box) return;
+  if (!t.selected.size) { box.innerHTML = ''; return; }
+  const ids = [...t.selected];
+  try {
+    const [compared, runs] = await Promise.all([
+      api(`/_easy/api/v1/tests/compare?runs=${encodeURIComponent(ids.join(','))}`),
+      Promise.all(ids.map(fullRun)),
+    ]);
+    box.innerHTML = compareHtml(compared, runs);
+  } catch (error) {
+    box.innerHTML = `<div class="card error">${esc(error.message)}</div>`;
+  }
+}
+
+// The best value of a column: highest for speeds, lowest for times.
+function bestOf(rows, key, low) {
+  const values = rows.map((r) => r[key]).filter((v) => typeof v === 'number');
+  if (values.length < 2) return null;
+  return low ? Math.min(...values) : Math.max(...values);
+}
+
+function compareHtml(compared, runs) {
+  const rows = compared.rows || [];
+  const many = runs.length > 1;
+  const maxOf = (key) => Math.max(0, ...rows.map((r) => r[key] || 0));
+  const scale = { reading_tps: maxOf('reading_high') || maxOf('reading_tps'), writing_tps: maxOf('writing_high') || maxOf('writing_tps') };
+  const best = {
+    reading_tps: bestOf(rows, 'reading_tps'), writing_tps: bestOf(rows, 'writing_tps'),
+    first_token: bestOf(rows, 'first_token', true), warm_first_token: bestOf(rows, 'warm_first_token', true),
+    load_seconds: bestOf(rows, 'load_seconds', true), together_tps: bestOf(rows, 'together_tps'),
+  };
+  const mark = (key, v) => (best[key] !== null && best[key] !== undefined && v === best[key] ? ' class="best"' : '');
+  const bar = (key, v, low, high) => (typeof v === 'number'
+    ? `<div class="test-bar"><span style="width:${Math.max(2, Math.round((100 * v) / (scale[key] || v)))}%"></span></div>${num(v, key === 'writing_tps' ? 1 : 0)}${typeof low === 'number' && typeof high === 'number' && high - low > 0.05 * v ? ` <span class="muted small">${num(low, key === 'writing_tps' ? 1 : 0)}–${num(high, key === 'writing_tps' ? 1 : 0)}</span>` : ''}`
+    : '');
+  const speedRows = rows.map((r) => `<tr>
+      ${many ? `<td class="small">${esc(r.run_name)}</td>` : ''}
+      <td><strong>${esc(r.config_name || r.config_id)}</strong><br><span class="muted small">${esc(r.model)}${r.build ? ` · ${esc(r.build)}` : ''}</span></td>
+      <td>${r.prompt_tokens ? tokensLabel(r.prompt_tokens) : '<span class="muted">—</span>'}</td>
+      <td${mark('reading_tps', r.reading_tps)}>${bar('reading_tps', r.reading_tps, r.reading_low, r.reading_high)}</td>
+      <td${mark('first_token', r.first_token)}>${secs(r.first_token)}</td>
+      <td${mark('warm_first_token', r.warm_first_token)}>${secs(r.warm_first_token)}</td>
+      <td${mark('writing_tps', r.writing_tps)}>${bar('writing_tps', r.writing_tps, r.writing_low, r.writing_high)}</td>
+      <td>${typeof r.drafts_accepted === 'number' ? `${Math.round(r.drafts_accepted * 100)} %` : ''}</td>
+      <td${mark('together_tps', r.together_tps)}>${typeof r.together_tps === 'number' ? `${num(r.together_tps, 1)} tok/s` : ''}</td>
+      <td${mark('load_seconds', r.load_seconds)}>${r.load_seconds ? `${num(r.load_seconds)} s` : ''}</td>
+      <td class="small">${r.vram_taken ? esc(bytes(r.vram_taken)) : ''}${r.ram_peak ? `<br><span class="muted">RAM ${esc(bytes(r.ram_peak))}</span>` : ''}</td>
+      <td>${typeof r.recall_total === 'number' ? `${r.recall_found}/${r.recall_total}` : ''}</td>
+      <td>${typeof r.challenge_score === 'number' ? `${num(r.challenge_score, 1)} / 5` : r.challenge_attempts ? '<span class="muted small">not judged</span>' : ''}</td>
+      <td class="small">${r.status !== 'done' ? `<span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span> ` : ''}${r.error ? `<span class="error">${esc(r.error)}</span>` : ''}</td>
+    </tr>`).join('');
+  const results = runs.flatMap((run) => (run.results || []).map((r) => ({ run, r })));
+  const label = ({ run, r }) => `${esc(r.config_name || r.config_id)}${many ? `<br><span class="muted small">${esc(run.name)}</span>` : ''}`;
+  return `<div class="card">
+      <div class="card-head"><h2>${many ? `Comparing ${runs.length} runs` : esc(runs[0].name)}</h2></div>
+      ${(compared.warnings || []).map((w) => `<p class="banner warn small">${esc(w)}</p>`).join('')}
+      ${runs.map((run) => `<p class="muted small"><strong>${esc(run.name)}</strong>: ${esc(when(run.created_at))} · ${esc(run.plan.version || 'own plan')} · sampling ${esc(samplingText(run.plan.sampling))} · ${esc(machineText(run))}${run.vram_limit ? ` · VRAM limit ${esc(run.vram_limit)}` : ''}${run.notes ? ` · ${esc(run.notes)}` : ''}</p>`).join('')}
+      <div class="table-wrap"><table class="test-table">
+        <thead><tr>${many ? '<th>Run</th>' : ''}<th>Configuration</th><th>Prompt</th><th title="Prompt tokens read per second, cold (middle of the repeats, then the range)">Reading tok/s</th><th title="Time to the first token reading the whole prompt">First token</th><th title="The conversation's next turn, from the prompt cache">Warm</th><th title="Tokens written per second after the first (middle, then the range)">Writing tok/s</th><th>Drafts</th><th title="All parallel requests at once, their writing speeds added up">Together</th><th>Load</th><th title="VRAM Ares took, as it logged; most RAM the test Ares held">Memory</th><th title="Hidden facts found">Recall</th><th title="Your mean score of the coding challenge">Challenge</th><th></th></tr></thead>
+        <tbody>${speedRows}</tbody></table></div>
+    </div>
+    ${recallHtml(results, label)}
+    ${challengeHtml(results, label)}
+    ${answersHtml(results, label)}
+    ${differencesHtml(compared.differences, runs)}
+    ${detailsHtml(results, label)}`;
+}
+
+function samplingText(s) {
+  if (!s) return '';
+  if (s.mode === 'fixed') return `temperature ${s.temperature}, top-p ${s.top_p}, top-k ${s.top_k}, seed ${s.seed}`;
+  return s.mode === 'config' ? 'each configuration\'s own' : 'greedy';
+}
+
+function machineText(run) {
+  const gpu = (run.hardware?.gpus || []).map((g) => g.name).join(' + ');
+  const ram = run.hardware?.ram?.total;
+  return [gpu, ram ? `${bytes(ram)} RAM` : ''].filter(Boolean).join(', ') || 'machine unknown';
+}
+
+function recallHtml(results, label) {
+  const withRecall = results.filter(({ r }) => (r.recall || []).length);
+  if (!withRecall.length) return '';
+  const keys = [];
+  for (const { r } of withRecall) {
+    for (const x of r.recall) {
+      const key = `${x.target}@${x.depth}`;
+      if (!keys.some((k) => k.key === key)) keys.push({ key, target: x.target, depth: x.depth });
+    }
+  }
+  keys.sort((a, b) => a.target - b.target || a.depth - b.depth);
+  const cell = (x) => {
+    if (!x) return '<td class="muted">—</td>';
+    if (x.error) return `<td class="recall-miss" title="${esc(x.error)}">error</td>`;
+    const title = `Expected ${x.expected}; replied: ${x.reply || '(nothing)'}${x.prompt_seconds ? `; read in ${secs(x.prompt_seconds)}` : ''}`;
+    if (x.found) return `<td class="recall-hit" title="${esc(title)}">✓</td>`;
+    if (x.found_in_reasoning) return `<td class="recall-half" title="${esc(`Found only while thinking: the reply ran out of tokens or lost it. ${title}`)}">thinking</td>`;
+    return `<td class="recall-miss" title="${esc(title)}">✗</td>`;
+  };
+  return `<div class="card">
+    <h2>Recall</h2>
+    <p class="muted small">A code hidden at each depth of a prompt of each size, then asked for at the end. ✓ the reply named it, ✗ it did not; hover for the reply.</p>
+    <div class="table-wrap"><table class="recall-table">
+      <thead><tr><th></th>${keys.map((k) => `<th class="center">${tokensLabel(k.target)}<br><span class="muted">${k.depth} %</span></th>`).join('')}<th>Found</th></tr></thead>
+      <tbody>${withRecall.map((item) => `<tr><td>${label(item)}</td>${keys.map((k) => cell(item.r.recall.find((x) => x.target === k.target && x.depth === k.depth))).join('')}<td>${item.r.recall.filter((x) => x.found).length}/${item.r.recall.length}</td></tr>`).join('')}</tbody>
+    </table></div></div>`;
+}
+
+function answersHtml(results, label) {
+  const withAnswers = results.filter(({ r }) => (r.answers || []).length);
+  if (!withAnswers.length) return '';
+  const questions = [...new Set(withAnswers.flatMap(({ r }) => r.answers.map((a) => a.question)))];
+  return `<div class="card">
+    <h2>Answers</h2>
+    <p class="muted small">The same questions to each configuration; read them side by side. Thinking, where a model wrote any, is folded away.</p>
+    ${questions.map((q) => `<details class="answer-group" open><summary><strong>${esc(q)}</strong></summary>
+      <div class="answer-grid">${withAnswers.map((item) => {
+        const a = item.r.answers.find((x) => x.question === q);
+        if (!a) return '';
+        return `<div class="answer"><div class="answer-head">${label(item)}<span class="muted small">${a.generated ? `${a.generated} tokens` : ''}${a.decode_tps ? ` · ${num(a.decode_tps, 1)} tok/s` : ''}${a.finish_reason === 'length' ? ' · <span class="tag warn">cut off</span>' : ''}</span></div>
+          ${a.error ? `<p class="error small">${esc(a.error)}</p>` : ''}
+          ${a.reasoning ? `<details><summary class="muted small">Thinking</summary><pre class="answer-text muted">${esc(a.reasoning)}</pre></details>` : ''}
+          <pre class="answer-text">${esc(a.reply || '')}</pre></div>`;
+      }).join('')}</div></details>`).join('')}
+  </div>`;
+}
+
+function differencesHtml(diff, runs) {
+  if (!diff || !(diff.rows || []).length) return '';
+  const columns = diff.columns || [];
+  const many = runs.length > 1;
+  const show = (v) => (v === null || v === undefined ? '<span class="muted">default</span>' : esc(typeof v === 'object' ? JSON.stringify(v) : String(v)));
+  return `<div class="card">
+    <h2>What differs</h2>
+    <p class="muted small">Only the settings, builds and machines that are not the same for every configuration compared.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Setting</th>${columns.map((c) => `<th>${esc(c.config_id)}${many ? `<br><span class="muted small">${esc(c.run_name)}</span>` : ''}</th>`).join('')}</tr></thead>
+      <tbody>${diff.rows.map((row) => `<tr><td><code>${esc(row.key)}</code></td>${row.values.map((v) => `<td class="small">${show(v)}</td>`).join('')}</tr>`).join('')}</tbody>
+    </table></div></div>`;
+}
+
+function detailsHtml(results, label) {
+  return `<div class="card">
+    <h2>Details</h2>
+    ${results.map((item) => {
+      const r = item.r;
+      const m = r.measured || {};
+      const p = r.peaks || {};
+      return `<details class="test-detail"><summary>${label(item)} <span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span></summary>
+        <dl class="hardware-list">
+          <dt>Model</dt><dd>${esc(r.model)}${r.model_size ? ` (${esc(bytes(r.model_size))})` : ''}${r.quant ? ` · ${esc(r.quant)}` : ''}${r.architecture ? ` · ${esc(r.architecture)}` : ''}</dd>
+          <dt>Ares build</dt><dd>${r.build ? `${esc(r.build.version || r.build.commit || '')} <code>${esc((r.build.sha256 || '').slice(0, 16))}</code>` : ''}</dd>
+          <dt>Context</dt><dd>${r.context ? Number(r.context).toLocaleString() : ''}${r.parallel > 1 ? ` · ${r.parallel} in parallel` : ''}</dd>
+          <dt>Load</dt><dd>${r.load_seconds ? secs(r.load_seconds) : ''}${m.taken ? ` · Ares took ${esc(bytes(m.taken))} of VRAM` : ''}${r.vram_after_load ? ` · ${esc(bytes(r.vram_after_load))} in use after the load` : ''}${r.ram_after_load ? ` · ${esc(bytes(r.ram_after_load))} RAM` : ''}</dd>
+          <dt>Peaks</dt><dd>${[p.temperature ? `${num(p.temperature)} °C` : '', p.power_w ? `${num(p.power_w)} W` : '', p.vram_used ? `${esc(bytes(p.vram_used))} VRAM` : '', p.ares_ram ? `${esc(bytes(p.ares_ram))} RAM` : ''].filter(Boolean).join(' · ')}</dd>
+          ${r.concurrent ? `<dt>Together</dt><dd>${r.concurrent.completed}/${r.concurrent.requests} requests of ${tokensLabel(r.concurrent_tokens)} tokens: ${num(r.concurrent.delivered_tps, 1)} tok/s together, slowest first token ${secs(r.concurrent.slowest_first_token)}</dd>` : ''}
+        </dl>
+        ${(r.notes || []).map((n) => `<p class="muted small">${esc(n)}</p>`).join('')}
+        ${r.error ? `<p class="error small">${esc(r.error)}</p>` : ''}
+        <details><summary class="muted small">Preset and command line</summary><pre class="preview">${esc(r.preset || '')}\n\n${esc((r.args || []).join(' '))}</pre></details>
+        ${(r.log_tail || []).length ? `<details><summary class="muted small">Ares log</summary><pre class="preview">${esc(r.log_tail.join('\n'))}</pre></details>` : ''}
+      </details>`;
+    }).join('')}
+  </div>`;
+}
+
+function testBannerHtml(run) {
+  return `<div class="banner warn">
+    <span><strong>Test run "${esc(run.name || run.id)}":</strong> ${esc(run.stage || 'running')}. Clients get "503, try again" until it finishes; Ares is then put back.</span>
+    <a href="/tests" data-link class="button-link small">Open</a>
+    <button type="button" class="small ghost" id="banner-cancel-test">Cancel</button>
+  </div>`;
+}
+
+document.addEventListener('click', (event) => {
+  if (event.target?.id === 'banner-cancel-test') cancelTestRun();
+});
+
+function onTestEvent(run) {
+  const t = testsState();
+  const was = t.current?.id === run.id ? t.current.status : null;
+  t.current = run;
+  t.full.set(run.id, run);
+  if (run.status === 'running') t.running = run.id;
+  if (was === 'running' && run.status !== 'running') {
+    t.running = null;
+    toast(`Test run ${run.status}${run.error ? `: ${run.error}` : ''}`, run.status === 'done' ? 'success' : 'error');
+    refreshAll();
+    if (state.page === '/tests') {
+      t.selected.add(run.id);
+      loadTestRuns().then(() => { renderTestRuns(); renderTestForm(); compareTestRuns(); }).catch(() => {});
+    }
+  }
+  updateSideStatus();
+  if (state.page === '/tests') renderTestProgress();
+}
+
+// ---------------------------------------------------------------------------
+// Coding challenge: each attempt's HTML file plays in a sandboxed frame
+// (scripts only: no same origin, so it cannot reach the dashboard or its
+// token) with a CSP that blocks every network request.
+
+const CHALLENGE_ELEMENTS = [['ramps', 'Ramps'], ['seesaw', 'See-saw'], ['string', 'String and pulleys'], ['trapdoor', 'Trap door'], ['finale', 'Finale']];
+const CHALLENGE_CSP = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; media-src data: blob:">';
+const challengeFiles = new Map();
+
+function challengeKey(run, r, c) { return `${run.id}|${r.config_id}|${c.attempt}`; }
+
+function challengeHtml(results, label) {
+  const items = results.flatMap((item) => (item.r.challenge || []).map((c) => ({ ...item, c })));
+  if (!items.length) return '';
+  challengeFiles.clear();
+  return `<div class="card">
+    <div class="card-head"><h2>Coding challenge</h2><div class="actions"><button type="button" class="small" data-challenge-all>Play all</button></div></div>
+    <p class="muted small">Each file plays in a sandbox with no network. Watch it, then score it and tick what really works. ${esc(items[0].c.version || '')}</p>
+    <div class="challenge-grid">${items.map((item) => {
+      const { run, r, c } = item;
+      const key = challengeKey(run, r, c);
+      challengeFiles.set(key, c.html || '');
+      const v = c.verdict || {};
+      const facts = [
+        c.generated ? `${Number(c.generated).toLocaleString()} tokens` : '',
+        c.decode_tps ? `${num(c.decode_tps, 1)} tok/s` : '',
+        c.seconds ? secs(c.seconds) : '',
+        c.html ? `${num(c.html.length / 1024, 1)} KB` : '',
+        `room ${Number(c.room || 0).toLocaleString()}`,
+      ].filter(Boolean).join(' · ');
+      const tags = [
+        !c.html ? '<span class="tag bad">no HTML</span>' : '',
+        c.html && !c.complete ? '<span class="tag warn">incomplete</span>' : '',
+        c.finish_reason === 'length' ? '<span class="tag warn">cut off</span>' : '',
+        c.from_thinking ? '<span class="tag warn" title="The reply had no file; this one was written while thinking and never handed over.">taken from thinking</span>' : '',
+        c.thinking === false ? '<span class="tag">thinking off</span>' : c.thinking === true ? '<span class="tag">thinking on</span>' : '',
+      ].join(' ');
+      return `<div class="challenge" data-key="${esc(key)}">
+        <div class="answer-head"><span>${label(item)} <span class="muted small">attempt ${c.attempt}</span></span><span>${tags}</span></div>
+        <div class="challenge-stage">${c.html ? '<button type="button" class="ghost" data-challenge-play>▶ Play</button>' : `<p class="muted small">${esc(c.error || 'The reply had no HTML file.')}</p>`}</div>
+        <p class="muted small">${esc(facts)}</p>
+        <div class="actions">${c.html ? '<button type="button" class="small ghost" data-challenge-play>Replay</button><button type="button" class="small ghost" data-challenge-big>Full size</button><button type="button" class="small ghost" data-challenge-save>Download</button>' : ''}
+          ${c.reasoning || c.reply ? `<details><summary class="muted small">Reply text</summary><pre class="answer-text muted">${esc([c.reasoning && `Thinking${c.reasoning.length > 20000 ? `, the last 20,000 of ${c.reasoning.length.toLocaleString()} characters (all of it is in the run's file)` : ''}:\n${c.reasoning.length > 20000 ? `…${c.reasoning.slice(-20000)}` : c.reasoning}`, c.reply].filter(Boolean).join('\n\n'))}</pre></details>` : ''}</div>
+        <div class="challenge-verdict">
+          <label>Score <select data-v-score><option value="">–</option>${[0, 1, 2, 3, 4, 5].map((s) => `<option ${v.score === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
+          ${CHALLENGE_ELEMENTS.map(([k, l]) => `<label class="check"><input type="checkbox" data-v-works="${k}" ${v.works?.[k] ? 'checked' : ''}> ${l}</label>`).join('')}
+          <textarea data-v-note rows="2" placeholder="What worked, what did not">${esc(v.note || '')}</textarea>
+          <button type="button" class="small primary" data-v-save data-run="${esc(run.id)}" data-config="${esc(r.config_id)}" data-attempt="${c.attempt}">Save verdict</button>
+          ${v.at ? `<span class="muted small">saved ${esc(when(v.at))}</span>` : ''}
+        </div>
+      </div>`;
+    }).join('')}</div></div>`;
+}
+
+function challengeFrame(html) {
+  const frame = document.createElement('iframe');
+  frame.setAttribute('sandbox', 'allow-scripts');
+  frame.setAttribute('referrerpolicy', 'no-referrer');
+  frame.className = 'challenge-frame';
+  frame.srcdoc = `${CHALLENGE_CSP}\n${html}`;
+  return frame;
+}
+
+function playChallenge(box) {
+  const stage = $('.challenge-stage', box);
+  const html = challengeFiles.get(box.dataset.key);
+  if (!stage || !html) return;
+  stage.replaceChildren(challengeFrame(html));
+}
+
+function showChallengeLarge(box) {
+  const html = challengeFiles.get(box.dataset.key);
+  if (!html) return;
+  const root = $('#modal-root');
+  root.innerHTML = '<div class="modal-backdrop challenge-modal"><div class="modal"><div class="actions"><button type="button" class="small ghost" data-close>Close</button></div></div></div>';
+  $('.modal', root).prepend(challengeFrame(html));
+  const close = () => { root.innerHTML = ''; };
+  $('[data-close]', root).addEventListener('click', close);
+  $('.modal-backdrop', root).addEventListener('click', (e) => { if (e.target.classList.contains('modal-backdrop')) close(); });
+}
+
+function saveChallenge(box) {
+  const html = challengeFiles.get(box.dataset.key);
+  if (!html) return;
+  // A download, never opened here: as a page of this origin it could read the token.
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([html], { type: 'application/octet-stream' }));
+  link.download = `${box.dataset.key.replace(/[^A-Za-z0-9._-]+/g, '_')}.html`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+async function saveVerdict(button) {
+  const box = button.closest('.challenge');
+  const score = $('[data-v-score]', box).value;
+  const works = {};
+  $$('[data-v-works]', box).forEach((c) => { works[c.dataset.vWorks] = c.checked; });
+  const body = { score: score === '' ? null : Number(score), works, note: $('[data-v-note]', box).value };
+  const { run, config, attempt } = button.dataset;
+  try {
+    await api(`/_easy/api/v1/tests/${encodeURIComponent(run)}/challenge/${encodeURIComponent(config)}/${attempt}`, { method: 'PUT', body });
+    testsState().full.delete(run);
+    toast('Verdict saved', 'success');
+    compareTestRuns();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+document.addEventListener('click', (event) => {
+  const t = event.target;
+  if (!(t instanceof Element)) return;
+  const box = t.closest('.challenge');
+  if (t.closest('[data-challenge-play]') && box) playChallenge(box);
+  else if (t.closest('[data-challenge-big]') && box) showChallengeLarge(box);
+  else if (t.closest('[data-challenge-save]') && box) saveChallenge(box);
+  else if (t.closest('[data-v-save]')) saveVerdict(t.closest('[data-v-save]'));
+  else if (t.closest('[data-challenge-all]')) $$('.challenge').forEach(playChallenge);
+});

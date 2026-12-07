@@ -39,9 +39,9 @@ const BENCH_TOKENS: u32 = 128;
 /// the same conversation. They differ, so the warm reply is not the cold
 /// one again (the drafters would guess all of it), and neither asks to copy
 /// from the text, so the writing speed is not a copying speed.
-const COLD_QUESTION: &str =
+pub(crate) const COLD_QUESTION: &str =
     "\n\nSet the notes aside. Write a short story about a lighthouse keeper.";
-const WARM_QUESTION: &str = "Thank you. Now explain how a bicycle gear works.";
+pub(crate) const WARM_QUESTION: &str = "Thank you. Now explain how a bicycle gear works.";
 /// The share of a candidate's context the benchmark prompt fills by default.
 pub const DEFAULT_FILL: f64 = 0.25;
 
@@ -285,6 +285,18 @@ impl Tuning {
         self.maintenance.load(Ordering::SeqCst)
     }
 
+    /// Takes Ares for a tuning job or a test run; false when one has it.
+    pub(crate) fn claim(&self) -> bool {
+        self.maintenance
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Gives Ares back after `claim`.
+    pub(crate) fn release(&self) {
+        self.maintenance.store(false, Ordering::SeqCst);
+    }
+
     pub fn running(&self) -> Option<Job> {
         let id = self
             .cancel
@@ -367,7 +379,7 @@ pub async fn start(state: &AppState, request: JobRequest) -> Result<String> {
         anyhow::bail!("fill is the share of the context the test prompt fills, from 0.01 to 0.9");
     }
     if state.tuning.busy() || state.tuning.running().is_some() {
-        anyhow::bail!("a tuning job is already running");
+        anyhow::bail!("a tuning job or test run is already running");
     }
     let data = state.store.snapshot();
     let base = data
@@ -474,8 +486,10 @@ pub async fn start(state: &AppState, request: JobRequest) -> Result<String> {
         ..Job::default()
     };
     let (tx, rx) = watch::channel(false);
+    if !state.tuning.claim() {
+        anyhow::bail!("a tuning job or test run is already running");
+    }
     *state.tuning.cancel.lock().unwrap() = Some((id.clone(), tx));
-    state.tuning.maintenance.store(true, Ordering::SeqCst);
     state.tuning.put(state, &job);
 
     let state = state.clone();
@@ -700,183 +714,257 @@ async fn probe(
     cancel: &mut watch::Receiver<bool>,
     load_timeout: u64,
 ) -> Result<()> {
-    let mut data = state.store.snapshot();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .context("finding a free port for the tuning Ares")?
-        .port();
-    let address = format!("127.0.0.1:{port}");
-    data.ares.internal_listen = address.clone();
-    data.ares.log.file = String::new();
-    data.ares.log.text = false;
-    // Test prompts go to a prompt cache of the job's own, not the user's.
-    let mut config = config.clone();
-    config.options.insert(
-        "cache".into(),
-        json!(
-            state
-                .tuning
-                .dir
-                .join(&job.id)
-                // One per candidate: every candidate reads the same test texts,
-                // and each must start with nothing of them cached.
-                .join(format!("cache-{}", index + 1))
-                .to_string_lossy()
-        ),
-    );
-    data.configs = vec![config.clone()];
-    data.active = Some(config.id.clone());
     let dir = state.tuning.dir.join(&job.id);
-    std::fs::create_dir_all(&dir)?;
-    let preset = dir.join("preset.ini");
-    crate::preset::write_preset(&preset, &data)?;
-    let args = crate::preset::build_args(&data, &preset, crate::preset::active_vram(&data))?;
-    // A candidate runs on its base configuration's build.
-    let saved = crate::builds::saved(&state.store.snapshot().configs);
-    let wanted = config.build_on(state.builds.active_id().as_deref());
-    let (binary, _) = state
-        .builds
-        .run_binary(
-            &data.ares.binary,
-            &data.ares.working_dir,
-            &state.store.paths.state_dir,
-            &saved,
-            wanted.as_deref(),
-        )
-        .await?;
-    let build = crate::capabilities::probe(
-        &binary.to_string_lossy(),
-        &data.ares.working_dir,
-        &state.store.paths.state_dir,
-    )
-    .await?;
-    crate::capabilities::check_args(&args, &build)?;
-
-    let started = Instant::now();
-    let mut child = crate::supervisor::ares_command(&binary, &args, &data)
-        .spawn()
-        .context("starting the tuning Ares")?;
-    let pid = child.id().context("the tuning Ares has no pid")?;
-    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    for stream in [
-        child
-            .stdout
-            .take()
-            .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
-        child
-            .stderr
-            .take()
-            .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let tx = line_tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    drop(line_tx);
-    let client = AresClient::from_settings(&data).at(&address);
-    let mut recorder = LoadRecorder::default();
-    let mut exited: Option<String> = None;
+    // One prompt cache per candidate: every candidate reads the same test
+    // texts, and each must start with nothing of them cached.
+    let cache = dir.join(format!("cache-{}", index + 1));
+    let mut ares = TestAres::start(state, config, &dir, &cache).await?;
     job.candidates[index].status = "loading".into();
     state.tuning.put(state, job);
 
-    let deadline = started + Duration::from_secs(load_timeout);
-    let outcome: Result<()> = loop {
-        while let Ok(line) = line_rx.try_recv() {
-            take_line(&mut job.candidates[index], &mut recorder, state, line);
-        }
-        if *cancel.borrow() {
-            break Err(anyhow::anyhow!("cancelled"));
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            exited = Some(format!("Ares exited with {status}"));
-            break Err(anyhow::anyhow!(
-                "Ares exited with {status} before the model loaded"
-            ));
-        }
-        if Instant::now() >= deadline {
-            break Err(anyhow::anyhow!(
-                "the model did not load within {load_timeout} s"
-            ));
-        }
-        match model_status(&client, &config.id).await {
-            Some((status, _)) if status == "loaded" => break Ok(()),
-            Some((status, reason)) if status == "failed" => {
-                break Err(anyhow::anyhow!(
-                    "the model failed to load{}",
-                    reason.map(|r| format!(": {r}")).unwrap_or_default()
-                ));
-            }
-            Some((status, _)) if status == "unloaded" => {
-                let _ = client.load(&config.id).await;
-            }
-            _ => {}
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-            _ = cancel.changed() => {}
-        }
-    };
-    if outcome.is_ok() {
-        job.candidates[index].load_seconds = Some(started.elapsed().as_secs_f64());
-        // The plan lines come just before Ares reports the model loaded.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        while let Ok(line) = line_rx.try_recv() {
-            take_line(&mut job.candidates[index], &mut recorder, state, line);
-        }
-        state.tuning.put(state, job);
+    let outcome = ares.wait_loaded(state, cancel, load_timeout).await;
+    if let Ok(seconds) = &outcome {
+        job.candidates[index].load_seconds = Some(*seconds);
     }
+    ares.copy_log(&mut job.candidates[index]);
+    state.tuning.put(state, job);
     let outcome = match outcome {
-        Ok(()) if job.benchmark && !*cancel.borrow() => {
+        Ok(_) if job.benchmark && !*cancel.borrow() => {
             job.candidates[index].status = "benchmarking".into();
             state.tuning.put(state, job);
             let plan = BenchPlan {
-                context: config_number(&config, "context"),
-                parallel: config_number(&config, "parallel").unwrap_or(1).max(1),
+                context: config_number(config, "context"),
+                parallel: config_number(config, "parallel").unwrap_or(1).max(1),
                 fill: job.fill,
+                prompt_tokens: None,
+                reply_tokens: BENCH_TOKENS,
+                sampling: greedy(),
                 runs: job.runs,
                 repeats: job.repeats,
                 // The same texts for every candidate, so they compare fairly.
                 tag: job.id.clone(),
+                warm_up: true,
             };
-            benchmark(&client, &config.id, &plan, &mut job.candidates[index]).await
+            benchmark(&ares.client, &config.id, &plan, &mut job.candidates[index]).await
         }
-        other => other,
+        Ok(_) => Ok(()),
+        Err(error) => Err(error),
     };
-
-    if exited.is_none() {
-        stop_child(&mut child, pid, data.ares.graceful_stop_seconds).await;
-    }
-    // Ares can take half a minute to give its VRAM back; the next load (or
-    // a recommendation right after the job) must not see it still taken.
-    wait_gpu_released(job.gpu_baseline).await;
-    while let Ok(line) = line_rx.try_recv() {
-        take_line(&mut job.candidates[index], &mut recorder, state, line);
-    }
+    ares.stop(state, job.gpu_baseline).await;
+    ares.copy_log(&mut job.candidates[index]);
     outcome
 }
 
-fn take_line(
-    candidate: &mut Candidate,
-    recorder: &mut LoadRecorder,
-    state: &AppState,
-    line: String,
-) {
-    if let Some(load) = recorder.observe(&line) {
-        state.memory.record(load.clone());
-        candidate.measured = Some(load);
+/// An Ares of its own for one configuration, on a free port with a
+/// one-model preset in `dir`: what tuning jobs and test runs load models
+/// on. The applied preset and the supervised Ares are not touched.
+pub(crate) struct TestAres {
+    child: tokio::process::Child,
+    pid: u32,
+    exited: Option<String>,
+    lines: tokio::sync::mpsc::UnboundedReceiver<String>,
+    recorder: LoadRecorder,
+    grace: u64,
+    id: String,
+    pub client: AresClient,
+    /// What Ares logged about its plan and memory while loading.
+    pub measured: Option<MeasuredLoad>,
+    pub log_tail: Vec<String>,
+    /// The preset and the Ares command line it was started with.
+    pub preset: String,
+    pub args: Vec<String>,
+    pub build: std::sync::Arc<crate::capabilities::Build>,
+    started: Instant,
+}
+
+impl TestAres {
+    /// Writes the preset and starts Ares on the configuration's build; test
+    /// prompts go to `cache`, a prompt cache of the caller's, not the user's.
+    pub async fn start(
+        state: &AppState,
+        config: &Config,
+        dir: &Path,
+        cache: &Path,
+    ) -> Result<Self> {
+        let mut data = state.store.snapshot();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .context("finding a free port for the test Ares")?
+            .port();
+        let address = format!("127.0.0.1:{port}");
+        data.ares.internal_listen = address.clone();
+        data.ares.log.file = String::new();
+        data.ares.log.text = false;
+        let mut config = config.clone();
+        config.load_on_startup = true;
+        config
+            .options
+            .insert("cache".into(), json!(cache.to_string_lossy()));
+        data.configs = vec![config.clone()];
+        data.active = Some(config.id.clone());
+        std::fs::create_dir_all(dir)?;
+        let preset_path = dir.join("preset.ini");
+        let preset = crate::preset::write_preset(&preset_path, &data)?;
+        let args =
+            crate::preset::build_args(&data, &preset_path, crate::preset::active_vram(&data))?;
+        // A configuration runs on its own build.
+        let saved = crate::builds::saved(&state.store.snapshot().configs);
+        let wanted = config.build_on(state.builds.active_id().as_deref());
+        let (binary, _) = state
+            .builds
+            .run_binary(
+                &data.ares.binary,
+                &data.ares.working_dir,
+                &state.store.paths.state_dir,
+                &saved,
+                wanted.as_deref(),
+            )
+            .await?;
+        let build = crate::capabilities::probe(
+            &binary.to_string_lossy(),
+            &data.ares.working_dir,
+            &state.store.paths.state_dir,
+        )
+        .await?;
+        crate::capabilities::check_args(&args, &build)?;
+
+        let started = Instant::now();
+        let mut child = crate::supervisor::ares_command(&binary, &args, &data)
+            .spawn()
+            .context("starting the test Ares")?;
+        let pid = child.id().context("the test Ares has no pid")?;
+        let (line_tx, lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+        for stream in [
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stream).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let client = AresClient::from_settings(&data).at(&address);
+        let purpose = if state.tests.running().is_some() {
+            "test run"
+        } else {
+            "tuning job"
+        };
+        state.stats.set_side(crate::stats::SideAres {
+            client: client.clone(),
+            pid,
+            purpose: purpose.into(),
+        });
+        Ok(Self {
+            child,
+            pid,
+            exited: None,
+            lines,
+            recorder: LoadRecorder::default(),
+            grace: data.ares.graceful_stop_seconds,
+            id: config.id.clone(),
+            client,
+            measured: None,
+            log_tail: Vec::new(),
+            preset,
+            args,
+            build,
+            started,
+        })
     }
-    candidate.log_tail.push(line);
-    let excess = candidate.log_tail.len().saturating_sub(LOG_TAIL);
-    candidate.log_tail.drain(..excess);
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Reads what Ares printed so far.
+    pub fn drain(&mut self, state: &AppState) {
+        while let Ok(line) = self.lines.try_recv() {
+            if let Some(load) = self.recorder.observe(&line) {
+                state.memory.record(load.clone());
+                self.measured = Some(load);
+            }
+            self.log_tail.push(line);
+            let excess = self.log_tail.len().saturating_sub(LOG_TAIL);
+            self.log_tail.drain(..excess);
+        }
+    }
+
+    /// Waits for the model to load; the seconds from the start of Ares.
+    pub async fn wait_loaded(
+        &mut self,
+        state: &AppState,
+        cancel: &mut watch::Receiver<bool>,
+        load_timeout: u64,
+    ) -> Result<f64> {
+        let deadline = self.started + Duration::from_secs(load_timeout);
+        loop {
+            self.drain(state);
+            if *cancel.borrow() {
+                anyhow::bail!("cancelled");
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.exited = Some(format!("Ares exited with {status}"));
+                anyhow::bail!("Ares exited with {status} before the model loaded");
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!("the model did not load within {load_timeout} s");
+            }
+            match model_status(&self.client, &self.id).await {
+                Some((status, _)) if status == "loaded" => break,
+                Some((status, reason)) if status == "failed" => {
+                    anyhow::bail!(
+                        "the model failed to load{}",
+                        reason.map(|r| format!(": {r}")).unwrap_or_default()
+                    );
+                }
+                Some((status, _)) if status == "unloaded" => {
+                    let _ = self.client.load(&self.id).await;
+                }
+                _ => {}
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = cancel.changed() => {}
+            }
+        }
+        let seconds = self.started.elapsed().as_secs_f64();
+        // The plan lines come just before Ares reports the model loaded.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        self.drain(state);
+        Ok(seconds)
+    }
+
+    fn copy_log(&self, candidate: &mut Candidate) {
+        if self.measured.is_some() {
+            candidate.measured = self.measured.clone();
+        }
+        candidate.log_tail = self.log_tail.clone();
+    }
+
+    /// Stops Ares and waits until its VRAM is back (Ares can take half a
+    /// minute to give it back; the next load must not see it still taken).
+    pub async fn stop(&mut self, state: &AppState, gpu_baseline: Option<u64>) {
+        if self.exited.is_none() {
+            stop_child(&mut self.child, self.pid, self.grace).await;
+        }
+        state.stats.clear_side(self.pid);
+        wait_gpu_released(gpu_baseline).await;
+        self.drain(state);
+    }
 }
 
 async fn model_status(client: &AresClient, id: &str) -> Option<(String, Option<String>)> {
@@ -897,17 +985,31 @@ async fn model_status(client: &AresClient, id: &str) -> Option<(String, Option<S
 }
 
 /// What the benchmark of one candidate is asked to do.
-struct BenchPlan {
-    context: Option<u64>,
-    parallel: u64,
-    fill: f64,
-    runs: Runs,
-    repeats: u32,
+pub(crate) struct BenchPlan {
+    pub context: Option<u64>,
+    pub parallel: u64,
+    pub fill: f64,
+    /// Prompt tokens to aim for instead of `fill` of the context.
+    pub prompt_tokens: Option<u64>,
+    /// Tokens each timed reply writes.
+    pub reply_tokens: u32,
+    /// Sampling fields sent with each timed request (`{}`: the
+    /// configuration's own).
+    pub sampling: Value,
+    pub runs: Runs,
+    pub repeats: u32,
     /// Unique per candidate, so a cold prompt never starts from the cache.
-    tag: String,
+    pub tag: String,
+    /// A short untimed reply first, so one-time setup is not timed.
+    pub warm_up: bool,
 }
 
-fn config_number(config: &Config, key: &str) -> Option<u64> {
+/// Tuning's sampling: greedy, so the replies are the same every time.
+pub(crate) fn greedy() -> Value {
+    json!({ "temperature": 0 })
+}
+
+pub(crate) fn config_number(config: &Config, key: &str) -> Option<u64> {
     let value = config.options.get(key)?;
     value
         .as_u64()
@@ -1061,7 +1163,7 @@ fn tag_seed(tag: &str) -> u64 {
 }
 
 /// A prompt of about `target` tokens for `model`, counted by Ares itself.
-async fn build_prompt(
+pub(crate) async fn build_prompt(
     client: &AresClient,
     model: &str,
     tag: &str,
@@ -1098,7 +1200,7 @@ async fn build_prompt(
     Ok((text, tokens))
 }
 
-fn bench_run(kind: &str, reply: &Value) -> BenchRun {
+pub(crate) fn bench_run(kind: &str, reply: &Value) -> BenchRun {
     let timings = reply.get("timings").cloned().unwrap_or(json!({}));
     let number = |key: &str| timings.get(key).and_then(Value::as_f64);
     let drafts = match (number("draft_n"), number("draft_n_accepted")) {
@@ -1135,21 +1237,25 @@ fn bench_run(kind: &str, reply: &Value) -> BenchRun {
 /// A short warm-up reply (one-time setup is not timed), then a reply to a
 /// prompt that fills `plan.fill` of the context, read from nothing in the
 /// prompt cache (cold), then, when asked, the same prompt again (warm).
-async fn benchmark(
+pub(crate) async fn benchmark(
     client: &AresClient,
     id: &str,
     plan: &BenchPlan,
     candidate: &mut Candidate,
 ) -> Result<()> {
-    client
-        .benchmark(id, &user_turn("Say hello."), 16, false)
-        .await
-        .context("warm-up reply")?;
+    if plan.warm_up {
+        client
+            .benchmark(id, &user_turn("Say hello."), 16, false, &plan.sampling)
+            .await
+            .context("warm-up reply")?;
+    }
     let context = plan
         .context
         .or_else(|| candidate.measured.as_ref().and_then(|m| m.context))
         .unwrap_or(8192);
-    let target = prompt_target(context, plan.parallel, plan.fill);
+    let target = plan
+        .prompt_tokens
+        .unwrap_or_else(|| prompt_target(context, plan.parallel, plan.fill));
     let warm = plan.runs == Runs::ColdWarm;
     for repeat in 1..=plan.repeats.max(1) {
         // A text of its own per repeat, so every cold run reads all of it.
@@ -1165,7 +1271,13 @@ async fn benchmark(
             .context("building the test prompt")?;
         let prompt = format!("{text}{COLD_QUESTION}");
         let cold_reply = client
-            .benchmark(id, &user_turn(&prompt), BENCH_TOKENS, warm)
+            .benchmark(
+                id,
+                &user_turn(&prompt),
+                plan.reply_tokens,
+                warm,
+                &plan.sampling,
+            )
             .await
             .context("cold reply")?;
         candidate.runs.push(bench_run("cold", &cold_reply));
@@ -1174,8 +1286,9 @@ async fn benchmark(
                 .benchmark(
                     id,
                     &next_turn(&prompt, &cold_reply, WARM_QUESTION),
-                    BENCH_TOKENS,
+                    plan.reply_tokens,
                     true,
+                    &plan.sampling,
                 )
                 .await
                 .context("warm reply")?;
@@ -1204,7 +1317,7 @@ async fn benchmark(
 /// `plan.parallel` cold requests at once, each with a text of its own of
 /// `target` tokens: their writing speeds added up and the slowest first
 /// token. A request that fails is counted, not fatal.
-async fn concurrent(
+pub(crate) async fn concurrent(
     client: &AresClient,
     id: &str,
     plan: &BenchPlan,
@@ -1217,12 +1330,11 @@ async fn concurrent(
         prompts.push(user_turn(&format!("{text}{COLD_QUESTION}")));
     }
     let started = std::time::Instant::now();
-    let replies = futures_util::future::join_all(
-        prompts
-            .iter()
-            .map(|messages| client.benchmark(id, messages, BENCH_TOKENS, false)),
-    )
-    .await;
+    let replies =
+        futures_util::future::join_all(prompts.iter().map(|messages| {
+            client.benchmark(id, messages, plan.reply_tokens, false, &plan.sampling)
+        }))
+        .await;
     let wall_seconds = started.elapsed().as_secs_f64();
     let mut result = Concurrent {
         requests: plan.parallel,
@@ -1404,7 +1516,7 @@ mod suggestion_tests {
     }
 }
 
-fn user_turn(text: &str) -> Value {
+pub(crate) fn user_turn(text: &str) -> Value {
     json!([{ "role": "user", "content": text }])
 }
 
@@ -1412,7 +1524,7 @@ fn user_turn(text: &str) -> Value {
 /// new question. Ares keeps a checkpoint where the cold prompt ended, so this
 /// resumes there as a chat's next turn does, instead of replaying from an
 /// earlier checkpoint as a prompt changed in the middle of a message would.
-fn next_turn(prompt: &str, reply: &Value, question: &str) -> Value {
+pub(crate) fn next_turn(prompt: &str, reply: &Value, question: &str) -> Value {
     let message = reply
         .pointer("/choices/0/message")
         .cloned()
@@ -1570,7 +1682,7 @@ impl Tuning {
 }
 
 /// VRAM in use on all GPUs, when `nvidia-smi` answers.
-async fn gpu_used() -> Option<u64> {
+pub(crate) async fn gpu_used() -> Option<u64> {
     let gpus = tokio::task::spawn_blocking(|| crate::stats::sample_gpus().0)
         .await
         .ok()?;

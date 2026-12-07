@@ -2238,3 +2238,361 @@ async fn an_update_without_an_idle_time_keeps_the_saved_one() {
     assert_eq!(store.snapshot().config("fresh").unwrap().idle_unload, "10m");
     server.abort();
 }
+
+/// Waits for a test run to finish and returns it.
+async fn test_run(client: &reqwest::Client, base: &str, id: &str) -> serde_json::Value {
+    for _ in 0..600 {
+        let run: serde_json::Value = client
+            .get(format!("{base}/_easy/api/v1/tests/{id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if run["status"] != "running" {
+            return run;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("test run {id} did not finish");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_test_run_measures_configurations_keeps_them_and_compares() {
+    let (store, home) = applied_store();
+    let model = home.join("model.gguf").to_string_lossy().into_owned();
+    store
+        .update(|data| {
+            let mut serving = data.configs[0].clone();
+            serving
+                .options
+                .insert("context".into(), serde_json::json!(16384));
+            serving
+                .options
+                .insert("parallel".into(), serde_json::json!(2));
+            data.configs[0] = serving;
+            let mut too_big = Config {
+                id: "too-big".into(),
+                name: "Too big".into(),
+                model: model.clone(),
+                created_at: now_secs(),
+                updated_at: now_secs(),
+                ..Config::default()
+            };
+            too_big
+                .options
+                .insert("context".into(), serde_json::json!(2_000_000));
+            data.configs.push(too_big);
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    state.supervisor.start().await.expect("start fake Ares");
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}/_easy/api/v1/{path}"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&body)
+            .send()
+    };
+
+    // Downtime must be confirmed, and every configuration must exist.
+    let refused = post("tests", serde_json::json!({ "config_ids": ["test-model"] }))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+    let refused = post(
+        "tests",
+        serde_json::json!({ "config_ids": ["nope"], "allow_downtime": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.status(), 400);
+    assert!(refused.text().await.unwrap().contains("'nope'"));
+
+    // A custom run of all four tests: one configuration that loads and one
+    // that does not fit.
+    let started: serde_json::Value = post(
+        "tests",
+        serde_json::json!({
+            "config_ids": ["test-model", "too-big"],
+            "allow_downtime": true,
+            "name": "first",
+            "kind": "custom",
+            "prompt_sizes": [2048, 4096, 1048576],
+            "repeats": 2,
+            "recall_sizes": [2048],
+            "recall_depths": [0, 50, 100],
+            "questions": ["Say hi."],
+            "sampling": { "mode": "config" },
+        }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let id = started["run_id"].as_str().expect("run id").to_owned();
+
+    // While it runs, clients get 503 and no other run or tuning job starts.
+    let busy = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({ "model": "test-model", "messages": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy.status(), 503);
+    let second = post(
+        "tests",
+        serde_json::json!({ "config_ids": ["test-model"], "allow_downtime": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.status(), 409);
+    let tuning = post(
+        "tuning/jobs",
+        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tuning.status(), 409);
+
+    let run = test_run(&client, &base, &id).await;
+    assert_eq!(run["status"], "done", "{run}");
+    assert_eq!(run["plan"]["kind"], "custom");
+    assert!(run["hardware_fingerprint"].is_string());
+    let good = &run["results"][0];
+    assert_eq!(good["status"], "done", "{good}");
+    assert!(good["load_seconds"].as_f64().is_some());
+    assert!(
+        good["preset"].as_str().unwrap().contains("[test-model]"),
+        "{good}"
+    );
+    assert!(good["build"]["sha256"].is_string(), "{good}");
+    assert_eq!(good["config"]["options"]["parallel"], 2);
+    // Two sizes measured, the third left out with the reason.
+    let speed = good["speed"].as_array().unwrap();
+    assert_eq!(speed.len(), 2, "{good}");
+    assert_eq!(speed[0]["target"], 2048);
+    assert_eq!(
+        speed[0]["runs"].as_array().unwrap().len(),
+        4,
+        "two cold, two warm"
+    );
+    assert_eq!(speed[0]["median"][0]["decode_tps"], 40.0);
+    let prompt = speed[1]["median"][0]["prompt_tokens"].as_u64().unwrap();
+    assert!((3970..=4220).contains(&prompt), "{prompt}");
+    let notes = good["notes"].to_string();
+    assert!(notes.contains("1048576 tokens left out"), "{notes}");
+    // Two requests at once.
+    assert_eq!(good["concurrent"]["requests"], 2, "{good}");
+    assert_eq!(good["concurrent"]["completed"], 2, "{good}");
+    // The fact found at every depth (the fake reads it back).
+    let recall = good["recall"].as_array().unwrap();
+    assert_eq!(recall.len(), 3, "{good}");
+    assert!(recall.iter().all(|r| r["found"] == true), "{good}");
+    assert_eq!(recall[1]["depth"], 50);
+    // The answers kept.
+    assert_eq!(good["answers"][0]["question"], "Say hi.");
+    assert_eq!(good["answers"][0]["reply"], "hello from fake ares");
+    let bad = &run["results"][1];
+    assert_eq!(bad["status"], "failed", "{bad}");
+    assert!(
+        bad["error"].as_str().unwrap().contains("hold about"),
+        "{bad}"
+    );
+    assert!(!bad["log_tail"].as_array().unwrap().is_empty());
+
+    // Ares is back, and nothing temporary was left.
+    assert!(state.supervisor.state().pid.is_some());
+    assert!(!state.tuning.busy());
+    assert!(!home.join("state/tests").join(&id).exists());
+
+    // The run is kept on disk and read again by a new Easy-Ares.
+    let reopened = easy_ares::testbench::TestBench::open(&home.join("state"));
+    let kept = reopened.run(&id).expect("run kept");
+    assert_eq!(kept.results[0].speed.len(), 2);
+
+    // A standard run with only the answer test.
+    let started: serde_json::Value = post(
+        "tests",
+        serde_json::json!({
+            "config_ids": ["test-model"], "allow_downtime": true,
+            "tests": { "answers": true },
+        }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let second = started["run_id"].as_str().unwrap().to_owned();
+    let run = test_run(&client, &base, &second).await;
+    assert_eq!(run["status"], "done", "{run}");
+    assert_eq!(run["plan"]["version"], "standard-v1");
+    let only = &run["results"][0];
+    assert!(only["speed"].as_array().unwrap().is_empty(), "{only}");
+    assert!(only["recall"].as_array().unwrap().is_empty(), "{only}");
+    assert_eq!(only["answers"].as_array().unwrap().len(), 4, "{only}");
+
+    // The coding challenge alone, twice: the HTML file kept whole, the room
+    // limited to what the 16K context holds, and the user's verdict kept.
+    let started: serde_json::Value = post(
+        "tests",
+        serde_json::json!({
+            "config_ids": ["test-model"], "allow_downtime": true, "kind": "custom",
+            "tests": { "challenge": true }, "challenge_attempts": 2,
+        }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let coding = started["run_id"].as_str().unwrap().to_owned();
+    let run = test_run(&client, &base, &coding).await;
+    let attempts = run["results"][0]["challenge"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{run}");
+    assert!(
+        attempts[0]["html"]
+            .as_str()
+            .unwrap()
+            .starts_with("<!DOCTYPE html>")
+    );
+    assert_eq!(attempts[0]["complete"], true);
+    assert_eq!(attempts[0]["version"], "rube-goldberg-v2");
+    assert_eq!(attempts[1]["room"], 15360);
+    assert!(
+        run["results"][0]["notes"]
+            .to_string()
+            .contains("limited to 15360")
+    );
+    let judge = |attempt: u32, body: serde_json::Value| {
+        client
+            .put(format!(
+                "{base}/_easy/api/v1/tests/{coding}/challenge/test-model/{attempt}"
+            ))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&body)
+            .send()
+    };
+    assert_eq!(
+        judge(1, serde_json::json!({ "score": 7 }))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        judge(9, serde_json::json!({ "score": 3 }))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let judged = judge(
+        1,
+        serde_json::json!({ "score": 4, "works": { "seesaw": true, "trapdoor": false }, "note": "no finale" }),
+    )
+    .await
+    .unwrap();
+    assert!(judged.status().is_success());
+    assert!(
+        judge(2, serde_json::json!({ "score": 2 }))
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let compared: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/tests/compare?runs={coding}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(compared["rows"][0]["challenge_score"], 3.0, "{compared}");
+    assert_eq!(compared["rows"][0]["challenge_attempts"], 2);
+    let kept = easy_ares::testbench::TestBench::open(&home.join("state"));
+    let verdict = kept.run(&coding).unwrap().results[0].challenge[0]
+        .verdict
+        .clone()
+        .unwrap();
+    assert_eq!(verdict.note, "no finale");
+
+    // Compare both: rows, what differs, and that the plans were unlike.
+    let compared: serde_json::Value = client
+        .get(format!(
+            "{base}/_easy/api/v1/tests/compare?runs={id},{second}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = compared["rows"].as_array().unwrap();
+    // first: 2 sizes of test-model + too-big's load; second: its load.
+    assert_eq!(rows.len(), 4, "{compared}");
+    assert_eq!(rows[0]["writing_tps"], 40.0);
+    assert_eq!(rows[0]["recall_found"], 3);
+    let warnings = compared["warnings"].to_string();
+    assert!(warnings.contains("different plans"), "{warnings}");
+    assert!(warnings.contains("sampled differently"), "{warnings}");
+    let differs = compared["differences"]["rows"].to_string();
+    assert!(differs.contains("\"context\""), "{differs}");
+    let csv = client
+        .get(format!(
+            "{base}/_easy/api/v1/tests/compare?runs={id}&format=csv"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(csv.starts_with("run_id,run_name"), "{csv}");
+    assert_eq!(csv.lines().count(), 4, "{csv}");
+
+    // Rename, then delete.
+    let renamed = client
+        .patch(format!("{base}/_easy/api/v1/tests/{id}"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "name": "renamed", "notes": "with MTP" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(renamed.status().is_success());
+    let list: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/tests"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(list["runs"].to_string().contains("renamed"), "{list}");
+    assert_eq!(list["standard"]["version"], "standard-v1");
+    let deleted = client
+        .delete(format!("{base}/_easy/api/v1/tests/{id}"))
+        .header("X-Easy-Ares-Request", "1")
+        .send()
+        .await
+        .unwrap();
+    assert!(deleted.status().is_success());
+    let gone = client
+        .get(format!("{base}/_easy/api/v1/tests/{id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), 404);
+    assert!(!home.join("state/tests").join(format!("{id}.json")).exists());
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}

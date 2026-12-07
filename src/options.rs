@@ -118,7 +118,8 @@ macro_rules! basic {
 
 // Text rules for this table, which the dashboard shows as written:
 // - label: a short name in plain words.
-// - summary: one sentence on what the setting does, shown under the label.
+// - summary: one sentence on what the setting does, the first line of the
+//   tooltip (and under the label on the Settings page).
 // - help: when to change it, units, limits and side effects, in the tooltip.
 // - default: what Ares does when the setting is left empty, in plain words.
 // Facts follow the Ares option reference (`docs/user/options.md` in Ares).
@@ -157,7 +158,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Load the model as soon as Ares starts, instead of at its first request.",
         "Saves the first request from waiting for the load, which can take tens of seconds, at the cost of holding memory from the start."
     ),
-    basic!(opt!(
+    opt!(
         "idle-unload",
         "idle-unload",
         "Unload when idle",
@@ -167,7 +168,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "10m",
         "Unload the model after it has gone this many minutes without a request.",
         "Unloading frees the model's VRAM and RAM for other programs and models; the next request loads it again, which takes a few seconds to a minute. A new configuration starts at 10 minutes; Never keeps it loaded until Ares stops."
-    )),
+    ),
     // GPU placement.
     opt!(
         "devices",
@@ -225,7 +226,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "How many requests run at the same time; further requests wait.",
         "Each one needs extra VRAM for its state, so fewer leaves more room for context. 1 suits a single user. At least 1; Flash-Next allows at most 8."
     )),
-    basic!(select!(
+    select!(
         "kv",
         "--kv",
         "Context precision",
@@ -235,9 +236,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "How precisely the context (the K/V cache) is stored.",
         "f16 is exact. q8 down to q4 use fewer bits, so more context fits in the same memory, with a small loss of accuracy at each step down.",
         ["", "f16", "q8", "q7", "q6", "q5", "q4"]
-    )),
+    ),
     // Memory and prompt cache.
-    basic!(opt!(
+    opt!(
         "ram",
         "--ram",
         "RAM budget",
@@ -247,8 +248,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         "what other models leave",
         "This model's share of the RAM limit in Settings.",
         "A size such as 16G or 512M. RAM holds the experts of a mixture-of-experts model that do not fit in VRAM, and the prompt cache in memory. Without a value the model takes whatever the other loaded models leave."
-    )),
-    basic!(opt!(
+    ),
+    opt!(
         "cache",
         "--cache",
         "Prompt cache folder",
@@ -258,7 +259,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "none (nothing is saved)",
         "A folder where Ares saves processed prompts so they can be reused.",
         "Lets a long conversation continue without being processed again after it left memory, after the model was unloaded, or after Ares restarted. Prompts of 2048 tokens or more are saved. Several models can share one folder."
-    )),
+    ),
     opt!(
         "cache-size",
         "--cache-size",
@@ -287,7 +288,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         )
     },
     // Speculative decoding and batching.
-    basic!(opt!(
+    opt!(
         "drafters",
         "--drafters",
         "Drafters",
@@ -297,7 +298,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Ares decides",
         "Draft models that guess ahead so replies are generated faster.",
         "mtp uses the MTP block built into the model file; a file name uses a separate drafter (MTP or DFlash2); none turns drafting off. Separate several with commas. A cheap n-gram drafter always runs alongside them. By default the 27B uses its MTP block if it has one, and Flash-Next drafts only with a drafter named here."
-    )),
+    ),
     opt!(
         "draft-vocab",
         "--draft-vocab",
@@ -354,7 +355,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "A rule and a rank such as similar:8. skip leaves such an expert out, router uses the next-best expert already in memory, and similar uses the most similar one in memory, from that rank of pick onward. Faster, but it changes the output."
     ),
     // Images.
-    basic!(opt!(
+    opt!(
         "mmproj",
         "--mmproj",
         "Image projector",
@@ -364,7 +365,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "none (no images)",
         "The mmproj GGUF file that lets the model read images.",
         "Without it, requests that contain images are refused. Images must be sent inline as data URLs; Ares does not download image links."
-    )),
+    ),
     select!(
         "mmproj-weights",
         "--mmproj-weights",
@@ -545,7 +546,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "The share, 0 to 1, of the thinking's last 1024 tokens that lies in passages of 16 tokens written three times or more; 0 is off. It catches longer or changing loops, but repeated code, tables or lists count too, so it is off unless set: 0.5 leaves a thinking that quotes itself."
     ),
     // Sampling defaults.
-    basic!(opt!(
+    opt!(
         "temperature",
         "--temperature",
         "Temperature",
@@ -555,8 +556,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         "0",
         "How random replies are; 0 always picks the most likely token.",
         "0 or more. Higher values give more varied, less predictable text."
-    )),
-    basic!(opt!(
+    ),
+    opt!(
         "top-k",
         "--top-k",
         "Top K",
@@ -566,8 +567,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         "0 (all)",
         "Only consider the K most likely tokens.",
         "A number of tokens; 0 considers all of them."
-    )),
-    basic!(opt!(
+    ),
+    opt!(
         "top-p",
         "--top-p",
         "Top P",
@@ -577,8 +578,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         "1 (all)",
         "Only consider the most likely tokens that together reach probability P.",
         "Above 0 and at most 1; 1 considers all tokens."
-    )),
-    basic!(opt!(
+    ),
+    opt!(
         "min-p",
         "--min-p",
         "Min P",
@@ -588,7 +589,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "0 (off)",
         "Drop tokens less than P times as likely as the most likely one.",
         "From 0 to 1; 0 keeps all tokens."
-    )),
+    ),
     opt!(
         "typical-p",
         "--typical-p",
@@ -666,7 +667,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Make recently used tokens less likely, by this factor.",
         "Above 0; 1 turns it off. Looks at the tokens in the penalty window."
     ),
-    basic!(opt!(
+    opt!(
         "presence-penalty",
         "--presence-penalty",
         "Presence penalty",
@@ -676,7 +677,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "0 (off)",
         "Make a token less likely once it has appeared at all.",
         "From -2 to 2. Positive values push the model toward new words; looks at the tokens in the penalty window."
-    )),
+    ),
     opt!(
         "frequency-penalty",
         "--frequency-penalty",
@@ -809,12 +810,12 @@ pub static OPTIONS: &[OptionSpec] = &[
         "A fixed random seed for requests that do not set one.",
         "With a fixed seed the same prompt gives the same reply. A request can still ask for a random one with seed -1."
     ),
-    // Reply length.
+    // Reply length, shown with the context.
     basic!(opt!(
         "max-tokens",
         "--max-tokens",
         "Default reply limit",
-        "Reply length",
+        "Context and parallel requests",
         Model,
         Number,
         "none",
@@ -825,7 +826,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "max-tokens-limit",
         "--max-tokens-limit",
         "Hard reply limit",
-        "Reply length",
+        "Context and parallel requests",
         Model,
         Number,
         "none",
@@ -836,7 +837,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "repeat-run-tokens",
         "--repeat-run-tokens",
         "Repeat guard",
-        "Reply length",
+        "Context and parallel requests",
         Model,
         Number,
         "256",
@@ -1025,7 +1026,7 @@ pub static OPTION_CHANGES: &[OptionChange] = &[
 ];
 
 /// Groups in display order, each with a one-line note the dashboard shows
-/// under the group's heading.
+/// in the tooltip beside the group's heading.
 pub static GROUPS: &[(&str, &str)] = &[
     ("Identity", ""),
     (
@@ -1034,7 +1035,7 @@ pub static GROUPS: &[(&str, &str)] = &[
     ),
     (
         "Context and parallel requests",
-        "How much conversation the model can hold and how many requests run at once. These decide most of the VRAM the model uses.",
+        "How much conversation the model can hold, how many requests run at once, and how long a reply may be. Context and parallel requests decide most of the VRAM the model uses.",
     ),
     (
         "Memory and prompt cache",
@@ -1064,7 +1065,6 @@ pub static GROUPS: &[(&str, &str)] = &[
         "Sampling defaults",
         "Used when a request does not set the field itself; a request's own value always wins. With none of these set, Ares always picks the most likely token.",
     ),
-    ("Reply length", "Limits on how long a reply may be."),
     (
         "Server",
         "Shared by every configuration. Change these in Settings.",
@@ -1363,24 +1363,7 @@ OPTIONS:
         basic.sort();
         assert_eq!(
             basic,
-            [
-                "cache",
-                "context",
-                "drafters",
-                "idle-unload",
-                "kv",
-                "max-tokens",
-                "min-p",
-                "mmproj",
-                "model",
-                "parallel",
-                "presence-penalty",
-                "ram",
-                "reasoning",
-                "temperature",
-                "top-k",
-                "top-p",
-            ]
+            ["context", "max-tokens", "model", "parallel", "reasoning"]
         );
         // Server options are edited in Settings and never hidden.
         assert!(server_options().all(|o| !o.advanced));
@@ -1394,7 +1377,7 @@ OPTIONS:
             assert!(!option.label.is_empty(), "{key}: no label");
             assert!(!option.default.is_empty(), "{key}: no default");
             assert!(!option.help.is_empty(), "{key}: no help");
-            // The summary is shown under the label: one short sentence.
+            // The summary opens the tooltip: one short sentence.
             let summary = option.summary;
             assert!(summary.ends_with('.'), "{key}: summary is not a sentence");
             assert!(
