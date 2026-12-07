@@ -2438,6 +2438,92 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
     assert!(only["recall"].as_array().unwrap().is_empty(), "{only}");
     assert_eq!(only["answers"].as_array().unwrap().len(), 4, "{only}");
 
+    // The coding challenge alone, twice: the HTML file kept whole, the room
+    // limited to what the 16K context holds, and the user's verdict kept.
+    let started: serde_json::Value = post(
+        "tests",
+        serde_json::json!({
+            "config_ids": ["test-model"], "allow_downtime": true, "kind": "custom",
+            "tests": { "challenge": true }, "challenge_attempts": 2,
+        }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let coding = started["run_id"].as_str().unwrap().to_owned();
+    let run = test_run(&client, &base, &coding).await;
+    let attempts = run["results"][0]["challenge"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{run}");
+    assert!(
+        attempts[0]["html"]
+            .as_str()
+            .unwrap()
+            .starts_with("<!DOCTYPE html>")
+    );
+    assert_eq!(attempts[0]["complete"], true);
+    assert_eq!(attempts[0]["version"], "rube-goldberg-v1");
+    assert_eq!(attempts[1]["room"], 15360);
+    assert!(
+        run["results"][0]["notes"]
+            .to_string()
+            .contains("limited to 15360")
+    );
+    let judge = |attempt: u32, body: serde_json::Value| {
+        client
+            .put(format!(
+                "{base}/_easy/api/v1/tests/{coding}/challenge/test-model/{attempt}"
+            ))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&body)
+            .send()
+    };
+    assert_eq!(
+        judge(1, serde_json::json!({ "score": 7 }))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        judge(9, serde_json::json!({ "score": 3 }))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let judged = judge(
+        1,
+        serde_json::json!({ "score": 4, "works": { "seesaw": true, "trapdoor": false }, "note": "no finale" }),
+    )
+    .await
+    .unwrap();
+    assert!(judged.status().is_success());
+    assert!(
+        judge(2, serde_json::json!({ "score": 2 }))
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let compared: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/tests/compare?runs={coding}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(compared["rows"][0]["challenge_score"], 3.0, "{compared}");
+    assert_eq!(compared["rows"][0]["challenge_attempts"], 2);
+    let kept = easy_ares::testbench::TestBench::open(&home.join("state"));
+    let verdict = kept.run(&coding).unwrap().results[0].challenge[0]
+        .verdict
+        .clone()
+        .unwrap();
+    assert_eq!(verdict.note, "no finale");
+
     // Compare both: rows, what differs, and that the plans were unlike.
     let compared: serde_json::Value = client
         .get(format!(

@@ -3986,6 +3986,7 @@ const TEST_KINDS = {
   concurrent: ['Several at once', 'As many requests together as the configuration\'s parallel; left out when it is 1.'],
   recall: ['Recall', 'A fact hidden at chosen depths of a long prompt, then asked for.'],
   answers: ['Answers', 'Fixed questions; the replies are kept to read side by side.'],
+  challenge: ['Coding challenge', 'One HTML file of a 2D Rube Goldberg machine (see-saw, pulley, swing, trap door, finale); minutes per attempt; you watch and judge it.'],
 };
 
 function tokensLabel(n) {
@@ -4017,7 +4018,7 @@ function testsState() {
       compare: null,
       form: {
         kind: 'standard',
-        tests: { speed: true, concurrent: true, recall: true, answers: true },
+        tests: { speed: true, concurrent: true, recall: true, answers: true, challenge: false },
         configs: new Set(),
         sizes: new Set([4096, 16384]),
         recallSizes: new Set([16384]),
@@ -4108,6 +4109,7 @@ function renderTestForm() {
       ${field('Sampling', `<select id="test-sampling"><option value="fixed" ${sampling === 'fixed' ? 'selected' : ''}>Fixed for every configuration</option><option value="config" ${sampling === 'config' ? 'selected' : ''}>Each configuration's own</option><option value="greedy" ${sampling === 'greedy' ? 'selected' : ''}>Greedy (temperature 0)</option></select>
         ${sampling === 'fixed' ? `<div class="input-row test-sampling"><label>temp <input id="test-temp" type="number" step="0.05" min="0" max="2" value="${esc(f.temp ?? 0.6)}"></label><label>top-p <input id="test-top-p" type="number" step="0.01" min="0" max="1" value="${esc(f.topP ?? 0.95)}"></label><label>top-k <input id="test-top-k" type="number" min="0" value="${esc(f.topK ?? 20)}"></label><label>seed <input id="test-seed" type="number" min="0" value="${esc(f.seed ?? 42)}"></label></div>` : ''}`, 'Writing speed with a drafter depends on sampling.', 'Fixed compares models like for like; each configuration\'s own measures what you would get.')}
       ${field('Questions', `<textarea id="test-questions" rows="5">${esc(questions)}</textarea>`, 'One question a line, for the answer test.', '')}
+      ${field('Coding challenge', `<div class="input-row"><input id="test-attempts" type="number" min="1" max="3" value="${esc(f.attempts ?? 1)}"><span class="muted">attempts, room</span><input id="test-room" type="number" min="4096" step="1024" placeholder="auto" value="${esc(f.room ?? '')}"><span class="muted">tokens</span></div>`, 'Attempts per configuration, and the tokens a reply may take with its thinking.', 'Auto is the larger of 32,768 tokens and a quarter of the context, cut to what the context holds.')}
     </div>` : ''}
     <div class="form-grid">
       ${field('Name', `<input id="test-name" value="${esc(f.name || '')}" placeholder="e.g. 35B: MTP on and off">`, 'Shown in the list of runs.', '')}
@@ -4132,6 +4134,8 @@ function readTestForm() {
     f.recallReply = value('#test-recall-reply');
     f.sampling = value('#test-sampling');
     f.questions = value('#test-questions');
+    f.attempts = value('#test-attempts');
+    f.room = value('#test-room');
     if ($('#test-temp')) {
       f.temp = value('#test-temp');
       f.topP = value('#test-top-p');
@@ -4192,6 +4196,8 @@ function testRequest() {
       recall_depths: depths,
       recall_reply_tokens: n(f.recallReply, 2048),
       questions: String(f.questions ?? '').split('\n').map((q) => q.trim()).filter(Boolean),
+      challenge_attempts: n(f.attempts, 1),
+      challenge_tokens: f.room ? Number(f.room) : undefined,
       sampling: (f.sampling || 'fixed') === 'fixed'
         ? { mode: 'fixed', temperature: n(f.temp, 0.6), top_p: n(f.topP, 0.95), top_k: n(f.topK, 20), seed: n(f.seed, 42) }
         : { mode: f.sampling },
@@ -4316,6 +4322,7 @@ async function runAgain(id) {
       reply: p.reply_tokens, repeats: p.repeats, longRepeats: p.long_repeats, warm: p.warm,
       depths: p.recall_depths.join(', '), recallReply: p.recall_reply_tokens,
       questions: p.questions.join('\n'), sampling: p.sampling.mode,
+      attempts: p.challenge_attempts || 1, room: p.challenge_tokens || '',
       temp: p.sampling.temperature, topP: p.sampling.top_p, topK: p.sampling.top_k, seed: p.sampling.seed,
       name: `${run.name} (again)`, notes: run.notes,
     });
@@ -4424,6 +4431,7 @@ function compareHtml(compared, runs) {
       <td${mark('load_seconds', r.load_seconds)}>${r.load_seconds ? `${num(r.load_seconds)} s` : ''}</td>
       <td class="small">${r.vram_taken ? esc(bytes(r.vram_taken)) : ''}${r.ram_peak ? `<br><span class="muted">RAM ${esc(bytes(r.ram_peak))}</span>` : ''}</td>
       <td>${typeof r.recall_total === 'number' ? `${r.recall_found}/${r.recall_total}` : ''}</td>
+      <td>${typeof r.challenge_score === 'number' ? `${num(r.challenge_score, 1)} / 5` : r.challenge_attempts ? '<span class="muted small">not judged</span>' : ''}</td>
       <td class="small">${r.status !== 'done' ? `<span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span> ` : ''}${r.error ? `<span class="error">${esc(r.error)}</span>` : ''}</td>
     </tr>`).join('');
   const results = runs.flatMap((run) => (run.results || []).map((r) => ({ run, r })));
@@ -4433,10 +4441,11 @@ function compareHtml(compared, runs) {
       ${(compared.warnings || []).map((w) => `<p class="banner warn small">${esc(w)}</p>`).join('')}
       ${runs.map((run) => `<p class="muted small"><strong>${esc(run.name)}</strong>: ${esc(when(run.created_at))} · ${esc(run.plan.version || 'own plan')} · sampling ${esc(samplingText(run.plan.sampling))} · ${esc(machineText(run))}${run.vram_limit ? ` · VRAM limit ${esc(run.vram_limit)}` : ''}${run.notes ? ` · ${esc(run.notes)}` : ''}</p>`).join('')}
       <div class="table-wrap"><table class="test-table">
-        <thead><tr>${many ? '<th>Run</th>' : ''}<th>Configuration</th><th>Prompt</th><th title="Prompt tokens read per second, cold (middle of the repeats, then the range)">Reading tok/s</th><th title="Time to the first token reading the whole prompt">First token</th><th title="The conversation's next turn, from the prompt cache">Warm</th><th title="Tokens written per second after the first (middle, then the range)">Writing tok/s</th><th>Drafts</th><th title="All parallel requests at once, their writing speeds added up">Together</th><th>Load</th><th title="VRAM Ares took, as it logged; most RAM the test Ares held">Memory</th><th title="Hidden facts found">Recall</th><th></th></tr></thead>
+        <thead><tr>${many ? '<th>Run</th>' : ''}<th>Configuration</th><th>Prompt</th><th title="Prompt tokens read per second, cold (middle of the repeats, then the range)">Reading tok/s</th><th title="Time to the first token reading the whole prompt">First token</th><th title="The conversation's next turn, from the prompt cache">Warm</th><th title="Tokens written per second after the first (middle, then the range)">Writing tok/s</th><th>Drafts</th><th title="All parallel requests at once, their writing speeds added up">Together</th><th>Load</th><th title="VRAM Ares took, as it logged; most RAM the test Ares held">Memory</th><th title="Hidden facts found">Recall</th><th title="Your mean score of the coding challenge">Challenge</th><th></th></tr></thead>
         <tbody>${speedRows}</tbody></table></div>
     </div>
     ${recallHtml(results, label)}
+    ${challengeHtml(results, label)}
     ${answersHtml(results, label)}
     ${differencesHtml(compared.differences, runs)}
     ${detailsHtml(results, label)}`;
@@ -4570,3 +4579,119 @@ function onTestEvent(run) {
   updateSideStatus();
   if (state.page === '/tests') renderTestProgress();
 }
+
+// ---------------------------------------------------------------------------
+// Coding challenge: each attempt's HTML file plays in a sandboxed frame
+// (scripts only: no same origin, so it cannot reach the dashboard or its
+// token) with a CSP that blocks every network request.
+
+const CHALLENGE_ELEMENTS = [['seesaw', 'See-saw'], ['pulley', 'Pulley'], ['swing', 'Swing'], ['trapdoor', 'Trap door'], ['finale', 'Finale']];
+const CHALLENGE_CSP = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; media-src data: blob:">';
+const challengeFiles = new Map();
+
+function challengeKey(run, r, c) { return `${run.id}|${r.config_id}|${c.attempt}`; }
+
+function challengeHtml(results, label) {
+  const items = results.flatMap((item) => (item.r.challenge || []).map((c) => ({ ...item, c })));
+  if (!items.length) return '';
+  challengeFiles.clear();
+  return `<div class="card">
+    <div class="card-head"><h2>Coding challenge</h2><div class="actions"><button type="button" class="small" data-challenge-all>Play all</button></div></div>
+    <p class="muted small">Each file plays in a sandbox with no network. Watch it, then score it and tick what really works. ${esc(items[0].c.version || '')}</p>
+    <div class="challenge-grid">${items.map((item) => {
+      const { run, r, c } = item;
+      const key = challengeKey(run, r, c);
+      challengeFiles.set(key, c.html || '');
+      const v = c.verdict || {};
+      const facts = [
+        c.generated ? `${Number(c.generated).toLocaleString()} tokens` : '',
+        c.decode_tps ? `${num(c.decode_tps, 1)} tok/s` : '',
+        c.seconds ? secs(c.seconds) : '',
+        c.html ? `${num(c.html.length / 1024, 1)} KB` : '',
+        `room ${Number(c.room || 0).toLocaleString()}`,
+      ].filter(Boolean).join(' · ');
+      const tags = [
+        !c.html ? '<span class="tag bad">no HTML</span>' : '',
+        c.html && !c.complete ? '<span class="tag warn">incomplete</span>' : '',
+        c.finish_reason === 'length' ? '<span class="tag warn">cut off</span>' : '',
+      ].join(' ');
+      return `<div class="challenge" data-key="${esc(key)}">
+        <div class="answer-head"><span>${label(item)} <span class="muted small">attempt ${c.attempt}</span></span><span>${tags}</span></div>
+        <div class="challenge-stage">${c.html ? '<button type="button" class="ghost" data-challenge-play>▶ Play</button>' : `<p class="muted small">${esc(c.error || 'The reply had no HTML file.')}</p>`}</div>
+        <p class="muted small">${esc(facts)}</p>
+        <div class="actions">${c.html ? '<button type="button" class="small ghost" data-challenge-play>Replay</button><button type="button" class="small ghost" data-challenge-big>Full size</button><button type="button" class="small ghost" data-challenge-save>Download</button>' : ''}
+          ${c.reasoning || c.reply ? `<details><summary class="muted small">Reply text</summary><pre class="answer-text muted">${esc([c.reasoning && `Thinking:\n${c.reasoning}`, c.reply].filter(Boolean).join('\n\n'))}</pre></details>` : ''}</div>
+        <div class="challenge-verdict">
+          <label>Score <select data-v-score><option value="">–</option>${[0, 1, 2, 3, 4, 5].map((s) => `<option ${v.score === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>
+          ${CHALLENGE_ELEMENTS.map(([k, l]) => `<label class="check"><input type="checkbox" data-v-works="${k}" ${v.works?.[k] ? 'checked' : ''}> ${l}</label>`).join('')}
+          <textarea data-v-note rows="2" placeholder="What worked, what did not">${esc(v.note || '')}</textarea>
+          <button type="button" class="small primary" data-v-save data-run="${esc(run.id)}" data-config="${esc(r.config_id)}" data-attempt="${c.attempt}">Save verdict</button>
+          ${v.at ? `<span class="muted small">saved ${esc(when(v.at))}</span>` : ''}
+        </div>
+      </div>`;
+    }).join('')}</div></div>`;
+}
+
+function challengeFrame(html) {
+  const frame = document.createElement('iframe');
+  frame.setAttribute('sandbox', 'allow-scripts');
+  frame.setAttribute('referrerpolicy', 'no-referrer');
+  frame.className = 'challenge-frame';
+  frame.srcdoc = `${CHALLENGE_CSP}\n${html}`;
+  return frame;
+}
+
+function playChallenge(box) {
+  const stage = $('.challenge-stage', box);
+  const html = challengeFiles.get(box.dataset.key);
+  if (!stage || !html) return;
+  stage.replaceChildren(challengeFrame(html));
+}
+
+function showChallengeLarge(box) {
+  const html = challengeFiles.get(box.dataset.key);
+  if (!html) return;
+  const root = $('#modal-root');
+  root.innerHTML = '<div class="modal-backdrop challenge-modal"><div class="modal"><div class="actions"><button type="button" class="small ghost" data-close>Close</button></div></div></div>';
+  $('.modal', root).prepend(challengeFrame(html));
+  const close = () => { root.innerHTML = ''; };
+  $('[data-close]', root).addEventListener('click', close);
+  $('.modal-backdrop', root).addEventListener('click', (e) => { if (e.target.classList.contains('modal-backdrop')) close(); });
+}
+
+function saveChallenge(box) {
+  const html = challengeFiles.get(box.dataset.key);
+  if (!html) return;
+  // A download, never opened here: as a page of this origin it could read the token.
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([html], { type: 'application/octet-stream' }));
+  link.download = `${box.dataset.key.replace(/[^A-Za-z0-9._-]+/g, '_')}.html`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+async function saveVerdict(button) {
+  const box = button.closest('.challenge');
+  const score = $('[data-v-score]', box).value;
+  const works = {};
+  $$('[data-v-works]', box).forEach((c) => { works[c.dataset.vWorks] = c.checked; });
+  const body = { score: score === '' ? null : Number(score), works, note: $('[data-v-note]', box).value };
+  const { run, config, attempt } = button.dataset;
+  try {
+    await api(`/_easy/api/v1/tests/${encodeURIComponent(run)}/challenge/${encodeURIComponent(config)}/${attempt}`, { method: 'PUT', body });
+    testsState().full.delete(run);
+    toast('Verdict saved', 'success');
+    compareTestRuns();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+document.addEventListener('click', (event) => {
+  const t = event.target;
+  if (!(t instanceof Element)) return;
+  const box = t.closest('.challenge');
+  if (t.closest('[data-challenge-play]') && box) playChallenge(box);
+  else if (t.closest('[data-challenge-big]') && box) showChallengeLarge(box);
+  else if (t.closest('[data-challenge-save]') && box) saveChallenge(box);
+  else if (t.closest('[data-v-save]')) saveVerdict(t.closest('[data-v-save]'));
+  else if (t.closest('[data-challenge-all]')) $$('.challenge').forEach(playChallenge);
+});

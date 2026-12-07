@@ -429,6 +429,12 @@ async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
         .nth(1)
         .and_then(|rest| rest.split('.').next())
         .map_or_else(|| "hello from fake ares".to_owned(), str::to_owned);
+    // And sets it a coding challenge: a small, complete HTML file.
+    let reply = if text.contains("Rube Goldberg") {
+        "Here it is:\n\n```html\n<!DOCTYPE html>\n<html><body><canvas id=\"c\"></canvas><script>c.getContext(\"2d\")</script></body></html>\n```\n".to_owned()
+    } else {
+        reply
+    };
     if body.get("stream").and_then(|v| v.as_bool()) == Some(true) {
         let events = "data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"}}]}\n\n\
                       data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"from fake ares\"}}]}\n\n\

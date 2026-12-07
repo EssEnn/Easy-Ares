@@ -201,7 +201,8 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - test runs: two configurations (one that does not fit), all four tests, a
   size left out for the context, 503 and a refused tuning job while it
   runs, the run kept on disk, a standard run of one test, compare and CSV,
-  rename and delete
+  rename and delete, and the coding challenge (two attempts, its room
+  cut to the context, verdicts refused and saved, the mean score)
 - tuning jobs: a good and a failing candidate, 503 and refused restarts
   while a job runs, cancel, and Ares put back afterwards
 - the build store: Ares runs from a stored copy, a rebuild at the program

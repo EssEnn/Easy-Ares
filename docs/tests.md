@@ -52,6 +52,7 @@ while it ran.
 | **Several at once** | As many requests together as the configuration's `parallel`, each with a prompt of the smallest size (cut to what one request may hold). Left out, with a note, when `parallel` is 1. | Requests completed and failed, writing speeds added up, the slowest first token, wall time |
 | **Recall** | A text of each recall size with one sentence hidden in it, `the vault code is <code>`, at each depth: 0 % is the start of the notes, 100 % the end. Then it asks for the code. Each depth reads its prompt in full (`cache_prompt: false`). | Found in the reply, found only while thinking (the reply ran out of tokens or lost it), the reply, how long reading took |
 | **Answers** | Each question as its own one-turn chat. | The reply and the thinking (each cut to 6,000 characters), why it stopped, tokens and speed |
+| **Coding challenge** | Off unless ticked. Asks for a Rube Goldberg machine as one HTML file (see below), once per attempt. | The HTML file, whether it was complete, the reply and thinking, why it stopped, tokens, speed and time, and your verdict |
 
 A prompt size larger than a configuration's context (less the reply and a
 512-token margin) is left out for that configuration, with a note. A size
@@ -59,9 +60,40 @@ at most 5 % larger is trimmed to fit, so **1M** on a 1,048,576-token context
 is measured with the most tokens that context holds. Prompts from 256 to
 1,048,576 tokens can be chosen.
 
-Answer and recall replies are kept, but the prompts are Easy-Ares' own
+Answer, recall and challenge replies are kept, but the prompts are Easy-Ares' own
 synthetic text, so nothing a user wrote is logged. Ares' `--log-text` stays
 as Settings has it.
+
+## The coding challenge
+
+The challenge asks for one self-contained HTML file: a 2D side-view
+animation of a working Rube Goldberg machine with at least five elements,
+including a see-saw, a pulley, a swing, a trap door and a big finale of
+the model's choice, last. A ball rolling into the first element starts it,
+and each element must set off the next by visible contact, with simple
+physics computed every frame, no randomness, labels and a Replay button.
+The full prompt is `CHALLENGE_PROMPT` in `src/testbench.rs`; its version,
+`rube-goldberg-v1`, is kept with every attempt and changes whenever the
+prompt does.
+
+- **Room:** each reply may use the larger of 32,768 tokens and a quarter of
+  the configuration's context, or the room set in My own test. It is cut
+  to the context less 1,024 tokens, with a note; under 4,096 tokens the
+  challenge is left out for that configuration.
+- **Attempts:** 1, or up to 3 in My own test. Each reads the prompt afresh
+  (`cache_prompt: false`).
+- **Sampling:** a standard run uses each configuration's own sampling, as
+  when chatting; your own test uses the run's sampling.
+- **Judging is yours.** Nothing is checked automatically. Play each
+  attempt on the Tests page, give it a score from 0 to 5, tick each element
+  that works and sets off the next, and add a note. The comparison shows
+  the mean score per configuration.
+
+The HTML file is taken from the reply's ```` ```html ```` block, or from
+`<!DOCTYPE`/`<html` to the end. It only ever runs inside a sandboxed frame
+(`sandbox="allow-scripts"`, no same origin, a content policy that blocks
+all network requests), so it cannot reach the dashboard or its token.
+**Download** saves the file without opening it.
 
 ## Standard test and your own test
 
@@ -84,7 +116,10 @@ with it, and a comparison of runs from different versions says so.
 - **Sampling:** temperature 0.6, top-p 0.95, top-k 20, seed 42, as in
   [research/](research/).
 
-You can still choose which of the four tests a standard run does.
+- **Coding challenge:** only when ticked; one attempt, each configuration's
+  own sampling.
+
+You can still choose which tests a standard run does.
 
 **Your own test** lets you set everything:
 

@@ -591,3 +591,11 @@ body:not(.show-advanced) .advanced-card { display: none; }
 .test-detail { border-top: 1px solid var(--border); padding: 8px 0; }
 .test-detail > summary { cursor: pointer; }
 .nowrap { white-space: nowrap; }
+.challenge-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 14px; }
+.challenge { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--surface-2); min-width: 0; }
+.challenge-stage { aspect-ratio: 16 / 9; display: grid; place-items: center; background: #fff; border-radius: 8px; overflow: hidden; margin: 6px 0; }
+.challenge-frame { width: 100%; height: 100%; border: 0; background: #fff; }
+.challenge-verdict { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin-top: 8px; }
+.challenge-verdict textarea { flex-basis: 100%; }
+.challenge-modal .modal { width: min(1400px, 96vw); max-width: none; }
+.challenge-modal .challenge-frame { height: min(800px, 80vh); border-radius: 8px; }

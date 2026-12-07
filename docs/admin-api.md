@@ -766,6 +766,7 @@ the tests asked for and keeps everything; see [tests.md](tests.md).
 | `PATCH` | `/tests/{id}` | `{"name", "notes"}`, either optional |
 | `DELETE` | `/tests/{id}` | deletes a finished run and its file; 409 while it runs |
 | `POST` | `/tests/{id}/cancel` | stops after the current step, keeps what was measured and puts Ares back |
+| `PUT` | `/tests/{id}/challenge/{config}/{attempt}` | your verdict on one coding-challenge attempt: `{"score": 0-5 or null, "works": {"seesaw": true, "pulley": false, ...}, "note"}`; the element keys are `seesaw`, `pulley`, `swing`, `trapdoor`, `finale`; 404 for an unknown run or attempt, 400 otherwise |
 | `GET` | `/tests/compare?runs=a,b&format=json\|csv` | `rows` (a configuration at one prompt size each), `differences` (settings and environments not the same for all) and `warnings`; `format=csv` gives the rows as a CSV download |
 
 Request (only `config_ids` and `allow_downtime` are needed; a `standard`
@@ -778,7 +779,7 @@ run reads only `tests` and `load_timeout_seconds`):
   "name": "27B: MTP on and off",
   "notes": "",
   "kind": "custom",
-  "tests": { "speed": true, "concurrent": false, "recall": true, "answers": true },
+  "tests": { "speed": true, "concurrent": false, "recall": true, "answers": true, "challenge": true },
   "prompt_sizes": [4096, 16384, 1048576],
   "reply_tokens": 256,
   "repeats": 3,
@@ -789,6 +790,8 @@ run reads only `tests` and `load_timeout_seconds`):
   "recall_reply_tokens": 2048,
   "questions": ["What is 17 times 23?"],
   "answer_tokens": 1024,
+  "challenge_attempts": 2,
+  "challenge_tokens": 32768,
   "sampling": { "mode": "fixed", "temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 42 },
   "load_timeout_seconds": 900
 }

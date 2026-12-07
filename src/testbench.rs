@@ -47,6 +47,12 @@ pub const STANDARD_VERSION: &str = "standard-v1";
 pub const MAX_CONFIGS: usize = 16;
 /// The largest prompt size offered: 1,048,576 tokens.
 pub const MAX_PROMPT: u64 = 1 << 20;
+/// The coding challenge's version. Change it with `CHALLENGE_PROMPT`.
+pub const CHALLENGE_VERSION: &str = "rube-goldberg-v1";
+/// The coding challenge: one HTML file, judged by the user.
+pub const CHALLENGE_PROMPT: &str = "Create a single, self-contained HTML file that shows a 2D side-view animation of a working Rube Goldberg machine.\n\nThe machine has at least five elements and must include all of these:\n- a see-saw\n- a pulley\n- a swing\n- a trap door\n- a big finale of your choice that is clearly the climax (for example fireworks, a bell with confetti, or a flag going up)\n\nYou may add more elements and put them in any order, but the finale comes last. Everything must link together into one chain: the machine starts with a ball rolling into the first element, and each element after that is set off by the one before it through visible contact (something falls on it, hits it, pulls it or rolls into it). Nothing else starts on a timer by itself.\n\nMotion:\n- Use simple physics computed every frame: gravity, speed, rolling, tipping, swinging and collisions between the moving parts. Do not use a fixed keyframe script.\n- The machine must actually work: every element sets off the next and the finale happens.\n- Use no randomness, so every replay is the same.\n\nRequirements:\n- Everything in one HTML file: inline CSS and JavaScript, no external libraries, images, fonts or network requests.\n- Draw on a canvas, seen from the side, scaled to fit the window.\n- The animation starts by itself when the page opens, and a Replay button starts it again from the beginning.\n- Label each element.\n\nReply with only the complete HTML file in one ```html code block, with no explanation before or after it.";
+/// The elements the user ticks as working.
+pub const CHALLENGE_ELEMENTS: &[&str] = &["seesaw", "pulley", "swing", "trapdoor", "finale"];
 const LOG_TAIL_KEPT: usize = 40;
 /// Reply text kept per answer or recall reply, in characters.
 const REPLY_KEPT: usize = 6000;
@@ -85,6 +91,10 @@ pub struct Tests {
     pub recall: bool,
     #[serde(default)]
     pub answers: bool,
+    /// The coding challenge (`CHALLENGE_PROMPT`); off unless asked for, as
+    /// one attempt takes minutes.
+    #[serde(default)]
+    pub challenge: bool,
 }
 
 impl Default for Tests {
@@ -94,6 +104,7 @@ impl Default for Tests {
             concurrent: true,
             recall: true,
             answers: true,
+            challenge: false,
         }
     }
 }
@@ -195,6 +206,12 @@ pub struct RunRequest {
     pub questions: Option<Vec<String>>,
     #[serde(default)]
     pub answer_tokens: Option<u32>,
+    /// Coding challenge attempts per configuration, 1 to 3.
+    #[serde(default)]
+    pub challenge_attempts: Option<u32>,
+    /// Coding challenge reply room in tokens, thinking included.
+    #[serde(default)]
+    pub challenge_tokens: Option<u32>,
     #[serde(default)]
     pub sampling: Option<Sampling>,
     #[serde(default)]
@@ -223,6 +240,20 @@ pub struct Plan {
     pub answer_tokens: u32,
     pub sampling: Sampling,
     pub load_timeout_seconds: u64,
+    /// The coding challenge's version, attempts, reply room (none: the
+    /// larger of 32,768 tokens and a quarter of the context) and sampling.
+    #[serde(default)]
+    pub challenge_version: String,
+    #[serde(default = "one")]
+    pub challenge_attempts: u32,
+    #[serde(default)]
+    pub challenge_tokens: Option<u32>,
+    #[serde(default)]
+    pub challenge_sampling: Option<Sampling>,
+}
+
+fn one() -> u32 {
+    1
 }
 
 impl Plan {
@@ -244,6 +275,11 @@ impl Plan {
             answer_tokens: 1024,
             sampling: Sampling::default(),
             load_timeout_seconds: crate::tuning::DEFAULT_LOAD_TIMEOUT,
+            challenge_version: CHALLENGE_VERSION.into(),
+            challenge_attempts: 1,
+            challenge_tokens: None,
+            // Code is written with the model's own recommended sampling.
+            challenge_sampling: Some(Sampling::Config),
         }
     }
 
@@ -299,6 +335,15 @@ impl Plan {
             16384,
         )?;
         plan.answer_tokens = tokens(request.answer_tokens, "answer_tokens", 1024, 16384)?;
+        if let Some(attempts) = request.challenge_attempts {
+            if !(1..=3).contains(&attempts) {
+                anyhow::bail!("challenge_attempts is from 1 to 3");
+            }
+            plan.challenge_attempts = attempts;
+        }
+        if let Some(room) = request.challenge_tokens {
+            plan.challenge_tokens = Some(tokens(Some(room), "challenge_tokens", 4096, 262_144)?);
+        }
         let repeats = |value: Option<u32>, what: &str, default: u32| -> Result<u32> {
             let value = value.unwrap_or(default);
             if !(1..=10).contains(&value) {
@@ -333,6 +378,8 @@ impl Plan {
             }
             plan.sampling = sampling.clone();
         }
+        // In your own test the challenge samples as the rest of the run.
+        plan.challenge_sampling = Some(plan.sampling.clone());
         Ok(plan)
     }
 }
@@ -430,6 +477,8 @@ pub struct ConfigResult {
     pub concurrent_tokens: Option<u64>,
     pub recall: Vec<RecallResult>,
     pub answers: Vec<Answer>,
+    #[serde(default)]
+    pub challenge: Vec<ChallengeResult>,
     /// What was left out, and why (a prompt too long for the context).
     pub notes: Vec<String>,
     pub log_tail: Vec<String>,
@@ -488,6 +537,7 @@ impl Run {
                 "status": r.status,
                 "build": r.build.as_ref().map(|b| b.label()),
                 "decode_tps": best_median(r, |m| m.decode_tps),
+                "challenge_score": challenge_score(r),
             })).collect::<Vec<_>>(),
             "error": self.error,
         })
@@ -1248,6 +1298,38 @@ async fn run_tests(
             state.tests.put(state, run);
         }
     }
+
+    if plan.tests.challenge {
+        let (room, limited) = challenge_room(plan.challenge_tokens, context);
+        if room < 4096 {
+            run.results[index].notes.push(format!(
+                "coding challenge left out: the context of {context} leaves no room for the file"
+            ));
+        } else {
+            if limited {
+                run.results[index].notes.push(format!(
+                    "coding challenge limited to {room} tokens: what the context of {context} holds"
+                ));
+            }
+            let fields = plan
+                .challenge_sampling
+                .as_ref()
+                .map_or_else(|| sampling.clone(), Sampling::fields);
+            for attempt in 1..=plan.challenge_attempts.max(1) {
+                if *cancel.borrow() {
+                    anyhow::bail!("cancelled");
+                }
+                run.results[index].stage = format!(
+                    "coding challenge, attempt {attempt} of {}",
+                    plan.challenge_attempts.max(1)
+                );
+                state.tests.put(state, run);
+                let result = challenge(client, &id, attempt, room, &fields).await;
+                run.results[index].challenge.push(result);
+                state.tests.put(state, run);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1428,6 +1510,175 @@ async fn ask(
     answer
 }
 
+/// One attempt at the coding challenge.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChallengeResult {
+    pub attempt: u32,
+    pub version: String,
+    /// Tokens the reply could take, thinking included.
+    pub room: u32,
+    /// The HTML file taken from the reply, whole; empty when none was found.
+    pub html: String,
+    /// A closing `</html>`: the file was not cut off.
+    pub complete: bool,
+    /// The reply around the file and the thinking, cut to 6,000 characters.
+    pub reply: String,
+    pub reasoning: String,
+    pub finish_reason: Option<String>,
+    pub generated: Option<u64>,
+    pub decode_tps: Option<f64>,
+    pub prompt_seconds: Option<f64>,
+    pub seconds: f64,
+    pub error: Option<String>,
+    /// The user's judgement, once given.
+    #[serde(default)]
+    pub verdict: Option<Verdict>,
+}
+
+/// The user's judgement of one attempt.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Verdict {
+    /// 0 to 5.
+    pub score: Option<u8>,
+    /// Per element of `CHALLENGE_ELEMENTS`: it really works.
+    #[serde(default)]
+    pub works: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub at: u64,
+}
+
+/// The HTML file in a reply: a ```html block, else from `<!DOCTYPE` or
+/// `<html` to `</html>` (or the end, when it was cut off).
+pub fn extract_html(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if let Some(start) = lower.find("```html") {
+        let body = start + "```html".len();
+        let body = text[body..].find('\n').map_or(body, |n| body + n + 1);
+        let end = text[body..].find("```").map_or(text.len(), |n| body + n);
+        let html = text[body..end].trim();
+        if !html.is_empty() {
+            return Some(html.to_owned());
+        }
+    }
+    let start = lower.find("<!doctype").or_else(|| lower.find("<html"))?;
+    let end = lower[start..]
+        .rfind("</html>")
+        .map_or(text.len(), |n| start + n + "</html>".len());
+    Some(text[start..end].trim().to_owned())
+}
+
+/// The reply room for the challenge on a context: as asked, or the larger
+/// of 32,768 tokens and a quarter of the context; never more than the
+/// context holds beside the prompt.
+fn challenge_room(asked: Option<u32>, context: u64) -> (u32, bool) {
+    let wanted = asked.map_or_else(|| 32_768u64.max(context / 4), u64::from);
+    let holds = context.saturating_sub(1024);
+    (wanted.min(holds) as u32, wanted > holds)
+}
+
+async fn challenge(
+    client: &AresClient,
+    id: &str,
+    attempt: u32,
+    room: u32,
+    sampling: &Value,
+) -> ChallengeResult {
+    let mut body = json!({
+        "model": id,
+        "messages": crate::tuning::user_turn(CHALLENGE_PROMPT),
+        "max_tokens": room,
+        "cache_prompt": false,
+    });
+    if let (Some(body), Some(fields)) = (body.as_object_mut(), sampling.as_object()) {
+        body.extend(fields.clone());
+    }
+    let started = std::time::Instant::now();
+    let mut result = ChallengeResult {
+        attempt,
+        version: CHALLENGE_VERSION.into(),
+        room,
+        ..ChallengeResult::default()
+    };
+    match client.chat(&body).await {
+        Ok(reply) => {
+            let content = message_text(&reply, "content");
+            let html = extract_html(&content).unwrap_or_default();
+            result.complete = html.to_ascii_lowercase().contains("</html>");
+            result.reply = clip(content.replace(&html, "[the HTML file]").trim());
+            result.html = html;
+            result.reasoning = clip(message_text(&reply, "reasoning_content").trim());
+            result.finish_reason = reply
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let run = crate::tuning::bench_run("challenge", &reply);
+            result.generated = run.generated;
+            result.decode_tps = run.decode_tps;
+            result.prompt_seconds = run.prompt_seconds;
+        }
+        Err(error) => result.error = Some(format!("{error:#}")),
+    }
+    result.seconds = started.elapsed().as_secs_f64();
+    result
+}
+
+impl TestBench {
+    /// Keeps the user's judgement of one challenge attempt.
+    pub fn judge(
+        &self,
+        state: &AppState,
+        id: &str,
+        config_id: &str,
+        attempt: u32,
+        mut verdict: Verdict,
+    ) -> Result<Run> {
+        if verdict.score.is_some_and(|s| s > 5) {
+            anyhow::bail!("score is from 0 to 5");
+        }
+        if let Some(key) = verdict
+            .works
+            .keys()
+            .find(|k| !CHALLENGE_ELEMENTS.contains(&k.as_str()))
+        {
+            anyhow::bail!(
+                "'{key}' is not an element; they are {}",
+                CHALLENGE_ELEMENTS.join(", ")
+            );
+        }
+        if verdict.note.len() > 20_000 {
+            anyhow::bail!("a note is at most 20,000 characters");
+        }
+        verdict.at = now_secs();
+        let mut run = self
+            .run(id)
+            .ok_or_else(|| anyhow::anyhow!("test run '{id}' does not exist"))?;
+        let entry = run
+            .results
+            .iter_mut()
+            .find(|r| r.config_id == config_id)
+            .and_then(|r| r.challenge.iter_mut().find(|c| c.attempt == attempt))
+            .ok_or_else(|| {
+                anyhow::anyhow!("run '{id}' has no challenge attempt {attempt} of '{config_id}'")
+            })?;
+        entry.verdict = Some(verdict);
+        self.put(state, &run);
+        Ok(run)
+    }
+}
+
+/// The mean of the scores given to a result's challenge attempts.
+fn challenge_score(result: &ConfigResult) -> Option<f64> {
+    let scores: Vec<f64> = result
+        .challenge
+        .iter()
+        .filter_map(|c| c.verdict.as_ref()?.score)
+        .map(f64::from)
+        .collect();
+    (!scores.is_empty()).then(|| scores.iter().sum::<f64>() / scores.len() as f64)
+}
+
 // ---------------------------------------------------------------------------
 // Comparing runs
 
@@ -1463,6 +1714,9 @@ pub struct Row {
     pub together_tps: Option<f64>,
     pub recall_found: Option<usize>,
     pub recall_total: Option<usize>,
+    /// The mean of the scores given to the coding challenge, and attempts.
+    pub challenge_score: Option<f64>,
+    pub challenge_attempts: Option<usize>,
     pub peak_temperature: Option<f64>,
     pub error: Option<String>,
 }
@@ -1492,6 +1746,8 @@ pub fn compare(runs: &[Run]) -> Value {
                 together_tps: r.concurrent.as_ref().and_then(|c| c.delivered_tps),
                 recall_found: (!r.recall.is_empty()).then_some(found),
                 recall_total: (!r.recall.is_empty()).then_some(r.recall.len()),
+                challenge_score: challenge_score(r),
+                challenge_attempts: (!r.challenge.is_empty()).then_some(r.challenge.len()),
                 peak_temperature: r.peaks.temperature,
                 error: r.error.clone(),
                 ..Row::default()
@@ -1669,6 +1925,8 @@ pub fn compare_csv(runs: &[Run]) -> String {
         "together_tps",
         "recall_found",
         "recall_total",
+        "challenge_score",
+        "challenge_attempts",
         "peak_temperature",
         "error",
     ];
@@ -1738,6 +1996,7 @@ mod tests {
                 concurrent: false,
                 recall: false,
                 answers: false,
+                challenge: false,
             }),
             ..RunRequest::default()
         };
@@ -1766,6 +2025,33 @@ mod tests {
         assert_eq!(plan.recall_depths, vec![0, 50]);
         assert_eq!(plan.version, None);
         assert_eq!(plan.sampling.fields(), json!({}));
+    }
+
+    #[test]
+    fn the_html_file_is_taken_from_a_reply() {
+        let fenced = "Sure.\n\n```html\n<!DOCTYPE html>\n<html></html>\n```\nEnjoy.";
+        assert_eq!(
+            extract_html(fenced).unwrap(),
+            "<!DOCTYPE html>\n<html></html>"
+        );
+        let bare = "Here: <!doctype html><html><body></body></html> done";
+        assert_eq!(
+            extract_html(bare).unwrap(),
+            "<!doctype html><html><body></body></html>"
+        );
+        // Cut off: from the start to the end, and not complete.
+        let cut = "```html\n<html><body><script>let a = 1;";
+        assert_eq!(extract_html(cut).unwrap(), "<html><body><script>let a = 1;");
+        assert!(extract_html("no file here").is_none());
+    }
+
+    #[test]
+    fn the_challenge_gets_32k_or_a_quarter_of_the_context() {
+        assert_eq!(challenge_room(None, 65_536), (32_768, false));
+        assert_eq!(challenge_room(None, 262_144), (65_536, false));
+        // A small context holds less, and says so.
+        assert_eq!(challenge_room(None, 16_384), (15_360, true));
+        assert_eq!(challenge_room(Some(8192), 65_536), (8192, false));
     }
 
     #[test]

@@ -91,6 +91,10 @@ pub fn router() -> Router<AppState> {
                 .delete(delete_test_run),
         )
         .route("/tests/{id}/cancel", post(cancel_test_run))
+        .route(
+            "/tests/{id}/challenge/{config}/{attempt}",
+            put(judge_challenge),
+        )
         .route("/ares/builds/{id}", put(edit_build).delete(delete_build))
         .route("/ares/builds/{id}/activate", post(activate_build))
         .route("/ares/builds/{id}/compat", get(build_compat))
@@ -3237,5 +3241,25 @@ async fn compare_test_runs(
             StatusCode::BAD_REQUEST,
             &format!("format '{other}' is not known; use json or csv"),
         ),
+    }
+}
+
+/// The user's score, ticks and note for one coding-challenge attempt.
+async fn judge_challenge(
+    State(state): State<AppState>,
+    Path((id, config, attempt)): Path<(String, String, u32)>,
+    Json(verdict): Json<crate::testbench::Verdict>,
+) -> Response {
+    match state.tests.judge(&state, &id, &config, attempt, verdict) {
+        Ok(_) => Json(json!({ "success": true })).into_response(),
+        Err(error) => {
+            let message = format!("{error:#}");
+            let code = if message.contains("does not exist") || message.contains("has no") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_error(code, &message)
+        }
     }
 }

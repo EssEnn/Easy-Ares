@@ -116,7 +116,8 @@ changed. Ares is put back afterwards.
 Open **Tests**, tick the configurations to compare and the tests you need
 (speed at prompt sizes from 1K to 1M tokens, several requests at once,
 recall of a fact hidden at 0 to 100 % of a long prompt, and answers to fixed
-questions), and press **Start test run**. Every run is kept, with each
+questions, plus an opt-in coding challenge: a Rube Goldberg machine as one
+HTML file, which you play and score), and press **Start test run**. Every run is kept, with each
 configuration as it was, its Ares build and the machine, so you can compare
 runs side by side later. Ares stops serving while a run goes and is put
 back afterwards. See [docs/tests.md](docs/tests.md).
