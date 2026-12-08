@@ -4007,6 +4007,14 @@ function tokensLabel(n) {
   return Number(n).toLocaleString();
 }
 
+// One line under a configuration's name in the test form: id, model file
+// and context, in full in the tooltip when the line is cut short.
+function testConfigDetail(c) {
+  const context = c.options?.context ? ` · ${tokensLabel(Number(c.options.context))} context` : '';
+  const detail = `${c.id} · ${(c.model || '').split('/').pop()}${context}`;
+  return `<span class="muted small" title="${esc(detail)}">${esc(detail)}</span>`;
+}
+
 function num(value, digits = 0) {
   if (value === null || value === undefined || Number.isNaN(value)) return '';
   return Number(value).toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
@@ -4107,7 +4115,7 @@ function renderTestForm() {
     ${custom ? '' : standardSummary(t.standard)}
     <div class="form-grid">
       ${field('Tests', `<div class="test-checks">${Object.entries(TEST_KINDS).map(([key, [label, tip]]) => `<label class="check" title="${esc(tip)}"><input type="checkbox" data-test="${key}" ${f.tests[key] ? 'checked' : ''}> ${esc(label)}</label>`).join('')}</div>`, 'Pick only what you need to check; each test takes time on every configuration.', Object.values(TEST_KINDS).map(([l, d]) => `${l}: ${d}`).join(' '))}
-      ${field('Configurations', configs.length ? `<div class="test-configs">${configs.map((c) => `<label class="check"><input type="checkbox" data-test-config="${esc(c.id)}" ${f.configs.has(c.id) ? 'checked' : ''}> <span><strong>${esc(c.name || c.id)}</strong> <span class="muted small">${esc(c.id)} · ${esc((c.model || '').split('/').pop())}${c.options?.context ? ` · ${tokensLabel(Number(c.options.context))} context` : ''}</span></span></label>`).join('')}</div>` : '<p class="muted">No configurations yet.</p>', 'Any saved configuration, any model or build; they are tested in this order.', '')}
+      ${field('Configurations', configs.length ? `<div class="test-configs">${configs.map((c) => `<label class="check"><input type="checkbox" data-test-config="${esc(c.id)}" ${f.configs.has(c.id) ? 'checked' : ''}> <span><strong>${esc(c.name || c.id)}</strong> ${testConfigDetail(c)}</span></label>`).join('')}</div>` : '<p class="muted">No configurations yet.</p>', 'Any saved configuration, any model or build; they are tested in this order.', '')}
     </div>
     ${custom ? `<div class="form-grid">
       ${field('Prompt sizes', sizeChips(f.sizes, 'sizes'), 'Speed test prompt lengths in tokens.', 'A size larger than a configuration\'s context is left out for it, with a note; one up to 5 % larger is trimmed to fit (1M on a 1,048,576 context).')}

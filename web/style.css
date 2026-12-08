@@ -567,9 +567,12 @@ body:not(.show-advanced) .advanced-card { display: none; }
 
 /* Tests page */
 .test-checks { display: flex; flex-wrap: wrap; gap: 4px 18px; }
-.test-configs { display: grid; gap: 2px; max-height: 280px; overflow-y: auto; padding-right: 6px; }
-.test-configs .check { align-items: flex-start; min-height: 0; padding: 4px 0; }
-.test-configs .check input { margin-top: 3px; }
+/* Rows keep their own height; the list scrolls instead of squeezing them. */
+.test-configs { display: grid; grid-auto-rows: max-content; gap: 2px; max-height: 320px; overflow-y: auto; padding-right: 6px; }
+.test-configs .check { align-items: flex-start; min-height: 0; padding: 5px 0; }
+.test-configs .check input { margin-top: 3px; flex: none; }
+.test-configs .check > span { display: grid; min-width: 0; line-height: 1.35; }
+.test-configs .check > span > .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .test-sampling { margin-top: 8px; flex-wrap: wrap; }
 .test-sampling label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .test-sampling input { width: 84px; }
