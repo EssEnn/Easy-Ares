@@ -598,17 +598,18 @@ impl Config {
                     if !path.is_file() {
                         anyhow::bail!("drafter file does not exist: {}", path.display());
                     }
-                    // Ares takes an MTP block ("<arch>-mtp") or a DFlash
-                    // drafter from a file; a whole model is refused at load.
-                    // Some published "MTP" files are labelled as the model
-                    // itself (Unsloth's for Qwen3.8), so say it at save.
-                    if let Ok(info) = crate::gguf::read_info(&path)
-                        && let Some(arch) = info.architecture.as_deref()
-                        && !arch.ends_with("-mtp")
-                        && arch != "dflash"
+                    // Ares takes an MTP block ("<arch>-mtp", or for qwen4exp
+                    // the model's own MTP file: the block alone under the
+                    // model's architecture) or a DFlash drafter from a file;
+                    // a whole model is refused at load. Some published "MTP"
+                    // files are labelled as the model itself (Unsloth's for
+                    // Qwen3.8), so say it at save.
+                    if let Ok(layout) = crate::companions::layout(&path)
+                        && !crate::companions::is_drafter_file(&layout)
                     {
+                        let arch = layout.architecture().unwrap_or("none");
                         anyhow::bail!(
-                            "drafter file {} has the architecture '{arch}', which Ares does not take as a drafter: it needs an MTP block ('{arch}-mtp') or a DFlash drafter ('dflash')",
+                            "drafter file {} has the architecture '{arch}' and holds a whole model, which Ares does not take as a drafter: it needs an MTP block ('{arch}-mtp', or a qwen4exp model's own MTP file) or a DFlash drafter ('dflash')",
                             path.display()
                         );
                     }
@@ -851,17 +852,38 @@ mod drafter_tests {
 
     /// A GGUF header with only `general.architecture`.
     fn gguf_with_arch(path: &Path, arch: &str) {
+        gguf(path, arch, &[], &[]);
+    }
+
+    /// A GGUF header: `general.architecture`, integer keys under the
+    /// architecture's name, and tensors of the given dimensions.
+    fn gguf(path: &Path, arch: &str, keys: &[(&str, u32)], tensors: &[(&str, &[u64])]) {
+        let text = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
         let mut b = Vec::new();
         b.extend_from_slice(b"GGUF");
         b.extend_from_slice(&3u32.to_le_bytes());
-        b.extend_from_slice(&0u64.to_le_bytes());
-        b.extend_from_slice(&1u64.to_le_bytes());
-        let key = "general.architecture";
-        b.extend_from_slice(&(key.len() as u64).to_le_bytes());
-        b.extend_from_slice(key.as_bytes());
+        b.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        b.extend_from_slice(&(1 + keys.len() as u64).to_le_bytes());
+        text(&mut b, "general.architecture");
         b.extend_from_slice(&8u32.to_le_bytes());
-        b.extend_from_slice(&(arch.len() as u64).to_le_bytes());
-        b.extend_from_slice(arch.as_bytes());
+        text(&mut b, arch);
+        for (key, value) in keys {
+            text(&mut b, &format!("{arch}.{key}"));
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&value.to_le_bytes());
+        }
+        for (name, dims) in tensors {
+            text(&mut b, name);
+            b.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in *dims {
+                b.extend_from_slice(&d.to_le_bytes());
+            }
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+        }
         std::fs::write(path, b).unwrap();
     }
 
@@ -875,6 +897,16 @@ mod drafter_tests {
         // Unsloth's "MTP" files for Qwen3.8 carry the model's architecture.
         let bad = dir.path().join("mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf");
         gguf_with_arch(&bad, "qwen4exp");
+        // The model's own MTP file (Unsloth's for Qwen4-35B-A3B since 7 Dec):
+        // the block alone, as layer 40 of a 41-block file of the model's
+        // architecture. Ares takes it.
+        let own = dir.path().join("mtp-Qwen4-35B-A3B-Q8_0.gguf");
+        gguf(
+            &own,
+            "qwen4exp",
+            &[("block_count", 41), ("nextn_predict_layers", 1)],
+            &[("blk.40.nextn.eh_proj.weight", &[4096, 2048])],
+        );
         let data = FileData::default();
         let config = |drafter: &Path| {
             let mut c = Config {
@@ -890,6 +922,7 @@ mod drafter_tests {
             c
         };
         assert!(config(&good).validate(&data, true).is_ok());
+        assert!(config(&own).validate(&data, true).is_ok());
         let error = config(&bad).validate(&data, true).unwrap_err().to_string();
         assert!(
             error.contains("'qwen4exp'") && error.contains("'qwen4exp-mtp'"),
