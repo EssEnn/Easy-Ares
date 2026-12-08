@@ -4260,15 +4260,14 @@ function renderTestProgress() {
   const run = testsState().current;
   if (!run || run.status !== 'running') { box.innerHTML = ''; return; }
   box.innerHTML = `<div class="card">
-    <div class="tuning-head"><strong>Running: ${esc(run.name)}</strong> <span class="muted small">${esc(run.stage || '')}</span>
+    <div class="tuning-head"><strong>Running: ${esc(run.name)}</strong>
       <button type="button" id="cancel-test" class="small ghost danger">Cancel</button></div>
-    <div id="test-live" class="mini-stats test-live">${testLiveHtml(run)}</div>
+    <div id="test-live">${testLiveHtml(run)}</div>
     <div class="table-wrap"><table>
-      <thead><tr><th>Configuration</th><th>Status</th><th>Now</th><th>Load</th><th>Measured</th></tr></thead>
+      <thead><tr><th>Configuration</th><th>Status</th><th>Load</th><th>Measured</th></tr></thead>
       <tbody>${(run.results || []).map((r) => `<tr>
         <td><strong>${esc(r.config_name || r.config_id)}</strong><br><span class="muted small">${esc(r.config_id)}</span></td>
         <td><span class="status ${testStatusClass(r.status)}"${errorTip(r.error)}>${esc(r.status)}</span></td>
-        <td class="small">${esc(r.stage || '')}</td>
         <td>${r.load_seconds ? `${r.load_seconds.toFixed(0)} s` : ''}</td>
         <td class="small">${[
           r.speed?.length ? `${r.speed.length} size${r.speed.length === 1 ? '' : 's'}` : '',
@@ -4281,24 +4280,123 @@ function renderTestProgress() {
 }
 
 // Live figures of a running test, from the test Ares the stats now follow.
-let testLiveReading = null;
+//
+// Ares counts prompt tokens once per prompt step (32K tokens, many seconds
+// on a long prompt) and keeps finished pages in its prefix cache, so a rate
+// from two samples flashes between a burst and 0 and the pages held swing.
+// The tracker follows one request instead: what it has read since the last
+// reply ended, whether it is reading or writing now, and the last speeds.
+const testTracker = { key: null, promptBase: null, genBase: null, genLast: null, genAt: 0, finished: null,
+  phase: 'idle', joined: false, readTps: null, readStepAt: null, readStepTotal: null, writeTps: null };
+
+// What a test step is, from the stage the run reports.
+function testStepInfo(stage) {
+  const text = stage || '';
+  let m = text.match(/^speed, (\d+) tokens/);
+  if (m) return { test: 'Speed', detail: `${tokensShort(+m[1])}-token prompt, read then 256 tokens written`, tokens: +m[1] };
+  m = text.match(/^recall, (\d+) tokens, (\d+) % deep/);
+  if (m) return { test: 'Recall', detail: `a fact hidden ${m[2]} % into a ${tokensShort(+m[1])}-token prompt`, tokens: +m[1] };
+  m = text.match(/^(\d+) requests at once/);
+  if (m) return { test: 'Several at once', detail: `${m[1]} requests together`, tokens: null };
+  m = text.match(/^answer (\d+) of (\d+)/);
+  if (m) return { test: 'Answers', detail: `question ${m[1]} of ${m[2]}`, tokens: null };
+  m = text.match(/^coding challenge, attempt (\d+) of (\d+)/);
+  if (m) return { test: 'Coding challenge', detail: `attempt ${m[1]} of ${m[2]}`, tokens: null };
+  if (/^loading/.test(text)) return { test: 'Loading', detail: 'the model is loading', tokens: null, loading: true };
+  return { test: text ? text[0].toUpperCase() + text.slice(1) : 'Starting', detail: '', tokens: null };
+}
+
+function trackTestLive(live, key) {
+  const t = testTracker;
+  const now = Date.now();
+  const prompt = live.prompt_tokens_total || 0;
+  const gen = live.generated_tokens_total || 0;
+  const finished = live.requests_finished_total || 0;
+  if (t.key !== key || t.promptBase == null || prompt < t.promptBase || gen < (t.genLast ?? 0)) {
+    // A new configuration (or a counter reset): start from what is there.
+    Object.assign(testTracker, { key, promptBase: prompt, genBase: gen, genLast: gen, genAt: 0, finished,
+      phase: (live.sequences || 0) > 0 ? 'reading' : 'idle', joined: (live.sequences || 0) > 0,
+      readTps: null, readStepAt: now, readStepTotal: prompt, writeTps: null });
+    return;
+  }
+  if (gen > t.genLast) {
+    if (t.phase !== 'writing') t.genBase = t.genLast;
+    t.phase = 'writing';
+    t.genAt = now;
+    if (live.generated_tokens_per_s > 0) t.writeTps = live.generated_tokens_per_s;
+    t.genLast = gen;
+  } else if (finished > t.finished || (t.phase === 'writing' && now - t.genAt > 4000)) {
+    // The reply ended: the next prompt is read from here.
+    t.phase = 'idle';
+    t.joined = false;
+    t.promptBase = prompt;
+    t.readStepAt = now;
+    t.readStepTotal = prompt;
+  }
+  if (prompt > t.readStepTotal) {
+    // A prompt step finished: its speed holds until the next one.
+    const seconds = (now - t.readStepAt) / 1000;
+    if (seconds > 0.5) t.readTps = (prompt - t.readStepTotal) / seconds;
+    else if (live.prompt_tokens_per_s > 0) t.readTps = live.prompt_tokens_per_s;
+    t.readStepAt = now;
+    t.readStepTotal = prompt;
+    if (t.phase !== 'writing') t.phase = 'reading';
+  } else if (t.phase === 'idle' && (live.sequences || 0) > 0) {
+    t.phase = 'reading';
+  }
+  t.finished = finished;
+}
+
 function testLiveHtml(run) {
   const s = state.stats;
   const live = s?.testing ? (s.models || []).find((m) => m.loaded) : null;
   const elapsed = Math.max(0, Math.floor(Date.now() / 1000) - (run.created_at || 0));
   const clock = `${Math.floor(elapsed / 3600) ? `${Math.floor(elapsed / 3600)}:` : ''}${String(Math.floor(elapsed / 60) % 60).padStart(Math.floor(elapsed / 3600) ? 2 : 1, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
-  if (live?.prompt_tokens_per_s > 0) testLiveReading = live.prompt_tokens_per_s;
+  const current = (run.results || []).find((r) => ['loading', 'starting', 'testing'].includes(r.status));
+  const step = testStepInfo(current?.stage || run.stage);
+  if (live) trackTestLive(live, `${run.id}:${current?.config_id || ''}`);
+  const t = testTracker;
+  const phase = live ? t.phase : 'idle';
   const gpu = (s?.gpus || [])[0];
-  const cell = (label, value) => `<div><span class="muted small">${label}</span><strong>${value}</strong></div>`;
-  return [
-    cell('Running for', clock),
-    cell('Model', live ? esc(live.id) : 'loading…'),
-    cell('Reading', live && testLiveReading ? `${Math.round(testLiveReading).toLocaleString()} tok/s` : '—'),
-    cell('Writing', live ? `${(live.generated_tokens_per_s || 0).toFixed(1)} tok/s` : '—'),
-    cell('Written', live ? `${Number(live.generated_tokens_total || 0).toLocaleString()} tokens` : '—'),
-    cell('Context in use', live?.context_used != null ? `${tokensShort(live.context_used)} of ${tokensShort(live.context_room || 0)}` : '—'),
-    cell('GPU', gpu ? `${gpu.utilization != null ? `${gpu.utilization.toFixed(0)} %` : '—'} · ${gpu.temperature != null ? `${gpu.temperature.toFixed(0)} °C` : '—'} · ${gpu.power_w != null ? `${gpu.power_w.toFixed(0)} W` : '—'}` : '—'),
-  ].join('');
+  const pct = (part, whole) => (whole > 0 ? Math.max(0, Math.min(100, (part / whole) * 100)) : 0);
+
+  const read = live ? Math.max(0, (live.prompt_tokens_total || 0) - (t.promptBase || 0)) : 0;
+  const readFill = phase === 'reading' && step.tokens && !t.joined ? pct(read, step.tokens) : phase === 'writing' ? 100 : 0;
+  const written = live && phase === 'writing' ? Math.max(0, (live.generated_tokens_total || 0) - (t.genBase || 0)) : 0;
+  const writeTarget = step.test === 'Speed' ? 256 : null;
+  const writeFill = phase === 'writing' && writeTarget ? pct(written, writeTarget) : 0;
+  // The request's own tokens; the pages Ares reports count when they say more.
+  const ownContext = phase === 'reading' ? read : phase === 'writing' ? (step.tokens || read) + written : 0;
+  const context = Math.max(ownContext, phase === 'idle' ? 0 : live?.context_used || 0);
+  const room = live?.context_room || current?.context || 0;
+  const contextFill = pct(context, room);
+
+  const tile = (label, value, sub, opts = {}) => `<div class="live-tile${opts.active ? ' active' : ''}"${opts.title ? ` title="${esc(opts.title)}"` : ''}>
+      ${opts.fill != null ? `<i class="live-fill${opts.fillClass ? ` ${opts.fillClass}` : ''}" style="width:${opts.fill.toFixed(1)}%"></i>` : ''}
+      <span class="muted small">${label}</span><strong>${value}</strong>${sub ? `<span class="muted small">${sub}</span>` : ''}</div>`;
+  const testCount = (run.results || []).length;
+  const index = current ? run.results.indexOf(current) + 1 : 0;
+  return `<div class="test-now">
+      <span class="test-now-label">Now</span>
+      <strong>${esc(step.test)}</strong>${step.detail ? ` <span>${esc(step.detail)}</span>` : ''}
+      ${phase !== 'idle' && !step.loading ? `<span class="test-now-phase ${phase}">${phase}</span>` : ''}
+      <span class="muted small test-now-config">${current ? `${esc(current.config_name || current.config_id)}${testCount > 1 ? ` · configuration ${index} of ${testCount}` : ''}` : ''}</span>
+    </div>
+    <div class="mini-stats test-live">
+    ${tile('Running for', clock)}
+    ${tile('Reading', live && t.readTps ? `${Math.round(t.readTps).toLocaleString()} tok/s` : '—',
+      phase === 'reading' && t.joined ? `${tokensShort(read)} read since this page opened` : phase === 'reading' && step.tokens ? `${tokensShort(read)} of ${tokensShort(step.tokens)} · ${readFill.toFixed(0)} %` : phase === 'reading' ? `${tokensShort(read)} read` : 'last prompt step',
+      { active: phase === 'reading', fill: readFill, title: 'Prompt tokens read per second over the last prompt step. The bar is how much of this prompt Ares has read.' })}
+    ${tile('Writing', live && t.writeTps ? `${t.writeTps.toFixed(1)} tok/s` : '—',
+      phase === 'writing' ? `${written.toLocaleString()}${writeTarget ? ` of ${writeTarget}` : ''} tokens` : 'last reply',
+      { active: phase === 'writing', fill: writeFill, title: 'Tokens written per second. The bar is how much of this reply is written.' })}
+    ${tile('Written', live ? `${Number(live.generated_tokens_total || 0).toLocaleString()}` : '—', 'tokens since the load')}
+    ${tile('Context in use', live && room ? `${tokensShort(context)}` : '—', room ? `of ${tokensShort(room)} · ${contextFill.toFixed(contextFill < 10 && contextFill > 0 ? 1 : 0)} %` : '',
+      { fill: contextFill, fillClass: 'context', title: 'What this request holds in the context: its prompt as Ares reads it, then its reply.' })}
+    ${tile('GPU', gpu ? `${gpu.utilization != null ? `${gpu.utilization.toFixed(0)} %` : '—'}` : '—',
+      gpu ? `${gpu.temperature != null ? `${gpu.temperature.toFixed(0)} °C` : '—'} · ${gpu.power_w != null ? `${gpu.power_w.toFixed(0)} W` : '—'}` : '',
+      { fill: gpu?.utilization ?? null, fillClass: 'gpu' })}
+    </div>`;
 }
 
 function renderTestLive() {

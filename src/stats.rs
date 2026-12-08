@@ -202,6 +202,11 @@ impl Stats {
                             .and_then(|v| v.as_array())
                             .cloned()
                             .unwrap_or_default();
+                        // Ares answers `/metrics?model=` only between the model's steps,
+                        // and a step of a long prompt outlasts the timeout. When it
+                        // serves one model (a test Ares) the plain `/metrics`, answered
+                        // at once, is that model's; with several Ares refuses it.
+                        let one_served = listed.len() == 1;
                         for model in listed {
                             let id = model
                                 .get("id")
@@ -233,7 +238,7 @@ impl Stats {
                                 ..ModelStats::default()
                             };
                             if stat.loaded {
-                                match client.metrics(Some(&id)).await {
+                                match client.metrics((!one_served).then_some(id.as_str())).await {
                                     Ok(text) => {
                                         let metrics = parse_metrics(&text);
                                         let at = now_secs();

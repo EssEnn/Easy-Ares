@@ -554,9 +554,15 @@ longer holds, for example after the desktop started taking more VRAM.
   always recorded. Tick the configurations (drag the list's bottom corner
   to make it taller or shorter), give the run a name and press
   **Start test run**. Ares stops serving while the run goes; a banner on
-  every page shows what it is doing, with **Cancel**. While it runs, the page shows how long it has been going, the model
-  loaded, reading and writing speed, tokens written, context in use and the
-  GPU, live; the Overview's figures come from the test Ares too.
+  every page shows what it is doing, with **Cancel**. While it runs, a **Now** line names the test and step under way (the
+  prompt size, the recall depth, the attempt) and whether Ares is reading
+  or writing, and tiles show how long the run has gone, the reading and
+  writing speeds, tokens written, the context in use and the GPU, live.
+  The tile of the step under way turns green, and its bar fills as Ares
+  reads the prompt or writes the reply; the **Context in use** bar fills as
+  the request holds more. A reading speed is that of the last prompt step
+  (Ares counts a long prompt in steps of 32K tokens) and holds until the
+  next one. The Overview's figures come from the test Ares too.
 - **Runs:** every run is kept. Tick one to see its details, or several to
   compare them. **Run again** fills the form with that run's plan,
   **Rename** changes its name and notes, **Delete** removes it, and **Export

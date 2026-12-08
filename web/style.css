@@ -278,8 +278,22 @@ tr:last-child td { border-bottom: 0; }
 .mini-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .mini-stats div { display: grid; gap: 2px; padding: 10px; border-radius: 10px; background: var(--surface-2); }
 .mini-stats strong { font-size: 18px; }
-.test-live { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); margin: 10px 0 12px; }
+.test-live { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); margin: 10px 0 12px; }
 .test-live strong { font-size: 16px; }
+/* A live tile: a bar fills it from the left (prompt read, reply written,
+   context held); the label and figure turn green while that step runs. */
+.test-live .live-tile { position: relative; overflow: hidden; isolation: isolate; }
+.test-live .live-tile > :not(.live-fill) { position: relative; z-index: 1; }
+.test-live .live-fill { position: absolute; inset: 0 auto 0 0; z-index: 0; background: color-mix(in srgb, var(--accent-2) 22%, transparent); transition: width .9s linear; }
+.test-live .live-fill.context { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.test-live .live-fill.gpu { background: color-mix(in srgb, var(--muted) 14%, transparent); }
+.test-live .live-tile.active { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-2) 55%, transparent); }
+.test-live .live-tile.active > span:first-of-type, .test-live .live-tile.active strong { color: var(--accent-2); }
+.test-now { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: var(--surface-2); }
+.test-now strong { font-size: 16px; }
+.test-now-label { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.test-now-phase { padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--accent-2); background: color-mix(in srgb, var(--accent-2) 16%, transparent); }
+.test-now-config { margin-left: auto; }
 .mini-stats.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .mini-stats.six { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
 .mini-stats strong.mono { font-size: 15px; }
