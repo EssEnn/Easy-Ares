@@ -4113,7 +4113,7 @@ function renderTestForm() {
       <button type="button" data-test-kind="custom" class="${custom ? 'on' : ''}">My own test</button>
     </div>
     ${custom ? '' : standardSummary(t.standard)}
-    <div class="form-grid">
+    <div class="form-grid test-pick">
       ${field('Tests', `<div class="test-checks">${Object.entries(TEST_KINDS).map(([key, [label, tip]]) => `<label class="check" title="${esc(tip)}"><input type="checkbox" data-test="${key}" ${f.tests[key] ? 'checked' : ''}> ${esc(label)}</label>`).join('')}</div>`, 'Pick only what you need to check; each test takes time on every configuration.', Object.values(TEST_KINDS).map(([l, d]) => `${l}: ${d}`).join(' '))}
       ${field('Configurations', configs.length ? `<div class="test-configs" data-resize-key="test-configs">${configs.map((c) => `<label class="check"><input type="checkbox" data-test-config="${esc(c.id)}" ${f.configs.has(c.id) ? 'checked' : ''}> <span><strong>${esc(c.name || c.id)}</strong> ${testConfigDetail(c)}</span></label>`).join('')}</div>` : '<p class="muted">No configurations yet.</p>', 'Any saved configuration, any model or build; they are tested in this order.', '')}
     </div>
