@@ -101,7 +101,10 @@ prompt does.
   the mean score per configuration.
 
 The HTML file is taken from the reply's ```` ```html ```` block, or from
-`<!DOCTYPE`/`<html` to the end. It only ever runs inside a sandboxed frame
+`<!DOCTYPE`/`<html` to the end. When the reply has none, the last file in
+the thinking that has code is kept, marked "taken from thinking"; an
+outline whose scripts hold little but `...` does not count, so a model
+that runs out of room while still planning has no file. It only ever runs inside a sandboxed frame
 (`sandbox="allow-scripts"`, no same origin, a content policy that blocks
 all network requests), so it cannot reach the dashboard or its token.
 **Download** saves the file without opening it.

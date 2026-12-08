@@ -1595,9 +1595,48 @@ pub fn extract_html(text: &str) -> Option<String> {
     Some(text[start..end].trim().to_owned())
 }
 
-/// The reply room for the challenge on a context: as asked, or the larger
-/// of 32,768 tokens and a quarter of the context; never more than the
-/// context holds beside the prompt.
+/// Script characters a file needs, beside spaces and dots, to be more than
+/// an outline such as `<script>...</script>`.
+const CHALLENGE_SCRIPT_MIN: usize = 200;
+
+/// Whether a file has code to run, not only an outline of where it goes.
+fn has_script(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let mut code = 0;
+    let mut at = 0;
+    while let Some(open) = lower[at..].find("<script") {
+        let body = lower[at + open..]
+            .find('>')
+            .map_or(lower.len(), |n| at + open + n + 1);
+        let end = lower[body..]
+            .find("</script>")
+            .map_or(lower.len(), |n| body + n);
+        code += html[body..end]
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '.' && *c != '…')
+            .count();
+        at = end;
+    }
+    code >= CHALLENGE_SCRIPT_MIN
+}
+
+/// The last file in a model's thinking that has code: a model drafts and
+/// revises there, and may sketch an outline first.
+fn last_file_in_thinking(reasoning: &str) -> Option<String> {
+    let lower = reasoning.to_ascii_lowercase();
+    let mut starts: Vec<usize> = lower.match_indices("<!doctype").map(|(i, _)| i).collect();
+    if starts.is_empty() {
+        starts = lower.match_indices("<html").map(|(i, _)| i).collect();
+    }
+    starts.iter().rev().find_map(|&start| {
+        let end = lower[start..]
+            .find("</html>")
+            .map_or(reasoning.len(), |n| start + n + "</html>".len());
+        let html = reasoning[start..end].trim();
+        has_script(html).then(|| html.to_owned())
+    })
+}
+
 /// The HTML file of a challenge reply, whether it came from the thinking,
 /// and the reply with the file replaced by a marker.
 fn split_challenge_reply(content: &str, reasoning: &str) -> (String, bool, String) {
@@ -1606,8 +1645,8 @@ fn split_challenge_reply(content: &str, reasoning: &str) -> (String, bool, Strin
         return (html, false, reply);
     }
     // A model that drafts the file while thinking and never hands it over:
-    // keep it, marked, so it can still be watched.
-    let html = extract_html(reasoning);
+    // keep its last draft with code, marked, so it can still be watched.
+    let html = last_file_in_thinking(reasoning);
     let from_thinking = html.is_some();
     (
         html.unwrap_or_default(),
@@ -1616,6 +1655,9 @@ fn split_challenge_reply(content: &str, reasoning: &str) -> (String, bool, Strin
     )
 }
 
+/// The reply room for the challenge on a context: as asked, or the larger
+/// of 32,768 tokens and a quarter of the context; never more than the
+/// context holds beside the prompt.
 fn challenge_room(asked: Option<u32>, context: u64) -> (u32, bool) {
     let wanted = asked.map_or_else(|| 32_768u64.max(context / 4), u64::from);
     let holds = context.saturating_sub(1024);
@@ -2108,12 +2150,28 @@ mod tests {
             (html.as_str(), from_thinking, reply.as_str()),
             ("", false, "")
         );
-        let thinking = "draft:\n```html\n<!DOCTYPE html><html><body></body></html>\n```";
-        let (html, from_thinking, reply) = split_challenge_reply("", thinking);
-        assert!(from_thinking && html.starts_with("<!DOCTYPE html>"));
+        // An outline with no code is no file; the last draft with code is.
+        let code = "ctx.fillRect(0, 0, 10, 10);\n".repeat(10);
+        let outline = "<!DOCTYPE html><html><body><script>\n...\n</script></body></html>";
+        let draft = |n: u32| {
+            format!(
+                "<!DOCTYPE html><html><body><script>// draft {n}\n{code}</script></body></html>"
+            )
+        };
+        let (html, from_thinking, _) =
+            split_challenge_reply("", &format!("plan:\n{outline}\nthen more planning"));
+        assert_eq!((html.as_str(), from_thinking), ("", false));
+        let thinking = format!(
+            "plan:\n{outline}\nfirst:\n{}\nbetter:\n```html\n{}\n```\nchecking it",
+            draft(1),
+            draft(2)
+        );
+        let (html, from_thinking, reply) = split_challenge_reply("", &thinking);
+        assert!(from_thinking && html.starts_with("<!DOCTYPE html>") && html.contains("draft 2"));
+        assert!(html.ends_with("</html>"));
         assert_eq!(reply, "");
         let (html, from_thinking, reply) =
-            split_challenge_reply("Here:\n```html\n<html></html>\n```", thinking);
+            split_challenge_reply("Here:\n```html\n<html></html>\n```", &thinking);
         assert_eq!((html.as_str(), from_thinking), ("<html></html>", false));
         assert!(reply.contains("[the HTML file]"));
     }
