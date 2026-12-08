@@ -188,6 +188,14 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
 th { color: var(--muted); font-weight: 600; font-size: 12px; }
 th.right, td.right { text-align: right; }
+/* Columns the user sized (app.js): fixed widths, text wraps to fit. */
+th { position: relative; }
+th::after { content: ''; position: absolute; top: 25%; bottom: 25%; right: 0; width: 1px; background: var(--border); }
+table.cols-sized { table-layout: fixed; }
+table.cols-sized th { box-sizing: border-box; }
+table.cols-sized th, table.cols-sized td { white-space: normal; overflow-wrap: anywhere; }
+body.col-edge, body.col-edge th, body.col-resizing, body.col-resizing * { cursor: col-resize !important; }
+body.col-resizing { user-select: none; }
 tr:last-child td { border-bottom: 0; }
 .status, .badge { display: inline-block; border-radius: 999px; padding: 3px 9px; font-size: 12px; font-weight: 600; background: var(--surface-2); color: var(--muted); }
 .status.running, .status.loaded, .badge.applied { background: var(--ok-bg); color: var(--ok-fg); }
@@ -567,8 +575,9 @@ body:not(.show-advanced) .advanced-card { display: none; }
 
 /* Tests page */
 .test-checks { display: flex; flex-wrap: wrap; gap: 4px 18px; }
-/* Rows keep their own height; the list scrolls instead of squeezing them. */
-.test-configs { display: grid; grid-auto-rows: max-content; gap: 2px; max-height: 320px; overflow-y: auto; padding-right: 6px; }
+/* Rows keep their own height; the list scrolls instead of squeezing them,
+   and its corner makes it taller or shorter (app.js keeps the height). */
+.test-configs { display: grid; grid-auto-rows: max-content; gap: 2px; min-height: 80px; overflow-y: auto; resize: vertical; padding-right: 6px; }
 .test-configs .check { align-items: flex-start; min-height: 0; padding: 5px 0; }
 .test-configs .check input { margin-top: 3px; flex: none; }
 .test-configs .check > span { display: grid; min-width: 0; line-height: 1.35; }
@@ -577,7 +586,12 @@ body:not(.show-advanced) .advanced-card { display: none; }
 .test-sampling label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
 .test-sampling input { width: 84px; }
 .test-table td { white-space: nowrap; }
-.test-table td:nth-child(2), .test-table td:last-child { white-space: normal; }
+/* Names wrap, with room enough to read; numbers stay on one line. */
+.test-table td.test-run-cell, .test-table td.test-config-cell, .test-table td:last-child { white-space: normal; }
+.test-table td.test-run-cell { min-width: 9rem; }
+.test-table td.test-config-cell { min-width: 15rem; }
+.test-table td.test-config-cell .muted { overflow-wrap: anywhere; }
+.test-table td:last-child { min-width: 12rem; overflow-wrap: anywhere; }
 .test-table td.best, .recall-table td.best { font-weight: 700; color: var(--ok-fg); }
 .test-bar { height: 5px; width: 90px; background: var(--surface-2); border-radius: 3px; overflow: hidden; margin-bottom: 3px; }
 .test-bar span { display: block; height: 100%; background: var(--accent); border-radius: 3px; }

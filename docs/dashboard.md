@@ -551,7 +551,8 @@ longer holds, for example after the desktop started taking more VRAM.
   and depths, questions, sampling). Tick the tests you need: **Speed**,
   **Several at once**, **Recall**, **Answers** and the opt-in **Coding
   challenge** (My own test also sets its attempts, 1 to 3, and token room). Load time and memory are
-  always recorded. Tick the configurations, give the run a name and press
+  always recorded. Tick the configurations (drag the list's bottom corner
+  to make it taller or shorter), give the run a name and press
   **Start test run**. Ares stops serving while the run goes; a banner on
   every page shows what it is doing, with **Cancel**. While it runs, the page shows how long it has been going, the model
   loaded, reading and writing speed, tokens written, context in use and the
@@ -569,6 +570,15 @@ longer holds, for example after the desktop started taking more VRAM.
   **Save**; **What differs** between the configurations
   compared; and per configuration its build, peaks, notes, preset and
   command line, and Ares log.
+
+## Tables
+
+Every table's columns can be sized as in a spreadsheet: drag the right
+edge of a header to make its column wider or narrower, or double-click the
+edge to fit the column to its widest cell. A sized table wraps its text in
+the widths you set, and its last column takes the room the window leaves,
+so the table still fills a wide screen. The widths are kept in this browser
+for that table and page.
 
 ## Logs
 

@@ -4115,7 +4115,7 @@ function renderTestForm() {
     ${custom ? '' : standardSummary(t.standard)}
     <div class="form-grid">
       ${field('Tests', `<div class="test-checks">${Object.entries(TEST_KINDS).map(([key, [label, tip]]) => `<label class="check" title="${esc(tip)}"><input type="checkbox" data-test="${key}" ${f.tests[key] ? 'checked' : ''}> ${esc(label)}</label>`).join('')}</div>`, 'Pick only what you need to check; each test takes time on every configuration.', Object.values(TEST_KINDS).map(([l, d]) => `${l}: ${d}`).join(' '))}
-      ${field('Configurations', configs.length ? `<div class="test-configs">${configs.map((c) => `<label class="check"><input type="checkbox" data-test-config="${esc(c.id)}" ${f.configs.has(c.id) ? 'checked' : ''}> <span><strong>${esc(c.name || c.id)}</strong> ${testConfigDetail(c)}</span></label>`).join('')}</div>` : '<p class="muted">No configurations yet.</p>', 'Any saved configuration, any model or build; they are tested in this order.', '')}
+      ${field('Configurations', configs.length ? `<div class="test-configs" data-resize-key="test-configs">${configs.map((c) => `<label class="check"><input type="checkbox" data-test-config="${esc(c.id)}" ${f.configs.has(c.id) ? 'checked' : ''}> <span><strong>${esc(c.name || c.id)}</strong> ${testConfigDetail(c)}</span></label>`).join('')}</div>` : '<p class="muted">No configurations yet.</p>', 'Any saved configuration, any model or build; they are tested in this order.', '')}
     </div>
     ${custom ? `<div class="form-grid">
       ${field('Prompt sizes', sizeChips(f.sizes, 'sizes'), 'Speed test prompt lengths in tokens.', 'A size larger than a configuration\'s context is left out for it, with a note; one up to 5 % larger is trimmed to fit (1M on a 1,048,576 context).')}
@@ -4468,8 +4468,8 @@ function compareHtml(compared, runs) {
     ? `<div class="test-bar"><span style="width:${Math.max(2, Math.round((100 * v) / (scale[key] || v)))}%"></span></div>${num(v, key === 'writing_tps' ? 1 : 0)}${typeof low === 'number' && typeof high === 'number' && high - low > 0.05 * v ? ` <span class="muted small">${num(low, key === 'writing_tps' ? 1 : 0)}–${num(high, key === 'writing_tps' ? 1 : 0)}</span>` : ''}`
     : '');
   const speedRows = rows.map((r) => `<tr>
-      ${many ? `<td class="small">${esc(r.run_name)}</td>` : ''}
-      <td><strong>${esc(r.config_name || r.config_id)}</strong><br><span class="muted small">${esc(r.model)}${r.build ? ` · ${esc(r.build)}` : ''}</span></td>
+      ${many ? `<td class="small test-run-cell">${esc(r.run_name)}</td>` : ''}
+      <td class="test-config-cell"><strong>${esc(r.config_name || r.config_id)}</strong><br><span class="muted small">${esc(r.model)}${r.build ? ` · ${esc(r.build)}` : ''}</span></td>
       <td>${r.prompt_tokens ? tokensLabel(r.prompt_tokens) : '<span class="muted">—</span>'}</td>
       <td${mark('reading_tps', r.reading_tps)}>${bar('reading_tps', r.reading_tps, r.reading_low, r.reading_high)}</td>
       <td${mark('first_token', r.first_token)}>${secs(r.first_token)}</td>
@@ -4746,3 +4746,172 @@ document.addEventListener('click', (event) => {
   else if (t.closest('[data-v-save]')) saveVerdict(t.closest('[data-v-save]'));
   else if (t.closest('[data-challenge-all]')) $$('.challenge').forEach(playChallenge);
 });
+
+// Column widths, as in a spreadsheet: drag the right edge of a header to
+// resize its column, double-click the edge to fit the column to its widest
+// cell. A table once sized keeps fixed widths and wraps its text; the widths
+// are kept in this browser per table (its page and headers), and put back
+// whenever the page draws the table again.
+const COL_EDGE = 6;
+const COL_MIN = 36;
+const COL_FIT_MAX = 640;
+let colDrag = null;
+
+function colRow(table) {
+  const head = table?.tHead;
+  if (!head || head.rows.length !== 1) return null;
+  const row = head.rows[0];
+  return [...row.cells].every((c) => c.colSpan === 1) ? row : null;
+}
+
+function colKey(table) {
+  const heads = [...colRow(table).cells].map((c) => c.textContent.trim());
+  return `easy-ares-cols:${location.pathname}:${heads.join('|')}`;
+}
+
+// Every column but the last takes its width; the last takes what the window
+// leaves, at least its own width, so the table fills a wide screen and
+// scrolls only when the columns need more than the window has.
+function colApply(table, widths) {
+  const cells = [...colRow(table).cells];
+  const last = cells.length - 1;
+  cells.forEach((th, i) => { th.style.width = i === last ? '' : `${Math.ceil(widths[i])}px`; });
+  table.dataset.lastWidth = String(Math.ceil(widths[last]));
+  table.style.width = '100%';
+  table.style.minWidth = `${widths.reduce((sum, w) => sum + Math.ceil(w), 0)}px`;
+  table.classList.add('cols-sized');
+}
+
+function colWidths(table) {
+  const cells = [...colRow(table).cells];
+  return cells.map((th, i) => (i === cells.length - 1 && Number(table.dataset.lastWidth))
+    || parseFloat(th.style.width) || th.getBoundingClientRect().width);
+}
+
+// Turns the browser's own layout into fixed widths before the first change.
+function colFreeze(table) {
+  if (table.classList.contains('cols-sized')) return;
+  const widths = colWidths(table);
+  // The last column may be wide only because the screen is; that is no
+  // width to keep.
+  widths[widths.length - 1] = Math.min(widths[widths.length - 1], 240);
+  colApply(table, widths);
+}
+
+function colSave(table) {
+  writePref(colKey(table), JSON.stringify(colWidths(table).map(Math.ceil)));
+}
+
+function colRestore() {
+  $$('table').forEach((table) => {
+    if (table.classList.contains('cols-sized') || !colRow(table)) return;
+    let widths;
+    try { widths = JSON.parse(readPref(colKey(table)) || 'null'); } catch { return; }
+    if (Array.isArray(widths) && widths.length === colRow(table).cells.length && widths.every((w) => w > 0)) {
+      colApply(table, widths);
+    }
+  });
+}
+
+// The header whose right edge is under the pointer, if any.
+function colEdge(event) {
+  const th = event.target instanceof Element ? event.target.closest('thead th') : null;
+  const table = th?.closest('table');
+  if (!th || !colRow(table)) return null;
+  const off = th.getBoundingClientRect().right - event.clientX;
+  return off >= -2 && off <= COL_EDGE ? { th, table } : null;
+}
+
+// The widest cell of a column with its text on one line, measured in a
+// hidden copy of the column so the page does not move.
+function colFit(table, index) {
+  colFreeze(table);
+  const probe = document.createElement('table');
+  probe.className = table.className.replace('cols-sized', '');
+  probe.style.cssText = 'position:absolute;visibility:hidden;left:-10000px;top:0;width:auto;table-layout:auto';
+  const body = probe.createTBody();
+  for (const row of table.rows) {
+    const cell = row.cells[index];
+    if (!cell || cell.colSpan !== 1) continue;
+    const copy = cell.cloneNode(true);
+    copy.style.width = 'auto';
+    copy.style.whiteSpace = 'nowrap';
+    body.insertRow().appendChild(copy);
+  }
+  table.parentNode.appendChild(probe);
+  const widest = probe.getBoundingClientRect().width;
+  probe.parentNode.removeChild(probe);
+  const widths = colWidths(table);
+  widths[index] = Math.min(COL_FIT_MAX, Math.max(COL_MIN, Math.ceil(widest) + 2));
+  colApply(table, widths);
+}
+
+document.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0) return;
+  const hit = colEdge(event);
+  if (!hit) return;
+  event.preventDefault();
+  colFreeze(hit.table);
+  colDrag = { key: colKey(hit.table), index: hit.th.cellIndex, x: event.clientX, widths: colWidths(hit.table) };
+  document.body.classList.add('col-resizing');
+});
+
+document.addEventListener('pointermove', (event) => {
+  if (!colDrag) {
+    document.body.classList.toggle('col-edge', Boolean(colEdge(event)));
+    return;
+  }
+  // The page may have drawn the table again meanwhile: find it by its key.
+  const table = $$('table').find((t) => colRow(t) && colKey(t) === colDrag.key);
+  if (!table) return;
+  const widths = [...colDrag.widths];
+  widths[colDrag.index] = Math.max(COL_MIN, widths[colDrag.index] + event.clientX - colDrag.x);
+  colApply(table, widths);
+  colSave(table);
+});
+
+document.addEventListener('pointerup', () => {
+  if (!colDrag) return;
+  colDrag = null;
+  document.body.classList.remove('col-resizing');
+});
+
+document.addEventListener('dblclick', (event) => {
+  const hit = colEdge(event);
+  if (!hit) return;
+  event.preventDefault();
+  colFit(hit.table, hit.th.cellIndex);
+  colSave(hit.table);
+});
+
+// Boxes the user can make taller or shorter by their corner (the list of
+// configurations on Tests); the height is kept like the column widths.
+function boxRestore() {
+  $$('[data-resize-key]').forEach((box) => {
+    if (box.dataset.resizeBound) return;
+    box.dataset.resizeBound = '1';
+    const key = `easy-ares-box:${box.dataset.resizeKey}`;
+    const saved = Number(readPref(key));
+    const start = Number(box.dataset.resizeStart) || 320;
+    if (saved > 0) box.style.height = `${saved}px`;
+    else if (box.scrollHeight > start) box.style.height = `${start}px`;
+    const initial = box.style.height;
+    new ResizeObserver(() => {
+      // Only a height the user set by dragging is kept.
+      if (box.isConnected && box.style.height && box.style.height !== initial) {
+        writePref(key, String(Math.round(box.getBoundingClientRect().height)));
+      }
+    }).observe(box);
+  });
+}
+
+let layoutPending = false;
+new MutationObserver(() => {
+  if (layoutPending) return;
+  layoutPending = true;
+  queueMicrotask(() => {
+    layoutPending = false;
+    colRestore();
+    boxRestore();
+  });
+}).observe(document.body, { childList: true, subtree: true });
