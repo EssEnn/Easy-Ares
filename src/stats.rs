@@ -140,6 +140,10 @@ pub struct SideAres {
     pub pid: u32,
     /// What it is for, shown on the overview: "test run" or "tuning job".
     pub purpose: String,
+    /// Its requests, from its own log: the stats show these while it runs
+    /// (Ares answers `/metrics` only between steps, so a long prompt read is
+    /// followed by its log lines).
+    pub requests: Arc<crate::requests::Requests>,
 }
 
 impl Stats {
@@ -190,7 +194,10 @@ impl Stats {
                     gpu_error: None,
                     host: HostStats::default(),
                     warnings: crate::preset::warnings(&data),
-                    requests: requests.summary(RECENT_REQUESTS, now_secs()),
+                    requests: side
+                        .as_ref()
+                        .map_or(&requests, |s| &s.requests)
+                        .summary(RECENT_REQUESTS, now_secs()),
                     testing: side.as_ref().map(|s| s.purpose.clone()),
                 };
 
@@ -202,11 +209,6 @@ impl Stats {
                             .and_then(|v| v.as_array())
                             .cloned()
                             .unwrap_or_default();
-                        // Ares answers `/metrics?model=` only between the model's steps,
-                        // and a step of a long prompt outlasts the timeout. When it
-                        // serves one model (a test Ares) the plain `/metrics`, answered
-                        // at once, is that model's; with several Ares refuses it.
-                        let one_served = listed.len() == 1;
                         for model in listed {
                             let id = model
                                 .get("id")
@@ -238,7 +240,7 @@ impl Stats {
                                 ..ModelStats::default()
                             };
                             if stat.loaded {
-                                match client.metrics((!one_served).then_some(id.as_str())).await {
+                                match client.metrics(Some(&id)).await {
                                     Ok(text) => {
                                         let metrics = parse_metrics(&text);
                                         let at = now_secs();

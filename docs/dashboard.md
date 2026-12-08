@@ -560,9 +560,12 @@ longer holds, for example after the desktop started taking more VRAM.
   writing speeds, tokens written, the context in use and the GPU, live.
   The tile of the step under way turns green, and its bar fills as Ares
   reads the prompt or writes the reply; the **Context in use** bar fills as
-  the request holds more. A reading speed is that of the last prompt step
-  (Ares counts a long prompt in steps of 32K tokens) and holds until the
-  next one. The Overview's figures come from the test Ares too.
+  the request holds more. These follow the lines Ares logs for the
+  request, since Ares does not answer for its figures in the middle of a
+  prompt step: the reading speed is the last prompt's (this one's once it is
+  read), and the Reading bar is an estimate (≈) from the time since the read
+  started, fitted to the reads before it; it waits at 99 % if the read takes
+  longer. The Overview's figures come from the test Ares too.
 - **Runs:** every run is kept. Tick one to see its details, or several to
   compare them. **Run again** fills the form with that run's plan,
   **Rename** changes its name and notes, **Delete** removes it, and **Export

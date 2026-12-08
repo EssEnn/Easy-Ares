@@ -24,7 +24,7 @@ Ares has no release. Treat this as a snapshot, not a version guarantee.
 | Startup | `--models-preset`, `--host`, `--port`, `--timeout`, `--ram`, `--vram`, `--api-key`, `--allowed-hosts`, `--cors-origins`, `--backend`, `--log-format`, `--log-file`, `--log-text`. `--self-check` and its options are refused in extra arguments: Ares would check the machine instead of serving |
 | Preset | INI sections; `model`, `aliases`, `load-on-startup`, `idle-unload`; all model-scoped options |
 | Model state | `GET /v1/models`, `GET /models/sse`, `POST /models/load`, `POST /models/unload` |
-| Runtime | `GET /health`, `GET /props`, `GET /metrics` (one model served), `GET /metrics?model=<id>` (several) |
+| Runtime | `GET /health`, `GET /props`, `GET /metrics?model=<id>` |
 | Proxy | `POST /v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`, `/v1/systemone`, token counting, `/tokenize`, `/detokenize` |
 | Metrics | `ares_model_loaded`, request/token/cache/draft counters, KV gauges, latency histograms, Flash-Next expert metrics |
 | Process control | SIGTERM for graceful stop, second SIGTERM to end requests, SIGKILL as last resort |
@@ -63,14 +63,14 @@ Ares has no release. Treat this as a snapshot, not a version guarantee.
      `/metrics` and `/props` as use.
    - `/v1/models` status is used as the source of truth for loaded/loading/
      failed.
-   - `GET /metrics?model=<id>` is answered only between that model's steps;
-     one step of a long prompt (32K tokens) can take longer than the
-     collector's 5 s timeout, and the figures then read 0 until it ends.
-     When Ares serves one model (a test Ares) the collector reads the plain
-     `/metrics`, which Ares answers at once with that model's counters; with
-     several in the preset Ares refuses the plain form (400), so the main
-     Ares' figures can still stall during a long prompt step. Upstream ask:
-     answer `/metrics?model=` without waiting for the step.
+   - `GET /metrics` (plain or `?model=`) is answered only between the
+     model's steps; one step of a long prompt (32K tokens, near a minute at
+     1M) outlasts the collector's 5 s timeout, so the figures stand still
+     until it ends. A test Ares' running request is therefore followed by
+     its log lines (`started after …`, `prompt eval time`, `finished`),
+     which arrive whatever the model is doing; how far a prompt read has got
+     is estimated from the time since it started. Upstream ask: answer
+     `/metrics` during a step.
    - Ares gives an unloaded model's VRAM back with a delay at times (8 GiB
      after about a minute, Flash-Next on 192928b), and refuses the next load
      meanwhile (503 `model_load_failed`, "the devices hold about 0 tokens").

@@ -4281,19 +4281,20 @@ function renderTestProgress() {
 
 // Live figures of a running test, from the test Ares the stats now follow.
 //
-// Ares counts prompt tokens once per prompt step (32K tokens, many seconds
-// on a long prompt) and keeps finished pages in its prefix cache, so a rate
-// from two samples flashes between a burst and 0 and the pages held swing.
-// The tracker follows one request instead: what it has read since the last
-// reply ended, whether it is reading or writing now, and the last speeds.
-const testTracker = { key: null, promptBase: null, genBase: null, genLast: null, genAt: 0, finished: null,
-  phase: 'idle', joined: false, readTps: null, readStepAt: null, readStepTotal: null, writeTps: null };
+// Ares answers /metrics only between steps, and a step of a long prompt
+// (32K tokens) takes up to a minute, so the counters stand still while a
+// prompt is read. The request itself is followed by the lines Ares logs for
+// it (stats.requests): when it started reading and how much it has to
+// compute, when reading ended and how long it took, when it finished. How
+// far a read has got is estimated from the time since it started, fitted to
+// the reads that finished before it.
+const testTracker = { key: null, written: 0, genAt: null, genBase: null, writeTps: null };
 
 // What a test step is, from the stage the run reports.
 function testStepInfo(stage) {
   const text = stage || '';
   let m = text.match(/^speed, (\d+) tokens/);
-  if (m) return { test: 'Speed', detail: `${tokensShort(+m[1])}-token prompt, read then 256 tokens written`, tokens: +m[1] };
+  if (m) return { test: 'Speed', detail: `${tokensShort(+m[1])}-token prompt, read then 256 tokens written`, tokens: +m[1], reply: 256 };
   m = text.match(/^recall, (\d+) tokens, (\d+) % deep/);
   if (m) return { test: 'Recall', detail: `a fact hidden ${m[2]} % into a ${tokensShort(+m[1])}-token prompt`, tokens: +m[1] };
   m = text.match(/^(\d+) requests at once/);
@@ -4306,94 +4307,115 @@ function testStepInfo(stage) {
   return { test: text ? text[0].toUpperCase() + text.slice(1) : 'Starting', detail: '', tokens: null };
 }
 
-function trackTestLive(live, key) {
-  const t = testTracker;
-  const now = Date.now();
-  const prompt = live.prompt_tokens_total || 0;
-  const gen = live.generated_tokens_total || 0;
-  const finished = live.requests_finished_total || 0;
-  if (t.key !== key || t.promptBase == null || prompt < t.promptBase || gen < (t.genLast ?? 0)) {
-    // A new configuration (or a counter reset): start from what is there.
-    Object.assign(testTracker, { key, promptBase: prompt, genBase: gen, genLast: gen, genAt: 0, finished,
-      phase: (live.sequences || 0) > 0 ? 'reading' : 'idle', joined: (live.sequences || 0) > 0,
-      readTps: null, readStepAt: now, readStepTotal: prompt, writeTps: null });
-    return;
+// Seconds to read tokens from position `from` to `to`: a + b·position per
+// token, so a(to−from) + b(to²−from²)/2. Fitted by least squares to the
+// finished reads; b is 0 with fewer than two sizes.
+function readModel(done) {
+  const points = done
+    .filter((r) => r.prompt_ms > 0 && (r.prompt_tokens || 0) - (r.cached_tokens || 0) >= 1024)
+    .map((r) => {
+      const from = r.cached_tokens || 0;
+      const to = r.prompt_tokens;
+      return { x: to - from, y: (to * to - from * from) / 2, t: r.prompt_ms / 1000 };
+    });
+  if (!points.length) return null;
+  let sxx = 0, sxy = 0, syy = 0, sxt = 0, syt = 0;
+  for (const p of points) { sxx += p.x * p.x; sxy += p.x * p.y; syy += p.y * p.y; sxt += p.x * p.t; syt += p.y * p.t; }
+  const det = sxx * syy - sxy * sxy;
+  let a = sxt / sxx;
+  let b = 0;
+  if (points.length > 1 && det > 0) {
+    const a2 = (sxt * syy - syt * sxy) / det;
+    const b2 = (sxx * syt - sxy * sxt) / det;
+    if (a2 > 0 && b2 >= 0) { a = a2; b = b2; }
   }
-  if (gen > t.genLast) {
-    if (t.phase !== 'writing') t.genBase = t.genLast;
-    t.phase = 'writing';
-    t.genAt = now;
-    if (live.generated_tokens_per_s > 0) t.writeTps = live.generated_tokens_per_s;
-    t.genLast = gen;
-  } else if (finished > t.finished || (t.phase === 'writing' && now - t.genAt > 4000)) {
-    // The reply ended: the next prompt is read from here.
-    t.phase = 'idle';
-    t.joined = false;
-    t.promptBase = prompt;
-    t.readStepAt = now;
-    t.readStepTotal = prompt;
-  }
-  if (prompt > t.readStepTotal) {
-    // A prompt step finished: its speed holds until the next one.
-    const seconds = (now - t.readStepAt) / 1000;
-    if (seconds > 0.5) t.readTps = (prompt - t.readStepTotal) / seconds;
-    else if (live.prompt_tokens_per_s > 0) t.readTps = live.prompt_tokens_per_s;
-    t.readStepAt = now;
-    t.readStepTotal = prompt;
-    if (t.phase !== 'writing') t.phase = 'reading';
-  } else if (t.phase === 'idle' && (live.sequences || 0) > 0) {
-    t.phase = 'reading';
-  }
-  t.finished = finished;
+  return { a, b };
+}
+
+// Tokens read after `seconds`, from position `from`, by the model above.
+function readSoFar(model, from, seconds) {
+  if (!model || seconds <= 0) return 0;
+  const { a, b } = model;
+  if (b <= 0) return seconds / a;
+  // b/2·r² + (a + b·from)·r − seconds = 0
+  const p = a + b * from;
+  return (-p + Math.sqrt(p * p + 2 * b * seconds)) / b;
 }
 
 function testLiveHtml(run) {
   const s = state.stats;
   const live = s?.testing ? (s.models || []).find((m) => m.loaded) : null;
-  const elapsed = Math.max(0, Math.floor(Date.now() / 1000) - (run.created_at || 0));
+  const nowMs = Date.now();
+  const elapsed = Math.max(0, Math.floor(nowMs / 1000) - (run.created_at || 0));
   const clock = `${Math.floor(elapsed / 3600) ? `${Math.floor(elapsed / 3600)}:` : ''}${String(Math.floor(elapsed / 60) % 60).padStart(Math.floor(elapsed / 3600) ? 2 : 1, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
   const current = (run.results || []).find((r) => ['loading', 'starting', 'testing'].includes(r.status));
   const step = testStepInfo(current?.stage || run.stage);
-  if (live) trackTestLive(live, `${run.id}:${current?.config_id || ''}`);
-  const t = testTracker;
-  const phase = live ? t.phase : 'idle';
-  const gpu = (s?.gpus || [])[0];
-  const pct = (part, whole) => (whole > 0 ? Math.max(0, Math.min(100, (part / whole) * 100)) : 0);
+  const recent = s?.testing ? (s.requests?.recent || []) : [];
+  const req = recent[0] && ['waiting', 'running'].includes(recent[0].status) ? recent[0] : null;
+  const done = recent.filter((r) => r.status === 'done');
+  const phase = !req || step.loading ? 'idle' : req.status === 'waiting' ? 'waiting' : req.prompt_ms == null ? 'reading' : 'writing';
 
-  const read = live ? Math.max(0, (live.prompt_tokens_total || 0) - (t.promptBase || 0)) : 0;
-  const readFill = phase === 'reading' && step.tokens && !t.joined ? pct(read, step.tokens) : phase === 'writing' ? 100 : 0;
-  const written = live && phase === 'writing' ? Math.max(0, (live.generated_tokens_total || 0) - (t.genBase || 0)) : 0;
-  const writeTarget = step.test === 'Speed' ? 256 : null;
-  const writeFill = phase === 'writing' && writeTarget ? pct(written, writeTarget) : 0;
-  // The request's own tokens; the pages Ares reports count when they say more.
-  const ownContext = phase === 'reading' ? read : phase === 'writing' ? (step.tokens || read) + written : 0;
-  const context = Math.max(ownContext, phase === 'idle' ? 0 : live?.context_used || 0);
+  // Tokens written: Ares' counter when it answers, held when it does not.
+  const t = testTracker;
+  const key = `${run.id}:${current?.config_id || ''}`;
+  if (t.key !== key) Object.assign(t, { key, written: 0, genAt: null, genBase: null, writeTps: null });
+  if (live && live.error == null) {
+    t.written = live.generated_tokens_total || 0;
+    if (live.generated_tokens_per_s > 0) t.writeTps = live.generated_tokens_per_s;
+  }
+  if (phase === 'writing' && t.genBase == null) t.genBase = t.written;
+  if (phase !== 'writing') t.genBase = null;
+
+  const pct = (part, whole) => (whole > 0 ? Math.max(0, Math.min(100, (part / whole) * 100)) : 0);
+  const cached = req?.cached_tokens || 0;
+  const compute = req ? Math.max(0, (req.prompt_tokens || 0) - cached) : 0;
+  let read = 0;
+  let readFill = 0;
+  if (phase === 'reading') {
+    const started = (req.taken_at || 0) * 1000 + (req.waited_ms || 0);
+    read = Math.min(compute * 0.99, readSoFar(readModel(done), cached, (nowMs - started) / 1000));
+    readFill = pct(read, compute);
+  } else if (phase === 'writing') {
+    read = compute;
+    readFill = 100;
+  }
+  // The reading speed: this request's once its read ended, else the last one's.
+  const speedOf = (r) => (r && r.prompt_ms > 0 ? ((r.prompt_tokens || 0) - (r.cached_tokens || 0)) / (r.prompt_ms / 1000) : null);
+  const lastRead = done.find((r) => (r.prompt_tokens || 0) - (r.cached_tokens || 0) >= 1024);
+  const readTps = phase === 'writing' && compute >= 1024 ? speedOf(req) : speedOf(lastRead);
+  const written = phase === 'writing' ? Math.max(0, t.written - (t.genBase ?? t.written)) : 0;
+  const writeFill = phase === 'writing' && step.reply ? pct(written, step.reply) : 0;
+  const writeTps = t.writeTps ?? done[0]?.decode_tps ?? null;
+  const context = phase === 'reading' ? cached + read : phase === 'writing' ? (req.prompt_tokens || 0) + written : 0;
   const room = live?.context_room || current?.context || 0;
   const contextFill = pct(context, room);
 
+  const gpu = (s?.gpus || [])[0];
   const tile = (label, value, sub, opts = {}) => `<div class="live-tile${opts.active ? ' active' : ''}"${opts.title ? ` title="${esc(opts.title)}"` : ''}>
       ${opts.fill != null ? `<i class="live-fill${opts.fillClass ? ` ${opts.fillClass}` : ''}" style="width:${opts.fill.toFixed(1)}%"></i>` : ''}
       <span class="muted small">${label}</span><strong>${value}</strong>${sub ? `<span class="muted small">${sub}</span>` : ''}</div>`;
   const testCount = (run.results || []).length;
   const index = current ? run.results.indexOf(current) + 1 : 0;
+  const readSub = phase === 'reading'
+    ? `≈ ${tokensShort(read)} of ${tokensShort(compute)} · ${readFill.toFixed(0)} %${cached ? ` (${tokensShort(cached)} cached)` : ''}`
+    : phase === 'writing' ? `${tokensShort(compute)} read${cached ? `, ${tokensShort(cached)} cached` : ''}` : 'last prompt';
   return `<div class="test-now">
       <span class="test-now-label">Now</span>
       <strong>${esc(step.test)}</strong>${step.detail ? ` <span>${esc(step.detail)}</span>` : ''}
-      ${phase !== 'idle' && !step.loading ? `<span class="test-now-phase ${phase}">${phase}</span>` : ''}
+      ${phase !== 'idle' ? `<span class="test-now-phase ${phase}">${phase}</span>` : ''}
       <span class="muted small test-now-config">${current ? `${esc(current.config_name || current.config_id)}${testCount > 1 ? ` · configuration ${index} of ${testCount}` : ''}` : ''}</span>
     </div>
     <div class="mini-stats test-live">
     ${tile('Running for', clock)}
-    ${tile('Reading', live && t.readTps ? `${Math.round(t.readTps).toLocaleString()} tok/s` : '—',
-      phase === 'reading' && t.joined ? `${tokensShort(read)} read since this page opened` : phase === 'reading' && step.tokens ? `${tokensShort(read)} of ${tokensShort(step.tokens)} · ${readFill.toFixed(0)} %` : phase === 'reading' ? `${tokensShort(read)} read` : 'last prompt step',
-      { active: phase === 'reading', fill: readFill, title: 'Prompt tokens read per second over the last prompt step. The bar is how much of this prompt Ares has read.' })}
-    ${tile('Writing', live && t.writeTps ? `${t.writeTps.toFixed(1)} tok/s` : '—',
-      phase === 'writing' ? `${written.toLocaleString()}${writeTarget ? ` of ${writeTarget}` : ''} tokens` : 'last reply',
+    ${tile('Reading', readTps ? `${Math.round(readTps).toLocaleString()} tok/s` : '—', readSub,
+      { active: phase === 'reading', fill: readFill, title: 'Prompt tokens read per second: this prompt\'s once Ares has read it, the last prompt\'s before. The bar is an estimate from the time since the read started (Ares reports a read only when it ends), fitted to the reads before it.' })}
+    ${tile('Writing', writeTps ? `${writeTps.toFixed(1)} tok/s` : '—',
+      phase === 'writing' ? `${written.toLocaleString()}${step.reply ? ` of ${step.reply}` : ''} tokens` : 'last reply',
       { active: phase === 'writing', fill: writeFill, title: 'Tokens written per second. The bar is how much of this reply is written.' })}
-    ${tile('Written', live ? `${Number(live.generated_tokens_total || 0).toLocaleString()}` : '—', 'tokens since the load')}
-    ${tile('Context in use', live && room ? `${tokensShort(context)}` : '—', room ? `of ${tokensShort(room)} · ${contextFill.toFixed(contextFill < 10 && contextFill > 0 ? 1 : 0)} %` : '',
-      { fill: contextFill, fillClass: 'context', title: 'What this request holds in the context: its prompt as Ares reads it, then its reply.' })}
-    ${tile('GPU', gpu ? `${gpu.utilization != null ? `${gpu.utilization.toFixed(0)} %` : '—'}` : '—',
+    ${tile('Written', live ? t.written.toLocaleString() : '—', 'tokens since the load')}
+    ${tile('Context in use', room ? tokensShort(Math.round(context)) : '—', room ? `of ${tokensShort(room)} · ${contextFill.toFixed(contextFill < 10 && contextFill > 0 ? 1 : 0)} %` : '',
+      { fill: contextFill, fillClass: 'context', title: 'What this request holds in the context: the cached part of its prompt and what Ares has read of the rest (estimated while reading), then its reply.' })}
+    ${tile('GPU', gpu?.utilization != null ? `${gpu.utilization.toFixed(0)} %` : '—',
       gpu ? `${gpu.temperature != null ? `${gpu.temperature.toFixed(0)} °C` : '—'} · ${gpu.power_w != null ? `${gpu.power_w.toFixed(0)} W` : '—'}` : '',
       { fill: gpu?.utilization ?? null, fillClass: 'gpu' })}
     </div>`;

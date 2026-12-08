@@ -836,6 +836,7 @@ impl TestAres {
             .context("starting the test Ares")?;
         let pid = child.id().context("the test Ares has no pid")?;
         let (line_tx, lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let requests = std::sync::Arc::new(crate::requests::Requests::default());
         for stream in [
             child
                 .stdout
@@ -850,9 +851,11 @@ impl TestAres {
         .flatten()
         {
             let tx = line_tx.clone();
+            let requests = requests.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stream).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    requests.observe(&line, crate::util::now_secs());
                     if tx.send(line).is_err() {
                         break;
                     }
@@ -869,6 +872,7 @@ impl TestAres {
             client: client.clone(),
             pid,
             purpose: purpose.into(),
+            requests,
         });
         Ok(Self {
             child,
