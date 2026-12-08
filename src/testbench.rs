@@ -1095,7 +1095,8 @@ async fn usage_now(pid: u32) -> (Option<u64>, Option<u64>) {
 }
 
 /// The prompt tokens one request may hold: the context shared by the
-/// parallel requests, less the reply and a margin for the chat template.
+/// parallel requests, less the replies the conversation holds and a margin
+/// for the next question (prompts are counted with the chat template).
 fn room(context: u64, parallel: u64, reply: u32) -> u64 {
     (context / parallel.max(1)).saturating_sub(u64::from(reply) + 512)
 }
@@ -1143,8 +1144,10 @@ async fn run_tests(
         .context("warm-up reply")?;
 
     if plan.tests.speed {
-        // Every request alone: the room is the whole context's.
-        let space = room(context, 1, plan.reply_tokens);
+        // Every request alone: the room is the whole context's. The warm
+        // turn holds the prompt, the cold reply and its own reply.
+        let replies = if plan.warm { 2 } else { 1 };
+        let space = room(context, 1, plan.reply_tokens * replies);
         for &target in &plan.prompt_sizes {
             if *cancel.borrow() {
                 anyhow::bail!("cancelled");
@@ -2017,6 +2020,10 @@ mod tests {
         assert_eq!(fit(MAX_PROMPT, 524_288), None);
         // Parallel requests share the context.
         assert_eq!(room(65536, 4, 256), 16384 - 768);
+        // A 128K prompt in a 128K context with the warm turn: the prompt,
+        // the cold reply and the warm reply all fit.
+        let space = room(131_072, 1, 2 * 256);
+        assert_eq!(fit(131_072, space), Some(130_048));
     }
 
     #[test]

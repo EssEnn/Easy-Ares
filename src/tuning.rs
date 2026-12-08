@@ -44,6 +44,8 @@ pub(crate) const COLD_QUESTION: &str =
 pub(crate) const WARM_QUESTION: &str = "Thank you. Now explain how a bicycle gear works.";
 /// The share of a candidate's context the benchmark prompt fills by default.
 pub const DEFAULT_FILL: f64 = 0.25;
+/// The smallest share of its target a test prompt may come out at.
+const PROMPT_LOW_SHARE: f64 = 0.97;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct JobRequest {
@@ -1162,7 +1164,9 @@ fn tag_seed(tag: &str) -> u64 {
     })
 }
 
-/// A prompt of about `target` tokens for `model`, counted by Ares itself.
+/// A prompt of 97 to 100 % of `target` tokens for `model`, counted by Ares
+/// itself with its chat template. Never more than `target`: a size near the
+/// whole context must still fit.
 pub(crate) async fn build_prompt(
     client: &AresClient,
     model: &str,
@@ -1186,16 +1190,22 @@ pub(crate) async fn build_prompt(
     let mut words = ((target.saturating_sub(base)) as f64 / per_word) as usize;
     let mut text = String::new();
     let mut tokens = 0;
-    for _ in 0..3 {
+    for _ in 0..6 {
         text = format!("{head}{}", filler_text(seed, words.max(1)));
         tokens = client
             .count_prompt_tokens(model, &ask(text.clone()))
             .await?;
         let off = tokens as f64 / target as f64;
-        if (0.97..=1.03).contains(&off) {
+        if (PROMPT_LOW_SHARE..=1.0).contains(&off) {
             break;
         }
-        words = ((words as f64) / off) as usize;
+        // Aim a little under the target, so the next count lands inside.
+        words = ((words as f64) / off * 0.99) as usize;
+    }
+    if tokens > target {
+        anyhow::bail!(
+            "the test prompt came out at {tokens} tokens, over the {target} asked for (the context must hold it)"
+        );
     }
     Ok((text, tokens))
 }

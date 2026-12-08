@@ -56,11 +56,14 @@ while it ran.
 | **Answers** | Each question as its own one-turn chat. | The reply and the thinking (each cut to 6,000 characters), why it stopped, tokens and speed |
 | **Coding challenge** | Off unless ticked. Asks for a Rube Goldberg machine as one HTML file (see below), once per attempt. | The HTML file, whether it was complete, the reply and thinking, why it stopped, tokens, speed and time, and your verdict |
 
-A prompt size larger than a configuration's context (less the reply and a
-512-token margin) is left out for that configuration, with a note. A size
-at most 5 % larger is trimmed to fit, so **1M** on a 1,048,576-token context
-is measured with the most tokens that context holds. Prompts from 256 to
-1,048,576 tokens can be chosen.
+Prompts are counted by Ares with the chat template and come out at 97 to
+100 % of their size, never over it. A prompt size larger than a
+configuration's context, less the replies of the conversation (the speed
+test's warm turn holds the cold reply and its own) and a 512-token margin,
+is left out for that configuration, with a note. A size at most 5 % larger
+is trimmed to fit, so **128K** on a 131,072-token context and **1M** on a
+1,048,576-token context are measured with the most tokens that context
+holds. Prompts from 256 to 1,048,576 tokens can be chosen.
 
 Answer, recall and challenge replies are kept, but the prompts are Easy-Ares' own
 synthetic text, so nothing a user wrote is logged. Ares' `--log-text` stays
