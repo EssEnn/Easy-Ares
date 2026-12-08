@@ -4267,7 +4267,7 @@ function renderTestProgress() {
       <thead><tr><th>Configuration</th><th>Status</th><th>Now</th><th>Load</th><th>Measured</th></tr></thead>
       <tbody>${(run.results || []).map((r) => `<tr>
         <td><strong>${esc(r.config_name || r.config_id)}</strong><br><span class="muted small">${esc(r.config_id)}</span></td>
-        <td><span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span></td>
+        <td><span class="status ${testStatusClass(r.status)}"${errorTip(r.error)}>${esc(r.status)}</span></td>
         <td class="small">${esc(r.stage || '')}</td>
         <td>${r.load_seconds ? `${r.load_seconds.toFixed(0)} s` : ''}</td>
         <td class="small">${[
@@ -4307,6 +4307,18 @@ function renderTestLive() {
   if (box && run?.status === 'running') box.innerHTML = testLiveHtml(run);
 }
 
+// How long a run took, or has been going.
+function runLength(run) {
+  if (!run.created_at) return '';
+  if (run.status === 'running') return `running ${humanDuration(Date.now() / 1000 - run.created_at)}`;
+  return run.ended_at ? `took ${humanDuration(run.ended_at - run.created_at)}` : '';
+}
+
+// A tooltip with the error a run or configuration failed on.
+function errorTip(error) {
+  return error ? ` title="${esc(error)}" style="cursor: help"` : '';
+}
+
 function testStatusClass(status) {
   return { done: 'loaded', failed: 'failed', loading: 'loading', starting: 'starting', testing: 'loading', running: 'loading' }[status] || '';
 }
@@ -4329,10 +4341,10 @@ function renderTestRuns() {
       <tbody>${t.runs.map((r) => `<tr>
         <td><input type="checkbox" data-run-pick="${esc(r.id)}" ${t.selected.has(r.id) ? 'checked' : ''} aria-label="Select ${esc(r.name)}"></td>
         <td><strong>${esc(r.name)}</strong>${r.notes ? `<br><span class="muted small">${esc(r.notes)}</span>` : ''}</td>
-        <td class="small">${esc(when(r.created_at))}</td>
+        <td class="small">${esc(when(r.created_at))}<br><span class="muted">${esc(runLength(r))}</span></td>
         <td class="small">${esc(r.version || 'own plan')}<br><span class="muted">${esc(testsText(r.tests))}</span></td>
-        <td class="small">${(r.configs || []).map((c) => `${esc(c.config_name || c.config_id)}${c.decode_tps ? ` <span class="muted">${num(c.decode_tps, 1)} tok/s</span>` : ''}${c.status !== 'done' ? ` <span class="tag ${c.status === 'failed' ? 'bad' : ''}">${esc(c.status)}</span>` : ''}`).join('<br>')}</td>
-        <td><span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span></td>
+        <td class="small">${(r.configs || []).map((c) => `${esc(c.config_name || c.config_id)}${c.decode_tps ? ` <span class="muted">${num(c.decode_tps, 1)} tok/s</span>` : ''}${c.status !== 'done' ? ` <span class="tag ${c.status === 'failed' ? 'bad' : ''}"${errorTip(c.error)}>${esc(c.status)}</span>` : ''}`).join('<br>')}</td>
+        <td><span class="status ${testStatusClass(r.status)}"${errorTip(r.error)}>${esc(r.status)}</span></td>
         <td class="small nowrap"><button type="button" class="link-button" data-run-again="${esc(r.id)}">Run again</button> · <button type="button" class="link-button" data-run-edit="${esc(r.id)}">Rename</button> · <button type="button" class="link-button danger" data-run-delete="${esc(r.id)}" ${r.status === 'running' ? 'disabled' : ''}>Delete</button></td>
       </tr>`).join('')}</tbody></table></div>`;
   $$('[data-run-pick]', box).forEach((c) => c.addEventListener('change', () => {
@@ -4481,7 +4493,7 @@ function compareHtml(compared, runs) {
       <td class="small">${r.vram_taken ? esc(bytes(r.vram_taken)) : ''}${r.ram_peak ? `<br><span class="muted">RAM ${esc(bytes(r.ram_peak))}</span>` : ''}</td>
       <td>${typeof r.recall_total === 'number' ? `${r.recall_found}/${r.recall_total}` : ''}</td>
       <td>${typeof r.challenge_score === 'number' ? `${num(r.challenge_score, 1)} / 5` : r.challenge_attempts ? '<span class="muted small">not judged</span>' : ''}</td>
-      <td class="small">${r.status !== 'done' ? `<span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span> ` : ''}${r.error ? `<span class="error">${esc(r.error)}</span>` : ''}</td>
+      <td class="small">${r.status !== 'done' ? `<span class="status ${testStatusClass(r.status)}"${errorTip(r.error)}>${esc(r.status)}</span> ` : ''}${r.error ? `<span class="error">${esc(r.error)}</span>` : ''}</td>
     </tr>`).join('');
   const results = runs.flatMap((run) => (run.results || []).map((r) => ({ run, r })));
   const label = ({ run, r }) => `${esc(r.config_name || r.config_id)}${many ? `<br><span class="muted small">${esc(run.name)}</span>` : ''}`;
@@ -4580,7 +4592,7 @@ function detailsHtml(results, label) {
       const r = item.r;
       const m = r.measured || {};
       const p = r.peaks || {};
-      return `<details class="test-detail"><summary>${label(item)} <span class="status ${testStatusClass(r.status)}">${esc(r.status)}</span></summary>
+      return `<details class="test-detail"><summary>${label(item)} <span class="status ${testStatusClass(r.status)}"${errorTip(r.error)}>${esc(r.status)}</span></summary>
         <dl class="hardware-list">
           <dt>Model</dt><dd>${esc(r.model)}${r.model_size ? ` (${esc(bytes(r.model_size))})` : ''}${r.quant ? ` · ${esc(r.quant)}` : ''}${r.architecture ? ` · ${esc(r.architecture)}` : ''}</dd>
           <dt>Ares build</dt><dd>${r.build ? `${esc(r.build.version || r.build.commit || '')} <code>${esc((r.build.sha256 || '').slice(0, 16))}</code>` : ''}</dd>

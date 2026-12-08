@@ -550,6 +550,7 @@ impl Run {
                 "build": r.build.as_ref().map(|b| b.label()),
                 "decode_tps": best_median(r, |m| m.decode_tps),
                 "challenge_score": challenge_score(r),
+                "error": r.error,
             })).collect::<Vec<_>>(),
             "error": self.error,
         })
