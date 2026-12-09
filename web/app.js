@@ -5112,6 +5112,9 @@ async function loadSource() {
   const open = new Set($$('details[data-keep]', box).filter((d) => d.open).map((d) => d.dataset.keep));
   const job = s.job;
   const running = job?.status === 'running';
+  // The source cannot change while a job runs; the refreshes would also
+  // overwrite what was typed.
+  const lock = running ? 'disabled' : '';
   const checked = s.checked_current ? s.checked : null;
   const missing = s.tools.filter((t) => t.required && !t.path);
   const fresh = (checked?.new_commits || []);
@@ -5136,9 +5139,9 @@ async function loadSource() {
     ${sourceJobHtml(job)}
     <details class="source-settings" data-keep="settings" ${open.has('settings') ? 'open' : ''}><summary class="muted small">Source and tools</summary>
       <div class="form-grid">
-        ${field('Repository', `<input id="source-repo" value="${esc(s.settings.repository)}">`, 'The Ares git repository.', 'An https or ssh URL, or a local path. Changing it fetches from the new place at the next check.')}
-        ${field('Branch', `<input id="source-branch" value="${esc(s.settings.branch)}">`, 'The branch to build.', 'Check for updates compares its newest commit with the last one built here.')}
-        ${field('Build arguments', `<input id="source-args" value="${esc((s.settings.cargo_args || []).join(' '))}" placeholder="--features …">`, 'More cargo build arguments, separated by spaces.', 'Easy-Ares runs cargo build --release --locked --bin ares in the checkout.')}
+        ${field('Repository', `<input id="source-repo" value="${esc(s.settings.repository)}" ${lock}>`, 'The Ares git repository.', 'An https or ssh URL, or a local path. Changing it fetches from the new place at the next check.')}
+        ${field('Branch', `<input id="source-branch" value="${esc(s.settings.branch)}" ${lock}>`, 'The branch to build.', 'Check for updates compares its newest commit with the last one built here.')}
+        ${field('Build arguments', `<input id="source-args" value="${esc((s.settings.cargo_args || []).join(' '))}" placeholder="--features …" ${lock}>`, 'More cargo build arguments, separated by spaces.', 'Easy-Ares runs cargo build --release --locked --bin ares in the checkout.')}
       </div>
       <div class="actions"><button type="button" class="small" id="source-save" ${running ? 'disabled' : ''}>Save source</button></div>
       ${toolsHtml(s.tools)}
@@ -5157,6 +5160,13 @@ async function loadSource() {
     try { await api('/_easy/api/v1/ares/source/build', { method: 'POST', body: { commit } }); } catch (error) { toast(error.message, 'error'); }
     loadSource();
   });
+  // The card sits inside the Settings form: Enter saves the source, not the
+  // whole form.
+  $$('#source-repo, #source-branch, #source-args', box).forEach((input) => input.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    $('#source-save')?.click();
+  }));
   $('#source-save')?.addEventListener('click', async () => {
     const body = {
       repository: $('#source-repo').value.trim(),

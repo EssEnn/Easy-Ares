@@ -2678,6 +2678,69 @@ async fn source_job(client: &reqwest::Client, base: &str, kind: &str) -> serde_j
     panic!("the Ares {kind} did not finish");
 }
 
+/// Whether process `pid` is gone (or only waits to be reaped).
+fn process_gone(pid: &str) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat
+            .rsplit(')')
+            .next()
+            .is_some_and(|rest| rest.trim_start().starts_with('Z')),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_in_progress_stops_with_easy_ares() {
+    let (store, home) = fake_store(false);
+    let repo = ares_source_repo(&home);
+    // A build script that says it runs, then waits far longer than the test.
+    let pid_file = home.join("build-script.pid");
+    std::fs::write(
+        repo.join("build.rs"),
+        format!(
+            "fn main() {{\n    std::fs::write({pid_file:?}, std::process::id().to_string()).unwrap();\n    std::thread::sleep(std::time::Duration::from_secs(600));\n}}\n"
+        ),
+    )
+    .unwrap();
+    git(&repo, &["add", "build.rs"]);
+    git(&repo, &["commit", "--quiet", "-m", "slow build"]);
+    store
+        .update(|data| {
+            data.ares.source.repository = repo.to_string_lossy().into_owned();
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    state.source.start_build(state.clone(), None).unwrap();
+    let mut pid = None;
+    for _ in 0..1200 {
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && !text.is_empty()
+        {
+            pid = Some(text);
+            break;
+        }
+        assert!(state.source.running(), "{:#?}", state.source.job());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let pid = pid.expect("the build script did not start");
+
+    let stopping = std::time::Instant::now();
+    state.source.shutdown().await;
+    assert!(stopping.elapsed() < Duration::from_secs(15));
+    assert_eq!(state.source.job().unwrap().status, "cancelled");
+    // The whole build went, not only cargo.
+    for _ in 0..50 {
+        if process_gone(&pid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(process_gone(&pid), "build script {pid} still runs");
+    assert!(state.builds.list().is_empty());
+    let _ = std::fs::remove_dir_all(home);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ares_is_fetched_built_and_stored_from_its_source() {
     let (store, home) = fake_store(false);
@@ -2720,6 +2783,25 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
         .await
         .unwrap();
     assert_eq!(bootstrap["binary_found"], false);
+
+    // No stored build and a program path that names nothing: Ares cannot
+    // start, and the apply says where to get it.
+    let applied = apply_all(&client, &base).await;
+    assert_eq!(applied["status"], "failed", "{applied:#}");
+    let error = applied["error"].as_str().unwrap();
+    assert!(error.contains("Ares from GitHub"), "{error}");
+    assert!(state.supervisor.state().pid.is_none());
+
+    // A commit must be a hash: a branch name would build the checkout's own
+    // stale branch.
+    let refused = client
+        .post(format!("{base}/_easy/api/v1/ares/source/build"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "commit": "--upload-pack=x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
 
     // A check clones and finds the commit to build.
     let source = source_job(&client, &base, "check").await;
@@ -2782,8 +2864,23 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
     state.supervisor.stop().await.unwrap();
 
     // A new commit upstream: found by a check, built, stored, not switched to.
+    // The build goes to another target folder: the program cargo reports is
+    // stored, not the first build's left in the checkout.
     write_source_main(&repo, 2);
     git(&repo, &["commit", "--quiet", "-am", "second"]);
+    let elsewhere = home.join("elsewhere-target");
+    let saved = client
+        .put(format!("{base}/_easy/api/v1/ares/source/settings"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({
+            "repository": repo,
+            "branch": "main",
+            "env": { "CARGO_TARGET_DIR": elsewhere },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(saved.status().is_success());
     let source = source_job(&client, &base, "check").await;
     assert_eq!(source["update_available"], true);
     let fresh = source["checked"]["new_commits"].as_array().unwrap();
@@ -2799,6 +2896,41 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
     assert_eq!(
         state.builds.active_id().as_deref(),
         Some(first_build.as_str())
+    );
+    assert!(
+        state.builds.get(&second_build).unwrap().source_path
+            == elsewhere.join("release/ares").to_string_lossy()
+    );
+
+    // Another branch, built without a check first: what the card shows
+    // afterwards is that branch, with nothing newer to build.
+    git(&repo, &["checkout", "--quiet", "-b", "dev"]);
+    write_source_main(&repo, 3);
+    git(&repo, &["commit", "--quiet", "-am", "on dev"]);
+    git(&repo, &["checkout", "--quiet", "main"]);
+    let saved = client
+        .put(format!("{base}/_easy/api/v1/ares/source/settings"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "repository": repo, "branch": "dev" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(saved.status().is_success());
+    let source = source_job(&client, &base, "build").await;
+    assert_eq!(source["job"]["status"], "done", "{source:#}");
+    assert_eq!(source["checked_current"], true);
+    assert_eq!(source["checked"]["latest"]["subject"], "on dev");
+    assert_eq!(source["checked"]["built"]["subject"], "on dev");
+    assert_eq!(source["checked"]["new_commits"], serde_json::json!([]));
+    assert_eq!(source["update_available"], false);
+    let dev_build = source["job"]["build_id"].as_str().unwrap();
+    assert!(
+        state
+            .builds
+            .get(dev_build)
+            .unwrap()
+            .label
+            .starts_with("dev ")
     );
 
     // Saving Settings keeps the source settings.

@@ -1096,7 +1096,7 @@ async fn apply(State(state): State<AppState>, Json(request): Json<ApplyRequest>)
                 &operation2,
                 "failed",
                 "apply failed",
-                Some(error.to_string()),
+                Some(format!("{error:#}")),
             ),
         }
     });
@@ -1807,14 +1807,28 @@ async fn restart_ares(State(state): State<AppState>) -> Response {
 async fn doctor(State(state): State<AppState>) -> Response {
     let data = state.store.snapshot();
     let mut checks = Vec::new();
-    let binary = which(&data.ares.binary);
+    // Ares runs from the build store; a build made from the source is only
+    // there, so the program path may name nothing.
+    let stored = state
+        .builds
+        .active()
+        .filter(|b| state.builds.binary_path(&b.id).is_file());
+    let program = state.builds.current_binary(&data.ares.binary);
+    let binary = which(&program);
     checks.push(json!({
         "name": "Ares binary",
         "ok": binary.is_some(),
-        "detail": binary.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| format!("not found: {}", data.ares.binary)),
+        "detail": match (&stored, &binary) {
+            (Some(build), _) => format!("stored build {}", build.name()),
+            (None, Some(path)) => path.to_string_lossy().into_owned(),
+            (None, None) => format!(
+                "not found: {}; build Ares in Settings → Ares from GitHub",
+                data.ares.binary
+            ),
+        },
     }));
     if binary.is_some() {
-        match crate::ares::validate_binary(&data.ares.binary, &data.ares.working_dir).await {
+        match crate::ares::validate_binary(&program, &data.ares.working_dir).await {
             Ok(info) => checks.push(json!({"name":"ares --version","ok":true,"detail":info.raw})),
             Err(error) => {
                 checks.push(json!({"name":"ares --version","ok":false,"detail":error.to_string()}))
@@ -2295,15 +2309,26 @@ struct RecommendRequest {
 }
 
 /// Ares' draft-vocabulary files, beside its source tree:
-/// `<ares>/target/release/ares` → `<ares>/docs/user/draft-vocab`.
-fn draft_vocab_dir(binary: &str) -> Option<std::path::PathBuf> {
-    let resolved = crate::util::which(binary)?;
-    let resolved = resolved.canonicalize().unwrap_or(resolved);
-    resolved
-        .ancestors()
-        .take(5)
-        .map(|dir| dir.join("docs/user/draft-vocab"))
-        .find(|dir| dir.is_dir())
+/// `<ares>/target/release/ares` → `<ares>/docs/user/draft-vocab`. Looked for
+/// beside the configured program, the program the active build was copied
+/// from, and the checkout Easy-Ares builds Ares in.
+fn draft_vocab_dir(state: &AppState, binary: &str) -> Option<std::path::PathBuf> {
+    let beside_program = |path: std::path::PathBuf| {
+        let path = path.canonicalize().unwrap_or(path);
+        path.ancestors()
+            .take(5)
+            .map(|dir| dir.join("docs/user/draft-vocab"))
+            .find(|dir| dir.is_dir())
+    };
+    crate::util::which(binary)
+        .and_then(beside_program)
+        .or_else(|| {
+            let build = state.builds.active()?;
+            beside_program(std::path::PathBuf::from(build.source_path))
+        })
+        .or_else(|| {
+            Some(state.source.checkout().join("docs/user/draft-vocab")).filter(|dir| dir.is_dir())
+        })
 }
 
 /// Safe runtime settings for a model on this machine, with reasons. It only
@@ -2350,7 +2375,7 @@ async fn recommend_config(
                 .map(|room| (room, format!("test load job {}", p.job)))
         })
     };
-    let vocab = draft_vocab_dir(&data.ares.binary);
+    let vocab = draft_vocab_dir(&state, &data.ares.binary);
     let result = tokio::task::spawn_blocking(move || {
         let scanned = crate::gguf::scan(&models);
         let env = crate::memory::Environment {
@@ -3353,7 +3378,12 @@ struct BuildSource {
 async fn build_source(State(state): State<AppState>, body: Option<Json<BuildSource>>) -> Response {
     let commit = body
         .and_then(|Json(b)| b.commit)
-        .filter(|c| !c.trim().is_empty());
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty());
+    // A bad request, not a conflict: 409 means a job is running.
+    if let Some(Err(error)) = commit.as_deref().map(crate::source::validate_commit) {
+        return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));
+    }
     match state.source.start_build(state.clone(), commit) {
         Ok(id) => Json(json!({ "job_id": id })).into_response(),
         Err(error) => json_error(StatusCode::CONFLICT, &format!("{error:#}")),

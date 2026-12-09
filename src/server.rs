@@ -61,10 +61,8 @@ where
     })
     .into_future();
     tokio::pin!(server);
-    tokio::select! {
-        result = &mut server => {
-            result.context("serving HTTP")?;
-        }
+    let served = tokio::select! {
+        result = &mut server => result.context("serving HTTP"),
         _ = stop => {
             state.shutdown();
             if tokio::time::timeout(std::time::Duration::from_secs(10), &mut server)
@@ -73,10 +71,13 @@ where
             {
                 tracing::warn!("HTTP server did not drain within 10 seconds");
             }
+            Ok(())
         }
-    }
-    state.supervisor.shutdown().await;
-    Ok(())
+    };
+    // Ares and a build in progress are stopped however the server ended: git
+    // and cargo run in their own process group and would outlive Easy-Ares.
+    tokio::join!(state.source.shutdown(), state.supervisor.shutdown());
+    served
 }
 
 /// Ctrl-C or SIGTERM.

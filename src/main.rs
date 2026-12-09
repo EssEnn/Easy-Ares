@@ -91,15 +91,34 @@ fn main() -> Result<()> {
     #[cfg(feature = "desktop")]
     if matches!(command, Command::Desktop) {
         // Started from a menu, nobody sees stderr: the log goes to a file too.
+        // The first start makes the folder; a log that cannot be written is no
+        // reason not to open the window.
         use tracing_subscriber::fmt::writer::MakeWriterExt;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(easy_ares::desktop::log_file(&paths))
-            .context("opening the Easy-Ares log file")?;
-        logs.with_ansi(false)
-            .with_writer(std::io::stderr.and(std::sync::Mutex::new(file)))
-            .init();
+        let log = easy_ares::desktop::log_file(&paths);
+        // One earlier log is kept once it passes 10 MB, so it does not grow
+        // without end.
+        if std::fs::metadata(&log).is_ok_and(|m| m.len() > 10 << 20) {
+            let _ = std::fs::rename(&log, log.with_extension("log.1"));
+        }
+        let file = log
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)
+            });
+        let logs = logs.with_ansi(false);
+        match file {
+            Ok(file) => logs
+                .with_writer(std::io::stderr.and(std::sync::Mutex::new(file)))
+                .init(),
+            Err(error) => {
+                logs.with_writer(std::io::stderr).init();
+                tracing::warn!("no log file {}: {error}", log.display());
+            }
+        }
         return easy_ares::desktop::run(paths);
     }
     if mcp {
@@ -194,19 +213,34 @@ async fn serve(paths: Paths) -> Result<()> {
 }
 
 async fn doctor(paths: Paths) -> Result<()> {
-    let store = Store::open(paths)?;
-    let data = store.snapshot();
+    // A running Easy-Ares (the desktop app, a service) holds the store, so
+    // its settings are read without it.
+    let running = Store::locked_by_other(&paths);
+    let data = if running {
+        Store::read_unlocked(&paths)?
+    } else {
+        Store::open(paths.clone())?.snapshot()
+    };
     println!("Easy-Ares {}", env!("CARGO_PKG_VERSION"));
-    println!("data directory: {}", store.paths.home.display());
-    println!("config file:    {}", store.paths.config_file.display());
+    println!("data directory: {}", paths.home.display());
+    println!("config file:    {}", paths.config_file.display());
+    println!("running:        {}", if running { "yes" } else { "no" });
     println!("listen:         {}", data.server.listen);
     println!("Ares internal:  {}", data.ares.internal_listen);
     println!("Ares binary:    {}", data.ares.binary);
     match easy_ares::util::which(&data.ares.binary) {
         Some(path) => println!("resolved:       {}", path.display()),
-        None => println!("resolved:       NOT FOUND"),
+        None => println!("resolved:       not found"),
     }
-    match easy_ares::ares::validate_binary(&data.ares.binary, &data.ares.working_dir).await {
+    // Ares runs from the build store; a build made from the source is only
+    // there.
+    let builds = easy_ares::builds::Builds::open(paths.builds_dir.clone());
+    let program = builds.current_binary(&data.ares.binary);
+    match builds.active() {
+        Some(build) => println!("stored build:   {} ({program})", build.name()),
+        None => println!("stored build:   none"),
+    }
+    match easy_ares::ares::validate_binary(&program, &data.ares.working_dir).await {
         Ok(info) => println!("ares --version: {}", info.raw),
         Err(error) => println!("ares --version: {error}"),
     }

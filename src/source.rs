@@ -96,7 +96,15 @@ struct Inner {
     checked: Checked,
     job: Option<Job>,
     cancel: Option<watch::Sender<bool>>,
+    /// The last tool report and when it was made: `--version` of four tools
+    /// is too slow to run on every refresh of the dashboard.
+    tools: Option<(std::time::Instant, Vec<Tool>)>,
 }
+
+/// How long a tool report is reused.
+const TOOLS_FRESH: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a stopped git or cargo gets to end before it is killed.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct Source {
     /// The folder holding the checkout (`<data>/source`).
@@ -120,6 +128,7 @@ impl Source {
                 checked,
                 job: None,
                 cancel: None,
+                tools: None,
             }),
             events,
         }
@@ -130,9 +139,19 @@ impl Source {
         self.dir.join("ares")
     }
 
-    /// The program a build of the checkout makes.
-    pub fn built_binary(&self) -> PathBuf {
-        self.checkout().join("target/release/ares")
+    /// Stops a running check or build and waits for it to end, so no git or
+    /// cargo outlives Easy-Ares.
+    pub async fn shutdown(&self) {
+        if !self.cancel() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + STOP_GRACE * 2;
+        while self.running() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if self.running() {
+            tracing::warn!("the Ares build did not stop in time");
+        }
     }
 
     pub fn checked(&self) -> Checked {
@@ -178,6 +197,8 @@ impl Source {
         let id = crate::util::operation_id();
         let (tx, rx) = watch::channel(false);
         inner.cancel = Some(tx);
+        // A tool installed since the last report shows once the job ran.
+        inner.tools = None;
         inner.job = Some(Job {
             id: id.clone(),
             kind: kind.into(),
@@ -279,19 +300,7 @@ impl Source {
         let git = tools.require("git")?;
         let latest = self.fetch(&git, repository, branch, cancel).await?;
         let built = self.checked().built;
-        let new_commits = match &built {
-            Some(built) if built.hash == latest.hash => Vec::new(),
-            Some(built) => {
-                let range = format!("{}..{}", built.hash, latest.hash);
-                match self.commits(&git, &range).await {
-                    Ok(list) => list,
-                    // The built commit left the branch (a force push): list
-                    // the newest commits instead.
-                    Err(_) => self.commits(&git, &latest.hash).await?,
-                }
-            }
-            None => self.commits(&git, &latest.hash).await?,
-        };
+        let new_commits = self.new_commits(&git, built.as_ref(), &latest).await?;
         {
             let mut inner = self.inner.lock().unwrap();
             let checked = &mut inner.checked;
@@ -357,9 +366,33 @@ impl Source {
             .with_context(|| format!("{branch} of {repository} has no commits"))
     }
 
+    /// The commits up to `latest` that came after `built`, newest first.
+    async fn new_commits(
+        &self,
+        git: &Path,
+        built: Option<&Commit>,
+        latest: &Commit,
+    ) -> Result<Vec<Commit>> {
+        match built {
+            Some(built) if built.hash == latest.hash => Ok(Vec::new()),
+            Some(built) => {
+                let range = format!("{}..{}", built.hash, latest.hash);
+                match self.commits(git, &range).await {
+                    Ok(list) => Ok(list),
+                    // The built commit left the branch (a force push): list
+                    // the newest commits instead.
+                    Err(_) => self.commits(git, &latest.hash).await,
+                }
+            }
+            None => self.commits(git, &latest.hash).await,
+        }
+    }
+
     /// `git log` of `range` (newest first, at most [`COMMITS_SHOWN`]).
     async fn commits(&self, git: &Path, range: &str) -> Result<Vec<Commit>> {
-        let output = tokio::process::Command::new(git)
+        let mut command = tokio::process::Command::new(git);
+        clean_appimage_env(&mut command);
+        let output = command
             .args([
                 "log",
                 &format!("--max-count={COMMITS_SHOWN}"),
@@ -389,7 +422,7 @@ impl Source {
         commit: Option<String>,
     ) -> Result<String> {
         if let Some(commit) = &commit {
-            validate_ref(commit)?;
+            validate_commit(commit)?;
         }
         let (id, cancel) = self.begin("build")?;
         let this = self.clone();
@@ -445,22 +478,29 @@ impl Source {
         let mut command = tokio::process::Command::new(&cargo);
         command
             .args(["build", "--release", "--locked", "--bin", "ares"])
+            // cargo names the program it made on stdout, wherever a target,
+            // profile or target folder put it.
+            .arg("--message-format=json-render-diagnostics")
             .args(&source.cargo_args)
             .current_dir(self.checkout())
-            // Here, whatever the user's own CARGO_TARGET_DIR says: the
-            // program is taken from target/release.
+            // The compiler's work stays in the checkout, not in the user's own
+            // CARGO_TARGET_DIR; the source settings' env may still set one.
             .env("CARGO_TARGET_DIR", self.checkout().join("target"))
             .env("CARGO_TERM_COLOR", "never")
             .env("CARGO_TERM_PROGRESS_WHEN", "never");
         for (key, value) in &source.env {
             command.env(key, value);
         }
-        self.run(command, cancel.clone(), &tools)
+        let made = self
+            .run(command, cancel.clone(), &tools)
             .await
             .context("cargo build failed; the log above has the compiler's message")?;
+        let binary = made
+            .into_iter()
+            .next_back()
+            .context("cargo built nothing named ares; check the build arguments")?;
 
         self.step("storing the build");
-        let binary = self.built_binary();
         let record = state
             .builds
             .import(
@@ -481,8 +521,12 @@ impl Source {
         if activated {
             state.builds.set_active(&record.id)?;
         }
-        let saved = crate::builds::saved(&data.configs);
+        // The configurations as they are now: one may have been pinned to a
+        // build while this one compiled.
+        let saved = crate::builds::saved(&state.store.snapshot().configs);
         state.builds.prune(&saved);
+        // What the branch holds after this build: the commits after it.
+        let new_commits = self.new_commits(&git, Some(&head), &latest).await?;
         {
             let mut inner = self.inner.lock().unwrap();
             if let Some(job) = inner.job.as_mut() {
@@ -494,29 +538,26 @@ impl Source {
             checked.built = Some(head.clone());
             checked.built_build = Some(record.id.clone());
             checked.built_at = Some(now_secs());
+            // The build fetched the branch, so it is a check as well.
+            checked.at = Some(now_secs());
             checked.repository = source.repository.clone();
             checked.branch = source.branch.clone();
-            if checked.latest.is_none() {
-                checked.latest = Some(latest.clone());
-            }
-            let latest_hash = checked.latest.as_ref().map(|c| c.hash.clone());
-            if latest_hash.as_deref() == Some(head.hash.as_str()) {
-                checked.new_commits.clear();
-            } else if let Some(at) = checked.new_commits.iter().position(|c| c.hash == head.hash) {
-                checked.new_commits.truncate(at);
-            }
+            checked.latest = Some(latest);
+            checked.new_commits = new_commits;
         }
         self.save()
     }
 
     /// Runs `command`, its output into the job's log, until it ends or the
-    /// job is cancelled (the whole process group is stopped then).
+    /// job is cancelled (the whole process group is stopped then). Returns
+    /// the programs named `ares` that cargo reported making, from its JSON
+    /// messages on stdout; those lines are not logged.
     async fn run(
         &self,
         mut command: tokio::process::Command,
         mut cancel: watch::Receiver<bool>,
         tools: &ToolPaths,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -524,6 +565,11 @@ impl Source {
             .env("PATH", tools.path_var())
             .env("GIT_TERMINAL_PROMPT", "0")
             .kill_on_drop(true);
+        // ssh asks for a host key or passphrase on the terminal, which nobody
+        // sees here; it fails at once instead.
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+            command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        }
         clean_appimage_env(&mut command);
         #[cfg(unix)]
         command.process_group(0);
@@ -532,6 +578,7 @@ impl Source {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let lines = async {
+            let mut made = Vec::new();
             let mut out = stdout.map(|s| BufReader::new(s).split(b'\n'));
             let mut err = stderr.map(|s| BufReader::new(s).split(b'\n'));
             loop {
@@ -540,7 +587,11 @@ impl Source {
                     line = async { match err.as_mut() { Some(e) => e.next_segment().await, None => std::future::pending().await } } => (line, false),
                 };
                 match next {
-                    (Ok(Some(bytes)), _) => {
+                    (Ok(Some(bytes)), from_stdout) => {
+                        if from_stdout && let Some(message) = cargo_message(&bytes) {
+                            made.extend(message);
+                            continue;
+                        }
                         // git writes its progress with carriage returns.
                         let text = String::from_utf8_lossy(&bytes);
                         if let Some(last) = text.rsplit('\r').find(|s| !s.trim().is_empty()) {
@@ -554,6 +605,7 @@ impl Source {
                     break;
                 }
             }
+            made
         };
         let cancelled = async {
             while !*cancel.borrow_and_update() {
@@ -562,25 +614,54 @@ impl Source {
                 }
             }
         };
-        tokio::select! {
-            _ = lines => {}
-            _ = cancelled => {
-                stop_group(pid);
+        let ended = tokio::select! {
+            ended = async { let made = lines.await; (made, child.wait().await) } => Some(ended),
+            _ = cancelled => None,
+        };
+        let Some((made, status)) = ended else {
+            stop_group(pid, false);
+            if tokio::time::timeout(STOP_GRACE, child.wait())
+                .await
+                .is_err()
+            {
+                stop_group(pid, true);
                 let _ = child.wait().await;
-                anyhow::bail!("cancelled");
             }
-        }
-        let status = child.wait().await.context("waiting for the command")?;
+            anyhow::bail!("cancelled");
+        };
+        let status = status.context("waiting for the command")?;
         if !status.success() {
             anyhow::bail!("exited with {status}");
         }
-        Ok(())
+        Ok(made)
     }
 
-    /// The tools the build needs, found or not.
+    /// The tools the build needs, found or not; the report is reused for a
+    /// minute.
     pub async fn tools(&self) -> Vec<Tool> {
-        ToolPaths::find().await.report().await
+        if let Some((at, tools)) = &self.inner.lock().unwrap().tools
+            && at.elapsed() < TOOLS_FRESH
+        {
+            return tools.clone();
+        }
+        let tools = ToolPaths::find().await.report().await;
+        self.inner.lock().unwrap().tools = Some((std::time::Instant::now(), tools.clone()));
+        tools
     }
+}
+
+/// A JSON message of `cargo --message-format=json`: None for any other line,
+/// else the `ares` program it reports made (if it is that message).
+fn cargo_message(line: &[u8]) -> Option<Option<PathBuf>> {
+    if !line.starts_with(b"{") {
+        return None;
+    }
+    let message: serde_json::Value = serde_json::from_slice(line).ok()?;
+    message["reason"].as_str()?;
+    let made = (message["reason"] == "compiler-artifact" && message["target"]["name"] == "ares")
+        .then(|| message["executable"].as_str().map(PathBuf::from))
+        .flatten();
+    Some(made)
 }
 
 fn push_line(log: &mut VecDeque<String>, line: String) {
@@ -594,19 +675,21 @@ fn short(hash: &str) -> &str {
     &hash[..hash.len().min(12)]
 }
 
+/// Stops the process group `pid` leads: SIGTERM, or SIGKILL when `kill`.
 #[cfg(unix)]
-fn stop_group(pid: Option<u32>) {
+fn stop_group(pid: Option<u32>, kill: bool) {
     if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) {
+        let signal = if kill { libc::SIGKILL } else { libc::SIGTERM };
         // SAFETY: kill(2) on the process group this command leads; no memory
         // is shared.
         unsafe {
-            libc::kill(-pid, libc::SIGTERM);
+            libc::kill(-pid, signal);
         }
     }
 }
 
 #[cfg(not(unix))]
-fn stop_group(_pid: Option<u32>) {}
+fn stop_group(_pid: Option<u32>, _kill: bool) {}
 
 /// An AppImage's runtime variables point into its own mount; the user's
 /// tools must not see them.
@@ -648,6 +731,15 @@ pub fn validate_ref(name: &str) -> Result<()> {
         anyhow::bail!(
             "'{name}' is not a branch, tag or commit name (letters, digits, '.', '_', '-', '/')"
         );
+    }
+    Ok(())
+}
+
+/// A commit to build: its hash, whole or shortened. A branch name would name
+/// the checkout's own stale branch, not the fetched one.
+pub fn validate_commit(commit: &str) -> Result<()> {
+    if !(4..=64).contains(&commit.len()) || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        anyhow::bail!("'{commit}' is not a commit hash; leave it out to build the newest commit");
     }
     Ok(())
 }
@@ -770,23 +862,23 @@ impl ToolPaths {
         std::env::join_paths(dirs).unwrap_or_default()
     }
 
+    /// Every tool with its version, asked of all of them at once.
     async fn report(&self) -> Vec<Tool> {
-        let mut tools = Vec::new();
-        for (name, required, hint) in TOOLS {
+        let reports = TOOLS.iter().map(|(name, required, hint)| async move {
             let path = self.path(name);
             let version = match &path {
                 Some(path) => tool_version(path, name).await,
                 None => None,
             };
-            tools.push(Tool {
-                name: name.into(),
+            Tool {
+                name: (*name).into(),
                 path: path.map(|p| p.to_string_lossy().into_owned()),
                 version,
-                hint: hint.into(),
-                required,
-            });
-        }
-        tools
+                hint: (*hint).into(),
+                required: *required,
+            }
+        });
+        futures_util::future::join_all(reports).await
     }
 }
 
@@ -794,10 +886,13 @@ impl ToolPaths {
 /// release). Run outside the checkout, so rustup does not install the Ares
 /// toolchain just to answer.
 async fn tool_version(path: &Path, name: &str) -> Option<String> {
+    let mut command = tokio::process::Command::new(path);
+    clean_appimage_env(&mut command);
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        tokio::process::Command::new(path)
+        command
             .arg("--version")
+            .kill_on_drop(true)
             .current_dir(std::env::temp_dir())
             .stdin(Stdio::null())
             .output(),
@@ -843,6 +938,37 @@ mod tests {
         assert!(validate_repository("--upload-pack=x").is_err());
         assert!(validate_repository("ext::sh -c x").is_err());
         assert!(validate_repository("github.com/x").is_err());
+    }
+
+    #[test]
+    fn commits_to_build_are_hashes() {
+        assert!(validate_commit("8ec55ba").is_ok());
+        assert!(validate_commit("8ec55ba8f00d5e7a1c2b3d4e5f60718293a4b5c6").is_ok());
+        assert!(validate_commit("main").is_err());
+        assert!(validate_commit("abc").is_err());
+        assert!(validate_commit("--upload-pack=x").is_err());
+        assert!(validate_commit("").is_err());
+    }
+
+    #[test]
+    fn cargo_reports_the_program_it_made() {
+        let made = br#"{"reason":"compiler-artifact","target":{"name":"ares","kind":["bin"]},"executable":"/x/target/release/ares","fresh":false}"#;
+        assert_eq!(
+            cargo_message(made),
+            Some(Some(PathBuf::from("/x/target/release/ares")))
+        );
+        // Other crates, other messages: JSON, but no program.
+        let library =
+            br#"{"reason":"compiler-artifact","target":{"name":"ares-core"},"executable":null}"#;
+        assert_eq!(cargo_message(library), Some(None));
+        assert_eq!(
+            cargo_message(br#"{"reason":"build-finished","success":true}"#),
+            Some(None)
+        );
+        // Not cargo's: logged as they are.
+        assert_eq!(cargo_message(b"   Compiling ares v0.0.1"), None);
+        assert_eq!(cargo_message(b"{ not json"), None);
+        assert_eq!(cargo_message(br#"{"other":1}"#), None);
     }
 
     #[test]

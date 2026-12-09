@@ -51,18 +51,23 @@ easy-ares (no command, in a desktop session)
   program.
 - With no tray host (a desktop without StatusNotifier support, such as GNOME
   without the AppIndicator extension), closing the window quits.
-- Links to other sites open in the default browser; exports (CSV, saved
-  answers) go to the Downloads folder.
+- The window shows the dashboard and nothing else: a page that leaves its
+  origin is stopped (this also keeps a coding-challenge answer, which plays
+  in a frame, from opening pages); a link meant for a new window opens in
+  the default browser. Exports (CSV, saved answers) go to the Downloads
+  folder.
 - If another Easy-Ares already holds the data folder (a `serve` under
   systemd, or the app opened twice), the window opens on that one; closing
   it ends only the window.
-- If the server cannot start (the port is taken, a broken settings file),
-  the window shows the error.
+- If the server cannot start (the port is taken, a broken settings file, a
+  data folder that does not open), the window shows the error; Quit or
+  closing the window ends the program.
 - The WebView keeps its data (the dashboard's preferences) in
   `<home>/state/webview`.
 - On NVIDIA machines `WEBKIT_DISABLE_DMABUF_RENDERER=1` is set before GTK
   starts: WebKitGTK's DMA-BUF renderer shows a blank window on that driver.
-- The desktop app logs to `<home>/logs/easy-ares.log` as well as stderr.
+- The desktop app logs to `<home>/logs/easy-ares.log` as well as stderr;
+  past 10 MB the log is moved to `easy-ares.log.1` at the next start.
 
 ## Ares from GitHub (`src/source.rs`)
 
@@ -74,16 +79,23 @@ Settings → **Ares from GitHub**, and the Setup page:
    last one built here (at most 50).
 2. **Build** fetches again, checks out that commit (detached), runs
    `cargo build --release --locked --bin ares` in the checkout
-   (`CARGO_TARGET_DIR` is the checkout's `target/`, whatever the user's own
-   says), and stores `target/release/ares` in the build store like any other
-   build, labelled `<branch> <commit>`.
+   (`CARGO_TARGET_DIR` is the checkout's `target/` unless `[ares.source.env]`
+   sets one), and stores the program cargo reports it made (its JSON
+   messages name it, wherever a target, profile or target folder put it) in
+   the build store like any other build, labelled `<branch> <commit>`. The
+   check is then current: the newest commit of the branch and the commits
+   after the one built.
 3. The first build becomes the build Ares runs. Later builds are only
    stored: switching stays the user's choice
    ([ares-builds.md](ares-builds.md) §3).
 
 The build's output streams into the card; a check or build can be
-cancelled (the whole process group gets SIGTERM). One job runs at a time.
-Ares keeps running while it builds.
+cancelled: the whole process group gets SIGTERM, and SIGKILL after 10
+seconds. Quitting Easy-Ares (or stopping `serve`) cancels a running job the
+same way, so no git or cargo outlives it. One job runs at a time. Ares keeps
+running while it builds. git runs without a terminal: ssh is told not to
+ask (`BatchMode=yes`, unless `GIT_SSH_COMMAND` or `GIT_SSH` is set), so a
+repository that needs a host key or passphrase fails at once.
 
 ### Tools
 
@@ -117,16 +129,23 @@ cargo_args = []          # more cargo build arguments, e.g. ["--features", "x"]
 # CUDA_PATH = "/opt/cuda"
 ```
 
-Branch and commit names are limited to letters, digits, `.`, `_`, `-` and
-`/` and may not start with `-`; repositories must be https, ssh, `git@…`,
-`file://` or an absolute path. Commands are run without a shell.
+Branch names are limited to letters, digits, `.`, `_`, `-` and `/` and may
+not start with `-`; a commit to build is a hash (4 to 64 hex digits), since
+a branch name would name the checkout's own stale branch. Repositories must
+be https, ssh, `git@…`, `file://` or an absolute path. Commands are run
+without a shell. The tool list (with each tool's `--version`) is kept for a
+minute and made again when a check or build starts.
 
 ### The program path
 
 With a stored build, `ares.binary` (Settings → Ares program) is not needed:
 Apply, start and the build list no longer report a missing program while a
-stored build is there to run. A program path that names an Ares still works
-as before (an Ares built by hand is stored at its first start).
+stored build is there to run, and `easy-ares doctor` (which also works while
+Easy-Ares runs) checks the stored build. Recommendations find Ares'
+`docs/user/draft-vocab` beside the program path, beside the program the
+active build was copied from, or in the checkout. A program path that names
+an Ares still works as before (an Ares built by hand is stored at its first
+start).
 
 ## The AppImage
 

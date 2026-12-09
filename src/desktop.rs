@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tao::dpi::LogicalSize;
-use tao::event::{Event, StartCause, WindowEvent};
+use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::unix::WindowExtUnix;
 use tao::window::{Icon, WindowBuilder};
@@ -72,37 +72,16 @@ pub fn run(paths: Paths) -> Result<()> {
     let proxy = event_loop.create_proxy();
     let webview_dir = paths.state_dir.join("webview");
 
-    // Serve here, or attach to the Easy-Ares that already runs.
-    let (stop_tx, owner) = if Store::locked_by_other(&paths) {
-        let data = Store::read_unlocked(&paths)?;
-        let address = parse_listen(&data.server.listen)?;
-        tracing::info!("another Easy-Ares runs for this data directory; opening its dashboard");
-        let _ = proxy.send_event(UserEvent::Ready(address));
-        (None, false)
-    } else {
-        let store = Arc::new(Store::open(paths)?);
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let ready = proxy.clone();
-        let stopped = proxy.clone();
-        runtime.spawn(async move {
-            let stop = async {
-                tokio::select! {
-                    _ = stop_rx => {}
-                    _ = crate::server::shutdown_signal() => {}
-                }
-            };
-            let result = crate::server::run(store, stop, move |address| {
-                let _ = ready.send_event(UserEvent::Ready(address));
-            })
-            .await;
-            if let Err(error) = &result {
-                tracing::error!("{error:#}");
-            }
-            let _ = stopped.send_event(UserEvent::Stopped(result.err().map(|e| format!("{e:#}"))));
-        });
-        (Some(stop_tx), true)
+    // A settings file that does not read, or a store that does not open, is
+    // shown in the window: started from a menu, nobody sees stderr.
+    let (mut stop_tx, owner) = match start(&runtime, paths, &proxy) {
+        Ok(started) => started,
+        Err(error) => {
+            tracing::error!("{error:#}");
+            let _ = proxy.send_event(UserEvent::Stopped(Some(format!("{error:#}"))));
+            (None, false)
+        }
     };
-    let mut stop_tx = stop_tx;
 
     let tray = if owner {
         spawn_tray(&runtime, proxy.clone())
@@ -121,15 +100,15 @@ pub fn run(paths: Paths) -> Result<()> {
     let mut context = WebContext::new(Some(webview_dir));
     let mut webview: Option<wry::WebView> = None;
     let mut address: Option<SocketAddr> = None;
-    let mut quitting = false;
+    // Quit was asked and the server is stopping Ares.
+    let mut stopping = false;
     let runtime_keep = runtime.clone();
 
-    event_loop.run(move |event, target, control_flow| {
+    event_loop.run(move |event, _target, control_flow| {
         let _ = &runtime_keep;
         let _ = &tray;
         *control_flow = ControlFlow::Wait;
         match event {
-            Event::NewEvents(StartCause::Init) => {}
             Event::UserEvent(UserEvent::Ready(at)) => {
                 address = Some(at);
                 let url = dashboard_url(at);
@@ -151,22 +130,23 @@ pub fn run(paths: Paths) -> Result<()> {
                     open_external(&dashboard_url(at));
                 }
             }
-            Event::UserEvent(UserEvent::Quit) => {
-                if !quitting {
-                    quitting = true;
+            Event::UserEvent(UserEvent::Quit) => match stop_tx.take() {
+                // Stopped arrives once Ares is down.
+                Some(stop) => {
+                    stopping = true;
                     window.set_visible(false);
-                    match stop_tx.take() {
-                        // Stopped arrives once Ares is down.
-                        Some(stop) => {
-                            let _ = stop.send(());
-                        }
-                        None => *control_flow = ControlFlow::Exit,
-                    }
+                    let _ = stop.send(());
                 }
-            }
-            Event::UserEvent(UserEvent::Stopped(error)) => {
-                if let Some(error) = error.filter(|_| !quitting) {
+                // Attached to another Easy-Ares, or the server failed: nothing
+                // to stop. A second Quit while stopping waits for the first.
+                None if !stopping => *control_flow = ControlFlow::Exit,
+                None => {}
+            },
+            Event::UserEvent(UserEvent::Stopped(error)) => match error {
+                Some(error) if !stopping => {
                     // The server could not start or failed: say so in the window.
+                    stop_tx = None;
+                    address = None;
                     window.set_visible(true);
                     let page = error_page(&error);
                     match webview.as_ref() {
@@ -181,30 +161,61 @@ pub fn run(paths: Paths) -> Result<()> {
                             Err(e) => tracing::error!("showing the error: {e}"),
                         },
                     }
-                    stop_tx = None;
-                    quitting = true;
-                } else {
-                    *control_flow = ControlFlow::Exit;
                 }
-            }
+                _ => *control_flow = ControlFlow::Exit,
+            },
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                if tray.is_some() && !quitting {
+                // With a tray, closing only hides the window while Easy-Ares
+                // serves; otherwise it is Quit.
+                if tray.is_some() && stop_tx.is_some() {
                     window.set_visible(false);
-                } else if quitting {
-                    *control_flow = ControlFlow::Exit;
                 } else {
                     let _ = proxy.send_event(UserEvent::Quit);
                 }
             }
-            Event::LoopDestroyed => {
-                let _ = target;
-            }
             _ => {}
         }
     });
+}
+
+/// Serves here, or attaches to the Easy-Ares that already runs for this data
+/// directory. Returns the server's stop and whether it runs here.
+fn start(
+    runtime: &tokio::runtime::Runtime,
+    paths: Paths,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> Result<(Option<tokio::sync::oneshot::Sender<()>>, bool)> {
+    if Store::locked_by_other(&paths) {
+        let data = Store::read_unlocked(&paths)?;
+        let address = parse_listen(&data.server.listen)?;
+        tracing::info!("another Easy-Ares runs for this data directory; opening its dashboard");
+        let _ = proxy.send_event(UserEvent::Ready(address));
+        return Ok((None, false));
+    }
+    let store = Arc::new(Store::open(paths)?);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let ready = proxy.clone();
+    let stopped = proxy.clone();
+    runtime.spawn(async move {
+        let stop = async {
+            tokio::select! {
+                _ = stop_rx => {}
+                _ = crate::server::shutdown_signal() => {}
+            }
+        };
+        let result = crate::server::run(store, stop, move |address| {
+            let _ = ready.send_event(UserEvent::Ready(address));
+        })
+        .await;
+        if let Err(error) = &result {
+            tracing::error!("{error:#}");
+        }
+        let _ = stopped.send_event(UserEvent::Stopped(result.err().map(|e| format!("{e:#}"))));
+    });
+    Ok((Some(stop_tx), true))
 }
 
 fn dashboard_url(at: SocketAddr) -> String {
@@ -230,22 +241,23 @@ fn build_webview(
     url: &str,
 ) -> Result<wry::WebView> {
     let origin = url.trim_end_matches('/').to_owned();
-    let same = origin.clone();
     WebViewBuilder::new_with_web_context(context)
         .with_url(url)
-        // Links to other sites (documentation, GitHub) open in the browser.
+        // The window shows the dashboard and nothing else. The handler also
+        // sees frames (a coding-challenge answer plays in one), so a page that
+        // leaves is stopped, not opened: a frame could open any number.
         .with_navigation_handler(move |to| {
-            if to.starts_with(&same)
+            let allowed = same_origin(&to, &origin)
                 || to.starts_with("about:")
                 || to.starts_with("blob:")
-                || to.starts_with("data:")
-            {
-                true
-            } else {
-                open_external(&to);
-                false
+                || to.starts_with("data:");
+            if !allowed {
+                tracing::debug!("not opening {to} in the Easy-Ares window");
             }
+            allowed
         })
+        // A link meant for a new window (target=_blank) opens in the browser;
+        // the sandboxed frames may not open windows.
         .with_new_window_req_handler(|to, _| {
             open_external(&to);
             NewWindowResponse::Deny
@@ -272,9 +284,21 @@ fn open_external(url: &str) {
             command.env_remove(key);
         }
     }
-    if let Err(error) = command.spawn() {
-        tracing::warn!("opening {url}: {error}");
+    match command.spawn() {
+        // Waited for on a thread of its own, so it leaves no zombie.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(error) => tracing::warn!("opening {url}: {error}"),
     }
+}
+
+/// Whether `to` is on the dashboard's origin (`http://host:port`, without a
+/// slash): the origin itself, or followed by a path, query or fragment.
+/// `http://127.0.0.1:80801/` or `http://127.0.0.1:8080@other/` are not.
+fn same_origin(to: &str, origin: &str) -> bool {
+    to.strip_prefix(origin)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
 }
 
 fn error_page(error: &str) -> String {
@@ -414,4 +438,55 @@ fn spawn_tray(
 /// started from a menu).
 pub fn log_file(paths: &Paths) -> PathBuf {
     paths.logs_dir.join("easy-ares.log")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_dashboard_origin_is_same_origin() {
+        let origin = "http://127.0.0.1:8080";
+        assert!(same_origin("http://127.0.0.1:8080", origin));
+        assert!(same_origin("http://127.0.0.1:8080/", origin));
+        assert!(same_origin("http://127.0.0.1:8080/settings?x=1", origin));
+        assert!(same_origin("http://127.0.0.1:8080#top", origin));
+        assert!(!same_origin("http://127.0.0.1:80801/", origin));
+        assert!(!same_origin("http://127.0.0.1:8080@evil.example/", origin));
+        assert!(!same_origin("http://127.0.0.1:8080.evil.example/", origin));
+        assert!(!same_origin("https://github.com/", origin));
+    }
+
+    #[test]
+    fn a_wildcard_listen_address_is_reached_on_loopback() {
+        assert_eq!(
+            dashboard_url("0.0.0.0:8080".parse().unwrap()),
+            "http://127.0.0.1:8080/"
+        );
+        assert_eq!(
+            dashboard_url("[::]:8080".parse().unwrap()),
+            "http://[::1]:8080/"
+        );
+        assert_eq!(
+            dashboard_url("[::1]:9000".parse().unwrap()),
+            "http://[::1]:9000/"
+        );
+        assert_eq!(
+            dashboard_url("192.168.1.5:8080".parse().unwrap()),
+            "http://192.168.1.5:8080/"
+        );
+    }
+
+    #[test]
+    fn the_error_page_escapes_the_message() {
+        let page = error_page("<script>alert(1)</script> & more");
+        assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; more"));
+        assert!(!page.contains("<script>"));
+    }
+
+    #[test]
+    fn the_logo_decodes_for_the_window_and_tray() {
+        let (rgba, width, height) = logo_rgba().expect("web/logo.png decodes");
+        assert_eq!(rgba.len(), (width * height * 4) as usize);
+    }
 }

@@ -562,7 +562,7 @@ otherwise).
 | `GET` | `/ares/source` | `settings` (`repository`, `branch`, `cargo_args`, `env`), `checkout`, `cloned`, `checked` (`at`, `repository`, `branch`, `latest`, `new_commits`, `built`, `built_build`, `built_at`; commits are `id`, `hash`, `at`, `subject`), `checked_current` (the check was of these settings), `update_available`, `built_stored`, `builds_stored`, `job` (`id`, `kind` `check`/`build`, `status` running/done/failed/cancelled, `step`, `started_at`, `ended_at`, `error`, `commit`, `build_id`, `activated`, `log`: the last 400 lines), `tools` (`name`, `path`, `version`, `hint`, `required`) |
 | `PUT` | `/ares/source/settings` | `{"repository", "branch", "cargo_args", "env"}`; 400 for a repository or branch name that is not one, 409 while a job runs. `PUT /settings` keeps these |
 | `POST` | `/ares/source/check` | clones or fetches the branch and lists the commits after the last build; returns `job_id` |
-| `POST` | `/ares/source/build` | body (optional) `{"commit"}`, the newest commit of the branch when left out: fetches, checks it out, builds and stores it; the first build becomes the active one. Returns `job_id`; SSE `builds` follows a finished build |
+| `POST` | `/ares/source/build` | body (optional) `{"commit"}`, a commit hash (4 to 64 hex digits; 400 otherwise), the newest commit of the branch when left out: fetches, checks it out, builds and stores it; the first build becomes the active one. Afterwards `checked` is current for the settings built. Returns `job_id`, or 409 while a job runs; SSE `builds` follows a finished build |
 | `POST` | `/ares/source/cancel` | stops the running job; 409 when none runs |
 
 SSE `source` events (`kind`, `status`, `step`) mark each step; poll
@@ -595,7 +595,8 @@ store.
 
 ### `GET /doctor`
 
-Runs checks for binary resolution, `ares --version`, NVIDIA GPUs, model
+Runs checks for the Ares program (the active stored build, else the program
+path), `ares --version`, NVIDIA GPUs, model
 directories, configuration validity, applied preset, internal address, and
 process state.
 
