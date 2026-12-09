@@ -24,10 +24,23 @@ models to any OpenAI or Anthropic client on one address.
   newer. The
   [Ares quickstart](https://github.com/prometheion/ares/blob/main/docs/user/quickstart.md)
   lists them and how to install them.
-- For the desktop app: WebKitGTK 4.1 (`webkit2gtk-4.1`; most desktops have it).
+- For the desktop app only: WebKitGTK 4.1 (`webkit2gtk-4.1`; most desktops
+  have it). The server needs nothing graphical.
 - A model as a GGUF file, such as `Qwen3.8-27B-UD-Q4_K_S.gguf`.
 
-### 2. Start Easy-Ares
+### 2. Start Easy-Ares: desktop app or server
+
+Easy-Ares comes two ways. Both are the same program with the same
+dashboard, API and features; the desktop app adds a window and a tray icon.
+
+| | Desktop app | Server |
+|---|---|---|
+| For | a Linux desktop | a machine without a desktop: a headless box, a server, SSH only |
+| The dashboard | in its own window | in a browser |
+| Runs | while you are logged in; closing the window keeps it behind the tray icon | in a terminal, or in the background as a systemd service |
+| Needs | WebKitGTK 4.1 | nothing graphical |
+
+#### Desktop app
 
 The desktop app is an AppImage: make it executable and open it.
 
@@ -46,10 +59,35 @@ cargo build --release --features desktop
 ```
 
 Easy-Ares opens in its own window. Closing the window keeps Ares serving
-behind the tray icon; **Quit** in the tray menu stops it. Without a desktop
-(or built without `--features desktop`) it runs headless: open
-<http://127.0.0.1:8080> in a browser. On this machine the dashboard needs no
-password.
+behind the tray icon; **Quit** in the tray menu stops it. On this machine the
+dashboard needs no password.
+
+#### Server
+
+Build it without the desktop feature, which leaves out the window and its
+libraries:
+
+```sh
+git clone https://github.com/EssEnn/Easy-Ares
+cd Easy-Ares
+cargo build --release
+./target/release/easy-ares serve
+```
+
+Open <http://127.0.0.1:8080> in a browser on the same machine; it needs no
+password there. `Ctrl+C` stops Easy-Ares and Ares. To keep it running in the
+background and start it at boot, make it a systemd service (see
+[Day to day](#day-to-day)).
+
+On a machine you reach over SSH, either forward the port and use the
+dashboard as if it were local:
+
+```sh
+ssh -L 8080:127.0.0.1:8080 you@the-server     # then open http://127.0.0.1:8080 on your own machine
+```
+
+or open it to the network: see **Use it from another machine** under
+[Day to day](#day-to-day). Every step below works the same in both.
 
 ### 3. Build Ares
 
@@ -147,8 +185,9 @@ Other clients and the list of tools: [docs/mcp.md](docs/mcp.md).
 
 ## Day to day
 
-- **Keep it running in the background** with a systemd user service, which
-  starts it at login and restarts it if it fails:
+- **Keep it running in the background** (the server, or the desktop app's
+  Easy-Ares without its window) with a systemd user service, which starts it
+  at login and restarts it if it fails:
 
   ```sh
   mkdir -p ~/.config/systemd/user
@@ -167,7 +206,7 @@ Other clients and the list of tools: [docs/mcp.md](docs/mcp.md).
   and **Favorite** apply without a restart.
 - **Undo:** undo and redo while editing, the last 20 saved versions of each
   configuration, a 30-day trash, and undo of the last 5 applies.
-- **Update Ares:** pull and rebuild Ares as in step 2. Nothing changes until
+- **Update Ares:** **Check for updates** and **Build** as in step 3. Nothing changes until
   you choose: **Settings → Ares builds** shows the new build with **Switch to
   it**, and keeps the old one to switch back to. A configuration can also be
   kept on a build of its own (its **Ares build** field).
