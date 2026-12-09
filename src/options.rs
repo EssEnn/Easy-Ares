@@ -888,7 +888,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Text,
         "none",
         "Keys a request must carry to use Ares.",
-        "Easy-Ares sets this from its own public API key and adds the key to the requests it forwards."
+        "Easy-Ares hands Ares the keys of its own public API key setting in a private key file, never on the command line, and adds a key to the requests it forwards."
     )),
     opt!(
         "api-key-file",
