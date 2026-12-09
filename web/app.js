@@ -4291,10 +4291,10 @@ function renderTestProgress() {
 const testTracker = { key: null, written: 0, genAt: null, genBase: null, writeTps: null };
 
 // What a test step is, from the stage the run reports.
-function testStepInfo(stage) {
+function testStepInfo(stage, reply = 256) {
   const text = stage || '';
   let m = text.match(/^speed, (\d+) tokens/);
-  if (m) return { test: 'Speed', detail: `${tokensShort(+m[1])}-token prompt, read then 256 tokens written`, tokens: +m[1], reply: 256 };
+  if (m) return { test: 'Speed', detail: `${tokensShort(+m[1])}-token prompt, read then ${reply.toLocaleString()} tokens written`, tokens: +m[1], reply };
   m = text.match(/^recall, (\d+) tokens, (\d+) % deep/);
   if (m) return { test: 'Recall', detail: `a fact hidden ${m[2]} % into a ${tokensShort(+m[1])}-token prompt`, tokens: +m[1] };
   m = text.match(/^(\d+) requests at once/);
@@ -4349,7 +4349,7 @@ function testLiveHtml(run) {
   const elapsed = Math.max(0, Math.floor(nowMs / 1000) - (run.created_at || 0));
   const clock = `${Math.floor(elapsed / 3600) ? `${Math.floor(elapsed / 3600)}:` : ''}${String(Math.floor(elapsed / 60) % 60).padStart(Math.floor(elapsed / 3600) ? 2 : 1, '0')}:${String(elapsed % 60).padStart(2, '0')}`;
   const current = (run.results || []).find((r) => ['loading', 'starting', 'testing'].includes(r.status));
-  const step = testStepInfo(current?.stage || run.stage);
+  const step = testStepInfo(current?.stage || run.stage, run.plan?.reply_tokens || 256);
   const recent = s?.testing ? (s.requests?.recent || []) : [];
   const req = recent[0] && ['waiting', 'running'].includes(recent[0].status) ? recent[0] : null;
   const done = recent.filter((r) => r.status === 'done');
