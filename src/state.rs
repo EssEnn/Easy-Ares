@@ -75,6 +75,7 @@ impl AppState {
             events.clone(),
         ));
         let tuning = Arc::new(crate::tuning::Tuning::open(&store.paths.state_dir));
+        supervisor.respect_claims(tuning.claim_flag());
         let tests = Arc::new(crate::testbench::TestBench::open(&store.paths.state_dir));
         let profiles = Arc::new(crate::search::Profiles::open(&store.paths.state_dir));
         let (shutdown_tx, _) = watch::channel(false);

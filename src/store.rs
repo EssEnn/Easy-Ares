@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::options;
-use crate::util::{atomic_write, expand_path, now_secs, random_token, valid_id};
+use crate::util::{expand_path, now_secs, random_token, valid_id};
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -516,7 +516,9 @@ fn normalize(mut data: FileData) -> FileData {
 
 fn save_data(path: &Path, data: &FileData) -> Result<()> {
     let text = toml::to_string_pretty(data).context("serializing configuration")?;
-    atomic_write(path, text.as_bytes())?;
+    // It holds the admin token and the API keys.
+    crate::util::atomic_write_private(path, text.as_bytes())?;
+    // A file from before keeps its mode through the rename of a new one.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

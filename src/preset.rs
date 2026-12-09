@@ -187,6 +187,47 @@ pub fn write_preset(path: &Path, data: &FileData) -> Result<String> {
     Ok(text)
 }
 
+/// The API keys of Settings: one, or several separated by commas.
+pub fn api_keys(data: &FileData) -> Vec<String> {
+    data.server
+        .api_key
+        .split(',')
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Where the keys for an Ares started with `preset_path` are kept: beside
+/// the preset, in the state folder.
+pub fn api_key_file(preset_path: &Path) -> std::path::PathBuf {
+    preset_path.with_file_name("ares-api-keys")
+}
+
+/// Writes the keys, one per line as Ares reads them, readable by this user
+/// only, or removes the file when there are none. Call before starting Ares
+/// with `build_args` for the same preset path.
+pub fn write_api_key_file(data: &FileData, preset_path: &Path) -> Result<()> {
+    let path = api_key_file(preset_path);
+    let keys = api_keys(data);
+    if keys.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(anyhow::Error::new(error)
+                    .context(format!("removing the API key file {}", path.display())))
+            }
+            _ => Ok(()),
+        };
+    }
+    if keys.iter().any(|key| key.contains(char::is_whitespace)) {
+        anyhow::bail!("an API key must not contain spaces; separate several keys with commas");
+    }
+    let mut text = keys.join("\n");
+    text.push('\n');
+    crate::util::atomic_write_private(&path, text.as_bytes())
+        .map_err(|e| anyhow::Error::new(e).context(format!("writing {}", path.display())))
+}
+
 /// Build the Ares command line. `vram_override` is the active config's
 /// exclusive cap, if any.
 pub fn build_args(
@@ -221,9 +262,12 @@ pub fn build_args(
         args.push("--vram".into());
         args.push(vram.into());
     }
-    if !data.server.api_key.trim().is_empty() {
-        args.push("--api-key".into());
-        args.push(data.server.api_key.trim().into());
+    // The keys go to Ares in a file of their own, never on the command
+    // line, where every user of the machine could read them and the start
+    // line in the log would show them.
+    if !api_keys(data).is_empty() {
+        args.push("--api-key-file".into());
+        args.push(api_key_file(preset_path).to_string_lossy().into_owned());
     }
     if !data.ares.server.allowed_hosts.trim().is_empty() {
         args.push("--allowed-hosts".into());
@@ -432,5 +476,48 @@ mod tests {
                 "{flag}"
             );
         }
+    }
+
+    #[test]
+    fn api_keys_go_to_ares_in_a_private_file_never_on_the_command_line() {
+        let dir = std::env::temp_dir().join(format!("easy-ares-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preset = dir.join("preset.ini");
+        let mut data = data();
+        data.server.api_key = " first , second,, ".into();
+        assert_eq!(api_keys(&data), ["first", "second"]);
+
+        let args = build_args(&data, &preset, None).unwrap();
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("first") || a.contains("second"))
+        );
+        assert!(!args.contains(&"--api-key".to_owned()));
+        let file = api_key_file(&preset);
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--api-key-file" && w[1] == file.to_string_lossy())
+        );
+
+        write_api_key_file(&data, &preset).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first\nsecond\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // No keys: no file and no flag.
+        data.server.api_key = String::new();
+        write_api_key_file(&data, &preset).unwrap();
+        assert!(!file.exists());
+        assert!(
+            !build_args(&data, &preset, None)
+                .unwrap()
+                .contains(&"--api-key-file".to_owned())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

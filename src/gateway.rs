@@ -209,7 +209,7 @@ pub async fn health(State(state): State<AppState>) -> Response {
 
 async fn proxy(State(state): State<AppState>, request: Request) -> Response {
     let path = request.uri().path().to_owned();
-    if path.starts_with("/_easy") {
+    if !public_route(request.method(), &path) {
         return openai_error(StatusCode::NOT_FOUND, "not_found", "unknown route");
     }
     let headers = request.headers().clone();
@@ -362,6 +362,25 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
     (status, headers, Body::from_stream(stream)).into_response()
 }
 
+/// Whether a request may pass to Ares: its API, and the token counting
+/// and model properties clients read. Ares' control routes (loading and
+/// unloading models, downloading and deleting model files, running tools,
+/// its metrics and slots) stay for Easy-Ares alone: a client with an API
+/// key must not change what Easy-Ares runs behind its back.
+fn public_route(method: &Method, path: &str) -> bool {
+    // Ares never answers a path with a dot segment; refusing it here keeps
+    // the check below from being walked around.
+    if path
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".")
+    {
+        return false;
+    }
+    path.starts_with("/v1/")
+        || matches!(path, "/tokenize" | "/detokenize")
+        || (path == "/props" && matches!(*method, Method::GET | Method::HEAD))
+}
+
 /// Seconds to wait before each retry of a request Ares refused for want of
 /// room: Ares gives VRAM back from an unloaded model with a delay
 /// (8 GiB came back after about a minute on 192928b, 2026-12-03).
@@ -395,20 +414,19 @@ fn api_key_error(state: &AppState, headers: &HeaderMap) -> Option<Response> {
     if key.is_empty() {
         return None;
     }
-    let bearer = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim);
+    let bearer = crate::util::bearer_token(headers);
     let x_api = headers
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
+    let keys = crate::preset::api_keys(&data);
     let valid = |candidate: Option<&str>| {
         candidate.is_some_and(|candidate| {
-            key.split(',')
-                .map(str::trim)
-                .any(|allowed| !allowed.is_empty() && allowed == candidate)
+            // Every key is compared, so the time taken does not say which
+            // one came close.
+            keys.iter().fold(false, |found, allowed| {
+                crate::util::same_secret(candidate, allowed) | found
+            })
         })
     };
     if valid(bearer) || valid(x_api) {
@@ -456,12 +474,40 @@ impl Drop for ActiveGuard {
     }
 }
 
-#[allow(dead_code)]
-fn _method_is_used(_: Method) {}
-
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+
+    #[test]
+    fn only_the_api_passes_to_ares() {
+        for (method, path) in [
+            (Method::POST, "/v1/chat/completions"),
+            (Method::POST, "/v1/messages"),
+            (Method::POST, "/v1/responses"),
+            (Method::POST, "/tokenize"),
+            (Method::POST, "/detokenize"),
+            (Method::GET, "/props"),
+        ] {
+            assert!(public_route(&method, path), "{method} {path}");
+        }
+        // Ares' control routes are Easy-Ares' alone.
+        for (method, path) in [
+            (Method::POST, "/models/load"),
+            (Method::POST, "/models/unload"),
+            (Method::POST, "/models"),
+            (Method::DELETE, "/models"),
+            (Method::GET, "/models/sse"),
+            (Method::POST, "/tools"),
+            (Method::GET, "/slots"),
+            (Method::GET, "/metrics"),
+            (Method::POST, "/props"),
+            (Method::GET, "/_easy/api/v1/status"),
+            (Method::POST, "/v1/../models/unload"),
+            (Method::GET, "/"),
+        ] {
+            assert!(!public_route(&method, path), "{method} {path}");
+        }
+    }
 
     #[test]
     fn only_a_refusal_for_want_of_room_is_tried_again() {

@@ -62,6 +62,8 @@ struct SupervisorInner {
     log_tx: broadcast::Sender<LogLine>,
     events: EventBus,
     restart_tx: mpsc::Sender<()>,
+    /// Set while a tuning job or test run has Ares (`Tuning::claim`).
+    claimed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Supervisor {
@@ -78,6 +80,7 @@ impl Supervisor {
                 log_tx,
                 events,
                 restart_tx,
+                claimed: std::sync::OnceLock::new(),
             }),
         };
         let watchdog = supervisor.clone();
@@ -87,6 +90,27 @@ impl Supervisor {
             }
         });
         supervisor
+    }
+
+    /// Makes the supervisor start no Ares while `claimed` is set: a tuning
+    /// job or test run has Ares then, and runs one of its own.
+    pub fn respect_claims(&self, claimed: Arc<std::sync::atomic::AtomicBool>) {
+        let _ = self.inner.claimed.set(claimed);
+    }
+
+    /// Whether a tuning job or test run has Ares now.
+    fn claimed(&self) -> bool {
+        self.inner
+            .claimed
+            .get()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn refuse_while_claimed(&self) -> Result<()> {
+        if self.claimed() {
+            anyhow::bail!("a tuning job or test run is using Ares; wait for it or cancel it first");
+        }
+        Ok(())
     }
 
     /// The stored Ares builds this supervisor starts from.
@@ -141,6 +165,7 @@ impl Supervisor {
 
     pub async fn start(&self) -> Result<()> {
         let _guard = self.inner.op.lock().await;
+        self.refuse_while_claimed()?;
         self.reset_crashes();
         self.start_locked().await
     }
@@ -158,6 +183,7 @@ impl Supervisor {
 
     pub async fn restart(&self) -> Result<()> {
         let _guard = self.inner.op.lock().await;
+        self.refuse_while_claimed()?;
         self.reset_crashes();
         self.stop_locked().await?;
         self.start_locked().await
@@ -169,6 +195,9 @@ impl Supervisor {
     /// start it again.
     pub async fn apply(&self, new_preset: &str, build: Option<String>) -> Result<()> {
         let _guard = self.inner.op.lock().await;
+        // Checked under the lock: a job that took Ares after the route's own
+        // check would otherwise find this Ares started beside its own.
+        self.refuse_while_claimed()?;
         self.reset_crashes();
         let paths = &self.inner.store.paths;
         let old = std::fs::read_to_string(&paths.preset).ok();
@@ -260,6 +289,7 @@ impl Supervisor {
         if self.state().pid.is_some() {
             return Ok(());
         }
+        self.refuse_while_claimed()?;
         let data = self.inner.store.snapshot();
         if !self.inner.store.paths.preset.exists() {
             anyhow::bail!("no applied configuration: press Apply & restart first");
@@ -329,6 +359,7 @@ impl Supervisor {
         });
 
         let args = crate::preset::build_args(&data, &preset, crate::preset::active_vram(&data))?;
+        crate::preset::write_api_key_file(&data, &preset)?;
         // Never start Ares with a flag this build does not take: it would
         // exit at once with "unknown option". When the build cannot be
         // probed, its own start reports the problem.
@@ -370,19 +401,13 @@ impl Supervisor {
         if let Some(stdout) = child.stdout.take() {
             let sup = self.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    sup.append_log("stdout", line);
-                }
+                each_line(stdout, |line| sup.append_log("stdout", line)).await;
             });
         }
         if let Some(stderr) = child.stderr.take() {
             let sup = self.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    sup.append_log("stderr", line);
-                }
+                each_line(stderr, |line| sup.append_log("stderr", line)).await;
             });
         }
 
@@ -595,6 +620,34 @@ pub(crate) fn ares_command(
     command
 }
 
+/// Hands each line of a child's output to `each` until the output ends.
+/// Bytes that are not UTF-8 are replaced, never a reason to stop: a reader
+/// that stopped would leave the pipe full, and Ares would hang on its next
+/// write. Very long lines are cut to keep the log's memory bounded.
+pub(crate) async fn each_line<R>(output: R, mut each: impl FnMut(String))
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    const LONGEST: usize = 64 * 1024;
+    let mut reader = BufReader::new(output);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer).await {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buffer.last(), Some(b'\n' | b'\r')) {
+                    buffer.pop();
+                }
+                buffer.truncate(LONGEST);
+                each(String::from_utf8_lossy(&buffer).into_owned());
+            }
+            // A read error on a pipe means the child is gone.
+            Err(_) => break,
+        }
+    }
+}
+
 async fn wait_exit(sup: &Supervisor, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < deadline {
@@ -636,6 +689,22 @@ fn crashes_after_exit(previous: u32, ran_secs: u64, was_running: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn output_that_is_not_utf8_is_read_to_the_end() {
+        // An invalid byte once ended the reader; the pipe then filled and
+        // Ares hung on its next write.
+        let mut output = b"first\r\nbad \xff\xfe byte\n".to_vec();
+        output.extend(std::iter::repeat_n(b'x', 100_000));
+        output.extend(b"\nlast without newline");
+        let mut lines = Vec::new();
+        each_line(&output[..], |line| lines.push(line)).await;
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "first");
+        assert_eq!(lines[1], "bad \u{fffd}\u{fffd} byte");
+        assert_eq!(lines[2].len(), 64 * 1024);
+        assert_eq!(lines[3], "last without newline");
+    }
 
     #[test]
     fn a_stable_run_starts_the_crash_count_again() {

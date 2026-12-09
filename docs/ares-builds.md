@@ -275,7 +275,7 @@ the existing "When Ares changes" checklist in `docs/ares-compatibility.md`.
   flag or key that the target build lacks. This replaces "find out when Ares
   exits with code 2".
 - **Server settings:** the same check covers the server flags `build_args`
-  emits today without checking: `--timeout`, `--ram`, `--vram`, `--api-key`,
+  emits today without checking: `--timeout`, `--ram`, `--vram`, `--api-key-file`,
   `--allowed-hosts`, `--cors-origins`, `--log-file`, `--log-text`, and
   `--log-format`, which is emitted on every start. Only the startup flags
   Easy-Ares cannot work without (`--models-preset`, `--host`, `--port`) are

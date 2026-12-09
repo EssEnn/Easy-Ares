@@ -21,7 +21,7 @@ Ares has no release. Treat this as a snapshot, not a version guarantee.
 | Area | What Easy-Ares uses |
 |---|---|
 | Binary | `ares --version` output, exit behavior, PATH/absolute path resolution |
-| Startup | `--models-preset`, `--host`, `--port`, `--timeout`, `--ram`, `--vram`, `--api-key`, `--allowed-hosts`, `--cors-origins`, `--backend`, `--log-format`, `--log-file`, `--log-text`. `--self-check` and its options are refused in extra arguments: Ares would check the machine instead of serving |
+| Startup | `--models-preset`, `--host`, `--port`, `--timeout`, `--ram`, `--vram`, `--api-key-file`, `--allowed-hosts`, `--cors-origins`, `--backend`, `--log-format`, `--log-file`, `--log-text`. `--self-check` and its options are refused in extra arguments: Ares would check the machine instead of serving |
 | Preset | INI sections; `model`, `aliases`, `load-on-startup`, `idle-unload`; all model-scoped options |
 | Model state | `GET /v1/models`, `GET /models/sse`, `POST /models/load`, `POST /models/unload` |
 | Runtime | `GET /health`, `GET /props`, `GET /metrics?model=<id>` |

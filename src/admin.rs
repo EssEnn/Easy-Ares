@@ -112,6 +112,9 @@ pub fn router() -> Router<AppState> {
 // ---------------------------------------------------------------------------
 // Authentication
 
+/// The fewest characters of an admin token someone sets by hand.
+const MIN_ADMIN_TOKEN: usize = 16;
+
 pub async fn auth(
     State(state): State<AppState>,
     peer: ConnectInfo<SocketAddr>,
@@ -134,17 +137,18 @@ pub async fn auth(
     }
 
     if token_required {
-        let bearer = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::trim);
+        let bearer = crate::util::bearer_token(headers);
         let direct = headers
             .get("x-easy-ares-admin")
             .and_then(|v| v.to_str().ok())
             .map(str::trim);
         let expected = data.server.admin_token.trim();
-        if bearer != Some(expected) && direct != Some(expected) {
+        // An empty token never opens the admin API, whatever the settings say.
+        let matches = |given: Option<&str>| {
+            !expected.is_empty()
+                && given.is_some_and(|given| crate::util::same_secret(given, expected))
+        };
+        if !matches(bearer) && !matches(direct) {
             return json_error(StatusCode::UNAUTHORIZED, "admin token required");
         }
     }
@@ -1023,6 +1027,9 @@ async fn load_config(State(state): State<AppState>, Path(id): Path<String>) -> R
 /// Unloading frees memory but keeps the active configuration: active is the
 /// one chosen to serve first, and it loads again at its next request.
 async fn unload_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if let Some(response) = tuning_busy(&state) {
+        return response;
+    }
     let client = AresClient::from_settings(&state.store.snapshot());
     match client.unload(&id).await {
         Ok(()) => Json(json!({ "success": true })).into_response(),
@@ -1393,14 +1400,41 @@ async fn put_settings(
         );
     }
     let old = state.store.snapshot();
-    let new_admin_token = match payload.server.admin_token.as_deref() {
+    // A blank token (spaces too) keeps the one there is: saving it empty
+    // would only have it replaced by a random one nobody was shown.
+    let new_admin_token = match payload.server.admin_token.as_deref().map(str::trim) {
         Some("") | Some("••••••••") | None => old.server.admin_token.clone(),
-        Some(value) => value.trim().to_owned(),
+        Some(value) if value.chars().count() < MIN_ADMIN_TOKEN => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "admin_token must be at least {MIN_ADMIN_TOKEN} characters; leave it empty to keep the current one, or rotate it for a random one"
+                ),
+            );
+        }
+        Some(value) if value.contains(char::is_whitespace) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "admin_token must not contain spaces",
+            );
+        }
+        Some(value) => value.to_owned(),
     };
     let new_key = match payload.server.api_key.as_deref() {
         Some("••••••••") | None => old.server.api_key.clone(),
         Some(value) => value.trim().to_owned(),
     };
+    // Ares reads the keys one per line from a file, and a key with a space
+    // could never be sent in a header.
+    if new_key
+        .split(',')
+        .any(|key| key.trim().contains(char::is_whitespace))
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "api_key must not contain spaces; separate several keys with commas",
+        );
+    }
     let server = ServerSettings {
         listen: payload.server.listen.trim().to_owned(),
         admin_auth: payload.server.admin_auth,
@@ -1701,46 +1735,56 @@ async fn browse(State(state): State<AppState>, Query(query): Query<BrowseQuery>)
         return json_error(StatusCode::BAD_REQUEST, "not a directory");
     }
     let hidden = query.hidden.unwrap_or(false);
-    let mut entries = Vec::new();
-    let read = match std::fs::read_dir(&path) {
-        Ok(read) => read,
-        Err(error) => return json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    let folder = path.clone();
+    let listed = tokio::task::spawn_blocking(move || list_folder(&folder, hidden)).await;
+    let (entries, truncated) = match listed {
+        Ok(Ok(listed)) => listed,
+        Ok(Err(error)) => return json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+        Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     };
-    for entry in read.filter_map(std::result::Result::ok).take(4000) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !hidden && name.starts_with('.') {
-            continue;
-        }
-        let meta = entry.metadata().ok();
-        entries.push(json!({
-            "name": name,
-            "path": entry.path().to_string_lossy(),
-            "is_dir": meta.as_ref().is_some_and(|m| m.is_dir()),
-            "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
-        }));
-    }
-    entries.sort_by(|a, b| {
-        let ad = a.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(false);
-        let bd = b.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(false);
-        bd.cmp(&ad).then_with(|| {
-            a.get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .cmp(
-                    &b.get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase(),
-                )
-        })
-    });
     Json(json!({
         "path": path.to_string_lossy(),
         "parent": path.parent().map(|p| p.to_string_lossy()),
         "entries": entries,
+        "truncated": truncated,
     }))
     .into_response()
+}
+
+/// The most entries a folder listing returns.
+const MOST_ENTRIES: usize = 4000;
+
+/// A folder's entries, folders first, then by name; and whether there were
+/// more than `MOST_ENTRIES`. A link is shown as what it points to, so a
+/// linked model folder can be opened.
+fn list_folder(path: &std::path::Path, hidden: bool) -> std::io::Result<(Vec<Value>, bool)> {
+    let mut entries: Vec<(bool, String, Value)> = Vec::new();
+    for entry in std::fs::read_dir(path)?.filter_map(std::result::Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !hidden && name.starts_with('.') {
+            continue;
+        }
+        // `metadata` follows links; a broken link falls back to the link's own.
+        let entry_path = entry.path();
+        let meta = std::fs::metadata(&entry_path)
+            .or_else(|_| entry.metadata())
+            .ok();
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        let value = json!({
+            "name": name,
+            "path": entry_path.to_string_lossy(),
+            "is_dir": is_dir,
+            "size": meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()).unwrap_or(0),
+        });
+        entries.push((is_dir, name.to_lowercase(), value));
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let truncated = entries.len() > MOST_ENTRIES;
+    entries.truncate(MOST_ENTRIES);
+    Ok((
+        entries.into_iter().map(|(_, _, value)| value).collect(),
+        truncated,
+    ))
 }
 
 // ---------------------------------------------------------------------------

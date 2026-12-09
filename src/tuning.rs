@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
 
 use crate::ares::AresClient;
@@ -229,7 +228,9 @@ impl Job {
 
 pub struct Tuning {
     dir: PathBuf,
-    maintenance: AtomicBool,
+    /// Set while a job or a test run has Ares; shared with the supervisor,
+    /// which then starts no Ares of its own.
+    maintenance: std::sync::Arc<AtomicBool>,
     jobs: Mutex<BTreeMap<String, Job>>,
     cancel: Mutex<Option<(String, watch::Sender<bool>)>>,
     /// Where the heat safeguard reads GPU temperatures; replaceable in tests.
@@ -274,7 +275,7 @@ impl Tuning {
         }
         Self {
             dir,
-            maintenance: AtomicBool::new(false),
+            maintenance: std::sync::Arc::new(AtomicBool::new(false)),
             jobs: Mutex::new(jobs),
             cancel: Mutex::new(None),
             temperatures: Mutex::new(std::sync::Arc::new(read_gpu_temperatures)),
@@ -285,6 +286,11 @@ impl Tuning {
     /// routes that start or restart Ares refuse.
     pub fn busy(&self) -> bool {
         self.maintenance.load(Ordering::SeqCst)
+    }
+
+    /// The flag `claim` sets, for the supervisor.
+    pub fn claim_flag(&self) -> std::sync::Arc<AtomicBool> {
+        self.maintenance.clone()
     }
 
     /// Takes Ares for a tuning job or a test run; false when one has it.
@@ -809,6 +815,7 @@ impl TestAres {
         let preset = crate::preset::write_preset(&preset_path, &data)?;
         let args =
             crate::preset::build_args(&data, &preset_path, crate::preset::active_vram(&data))?;
+        crate::preset::write_api_key_file(&data, &preset_path)?;
         // A configuration runs on its own build.
         let saved = crate::builds::saved(&state.store.snapshot().configs);
         let wanted = config.build_on(state.builds.active_id().as_deref());
@@ -853,13 +860,13 @@ impl TestAres {
             let tx = line_tx.clone();
             let requests = requests.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                // Read to the end even when nobody waits for the lines any
+                // more: a pipe left unread would make the test Ares hang.
+                crate::supervisor::each_line(stream, |line| {
                     requests.observe(&line, crate::util::now_secs());
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
+                    let _ = tx.send(line);
+                })
+                .await;
             });
         }
         let client = AresClient::from_settings(&data).at(&address);

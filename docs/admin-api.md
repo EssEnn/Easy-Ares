@@ -348,7 +348,9 @@ Returns `server`, `ui`, `ares` and `models` sections. Secrets are masked.
 ### `PUT /settings`
 
 Accepts the full sections. `admin_token` and `api_key` may be `null` to keep the
-stored value. A new non-empty value replaces it. `tuning` (`heat_guard`, `max_gpu_temp`
+stored value; an `admin_token` of only spaces keeps it too. A new admin token
+needs at least 16 characters and no spaces (400 otherwise). `api_key` is one
+key or several separated by commas, none with a space. `tuning` (`heat_guard`, `max_gpu_temp`
 from 50 to 100 °C) is optional; left out, it stays as it is. The response includes
 `ares_restart_required`, `easy_ares_restart_required` and, when changed,
 `admin_token`.
@@ -538,8 +540,10 @@ The checks are the ones Ares makes when it loads the model
 
 ### `GET /fs/browse?path=/models&hidden=false`
 
-Read-only directory listing. Returns entries with `name`, `path`, `is_dir` and
-`size`, plus `parent`. Disabled when `allow_fs_browse = false`.
+Read-only directory listing, folders first, then by name. Returns entries with
+`name`, `path`, `is_dir` and `size` (a link is shown as what it points to),
+plus `parent`, and `truncated`: true when the folder held more than the 4,000
+entries returned. Disabled when `allow_fs_browse = false`.
 
 ## Ares lifecycle
 
@@ -612,6 +616,9 @@ Easy-Ares version information.
 - Ares' status code, body and headers are preserved except hop-by-hop headers.
 - `accept-encoding` is forced to `identity`; encoding headers are not forwarded.
 - `/health` is answered by Easy-Ares and reports the upstream state.
+- Only Ares' API passes: `/v1/*`, `/tokenize`, `/detokenize`, `GET /props`.
+  Its control routes (loading, unloading and downloading models, tools,
+  slots, metrics) answer 404 on the public port.
 
 ## Hardware and recommendations
 

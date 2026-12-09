@@ -21,7 +21,7 @@ version = 1
 listen = "127.0.0.1:8080"
 admin_auth = "localhost"          # localhost | token
 admin_token = "generated-on-first-run"
-api_key = ""                      # optional key for /v1
+api_key = ""                      # optional key(s) for /v1, separated by commas
 allow_fs_browse = true
 default_theme = "system"
 

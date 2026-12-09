@@ -27,8 +27,9 @@ impl AresClient {
         Self {
             http,
             base,
-            api_key: (!data.server.api_key.trim().is_empty())
-                .then(|| data.server.api_key.trim().to_owned()),
+            // Ares takes any of the keys of Settings, which may be several
+            // separated by commas; one is enough for Easy-Ares' requests.
+            api_key: crate::preset::api_keys(data).into_iter().next(),
         }
     }
 

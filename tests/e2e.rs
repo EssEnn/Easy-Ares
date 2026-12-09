@@ -163,6 +163,26 @@ async fn gateway_and_supervisor_work_against_the_fake_ares() {
     assert!(stream.contains("data: [DONE]"));
     assert!(stream.contains("hello "));
 
+    // Ares' control routes are not reachable through the public port.
+    for (method, path) in [
+        (reqwest::Method::POST, "/models/unload"),
+        (reqwest::Method::POST, "/models/load"),
+        (reqwest::Method::GET, "/metrics"),
+        (reqwest::Method::POST, "/tools"),
+    ] {
+        let refused = client
+            .request(method.clone(), format!("{base}{path}"))
+            .json(&serde_json::json!({ "model": "test-model" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            refused.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "{method} {path}"
+        );
+    }
+
     // Mutating admin calls need the cross-site protection header on loopback.
     let denied = client
         .post(format!("{base}/_easy/api/v1/configs"))
@@ -321,6 +341,33 @@ fn fake_store(write_initial: bool) -> (Arc<Store>, std::path::PathBuf) {
 
 fn read(path: &std::path::Path) -> String {
     std::fs::read_to_string(path).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_supervisor_starts_no_ares_while_a_job_has_it() {
+    let (store, home) = fake_store(true);
+    let good = read(&store.paths.preset);
+    let state = AppState::new(store.clone());
+    // A test run or tuning job has Ares: an apply, start or restart that
+    // passed the route's check a moment before must not start a second one.
+    let claim = state.tuning.claim_flag();
+    claim.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(state.supervisor.start().await.is_err());
+    assert!(state.supervisor.restart().await.is_err());
+    let applied = state.supervisor.apply(&good, None).await;
+    assert!(applied.unwrap_err().to_string().contains("test run"));
+    assert!(state.supervisor.state().pid.is_none());
+    // The preset was not touched.
+    assert_eq!(read(&store.paths.preset), good);
+
+    claim.store(false, std::sync::atomic::Ordering::SeqCst);
+    state
+        .supervisor
+        .start()
+        .await
+        .expect("start once the job is done");
+    state.supervisor.stop().await.unwrap();
+    let _ = std::fs::remove_dir_all(home);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2956,6 +3003,26 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
         store.snapshot().ares.source.repository,
         repo.to_string_lossy()
     );
+
+    // A blank admin token keeps the one there is; a short one is refused.
+    let token = store.snapshot().server.admin_token;
+    for (given, status) in [
+        ("   ", reqwest::StatusCode::OK),
+        ("short", reqwest::StatusCode::BAD_REQUEST),
+        ("has a space in it here", reqwest::StatusCode::BAD_REQUEST),
+    ] {
+        let mut payload = settings.clone();
+        payload["server"]["admin_token"] = given.into();
+        let put = client
+            .put(format!("{base}/_easy/api/v1/settings"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), status, "{given:?}");
+        assert_eq!(store.snapshot().server.admin_token, token, "{given:?}");
+    }
 
     server.abort();
     let _ = std::fs::remove_dir_all(home);

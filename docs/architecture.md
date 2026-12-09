@@ -207,12 +207,14 @@ failure does not fail the operation but is appended to its message.
 ### Gateway (`src/gateway.rs`)
 
 - Owns `GET /v1/models` and `GET /v1/models/{id}`.
-- Proxies every other path, including `/v1/*`, `/props`, `/tokenize`,
-  `/detokenize`, `/models/*` and `/metrics`.
+- Proxies Ares' API: `/v1/*`, `/tokenize`, `/detokenize` and `GET /props`.
+  Every other path is answered 404: Ares' control routes (`/models/load`,
+  `/models/unload`, `/models`, `/tools`, `/slots`, `/metrics`) are Easy-Ares'
+  alone, so an API client cannot change what it runs.
 - Buffers a request body up to 64 MiB (Ares' limit) so it can enforce auth and
   instrument the request. Response bodies are streamed without buffering.
 - Strips hop-by-hop headers, credentials and `accept-encoding`; injects the
-  configured Ares key; forwards Ares' status and error bodies.
+  first of the configured keys; forwards Ares' status and error bodies.
 - `/health` is answered by Easy-Ares so the wrapper is observable even when
   Ares is down.
 - A POST that Ares refuses with 503 `model_load_failed` for want of room

@@ -1073,19 +1073,21 @@ pub struct GpuReading {
     pub ares_used: u64,
 }
 
-/// The last nvidia-smi reading and when it was taken.
-type GpuCache = Option<(Instant, Result<Vec<GpuReading>, String>)>;
+/// The last nvidia-smi reading, when it was taken and for which Ares
+/// process (its `ares_used` is that process' share).
+type GpuCache = Option<(Instant, Option<u32>, Result<Vec<GpuReading>, String>)>;
 static GPUS: Mutex<GpuCache> = Mutex::new(None);
 
 /// GPU memory from nvidia-smi, cached for three seconds. Blocking.
 pub fn read_gpus(ares_pid: Option<u32>) -> Result<Vec<GpuReading>, String> {
-    if let Some((at, result)) = GPUS.lock().unwrap().as_ref()
+    if let Some((at, pid, result)) = GPUS.lock().unwrap().as_ref()
         && at.elapsed() < Duration::from_secs(3)
+        && *pid == ares_pid
     {
         return result.clone();
     }
     let result = query_gpus(ares_pid);
-    *GPUS.lock().unwrap() = Some((Instant::now(), result.clone()));
+    *GPUS.lock().unwrap() = Some((Instant::now(), ares_pid, result.clone()));
     result
 }
 
