@@ -78,6 +78,11 @@ pub fn router() -> Router<AppState> {
         .route("/ares/stop", post(stop_ares))
         .route("/ares/restart", post(restart_ares))
         .route("/ares/builds", get(list_builds))
+        .route("/ares/source", get(get_source))
+        .route("/ares/source/settings", put(put_source_settings))
+        .route("/ares/source/check", post(check_source))
+        .route("/ares/source/build", post(build_source))
+        .route("/ares/source/cancel", post(cancel_source))
         .route("/tuning/jobs", get(list_tuning_jobs).post(start_tuning_job))
         .route("/tuning/jobs/{id}", get(get_tuning_job))
         .route("/tuning/jobs/{id}/cancel", post(cancel_tuning_job))
@@ -200,7 +205,7 @@ fn origin_host(origin: &str) -> Option<String> {
 
 pub async fn bootstrap(State(state): State<AppState>) -> Response {
     let data = state.store.snapshot();
-    let binary = which(&data.ares.binary).is_some();
+    let binary = which(&data.ares.binary).is_some() || state.builds.active_id().is_some();
     let setup = !binary || data.configs.is_empty() || data.applied.is_none();
     Json(json!({
         "name": "Easy-Ares",
@@ -1426,6 +1431,8 @@ async fn put_settings(
         data.server = server.clone();
         data.ui = payload.ui.clone();
         data.ares = payload.ares.clone();
+        // The source settings have their own route.
+        data.ares.source = old.ares.source.clone();
         data.models = payload.models.clone();
         if let Some(tuning) = &payload.tuning {
             data.tuning = tuning.clone();
@@ -2577,6 +2584,11 @@ async fn follow_active_build(state: &AppState) -> anyhow::Result<bool> {
 /// The program at the configured path, against the stored builds.
 async fn source_build(state: &AppState) -> Value {
     let data = state.store.snapshot();
+    // Builds made from the source (src/source.rs) need no program path; a
+    // path that names nothing is then not an error.
+    if crate::util::which(&data.ares.binary).is_none() && state.builds.active_id().is_some() {
+        return json!({ "path": data.ares.binary, "absent": true });
+    }
     match crate::capabilities::probe(
         &data.ares.binary,
         &data.ares.working_dir,
@@ -3261,5 +3273,97 @@ async fn judge_challenge(
             };
             json_error(code, &message)
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ares from its source (src/source.rs)
+
+async fn get_source(State(state): State<AppState>) -> Response {
+    let data = state.store.snapshot();
+    let checked = state.source.checked();
+    // A check of another repository or branch says nothing about this one.
+    let current = checked.repository == data.ares.source.repository
+        && checked.branch == data.ares.source.branch;
+    let built_stored = checked
+        .built_build
+        .as_deref()
+        .is_some_and(|id| state.builds.get(id).is_some());
+    Json(json!({
+        "settings": data.ares.source,
+        "checkout": state.source.checkout(),
+        "cloned": state.source.checkout().join(".git").is_dir(),
+        "checked": checked,
+        "checked_current": current,
+        "built_stored": built_stored,
+        "update_available": current
+            && checked.latest.as_ref().map(|c| &c.hash) != checked.built.as_ref().map(|c| &c.hash),
+        "job": state.source.job(),
+        "tools": state.source.tools().await,
+        "builds_stored": !state.builds.list().is_empty(),
+    }))
+    .into_response()
+}
+
+async fn put_source_settings(
+    State(state): State<AppState>,
+    Json(mut settings): Json<crate::store::AresSourceSettings>,
+) -> Response {
+    settings.repository = settings.repository.trim().to_owned();
+    settings.branch = settings.branch.trim().to_owned();
+    settings.cargo_args.retain(|a| !a.trim().is_empty());
+    if let Err(error) = crate::source::validate_repository(&settings.repository)
+        .and_then(|()| crate::source::validate_ref(&settings.branch))
+    {
+        return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));
+    }
+    if state.source.running() {
+        return json_error(
+            StatusCode::CONFLICT,
+            "an Ares check or build is running; wait for it or cancel it first",
+        );
+    }
+    match state.store.update(|data| {
+        data.ares.source = settings.clone();
+        Ok(())
+    }) {
+        Ok(()) => Json(json!({ "success": true, "settings": settings })).into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
+    }
+}
+
+async fn check_source(State(state): State<AppState>) -> Response {
+    let source = state.store.snapshot().ares.source;
+    match state
+        .source
+        .start_check(source.repository.clone(), source.branch.clone())
+    {
+        Ok(id) => Json(json!({ "job_id": id })).into_response(),
+        Err(error) => json_error(StatusCode::CONFLICT, &format!("{error:#}")),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct BuildSource {
+    /// A commit of the branch; the newest when left out.
+    #[serde(default)]
+    commit: Option<String>,
+}
+
+async fn build_source(State(state): State<AppState>, body: Option<Json<BuildSource>>) -> Response {
+    let commit = body
+        .and_then(|Json(b)| b.commit)
+        .filter(|c| !c.trim().is_empty());
+    match state.source.start_build(state.clone(), commit) {
+        Ok(id) => Json(json!({ "job_id": id })).into_response(),
+        Err(error) => json_error(StatusCode::CONFLICT, &format!("{error:#}")),
+    }
+}
+
+async fn cancel_source(State(state): State<AppState>) -> Response {
+    if state.source.cancel() {
+        Json(json!({ "success": true })).into_response()
+    } else {
+        json_error(StatusCode::CONFLICT, "no Ares check or build is running")
     }
 }

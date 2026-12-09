@@ -1,11 +1,9 @@
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use easy_ares::state::AppState;
-use easy_ares::store::{Paths, Store, parse_listen};
+use easy_ares::store::{Paths, Store};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -24,7 +22,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the web dashboard and OpenAI-compatible gateway (default).
+    /// Open the desktop app: the dashboard in a window, Ares behind a tray
+    /// icon (the default in a desktop session).
+    #[cfg(feature = "desktop")]
+    Desktop,
+    /// Run the web dashboard and OpenAI-compatible gateway without a window
+    /// (the default without a desktop session, or in a build without one).
     Serve,
     /// Print configuration and environment checks.
     Doctor,
@@ -72,24 +75,58 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> Result<()> {
+    #[cfg(feature = "desktop")]
+    easy_ares::desktop::prepare_environment();
+    let mut cli = Cli::parse();
+    let command = cli.command.take().unwrap_or_else(default_command);
+    let paths = Paths::discover_from(cli.home.clone())?;
     // stdout carries the MCP protocol, so MCP logs go to stderr and stay quiet.
-    let mcp = matches!(cli.command, Some(Command::Mcp { .. }));
+    let mcp = matches!(command, Command::Mcp { .. });
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(if mcp { "warn" } else { "info" }));
     let logs = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false);
+    #[cfg(feature = "desktop")]
+    if matches!(command, Command::Desktop) {
+        // Started from a menu, nobody sees stderr: the log goes to a file too.
+        use tracing_subscriber::fmt::writer::MakeWriterExt;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(easy_ares::desktop::log_file(&paths))
+            .context("opening the Easy-Ares log file")?;
+        logs.with_ansi(false)
+            .with_writer(std::io::stderr.and(std::sync::Mutex::new(file)))
+            .init();
+        return easy_ares::desktop::run(paths);
+    }
     if mcp {
         logs.with_writer(std::io::stderr).init();
     } else {
         logs.init();
     }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?
+        .block_on(run(cli, command, paths))
+}
 
-    let paths = Paths::discover_from(cli.home.clone())?;
-    match cli.command.unwrap_or(Command::Serve) {
+/// The desktop app in a desktop session (when built with it), else `serve`.
+fn default_command() -> Command {
+    #[cfg(feature = "desktop")]
+    if easy_ares::desktop::available() {
+        return Command::Desktop;
+    }
+    Command::Serve
+}
+
+async fn run(cli: Cli, command: Command, paths: Paths) -> Result<()> {
+    match command {
+        #[cfg(feature = "desktop")]
+        Command::Desktop => unreachable!("the desktop app runs before the runtime"),
         Command::Serve => serve(paths).await,
         Command::Doctor => doctor(paths).await,
         Command::Token => {
@@ -153,82 +190,7 @@ async fn main() -> Result<()> {
 
 async fn serve(paths: Paths) -> Result<()> {
     let store = Arc::new(Store::open(paths)?);
-    let data = store.snapshot();
-    let listen = parse_listen(&data.server.listen)?;
-    let state = AppState::new(store.clone());
-    if data.ares.start_on_launch && data.applied.is_some() {
-        let supervisor = state.supervisor.clone();
-        tokio::spawn(async move {
-            if let Err(error) = supervisor.start().await {
-                tracing::error!("starting Ares: {error}");
-            }
-        });
-    }
-
-    let app = easy_ares::app(state.clone());
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("binding http://{listen}"))?;
-    let local = listener.local_addr().unwrap_or(listen);
-    tracing::info!("Easy-Ares listening on http://{local}");
-    if data.server.admin_auth == "localhost" {
-        tracing::info!(
-            "admin access is tokenless on loopback; remote access needs the admin token"
-        );
-    }
-    let mut shutdown = state.shutdown_receiver();
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        while !*shutdown.borrow_and_update() {
-            if shutdown.changed().await.is_err() {
-                break;
-            }
-        }
-    })
-    .into_future();
-    tokio::pin!(server);
-    tokio::select! {
-        result = &mut server => {
-            result.context("serving HTTP")?;
-        }
-        _ = shutdown_signal() => {
-            state.shutdown();
-            if tokio::time::timeout(std::time::Duration::from_secs(10), &mut server)
-                .await
-                .is_err()
-            {
-                tracing::warn!("HTTP server did not drain within 10 seconds");
-            }
-        }
-    }
-    state.supervisor.shutdown().await;
-    Ok(())
-}
-
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = async {
-                if let Some(term) = term.as_mut() {
-                    term.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {},
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-    tracing::info!("shutting down");
+    easy_ares::server::run(store, easy_ares::server::shutdown_signal(), |_| {}).await
 }
 
 async fn doctor(paths: Paths) -> Result<()> {

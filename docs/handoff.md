@@ -56,7 +56,9 @@ Locked decisions: [auto-tune.md](auto-tune.md) §2 and
 
 Needs a recent Rust toolchain (the development machine has 1.100) on Linux.
 Running Ares needs an NVIDIA RTX 30/40 GPU and an Ares binary built from its
-repository; Easy-Ares never builds or downloads Ares.
+repository: Easy-Ares builds it on request (Settings → Ares from GitHub,
+`src/source.rs`), or uses one built by hand. The desktop app (window, tray,
+AppImage) is on the `desktop` branch; see [desktop.md](desktop.md).
 
 ```sh
 cargo build --release

@@ -23,6 +23,7 @@
 | Auto-tune for several users: a concurrency benchmark and `parallel` 2 and 4 in the search | Done | [auto-tune.md](auto-tune.md) §17 |
 | Tests page: test runs of chosen configurations (speed 1K to 1M, several at once, recall at depths, answers), a versioned standard test, kept and compared | Done | [tests.md](tests.md) |
 | Search stops when no context helps, keeps a load for the drafter; measured profiles shown and forgettable; a context margin for tuned configurations; Flash-Next loads recorded and its estimate calibrated by them; a systemd user unit (`easy-ares systemd-unit`); recent requests on the Overview; `easy-ares tune` | Done | [auto-tune.md](auto-tune.md) §17 |
+| Desktop app: a window on the dashboard, a tray icon, an AppImage; Ares fetched from GitHub and built on request (branch `desktop`) | Done, not merged | [desktop.md](desktop.md) |
 
 Locked decisions (owner): [auto-tune.md](auto-tune.md) §2 and
 [ares-builds.md](ares-builds.md) §3. Do not change them without the owner.
@@ -34,6 +35,7 @@ overwrites a configuration.
 
 | # | Piece | Why | Where |
 |---|---|---|---|
+| 0 | Ares releases: check GitHub releases and download a release build once Ares publishes them | Building from source is the stopgap until then | [desktop.md](desktop.md) "Next" |
 | 1 | Ares upstream asks: [ares-builds.md](ares-builds.md) §15 lists five (help in JSON, a preset check, reads not counted as use, VRAM back at once after an unload, unknown metadata keys) | Parsing human help text is the weakest part of build detection; a preset check would avoid most rollback restarts; Easy-Ares unloads idle models itself because its own polling keeps Ares' idle timer from running out | [ares-builds.md](ares-builds.md) §15 |
 | 2 | Recommendations for several models sharing RAM, multi-GPU splits | Not needed on the development machine (one GPU) | `src/recommend.rs`; [auto-tune.md](auto-tune.md) §17 Phase 1 |
 

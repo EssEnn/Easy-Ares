@@ -23,6 +23,8 @@ pub struct Paths {
     /// Stored Ares builds: `~/.local/share/easy-ares/builds`, or `<home>/builds`
     /// when the home folder is given.
     pub builds_dir: PathBuf,
+    /// The Ares source checkout Easy-Ares builds from, next to the builds.
+    pub source_dir: PathBuf,
 }
 
 impl Paths {
@@ -51,6 +53,13 @@ impl Paths {
         let logs_dir = home.join("logs");
         std::fs::create_dir_all(&state_dir)?;
         std::fs::create_dir_all(&logs_dir)?;
+        let data_dir = if chosen {
+            home.clone()
+        } else {
+            directories::ProjectDirs::from("", "", "easy-ares")
+                .map(|d| d.data_dir().to_path_buf())
+                .unwrap_or_else(|| home.clone())
+        };
         Ok(Self {
             config_file: home.join("easy-ares.toml"),
             preset: state_dir.join("preset.ini"),
@@ -58,13 +67,8 @@ impl Paths {
             state_dir,
             logs_dir,
             lock_file: home.join("easy-ares.lock"),
-            builds_dir: if chosen {
-                home.join("builds")
-            } else {
-                directories::ProjectDirs::from("", "", "easy-ares")
-                    .map(|d| d.data_dir().join("builds"))
-                    .unwrap_or_else(|| home.join("builds"))
-            },
+            builds_dir: data_dir.join("builds"),
+            source_dir: data_dir.join("source"),
             home,
         })
     }
@@ -191,6 +195,9 @@ pub struct AresSettings {
     pub max_restarts: u32,
     pub preload_active: bool,
     pub start_on_launch: bool,
+    /// Where Easy-Ares fetches and builds Ares from (`src/source.rs`).
+    /// Edited through `PUT /ares/source/settings`; `PUT /settings` keeps it.
+    pub source: AresSourceSettings,
 }
 
 impl Default for AresSettings {
@@ -209,6 +216,30 @@ impl Default for AresSettings {
             max_restarts: 10,
             preload_active: true,
             start_on_launch: true,
+            source: AresSourceSettings::default(),
+        }
+    }
+}
+
+/// The Ares repository Easy-Ares builds from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AresSourceSettings {
+    pub repository: String,
+    pub branch: String,
+    /// More `cargo build` arguments, for example `--features` of Ares.
+    pub cargo_args: Vec<String>,
+    /// Variables for the build only (for example `CUDA_PATH`).
+    pub env: BTreeMap<String, String>,
+}
+
+impl Default for AresSourceSettings {
+    fn default() -> Self {
+        Self {
+            repository: "https://github.com/prometheion/ares".into(),
+            branch: "main".into(),
+            cargo_args: Vec::new(),
+            env: BTreeMap::new(),
         }
     }
 }
@@ -349,6 +380,24 @@ pub struct Store {
 }
 
 impl Store {
+    /// Whether another Easy-Ares holds this data directory now.
+    pub fn locked_by_other(paths: &Paths) -> bool {
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&paths.lock_file)
+        else {
+            return false;
+        };
+        let locked = file.try_lock_exclusive().is_err();
+        if !locked {
+            let _ = fs2::FileExt::unlock(&file);
+        }
+        locked
+    }
+
     pub fn open(paths: Paths) -> Result<Self> {
         std::fs::create_dir_all(&paths.state_dir)?;
         let lock = std::fs::OpenOptions::new()
@@ -436,6 +485,12 @@ fn normalize(mut data: FileData) -> FileData {
     }
     if data.ares.binary.trim().is_empty() {
         data.ares.binary = "ares".into();
+    }
+    if data.ares.source.repository.trim().is_empty() {
+        data.ares.source.repository = AresSourceSettings::default().repository;
+    }
+    if data.ares.source.branch.trim().is_empty() {
+        data.ares.source.branch = "main".into();
     }
     if data.ares.internal_listen.trim().is_empty() {
         data.ares.internal_listen = "127.0.0.1:18000".into();
@@ -780,6 +835,7 @@ mod tests {
             logs_dir: dir.join("logs"),
             lock_file: dir.join("easy-ares.lock"),
             builds_dir: dir.join("builds"),
+            source_dir: dir.join("source"),
         }
     }
 

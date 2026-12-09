@@ -635,3 +635,10 @@ body:not(.show-advanced) .advanced-card { display: none; }
 .challenge-verdict textarea { flex-basis: 100%; }
 .challenge-modal .modal { width: min(1400px, 96vw); max-width: none; }
 .challenge-modal .challenge-frame { height: min(800px, 80vh); border-radius: 8px; }
+
+/* Ares from GitHub */
+.source-log { max-height: 320px; overflow: auto; white-space: pre-wrap; font-size: 12px; }
+.source-commits { margin: 6px 0 0; padding-left: 18px; max-height: 240px; overflow: auto; }
+.source-tools li { padding: 6px 0; }
+.source-settings { margin-top: 12px; }
+.source-job { margin-top: 8px; }

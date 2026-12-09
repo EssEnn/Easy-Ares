@@ -23,6 +23,8 @@ pub struct AppState {
     /// Revisions, trash and earlier applies, for undo.
     pub history: Arc<crate::history::History>,
     pub builds: Arc<crate::builds::Builds>,
+    /// The Ares checkout Easy-Ares builds from.
+    pub source: Arc<crate::source::Source>,
     pub tuning: Arc<crate::tuning::Tuning>,
     pub tests: Arc<crate::testbench::TestBench>,
     pub profiles: Arc<crate::search::Profiles>,
@@ -67,6 +69,11 @@ impl AppState {
         crate::memory::spawn_recorder(memory.clone(), supervisor.subscribe_logs());
         let history = Arc::new(crate::history::History::open(&store.paths.state_dir));
         spawn_build_watch(store.clone(), builds.clone(), events.clone());
+        let source = Arc::new(crate::source::Source::open(
+            store.paths.source_dir.clone(),
+            &store.paths.state_dir,
+            events.clone(),
+        ));
         let tuning = Arc::new(crate::tuning::Tuning::open(&store.paths.state_dir));
         let tests = Arc::new(crate::testbench::TestBench::open(&store.paths.state_dir));
         let profiles = Arc::new(crate::search::Profiles::open(&store.paths.state_dir));
@@ -79,6 +86,7 @@ impl AppState {
             memory,
             history,
             builds,
+            source,
             tuning,
             tests,
             profiles,

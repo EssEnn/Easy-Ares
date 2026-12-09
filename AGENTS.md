@@ -35,8 +35,11 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 
 | Path | Responsibility |
 |---|---|
-| `src/main.rs` | CLI (`serve`, `doctor`, `token`, `mcp`, `model-info`, `systemd-unit`, `tune`), listener, shutdown |
+| `src/main.rs` | CLI (`serve`, `desktop`, `doctor`, `token`, `mcp`, `model-info`, `systemd-unit`, `tune`), listener, shutdown |
 | `src/lib.rs` | Axum router composition |
+| `src/server.rs` | Running Easy-Ares: listener, Ares at launch, orderly stop (`serve` and the desktop app) |
+| `src/desktop.rs` | Feature `desktop`: the window (wry/tao, WebKitGTK) on the dashboard and the tray icon (ksni) |
+| `src/source.rs` | Ares from its repository: checkout, check for new commits, `cargo build`, store the program |
 | `src/state.rs` | `AppState`, operation records, shared counters |
 | `src/store.rs` | Settings + configuration schema, validation, atomic persistence |
 | `src/preset.rs` | Deterministic preset renderer and Ares CLI arguments |
@@ -68,6 +71,8 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/web.rs` | Embedded dashboard assets |
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
+| `packaging/appimage/` | AppImage: `build.sh`, `AppRun`, the `.desktop` file |
+| `docs/desktop.md` | The desktop app and Ares from GitHub: decisions, design, AppImage, next steps |
 | `docs/auto-tune.md` | Auto-tune: safe defaults, undo, tuning jobs, search and profiles (done) |
 | `docs/tests.md` | Test runs: the tests, the standard plan, storage and comparison |
 | `docs/ares-builds.md` | Ares builds: identity, capabilities, the build store, config compatibility and a build per configuration (done) |
@@ -195,6 +200,10 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - config creation
 - apply rollback (rejected preset, startup timeout, failed first apply)
 - an unchanged apply with the preset file missing
+- Ares from its source: a local git repository with a tiny crate whose
+  `ares` hands its arguments to the fake is checked, built, stored and
+  applied; a second commit is found, built and stored but not switched to;
+  bad source settings are refused and `PUT /settings` keeps them
 - an Ares build without some options (a copy of the fake with a marker
   appended): the dashboard marks them, save and apply refuse them before Ares
   is stopped, a start with an unsupported server flag is refused
@@ -281,3 +290,15 @@ only the configurations on it (`FileData::for_build`). Phase C is done:
 applies migrations from `options::OPTION_CHANGES`, which you extend when
 Ares renames or removes an option; the build store records where each
 configuration loaded or failed.
+
+## Desktop app and Ares from GitHub
+
+`docs/desktop.md` is the design. The desktop app (feature `desktop`,
+`src/desktop.rs`) is a window and a tray around the same server `serve`
+runs (`src/server.rs`); keep Easy-Ares logic out of it. Closing the window
+keeps Ares running; Quit stops it. Easy-Ares builds Ares only when the user
+asks (`src/source.rs`): it runs the user's `git` and `cargo` without a
+shell, with validated repository and ref names, and stores the result in
+the build store; a new build is not switched to unless none is stored. When
+Ares publishes releases, downloading them is the next step (desktop.md,
+"Next"). The AppImage links the system WebKitGTK; do not bundle it.

@@ -136,6 +136,16 @@ the configured program; switching is the user's choice and is not rolled
 back. Capability checks of a configuration read its own build; the hardware
 card and recommendations read the Settings build.
 
+### Ares from its source (`src/source.rs`)
+
+A checkout of the Ares repository next to the build store. A check fetches
+the configured branch and lists the commits after the last build; a build
+checks a commit out, runs `cargo build --release` there and hands
+`target/release/ares` to `Builds::import`. Jobs run one at a time on the
+runtime, their output kept for the dashboard; the processes are the user's
+`git` and `cargo`, started without a shell, in their own process group so a
+cancel stops the compiler too. See [desktop.md](desktop.md).
+
 ### Ares adapter (`src/ares.rs`)
 
 A small tolerant HTTP client:
@@ -308,6 +318,15 @@ an undoable revision.
 `easy-ares tune` (`src/tune_cli.rs`) and `easy-ares mcp` are clients of
 the admin API of a running Easy-Ares; `easy-ares systemd-unit`
 (`src/service.rs`) prints a systemd user unit for the binary.
+
+### Server and desktop app (`src/server.rs`, `src/desktop.rs`)
+
+`server::run` binds the listener, starts Ares when settings ask for it and
+stops Ares after the listener drains; `serve` runs it until a signal. The
+desktop app (feature `desktop`) runs it on a tokio runtime while the main
+thread runs the GTK event loop: a `tao` window holding a `wry` WebView on the
+dashboard, and a `ksni` tray icon. Closing the window hides it; Quit stops
+the server and so Ares. See [desktop.md](desktop.md).
 
 ### Web (`src/web.rs`, `web/`)
 

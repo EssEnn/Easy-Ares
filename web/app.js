@@ -419,6 +419,8 @@ function connectEvents() {
       renderTuning();
     } else if (event.kind === 'tests') {
       onTestEvent(event.data);
+    } else if (event.kind === 'source') {
+      if (['/settings', '/setup'].includes(state.page) && !sourceTimer) loadSource();
     } else if (event.kind === 'builds') {
       if (event.data.new_build) { state.newBuild = event.data.new_build; updateSideStatus(); }
       if (state.page === '/settings') loadBuilds();
@@ -3101,6 +3103,12 @@ async function renderSettingsPage() {
         <div id="binary-result" class="muted small">${state.build ? `Installed build: <code>${esc(buildLabel(state.build))}</code>${state.build.date ? `, built ${esc(state.build.date)}` : ''}. Its options decide what the Configurations page offers.` : ''}</div>
       </div>
 
+      <div class="card" id="source-card">
+        <h2>Ares from GitHub</h2>
+        <p class="group-note muted small">Easy-Ares fetches the Ares source and builds it with this machine's Rust and CUDA tools, then keeps the program under Ares builds. Your first build becomes the one Ares runs; later builds wait until you switch to them.</p>
+        <div id="source-box"><p class="muted small">Loading…</p></div>
+      </div>
+
       <div class="card" id="builds-card">
         <h2>Ares builds</h2>
         <p class="group-note muted small">Ares runs from a copy kept here, so rebuilding Ares does not change what runs until you switch. The newest 5 builds, the one Ares runs, the builds configurations are set to run on and the last build each configuration worked on are kept.</p>
@@ -3209,6 +3217,7 @@ async function renderSettingsPage() {
   $('#rotate-token')?.addEventListener('click', rotateToken);
   $('#settings-form')?.addEventListener('submit', saveSettings);
   loadBuilds();
+  loadSource();
   loadProfiles();
 }
 
@@ -3419,13 +3428,17 @@ function renderSetupPage() {
     <div class="card">
       <h2>Getting started</h2>
       <ol class="steps">
-        <li><a href="/settings" data-link>Set the Ares binary path</a> and validate it.</li>
-        <li>Build Ares from source if needed. Ares currently needs Linux, CUDA 13+ and a supported NVIDIA card.</li>
+        <li>Build Ares below: Easy-Ares fetches it from GitHub and builds it with this machine's Rust and CUDA tools. Or <a href="/settings" data-link>set the path of an Ares you built yourself</a>. Ares needs Linux and an NVIDIA card with CUDA 13, or a Vulkan card.</li>
         <li>Add model directories, then create a configuration under <a href="/configs" data-link>Configurations</a>.</li>
         <li>Press <strong>Apply &amp; restart</strong>. Favorite configurations appear in <code>/v1/models</code>.</li>
       </ol>
       <p class="muted">Ares is experimental. Easy-Ares keeps the upstream integration in one small adapter and the option catalog in <code>src/options.rs</code>, so new Ares flags can be added without touching the gateway.</p>
+    </div>
+    <div class="card" id="source-card">
+      <h2>Build Ares</h2>
+      <div id="source-box"><p class="muted small">Loading…</p></div>
     </div>`;
+  loadSource();
 }
 
 // ---------------------------------------------------------------------------
@@ -5047,3 +5060,117 @@ new MutationObserver(() => {
     boxRestore();
   });
 }).observe(document.body, { childList: true, subtree: true });
+
+// ---------------------------------------------------------------------------
+// Ares from GitHub: check the branch for new commits, build, store
+
+function commitLine(c) {
+  if (!c) return '';
+  return `<code>${esc(c.id)}</code> ${esc(c.subject)} <span class="muted">(${esc(when(c.at))})</span>`;
+}
+
+function toolsHtml(tools) {
+  return `<ul class="revisions source-tools">${tools.map((t) => `<li>
+      <span><strong>${esc(t.name)}</strong> ${t.path
+        ? `<span class="tag rec">found</span> <span class="muted small">${esc(t.version || t.path)}</span>`
+        : `<span class="tag ${t.required ? 'changed-tag' : ''}">${t.required ? 'missing, needed' : 'not found'}</span>`}</span>
+      ${t.path ? '' : `<span class="muted small">${esc(t.hint)}</span>`}
+    </li>`).join('')}</ul>`;
+}
+
+function sourceJobHtml(job) {
+  if (!job) return '';
+  const running = job.status === 'running';
+  const took = Math.max(0, (job.ended_at || Math.floor(Date.now() / 1000)) - job.started_at);
+  const minutes = took >= 60 ? `${Math.floor(took / 60)} min ${took % 60} s` : `${took} s`;
+  let head;
+  if (running) head = `<strong>${job.kind === 'build' ? 'Building' : 'Checking'}:</strong> ${esc(job.step)} <span class="muted">(${minutes})</span>`;
+  else if (job.status === 'done' && job.kind === 'build') head = `<strong>Built and stored</strong> in ${minutes}. ${job.activated ? 'Ares runs this build from its next start.' : 'Switch to it under Ares builds when you are ready.'}`;
+  else if (job.status === 'done') head = `Checked in ${minutes}.`;
+  else if (job.status === 'cancelled') head = `The ${esc(job.kind)} was cancelled.`;
+  else head = `<span class="error">The ${esc(job.kind)} failed: ${esc(job.error || 'unknown error')}</span>`;
+  const log = (job.log || []).slice(-60).join('\n');
+  return `<div class="source-job">
+    <p class="small">${head}</p>
+    ${log ? `<details ${running || job.status === 'failed' ? 'open' : ''}><summary class="muted small">Output</summary><pre class="preview source-log">${esc(log)}</pre></details>` : ''}
+  </div>`;
+}
+
+let sourceTimer = null;
+
+async function loadSource() {
+  const box = $('#source-box');
+  clearTimeout(sourceTimer);
+  sourceTimer = null;
+  if (!box) return;
+  let s;
+  try { s = await api('/_easy/api/v1/ares/source'); } catch (error) {
+    box.innerHTML = `<p class="error small">${esc(error.message)}</p>`;
+    return;
+  }
+  // Kept open across the refreshes while a job runs.
+  const open = new Set($$('details[data-keep]', box).filter((d) => d.open).map((d) => d.dataset.keep));
+  const job = s.job;
+  const running = job?.status === 'running';
+  const checked = s.checked_current ? s.checked : null;
+  const missing = s.tools.filter((t) => t.required && !t.path);
+  const fresh = (checked?.new_commits || []);
+  let status;
+  if (!s.cloned) status = '<p class="small">Ares has not been fetched yet. <strong>Build Ares</strong> fetches it and builds it; the first build takes several minutes.</p>';
+  else {
+    status = `<p class="small">${s.checked.built ? `Last built: ${commitLine(s.checked.built)}${s.built_stored ? '' : ' <span class="tag">no longer stored</span>'}` : 'Not built here yet.'}</p>
+      ${checked?.latest ? `<p class="small">Newest on <code>${esc(s.settings.branch)}</code>: ${commitLine(checked.latest)}, checked ${esc(when(checked.at))}.</p>` : ''}
+      ${s.update_available && fresh.length ? `<details data-keep="commits" ${open.has('commits') ? 'open' : ''}><summary class="small"><strong>${fresh.length}${fresh.length >= 50 ? '+' : ''} new commit${fresh.length === 1 ? '' : 's'}</strong> since the last build</summary><ul class="small source-commits">${fresh.map((c) => `<li>${commitLine(c)}</li>`).join('')}</ul></details>` : ''}
+      ${checked && !s.update_available ? '<p class="small muted">The newest commit is built.</p>' : ''}`;
+  }
+  const buildLabel = checked?.latest && s.update_available ? `Build ${esc(checked.latest.id)}` : (s.checked.built ? 'Build again' : 'Build Ares');
+  box.innerHTML = `
+    ${status}
+    <div class="actions">
+      ${running
+        ? '<button type="button" class="small danger" id="source-cancel">Cancel</button>'
+        : `<button type="button" class="small" id="source-check" ${missing.some((t) => t.name === 'git') ? 'disabled' : ''}>Check for updates</button>
+           <button type="button" class="small primary" id="source-build" ${missing.length ? 'disabled' : ''}>${buildLabel}</button>`}
+    </div>
+    ${missing.length ? `<p class="error small">Install ${missing.map((t) => esc(t.name)).join(' and ')} to build Ares.</p>` : ''}
+    ${sourceJobHtml(job)}
+    <details class="source-settings" data-keep="settings" ${open.has('settings') ? 'open' : ''}><summary class="muted small">Source and tools</summary>
+      <div class="form-grid">
+        ${field('Repository', `<input id="source-repo" value="${esc(s.settings.repository)}">`, 'The Ares git repository.', 'An https or ssh URL, or a local path. Changing it fetches from the new place at the next check.')}
+        ${field('Branch', `<input id="source-branch" value="${esc(s.settings.branch)}">`, 'The branch to build.', 'Check for updates compares its newest commit with the last one built here.')}
+        ${field('Build arguments', `<input id="source-args" value="${esc((s.settings.cargo_args || []).join(' '))}" placeholder="--features …">`, 'More cargo build arguments, separated by spaces.', 'Easy-Ares runs cargo build --release --locked --bin ares in the checkout.')}
+      </div>
+      <div class="actions"><button type="button" class="small" id="source-save" ${running ? 'disabled' : ''}>Save source</button></div>
+      ${toolsHtml(s.tools)}
+      <p class="muted small">Checkout: <code>${esc(s.checkout)}</code>. Its <code>target</code> folder keeps the compiler's work, so later builds are quicker.</p>
+    </details>`;
+  $('#source-cancel')?.addEventListener('click', async () => {
+    try { await api('/_easy/api/v1/ares/source/cancel', { method: 'POST' }); } catch (error) { toast(error.message, 'error'); }
+    loadSource();
+  });
+  $('#source-check')?.addEventListener('click', async () => {
+    try { await api('/_easy/api/v1/ares/source/check', { method: 'POST' }); } catch (error) { toast(error.message, 'error'); }
+    loadSource();
+  });
+  $('#source-build')?.addEventListener('click', async () => {
+    const commit = checked?.latest?.hash || null;
+    try { await api('/_easy/api/v1/ares/source/build', { method: 'POST', body: { commit } }); } catch (error) { toast(error.message, 'error'); }
+    loadSource();
+  });
+  $('#source-save')?.addEventListener('click', async () => {
+    const body = {
+      repository: $('#source-repo').value.trim(),
+      branch: $('#source-branch').value.trim(),
+      cargo_args: $('#source-args').value.split(/\s+/).filter(Boolean),
+      env: s.settings.env || {},
+    };
+    try {
+      await api('/_easy/api/v1/ares/source/settings', { method: 'PUT', body });
+      toast('Source saved', 'success');
+    } catch (error) { toast(error.message, 'error'); }
+    loadSource();
+  });
+  const pre = $('.source-log', box);
+  if (pre) pre.scrollTop = pre.scrollHeight;
+  if (running) sourceTimer = setTimeout(loadSource, 1500);
+}

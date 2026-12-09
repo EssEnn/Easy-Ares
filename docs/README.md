@@ -1,7 +1,7 @@
 # Easy-Ares documentation
 
 **To install and use Easy-Ares, follow [Get started](../README.md#get-started)
-in the README.** It goes from building Ares to a first answer in eight steps.
+in the README.** It goes from opening the app to a first answer in eight steps.
 This page lists the rest of the documentation.
 
 | Document | Read it for |
@@ -23,6 +23,7 @@ This page lists the rest of the documentation.
 | [Development](development.md) | Build, test, fake Ares, manual testing, debugging |
 | [Auto-tune and safe defaults](auto-tune.md) | Hardware detection, recommended settings, undo, tuning jobs, search and measured profiles (done) |
 | [Ares builds and compatibility](ares-builds.md) | Build detection, per-build options, kept builds, a build per configuration and config compatibility (done) |
+| [Desktop app](desktop.md) | The window and tray, Ares from GitHub (check, build, store), the AppImage, and what is next (branch `desktop`) |
 | [Roadmap](roadmap.md) | What is built, what is left in order, and where each piece is designed |
 | [Handoff](handoff.md) | Start here to take over: rules, build, test, code map, sharp edges |
 | [Agent notes](../AGENTS.md) | Rules and extension points for coding agents |

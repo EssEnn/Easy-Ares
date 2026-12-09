@@ -1,0 +1,5 @@
+#!/bin/sh
+# Starts the Easy-Ares desktop app from the AppImage. The program links the
+# system's WebKitGTK and GTK, so nothing else is set here.
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/easy-ares" "$@"

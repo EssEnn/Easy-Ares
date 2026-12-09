@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Easy-Ares
+GenericName=Local LLM server
+Comment=Build, configure and run the Ares inference server
+Exec=easy-ares %U
+Icon=easy-ares
+Terminal=false
+Categories=Development;Utility;
+Keywords=LLM;AI;Ares;inference;server;
+StartupWMClass=easy-ares

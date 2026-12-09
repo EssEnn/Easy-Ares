@@ -20,42 +20,54 @@ models to any OpenAI or Anthropic client on one address.
 - An NVIDIA RTX 30 or RTX 40 card. Other GPUs only run some models through
   Vulkan; see Ares' own docs.
 - Rust 1.95 or newer: <https://rustup.rs>.
-- To build Ares: the CUDA toolkit 13 or newer and `glslc` 2024 or newer. The
+- To build Ares: `git`, the CUDA toolkit 13 or newer and `glslc` 2024 or
+  newer. The
   [Ares quickstart](https://github.com/prometheion/ares/blob/main/docs/user/quickstart.md)
   lists them and how to install them.
+- For the desktop app: WebKitGTK 4.1 (`webkit2gtk-4.1`; most desktops have it).
 - A model as a GGUF file, such as `Qwen3.8-27B-UD-Q4_K_S.gguf`.
 
-Easy-Ares does not build, download or include Ares. You build it once
-yourself (step 2).
+### 2. Start Easy-Ares
 
-### 2. Build Ares
+The desktop app is an AppImage: make it executable and open it.
 
 ```sh
-git clone https://github.com/prometheion/ares
-cd ares
-cargo build --release
+chmod +x Easy-Ares-*.AppImage
+./Easy-Ares-*.AppImage
 ```
 
-The build takes a while. The program is `ares/target/release/ares`.
-
-### 3. Build and start Easy-Ares
+Or build it from source:
 
 ```sh
 git clone https://github.com/EssEnn/Easy-Ares
 cd Easy-Ares
-cargo build --release
+cargo build --release --features desktop
 ./target/release/easy-ares
 ```
 
-Open <http://127.0.0.1:8080> in a browser. On this machine the dashboard
-needs no password.
+Easy-Ares opens in its own window. Closing the window keeps Ares serving
+behind the tray icon; **Quit** in the tray menu stops it. Without a desktop
+(or built without `--features desktop`) it runs headless: open
+<http://127.0.0.1:8080> in a browser. On this machine the dashboard needs no
+password.
 
-### 4. Tell it where Ares and your models are
+### 3. Build Ares
+
+On the **Setup** page (or Settings → **Ares from GitHub**) press **Build
+Ares**. Easy-Ares fetches Ares from GitHub, builds it with your Rust and CUDA
+tools and keeps the program; the first build takes several minutes. Later,
+**Check for updates** lists the new commits and **Build** builds the newest;
+a new build is kept, and Ares switches to it when you choose it under
+**Ares builds**. See [docs/desktop.md](docs/desktop.md).
+
+An Ares you built yourself works too: set its path under Settings → **Ares
+program**.
+
+### 4. Tell it where your models are
 
 In the dashboard, open **Settings**:
 
-1. **Ares program**: press **Detect**, or type the path to
-   `ares/target/release/ares`. **Validate** checks that it runs.
+1. **Ares**: built in step 3, nothing to set.
 2. **Model discovery**: add the folders that hold your GGUF files.
 3. **Memory limits** (optional): set a **VRAM limit** to keep some GPU
    memory for your desktop, such as `14.8G` on a 16 GB card.
@@ -206,6 +218,7 @@ The [dashboard guide](docs/dashboard.md) explains every page and button.
 ~/.config/easy-ares/state/           the Ares preset, history, trash, measurements, tuning reports, test runs
 ~/.config/easy-ares/logs/            logs
 ~/.local/share/easy-ares/builds/     the kept Ares builds
+~/.local/share/easy-ares/source/     the Ares checkout Easy-Ares builds from
 ```
 
 `--home <dir>` or `EASY_ARES_HOME` uses another folder. The settings file is
@@ -214,7 +227,9 @@ described in [docs/configuration.md](docs/configuration.md).
 ## Commands
 
 ```sh
-easy-ares                 # start the dashboard and the API (same as: easy-ares serve)
+easy-ares                 # the desktop app in a desktop session; else the same as serve
+easy-ares desktop         # the dashboard in a window, Ares behind a tray icon
+easy-ares serve           # the dashboard and the API, headless
 easy-ares doctor          # check the Ares program, GPU, model folders and configurations
 easy-ares token           # print the admin token
 easy-ares mcp             # MCP server on stdio for AI agents

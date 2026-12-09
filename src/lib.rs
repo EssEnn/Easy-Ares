@@ -4,6 +4,8 @@ pub mod builds;
 pub mod capabilities;
 pub mod companions;
 pub mod compat;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 pub mod events;
 pub mod gateway;
 pub mod gguf;
@@ -19,7 +21,9 @@ pub mod relocate;
 pub mod requests;
 pub mod sampling;
 pub mod search;
+pub mod server;
 pub mod service;
+pub mod source;
 pub mod state;
 pub mod stats;
 pub mod store;

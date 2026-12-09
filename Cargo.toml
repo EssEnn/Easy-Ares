@@ -12,6 +12,9 @@ repository = "https://github.com/EssEnn/Easy-Ares"
 default = []
 # Builds the small fake-Ares server used by integration tests and demos.
 test-fixture = []
+# The desktop app: a native window on the dashboard and a tray icon (Linux,
+# WebKitGTK). `easy-ares` with no command opens it; `serve` stays headless.
+desktop = ["dep:tao", "dep:wry", "dep:ksni", "dep:png"]
 
 [[bin]]
 name = "fake-ares"
@@ -40,6 +43,10 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 walkdir = "2"
+tao = { version = "0.38", optional = true }
+wry = { version = "0.58", optional = true }
+ksni = { version = "0.3", optional = true }
+png = { version = "0.18", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

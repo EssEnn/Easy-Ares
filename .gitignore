@@ -12,3 +12,6 @@
 
 # Model files are never part of this repository.
 *.gguf
+
+# AppImages built by packaging/appimage/build.sh.
+/dist/

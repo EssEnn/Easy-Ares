@@ -32,7 +32,7 @@ reduce_motion = false
 time_format = "24h"
 
 [ares]
-binary = "/home/mo/ares/target/release/ares"
+binary = "/home/mo/ares/target/release/ares"   # not needed once a build is stored
 working_dir = ""
 internal_listen = "127.0.0.1:18000"
 extra_args = []
@@ -42,6 +42,11 @@ auto_restart = true
 max_restarts = 10                 # unexpected exits in a row; reset after 5 healthy minutes or a manual start
 preload_active = true
 start_on_launch = true
+
+[ares.source]                     # where Easy-Ares builds Ares from (docs/desktop.md)
+repository = "https://github.com/prometheion/ares"
+branch = "main"
+cargo_args = []
 
 [ares.env]
 RUST_LOG = "info"

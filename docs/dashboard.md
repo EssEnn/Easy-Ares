@@ -19,9 +19,11 @@ for the admin token (`easy-ares token` prints it).
 
 ## First run
 
-1. **Settings → Ares program.** Press **Detect** to find `ares` on `PATH` and in
-   the usual build folders, or type the path. **Validate** runs
-   `ares --version` to check it.
+1. **Setup → Build Ares** (or Settings → Ares from GitHub). Easy-Ares fetches
+   Ares and builds it with this machine's tools; the first build becomes the
+   one Ares runs. Or, for an Ares you built yourself, **Settings → Ares
+   program**: press **Detect** to find `ares` on `PATH` and in the usual
+   build folders, or type the path; **Validate** runs `ares --version`.
 2. **Settings → Model discovery.** List the folders that hold your GGUF files.
 3. **Settings → Memory limits.** Optional. Set a **VRAM limit** if you want to
    keep some GPU memory for other programs, such as your desktop. Every
@@ -464,6 +466,7 @@ effect.
 | Section | Contains |
 |---|---|
 | **Ares program** | The `ares` path, its working folder, extra arguments and environment |
+| **Ares from GitHub** | Check the Ares repository for new commits, build the newest, and see the build's output; the repository, branch and the tools the build uses |
 | **Ares builds** | The Ares builds kept to run and switch between |
 | **Memory limits** | The RAM and VRAM limits for Ares as a whole, and the GPU backend (CUDA or Vulkan; empty lets Ares choose, and Vulkan takes no VRAM limit) |
 | **Ares network** | The private address Easy-Ares uses for Ares, client timeout, CORS and host names |
@@ -486,6 +489,16 @@ Other programs' VRAM varies from day to day: a context that loads with no
 VRAM to spare can fail on another day (on the RTX 4080 the room for the
 27B moved by about 1,000 tokens as the desktop took 200 MiB more). That is
 why recommendations keep 512 MiB to spare.
+
+### Ares from GitHub
+
+**Check for updates** fetches the branch (the first time it clones Ares)
+and lists the commits after the last one built here. **Build** builds the
+newest and keeps the program under **Ares builds**; the output shows while it
+builds, and **Cancel** stops it. Ares keeps running meanwhile, and a new build
+waits until you switch to it, except the very first. **Source and tools**
+holds the repository, branch and extra `cargo build` arguments, and whether
+`git`, `cargo`, `nvcc` and `glslc` were found. See [desktop.md](desktop.md).
 
 ### Ares builds
 

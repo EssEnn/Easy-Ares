@@ -265,12 +265,23 @@ impl Supervisor {
             anyhow::bail!("no applied configuration: press Apply & restart first");
         }
         let preset = self.inner.store.paths.preset.clone();
-        which(&data.ares.binary).with_context(|| {
-            format!(
-                "Ares binary not found or not executable: {}",
-                data.ares.binary
-            )
-        })?;
+        // The program path matters only when no stored build is there to run
+        // (a build made from the source needs none).
+        let stored = wanted.is_some()
+            || self
+                .inner
+                .builds
+                .active_id()
+                .is_some_and(|id| self.inner.builds.binary_path(&id).is_file());
+        if !stored {
+            which(&data.ares.binary).with_context(|| {
+                format!(
+                    "Ares binary not found or not executable: {}; build Ares in Settings → \
+                     Ares from GitHub, or set the path of an Ares you built",
+                    data.ares.binary
+                )
+            })?;
+        }
         // Ares runs from its copy in the build store, so rebuilding Ares
         // cannot change the program under a running Easy-Ares.
         let saved = crate::builds::saved(&data.configs);

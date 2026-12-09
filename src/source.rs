@@ -1,0 +1,857 @@
+//! Ares from its source: a checkout of the Ares repository that Easy-Ares
+//! keeps, updates on request and builds with the machine's own Rust and CUDA
+//! toolchains. A finished build is stored in the build store
+//! (`src/builds.rs`) like any other; it is not switched to by itself, except
+//! when no build is stored yet.
+//!
+//! Until Ares publishes releases, this is how the desktop app gets Ares. The
+//! checkout lives next to the stored builds
+//! (`~/.local/share/easy-ares/source/ares`); `target/` inside it keeps the
+//! compiler's work between builds, so a build after a small update is quick.
+//!
+//! The tools are the user's: `git`, `cargo` (rustup picks the toolchain the
+//! Ares repository names), the CUDA toolkit and `glslc`. A desktop launcher
+//! often starts programs without the shell's `PATH`, so the usual places of
+//! each tool are searched too and added to the build's `PATH`.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::watch;
+
+use crate::events::EventBus;
+use crate::util::{atomic_write, now_secs};
+
+/// Lines of build output kept for the dashboard.
+const LOG_LINES: usize = 400;
+/// Commits listed after a check.
+const COMMITS_SHOWN: usize = 50;
+
+/// One commit of the branch.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Commit {
+    /// The short hash, as `ares --version` names it.
+    pub id: String,
+    pub hash: String,
+    pub at: u64,
+    pub subject: String,
+}
+
+/// What the last check found, kept across restarts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Checked {
+    pub at: Option<u64>,
+    pub repository: String,
+    pub branch: String,
+    /// The newest commit of the branch.
+    pub latest: Option<Commit>,
+    /// Commits of the branch after the last one built here, newest first.
+    pub new_commits: Vec<Commit>,
+    /// The last commit built here, and the stored build it gave.
+    pub built: Option<Commit>,
+    pub built_build: Option<String>,
+    pub built_at: Option<u64>,
+}
+
+/// A check or a build under way, or the last one.
+#[derive(Debug, Clone, Serialize)]
+pub struct Job {
+    pub id: String,
+    /// `check` or `build`.
+    pub kind: String,
+    /// running, done, failed or cancelled.
+    pub status: String,
+    /// What it does now, in a few words.
+    pub step: String,
+    pub started_at: u64,
+    pub ended_at: Option<u64>,
+    pub error: Option<String>,
+    /// The commit being built.
+    pub commit: Option<Commit>,
+    /// The stored build a finished build gave.
+    pub build_id: Option<String>,
+    /// Whether that build became the one Ares runs (only when none was).
+    pub activated: bool,
+    pub log: VecDeque<String>,
+}
+
+/// A tool the build needs, and where it was found.
+#[derive(Debug, Clone, Serialize)]
+pub struct Tool {
+    pub name: String,
+    pub path: Option<String>,
+    pub version: Option<String>,
+    /// Why the build needs it, and how to get it, for a missing tool.
+    pub hint: String,
+    pub required: bool,
+}
+
+struct Inner {
+    checked: Checked,
+    job: Option<Job>,
+    cancel: Option<watch::Sender<bool>>,
+}
+
+pub struct Source {
+    /// The folder holding the checkout (`<data>/source`).
+    dir: PathBuf,
+    state_file: PathBuf,
+    inner: Mutex<Inner>,
+    events: EventBus,
+}
+
+impl Source {
+    pub fn open(dir: PathBuf, state_dir: &Path, events: EventBus) -> Self {
+        let state_file = state_dir.join("source.json");
+        let checked = std::fs::read_to_string(&state_file)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Self {
+            dir,
+            state_file,
+            inner: Mutex::new(Inner {
+                checked,
+                job: None,
+                cancel: None,
+            }),
+            events,
+        }
+    }
+
+    /// The Ares checkout.
+    pub fn checkout(&self) -> PathBuf {
+        self.dir.join("ares")
+    }
+
+    /// The program a build of the checkout makes.
+    pub fn built_binary(&self) -> PathBuf {
+        self.checkout().join("target/release/ares")
+    }
+
+    pub fn checked(&self) -> Checked {
+        self.inner.lock().unwrap().checked.clone()
+    }
+
+    pub fn job(&self) -> Option<Job> {
+        self.inner.lock().unwrap().job.clone()
+    }
+
+    pub fn running(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .job
+            .as_ref()
+            .is_some_and(|j| j.status == "running")
+    }
+
+    /// Asks the running check or build to stop. False when none runs.
+    pub fn cancel(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        match (&inner.job, &inner.cancel) {
+            (Some(job), Some(cancel)) if job.status == "running" => {
+                let _ = cancel.send(true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Starts a job of `kind`; refused while another runs.
+    fn begin(&self, kind: &str) -> Result<(String, watch::Receiver<bool>)> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(job) = &inner.job
+            && job.status == "running"
+        {
+            anyhow::bail!(
+                "an Ares {} is already running; wait for it or cancel it",
+                job.kind
+            );
+        }
+        let id = crate::util::operation_id();
+        let (tx, rx) = watch::channel(false);
+        inner.cancel = Some(tx);
+        inner.job = Some(Job {
+            id: id.clone(),
+            kind: kind.into(),
+            status: "running".into(),
+            step: "starting".into(),
+            started_at: now_secs(),
+            ended_at: None,
+            error: None,
+            commit: None,
+            build_id: None,
+            activated: false,
+            log: VecDeque::new(),
+        });
+        drop(inner);
+        self.announce();
+        Ok((id, rx))
+    }
+
+    fn announce(&self) {
+        let job = self.job();
+        self.events.send(
+            "source",
+            serde_json::json!({
+                "kind": job.as_ref().map(|j| j.kind.clone()),
+                "status": job.as_ref().map(|j| j.status.clone()),
+                "step": job.as_ref().map(|j| j.step.clone()),
+            }),
+        );
+    }
+
+    fn step(&self, step: &str) {
+        if let Some(job) = self.inner.lock().unwrap().job.as_mut() {
+            job.step = step.into();
+            push_line(&mut job.log, format!("== {step}"));
+        }
+        self.announce();
+    }
+
+    fn line(&self, line: String) {
+        if let Some(job) = self.inner.lock().unwrap().job.as_mut() {
+            push_line(&mut job.log, line);
+        }
+    }
+
+    fn finish(&self, result: &Result<()>, cancelled: bool) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.cancel = None;
+            if let Some(job) = inner.job.as_mut() {
+                job.ended_at = Some(now_secs());
+                match result {
+                    Ok(()) => {
+                        job.status = "done".into();
+                        job.step = "done".into();
+                    }
+                    Err(_) if cancelled => {
+                        job.status = "cancelled".into();
+                        job.step = "cancelled".into();
+                    }
+                    Err(error) => {
+                        job.status = "failed".into();
+                        job.error = Some(format!("{error:#}"));
+                        push_line(&mut job.log, format!("error: {error:#}"));
+                    }
+                }
+            }
+        }
+        self.announce();
+    }
+
+    fn save(&self) -> Result<()> {
+        let checked = self.checked();
+        atomic_write(
+            &self.state_file,
+            serde_json::to_string_pretty(&checked)?.as_bytes(),
+        )
+        .with_context(|| format!("writing {}", self.state_file.display()))
+    }
+
+    /// Fetches the branch and lists the commits not built yet. Clones the
+    /// repository the first time.
+    pub fn start_check(self: &Arc<Self>, repository: String, branch: String) -> Result<String> {
+        let (id, cancel) = self.begin("check")?;
+        let this = self.clone();
+        tokio::spawn(async move {
+            let result = this.check(&repository, &branch, cancel.clone()).await;
+            this.finish(&result, *cancel.borrow());
+        });
+        Ok(id)
+    }
+
+    async fn check(
+        &self,
+        repository: &str,
+        branch: &str,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let tools = ToolPaths::find().await;
+        let git = tools.require("git")?;
+        let latest = self.fetch(&git, repository, branch, cancel).await?;
+        let built = self.checked().built;
+        let new_commits = match &built {
+            Some(built) if built.hash == latest.hash => Vec::new(),
+            Some(built) => {
+                let range = format!("{}..{}", built.hash, latest.hash);
+                match self.commits(&git, &range).await {
+                    Ok(list) => list,
+                    // The built commit left the branch (a force push): list
+                    // the newest commits instead.
+                    Err(_) => self.commits(&git, &latest.hash).await?,
+                }
+            }
+            None => self.commits(&git, &latest.hash).await?,
+        };
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let checked = &mut inner.checked;
+            checked.at = Some(now_secs());
+            checked.repository = repository.into();
+            checked.branch = branch.into();
+            checked.latest = Some(latest.clone());
+            checked.new_commits = new_commits;
+            if let Some(job) = inner.job.as_mut() {
+                job.commit = Some(latest);
+            }
+        }
+        self.save()
+    }
+
+    /// Clones the repository or fetches the branch, and returns its newest
+    /// commit. The checkout is not moved to it.
+    async fn fetch(
+        &self,
+        git: &Path,
+        repository: &str,
+        branch: &str,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Commit> {
+        validate_ref(branch)?;
+        validate_repository(repository)?;
+        let checkout = self.checkout();
+        if !checkout.join(".git").is_dir() {
+            std::fs::create_dir_all(&self.dir)
+                .with_context(|| format!("creating {}", self.dir.display()))?;
+            if checkout.exists() {
+                anyhow::bail!(
+                    "{} exists but is not a git checkout; move it away and check again",
+                    checkout.display()
+                );
+            }
+            self.step(&format!("cloning {repository}"));
+            let mut command = tokio::process::Command::new(git);
+            command
+                .args(["clone", "--progress", "--branch", branch, "--", repository])
+                .arg(&checkout)
+                .current_dir(&self.dir);
+            self.run(command, cancel.clone(), &ToolPaths::default())
+                .await
+                .context("git clone failed")?;
+        } else {
+            self.step(&format!("fetching {branch} from {repository}"));
+            let mut command = tokio::process::Command::new(git);
+            command
+                .args(["fetch", "--progress", "--", repository, branch])
+                .current_dir(&checkout);
+            self.run(command, cancel.clone(), &ToolPaths::default())
+                .await
+                .context("git fetch failed")?;
+        }
+        let rev = if checkout.join(".git/FETCH_HEAD").is_file() {
+            "FETCH_HEAD"
+        } else {
+            "HEAD"
+        };
+        let mut list = self.commits(git, &format!("-1 {rev}")).await?;
+        list.pop()
+            .with_context(|| format!("{branch} of {repository} has no commits"))
+    }
+
+    /// `git log` of `range` (newest first, at most [`COMMITS_SHOWN`]).
+    async fn commits(&self, git: &Path, range: &str) -> Result<Vec<Commit>> {
+        let output = tokio::process::Command::new(git)
+            .args([
+                "log",
+                &format!("--max-count={COMMITS_SHOWN}"),
+                "--format=%H%x09%h%x09%ct%x09%s",
+            ])
+            .args(range.split_whitespace())
+            .arg("--")
+            .current_dir(self.checkout())
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .context("running git log")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "git log {range}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(parse_log(&String::from_utf8_lossy(&output.stdout)))
+    }
+
+    /// Fetches the branch, moves the checkout to its newest commit (or to
+    /// `commit`), builds Ares and stores the program.
+    pub fn start_build(
+        self: &Arc<Self>,
+        state: crate::state::AppState,
+        commit: Option<String>,
+    ) -> Result<String> {
+        if let Some(commit) = &commit {
+            validate_ref(commit)?;
+        }
+        let (id, cancel) = self.begin("build")?;
+        let this = self.clone();
+        tokio::spawn(async move {
+            let result = this.build(&state, commit, cancel.clone()).await;
+            this.finish(&result, *cancel.borrow());
+            if result.is_ok() {
+                state
+                    .events
+                    .send("builds", serde_json::json!({ "built": true }));
+            }
+        });
+        Ok(id)
+    }
+
+    async fn build(
+        &self,
+        state: &crate::state::AppState,
+        commit: Option<String>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let data = state.store.snapshot();
+        let source = &data.ares.source;
+        let tools = ToolPaths::find().await;
+        let git = tools.require("git")?;
+        let cargo = tools.require("cargo")?;
+        let latest = self
+            .fetch(&git, &source.repository, &source.branch, cancel.clone())
+            .await?;
+        let target = commit.unwrap_or_else(|| latest.hash.clone());
+
+        self.step(&format!("checking out {}", short(&target)));
+        let mut command = tokio::process::Command::new(&git);
+        command
+            .args(["checkout", "--force", "--detach", &target, "--"])
+            .current_dir(self.checkout());
+        self.run(command, cancel.clone(), &tools)
+            .await
+            .context("git checkout failed")?;
+        let head = self
+            .commits(&git, "-1 HEAD")
+            .await?
+            .pop()
+            .context("the checkout has no HEAD commit")?;
+        if let Some(job) = self.inner.lock().unwrap().job.as_mut() {
+            job.commit = Some(head.clone());
+        }
+
+        self.step(&format!(
+            "building Ares {} (cargo build --release; the first build takes a while)",
+            head.id
+        ));
+        let mut command = tokio::process::Command::new(&cargo);
+        command
+            .args(["build", "--release", "--locked", "--bin", "ares"])
+            .args(&source.cargo_args)
+            .current_dir(self.checkout())
+            // Here, whatever the user's own CARGO_TARGET_DIR says: the
+            // program is taken from target/release.
+            .env("CARGO_TARGET_DIR", self.checkout().join("target"))
+            .env("CARGO_TERM_COLOR", "never")
+            .env("CARGO_TERM_PROGRESS_WHEN", "never");
+        for (key, value) in &source.env {
+            command.env(key, value);
+        }
+        self.run(command, cancel.clone(), &tools)
+            .await
+            .context("cargo build failed; the log above has the compiler's message")?;
+
+        self.step("storing the build");
+        let binary = self.built_binary();
+        let record = state
+            .builds
+            .import(
+                &binary.to_string_lossy(),
+                &data.ares.working_dir,
+                &state.store.paths.state_dir,
+            )
+            .await
+            .context("storing the new Ares build")?;
+        if record.label.is_empty() {
+            let _ = state
+                .builds
+                .set_label(&record.id, &format!("{} {}", source.branch, head.id));
+        }
+        // The first build is the one Ares runs; later ones wait for the user
+        // to switch (docs/ares-builds.md §3).
+        let activated = state.builds.active_id().is_none();
+        if activated {
+            state.builds.set_active(&record.id)?;
+        }
+        let saved = crate::builds::saved(&data.configs);
+        state.builds.prune(&saved);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(job) = inner.job.as_mut() {
+                job.build_id = Some(record.id.clone());
+                job.activated = activated;
+                push_line(&mut job.log, format!("stored as {}", record.name()));
+            }
+            let checked = &mut inner.checked;
+            checked.built = Some(head.clone());
+            checked.built_build = Some(record.id.clone());
+            checked.built_at = Some(now_secs());
+            checked.repository = source.repository.clone();
+            checked.branch = source.branch.clone();
+            if checked.latest.is_none() {
+                checked.latest = Some(latest.clone());
+            }
+            let latest_hash = checked.latest.as_ref().map(|c| c.hash.clone());
+            if latest_hash.as_deref() == Some(head.hash.as_str()) {
+                checked.new_commits.clear();
+            } else if let Some(at) = checked.new_commits.iter().position(|c| c.hash == head.hash) {
+                checked.new_commits.truncate(at);
+            }
+        }
+        self.save()
+    }
+
+    /// Runs `command`, its output into the job's log, until it ends or the
+    /// job is cancelled (the whole process group is stopped then).
+    async fn run(
+        &self,
+        mut command: tokio::process::Command,
+        mut cancel: watch::Receiver<bool>,
+        tools: &ToolPaths,
+    ) -> Result<()> {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("PATH", tools.path_var())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .kill_on_drop(true);
+        clean_appimage_env(&mut command);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().context("starting the command")?;
+        let pid = child.id();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let lines = async {
+            let mut out = stdout.map(|s| BufReader::new(s).split(b'\n'));
+            let mut err = stderr.map(|s| BufReader::new(s).split(b'\n'));
+            loop {
+                let next = tokio::select! {
+                    line = async { match out.as_mut() { Some(o) => o.next_segment().await, None => std::future::pending().await } } => (line, true),
+                    line = async { match err.as_mut() { Some(e) => e.next_segment().await, None => std::future::pending().await } } => (line, false),
+                };
+                match next {
+                    (Ok(Some(bytes)), _) => {
+                        // git writes its progress with carriage returns.
+                        let text = String::from_utf8_lossy(&bytes);
+                        if let Some(last) = text.rsplit('\r').find(|s| !s.trim().is_empty()) {
+                            self.line(last.trim_end().to_owned());
+                        }
+                    }
+                    (_, true) => out = None,
+                    (_, false) => err = None,
+                }
+                if out.is_none() && err.is_none() {
+                    break;
+                }
+            }
+        };
+        let cancelled = async {
+            while !*cancel.borrow_and_update() {
+                if cancel.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        tokio::select! {
+            _ = lines => {}
+            _ = cancelled => {
+                stop_group(pid);
+                let _ = child.wait().await;
+                anyhow::bail!("cancelled");
+            }
+        }
+        let status = child.wait().await.context("waiting for the command")?;
+        if !status.success() {
+            anyhow::bail!("exited with {status}");
+        }
+        Ok(())
+    }
+
+    /// The tools the build needs, found or not.
+    pub async fn tools(&self) -> Vec<Tool> {
+        ToolPaths::find().await.report().await
+    }
+}
+
+fn push_line(log: &mut VecDeque<String>, line: String) {
+    if log.len() >= LOG_LINES {
+        log.pop_front();
+    }
+    log.push_back(line);
+}
+
+fn short(hash: &str) -> &str {
+    &hash[..hash.len().min(12)]
+}
+
+#[cfg(unix)]
+fn stop_group(pid: Option<u32>) {
+    if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) {
+        // SAFETY: kill(2) on the process group this command leads; no memory
+        // is shared.
+        unsafe {
+            libc::kill(-pid, libc::SIGTERM);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn stop_group(_pid: Option<u32>) {}
+
+/// An AppImage's runtime variables point into its own mount; the user's
+/// tools must not see them.
+fn clean_appimage_env(command: &mut tokio::process::Command) {
+    if std::env::var_os("APPIMAGE").is_some() {
+        for key in ["APPDIR", "APPIMAGE", "ARGV0", "OWD", "LD_LIBRARY_PATH"] {
+            command.env_remove(key);
+        }
+    }
+}
+
+fn parse_log(text: &str) -> Vec<Commit> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, '\t');
+            let hash = parts.next()?.trim();
+            let id = parts.next()?.trim();
+            let at = parts.next()?.trim().parse().ok()?;
+            let subject = parts.next().unwrap_or("").trim();
+            (!hash.is_empty()).then(|| Commit {
+                id: id.into(),
+                hash: hash.into(),
+                at,
+                subject: subject.into(),
+            })
+        })
+        .collect()
+}
+
+/// A branch, tag or commit: no option-looking or path-escaping names.
+pub fn validate_ref(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
+    if !ok {
+        anyhow::bail!(
+            "'{name}' is not a branch, tag or commit name (letters, digits, '.', '_', '-', '/')"
+        );
+    }
+    Ok(())
+}
+
+/// An https or ssh URL of a git repository, or a local path.
+pub fn validate_repository(url: &str) -> Result<()> {
+    let url = url.trim();
+    let ok = !url.is_empty()
+        && !url.starts_with('-')
+        && !url.chars().any(char::is_whitespace)
+        && (url.starts_with("https://")
+            || url.starts_with("ssh://")
+            || url.starts_with("git@")
+            || url.starts_with('/')
+            || url.starts_with("file://"));
+    if !ok {
+        anyhow::bail!(
+            "'{url}' is not a repository URL; use https://github.com/<owner>/ares, an ssh URL or a local path"
+        );
+    }
+    Ok(())
+}
+
+/// Where each tool is, and the `PATH` the build runs with.
+#[derive(Debug, Default, Clone)]
+struct ToolPaths {
+    found: Vec<(&'static str, Option<PathBuf>)>,
+}
+
+/// Places a desktop launcher's `PATH` often misses.
+fn extra_dirs(tool: &str) -> Vec<PathBuf> {
+    let home = crate::util::home_dir();
+    match tool {
+        "cargo" => vec![home.join(".cargo/bin")],
+        "nvcc" => {
+            let mut dirs = Vec::new();
+            if let Some(cuda) =
+                std::env::var_os("CUDA_PATH").or_else(|| std::env::var_os("CUDA_HOME"))
+            {
+                dirs.push(PathBuf::from(cuda).join("bin"));
+            }
+            dirs.extend(["/opt/cuda/bin", "/usr/local/cuda/bin"].map(PathBuf::from));
+            dirs
+        }
+        "glslc" => vec![home.join(".local/bin"), PathBuf::from("/opt/shaderc/bin")],
+        _ => Vec::new(),
+    }
+}
+
+const TOOLS: [(&str, bool, &str); 4] = [
+    (
+        "git",
+        true,
+        "Fetches the Ares source. Install git with your package manager.",
+    ),
+    (
+        "cargo",
+        true,
+        "Builds Ares. Install Rust with rustup (https://rustup.rs); the Ares repository picks its own toolchain version.",
+    ),
+    (
+        "nvcc",
+        false,
+        "The CUDA 13 toolkit, for NVIDIA cards. Install it with your package manager (for example `cuda`), usually into /opt/cuda or /usr/local/cuda.",
+    ),
+    (
+        "glslc",
+        false,
+        "Compiles the Vulkan shaders (for AMD and Intel cards). Install shaderc with your package manager.",
+    ),
+];
+
+impl ToolPaths {
+    async fn find() -> Self {
+        let found = TOOLS
+            .iter()
+            .map(|(name, _, _)| {
+                let path = crate::util::which(name).or_else(|| {
+                    extra_dirs(name)
+                        .into_iter()
+                        .map(|dir| dir.join(name))
+                        .find(|p| crate::util::is_executable(p))
+                });
+                (*name, path)
+            })
+            .collect();
+        Self { found }
+    }
+
+    fn path(&self, name: &str) -> Option<PathBuf> {
+        self.found
+            .iter()
+            .find(|(n, _)| *n == name)
+            .and_then(|(_, p)| p.clone())
+    }
+
+    fn require(&self, name: &str) -> Result<PathBuf> {
+        self.path(name).with_context(|| {
+            let hint = TOOLS
+                .iter()
+                .find(|(n, _, _)| *n == name)
+                .map(|(_, _, h)| *h)
+                .unwrap_or("");
+            format!("`{name}` was not found. {hint}")
+        })
+    }
+
+    /// The process `PATH` with every found tool's folder after it.
+    fn path_var(&self) -> std::ffi::OsString {
+        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        for (_, path) in &self.found {
+            if let Some(dir) = path.as_ref().and_then(|p| p.parent())
+                && !dirs.iter().any(|d| d == dir)
+            {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+        std::env::join_paths(dirs).unwrap_or_default()
+    }
+
+    async fn report(&self) -> Vec<Tool> {
+        let mut tools = Vec::new();
+        for (name, required, hint) in TOOLS {
+            let path = self.path(name);
+            let version = match &path {
+                Some(path) => tool_version(path, name).await,
+                None => None,
+            };
+            tools.push(Tool {
+                name: name.into(),
+                path: path.map(|p| p.to_string_lossy().into_owned()),
+                version,
+                hint: hint.into(),
+                required,
+            });
+        }
+        tools
+    }
+}
+
+/// The first line of `<tool> --version` (for nvcc, its last line names the
+/// release). Run outside the checkout, so rustup does not install the Ares
+/// toolchain just to answer.
+async fn tool_version(path: &Path, name: &str) -> Option<String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new(path)
+            .arg("--version")
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = if name == "nvcc" {
+        text.lines().find(|l| l.contains("release"))
+    } else {
+        text.lines().next()
+    };
+    line.map(|l| l.trim().to_owned()).filter(|l| !l.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_git_log_lines() {
+        let text = "abc123def\tabc123d\t1700000000\tares-cuda: faster\tstill subject\n\nbad line\n";
+        let list = parse_log(text);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "abc123d");
+        assert_eq!(list[0].at, 1_700_000_000);
+        assert_eq!(list[0].subject, "ares-cuda: faster\tstill subject");
+    }
+
+    #[test]
+    fn refs_and_repositories_are_checked() {
+        assert!(validate_ref("main").is_ok());
+        assert!(validate_ref("release/v1.2").is_ok());
+        assert!(validate_ref("8ec55ba8").is_ok());
+        assert!(validate_ref("--upload-pack=x").is_err());
+        assert!(validate_ref("a..b").is_err());
+        assert!(validate_ref("a b").is_err());
+        assert!(validate_ref("").is_err());
+        assert!(validate_repository("https://github.com/prometheion/ares").is_ok());
+        assert!(validate_repository("git@github.com:prometheion/ares.git").is_ok());
+        assert!(validate_repository("/home/me/ares").is_ok());
+        assert!(validate_repository("--upload-pack=x").is_err());
+        assert!(validate_repository("ext::sh -c x").is_err());
+        assert!(validate_repository("github.com/x").is_err());
+    }
+
+    #[test]
+    fn log_keeps_the_last_lines() {
+        let mut log = VecDeque::new();
+        for i in 0..LOG_LINES + 5 {
+            push_line(&mut log, i.to_string());
+        }
+        assert_eq!(log.len(), LOG_LINES);
+        assert_eq!(log.front().map(String::as_str), Some("5"));
+    }
+}

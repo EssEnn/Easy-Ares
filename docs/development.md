@@ -5,6 +5,9 @@
 - Linux (Easy-Ares itself has no CUDA build dependency)
 - Rust stable; `rust-toolchain.toml` pins the channel
 - For real inference: an Ares build, CUDA 13+, a supported NVIDIA GPU
+- For the desktop feature (and so for `--all-features`): the WebKitGTK 4.1
+  and GTK 3 development files (`webkit2gtk-4.1` on Arch,
+  `libwebkit2gtk-4.1-dev libgtk-3-dev` on Debian and Ubuntu)
 
 ```sh
 cargo build
@@ -23,6 +26,16 @@ It listens on `127.0.0.1:8080` and stores data under
 ```sh
 EASY_ARES_HOME=/tmp/easy-ares-dev cargo run -- serve
 ```
+
+The desktop app (a window and a tray icon; [desktop.md](desktop.md)):
+
+```sh
+EASY_ARES_HOME=/tmp/easy-ares-dev cargo run --features desktop
+packaging/appimage/build.sh     # dist/Easy-Ares-<version>-<arch>.AppImage; needs appimagetool
+```
+
+A real Ares build from the source needs several GB in the checkout's
+`target/`: give a test instance a data folder on disk, not in a RAM `/tmp`.
 
 ## Test layers
 

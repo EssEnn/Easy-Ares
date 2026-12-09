@@ -69,7 +69,10 @@ Confirmed by the owner (2026-11-29):
 
 ## 4. Non-goals
 
-- Building Ares. Easy-Ares never compiles, downloads or updates Ares.
+- Building Ares behind the user's back. Since the desktop app
+  ([desktop.md](desktop.md)) Easy-Ares fetches and builds Ares from its
+  repository, but only when the user asks, and a new build is stored, not
+  switched to (unless no build is stored yet).
 - Linking Ares crates (`AGENTS.md` rule 4 still holds).
 - Running two Ares builds at once. One process, one build, one preset.
 - Guessing semantic changes. `--help` says that a flag exists and what its
