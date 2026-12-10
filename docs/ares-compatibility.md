@@ -71,6 +71,14 @@ Ares has no release. Treat this as a snapshot, not a version guarantee.
      which arrive whatever the model is doing; how far a prompt read has got
      is estimated from the time since it started. Upstream ask: answer
      `/metrics` during a step.
+   - A call that only counts tokens (`/tokenize` with messages,
+     `/v1/messages/count_tokens`, `/v1/chat/completions/input_tokens`,
+     `/v1/responses/input_tokens`) is prepared as a chat request and logged
+     `request … taken` with an id of its own, then answered with no
+     `started` or `finished` line (8ec55ba). Ares reports no queue length,
+     so Easy-Ares matches these lines to the counting calls it makes or
+     passes on (`src/requests.rs`). Upstream ask: log them as counts, or
+     not as taken.
    - Ares gives an unloaded model's VRAM back with a delay at times (8 GiB
      after about a minute, Flash-Next on 192928b), and refuses the next load
      meanwhile (503 `model_load_failed`, "the devices hold about 0 tokens").

@@ -833,8 +833,10 @@ function computerHtml(stats) {
   </section>`;
 }
 
-// Averages over the last ten finished requests, from Ares' log.
-function lastRequestsHtml(requests) {
+// Averages over the last ten finished requests, from Ares' log. While a test
+// run or tuning job runs (`testing` is "test run" or "tuning job"), the
+// requests are its own, from its Ares.
+function lastRequestsHtml(requests, testing) {
   const finished = (requests?.recent || []).filter((r) => r.status === 'done' || r.status === 'failed').slice(0, 10);
   const done = finished.filter((r) => r.status === 'done');
   const failed = finished.length - done.length;
@@ -860,13 +862,13 @@ function lastRequestsHtml(requests) {
       <span class="muted small">On average ${promptTokens != null ? `${Math.round(promptTokens).toLocaleString()} prompt tokens` : '— prompt tokens'} and ${generated != null ? `${Math.round(generated).toLocaleString()} tokens written` : '— tokens written'} a request.</span>`
     : '<p class="muted small">No finished requests since Easy-Ares started.</p>';
   return `<div class="card">
-    <div class="card-head"><h2>Last ${finished.length === 1 ? 'request' : `${finished.length || 10} requests`}</h2><span class="muted small">averages, from Ares' log</span></div>
+    <div class="card-head"><h2>Last ${finished.length === 1 ? 'request' : `${finished.length || 10} requests`}</h2><span class="muted small">${esc(testing ? `averages of the ${testing}'s test requests` : "averages, from Ares' log")}</span></div>
     ${body}
   </div>`;
 }
 
 // The newest requests, from Ares' log: counts and timings, never text.
-function recentRequestsHtml(requests) {
+function recentRequestsHtml(requests, testing) {
   if (!requests) return '';
   const list = requests.recent || [];
   const secs = (ms) => (ms == null ? '—' : ms < 10000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms / 1000)} s`);
@@ -889,7 +891,7 @@ function recentRequestsHtml(requests) {
     </tr>`;
   }).join('');
   return `<div class="card">
-    <div class="card-head"><h2>Recent requests</h2><span class="muted small">${esc(open)} · from Ares' log, counts and timings only</span></div>
+    <div class="card-head"><h2>${testing ? `Recent test requests` : 'Recent requests'}</h2><span class="muted small">${esc(open)} · ${esc(testing ? `the ${testing}'s, from its Ares' log` : "from Ares' log")}, counts and timings only</span></div>
     <div class="table-wrap"><table>
       <thead><tr><th>Taken</th><th>Model</th><th>Result</th><th class="right">Prompt tokens</th><th class="right">First token</th><th class="right">Writing tok/s</th><th class="right">Generated</th><th class="right">Drafts</th></tr></thead>
       <tbody>${rows || '<tr><td colspan="8" class="empty">No requests since Easy-Ares started.</td></tr>'}</tbody>
@@ -906,7 +908,10 @@ function overviewParts() {
   const models = stats.models || [];
   const served = servedModel(stats);
   return {
-    banner: stats.pending ? `<div class="banner warn">There are configuration changes not applied to Ares. <button class="primary" id="apply-pending">Apply &amp; restart</button></div>` : '',
+    banner: [
+      stats.testing ? `<div class="banner">A ${esc(stats.testing)} is running on its own Ares. Clients get 503 until it ends; the requests below are its test requests, not theirs.</div>` : '',
+      stats.pending ? `<div class="banner warn">There are configuration changes not applied to Ares. <button class="primary" id="apply-pending">Apply &amp; restart</button></div>` : '',
+    ].join(''),
     serving: nowServingHtml(served?.id || stats.active_config, process, served, stats),
     live: `
       ${speedTilesHtml(models, served, stats)}
@@ -933,8 +938,8 @@ function overviewParts() {
         </div>
       </div>
 
-      ${lastRequestsHtml(stats.requests)}
-      ${recentRequestsHtml(stats.requests)}
+      ${lastRequestsHtml(stats.requests, stats.testing)}
+      ${recentRequestsHtml(stats.requests, stats.testing)}
       ${(stats.warnings || []).length ? `<div class="card warnings">${stats.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}`,
   };
 }

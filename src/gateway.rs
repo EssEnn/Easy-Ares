@@ -278,8 +278,10 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
     );
 
     let guard = ActiveGuard::new(state.active_requests.clone());
+    let counts = counts_only(target.split('?').next().unwrap_or_default(), &bytes);
     let mut waits = ROOM_RETRY_WAITS.iter();
     let response = loop {
+        let _count = counts.then(|| state.stats.requests.count_call());
         let response = match client
             .http
             .request(method.clone(), &url)
@@ -378,6 +380,21 @@ fn public_route(method: &Method, path: &str) -> bool {
         || matches!(path, "/tokenize" | "/detokenize")
         // OPTIONS is a browser's preflight for a request with a key.
         || (path == "/props" && matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS))
+}
+
+/// Whether a request only counts tokens. Ares logs these as taken and
+/// answers without starting them, so the request log is told
+/// (`Requests::count_call`). `/tokenize` is prepared as a chat request, and
+/// logged, only with messages.
+fn counts_only(path: &str, body: &[u8]) -> bool {
+    match path {
+        "/v1/messages/count_tokens"
+        | "/v1/chat/completions/input_tokens"
+        | "/v1/responses/input_tokens" => true,
+        "/tokenize" => serde_json::from_slice::<serde_json::Value>(body)
+            .is_ok_and(|v| v.get("messages").is_some()),
+        _ => false,
+    }
 }
 
 /// Whether a request is a browser's CORS preflight.
@@ -503,6 +520,18 @@ impl Drop for ActiveGuard {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+
+    #[test]
+    fn token_counts_are_told_apart() {
+        assert!(counts_only("/v1/messages/count_tokens", b"{}"));
+        assert!(counts_only("/v1/chat/completions/input_tokens", b"{}"));
+        assert!(counts_only("/v1/responses/input_tokens", b"{}"));
+        assert!(counts_only("/tokenize", br#"{"messages":[]}"#));
+        // A text is tokenized without a chat request's preparation: no line.
+        assert!(!counts_only("/tokenize", br#"{"content":"hi"}"#));
+        assert!(!counts_only("/v1/chat/completions", b"{}"));
+        assert!(!counts_only("/v1/messages", b"{}"));
+    }
 
     #[test]
     fn only_the_api_passes_to_ares() {

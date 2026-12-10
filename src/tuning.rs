@@ -907,7 +907,9 @@ impl TestAres {
                 .await;
             });
         }
-        let client = AresClient::from_settings(&data).at(&address);
+        let client = AresClient::from_settings(&data)
+            .at(&address)
+            .with_requests(requests.clone());
         let purpose = if state.tests.running().is_some() {
             "test run"
         } else {

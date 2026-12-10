@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -12,6 +13,12 @@ use serde_json::Value;
 const KEPT: usize = 100;
 /// A request with no line for this long is no longer counted as open.
 const STALE_SECS: u64 = 3600;
+/// How long after a count-only call is answered its "taken" line may still
+/// arrive: Ares writes it before it answers, but the line is read from a
+/// pipe.
+const COUNT_GRACE: Duration = Duration::from_secs(2);
+/// Count-only requests remembered, in case Ares logs more about one.
+const COUNTED_KEPT: usize = 64;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Request {
@@ -52,6 +59,41 @@ impl Request {
 #[derive(Debug, Default)]
 pub struct Requests {
     list: Mutex<VecDeque<Request>>,
+    counting: Mutex<Counting>,
+}
+
+/// Ares logs "request … taken" for calls that only count tokens
+/// (`/tokenize` with messages, `/v1/messages/count_tokens`, the
+/// `input_tokens` routes), then answers them without starting or finishing
+/// anything. Left alone, each would wait in the list for an hour. Ares
+/// reports no queue to check against and does not admit requests in order,
+/// so the calls Easy-Ares makes or passes on are matched to their lines
+/// instead: a "taken" line that comes while one is open belongs to it.
+#[derive(Debug, Default)]
+struct Counting {
+    next: u64,
+    /// Open calls and calls answered less than `COUNT_GRACE` ago whose line
+    /// has not come: serial and when the call was answered.
+    calls: Vec<(u64, Option<Instant>)>,
+    /// Requests matched to a call, newest last. A wrong match (a real
+    /// request taken in the same moment) comes back to the list with its
+    /// next line.
+    counted: VecDeque<Request>,
+}
+
+/// One count-only call to Ares, open until dropped.
+pub struct CountCall {
+    requests: Arc<Requests>,
+    serial: u64,
+}
+
+impl Drop for CountCall {
+    fn drop(&mut self) {
+        let mut counting = self.requests.counting.lock().unwrap();
+        if let Some(call) = counting.calls.iter_mut().find(|c| c.0 == self.serial) {
+            call.1 = Some(Instant::now());
+        }
+    }
 }
 
 /// What the Overview shows: the newest requests first and what is open.
@@ -91,6 +133,50 @@ impl Requests {
         requests
     }
 
+    /// Marks a count-only call to this Ares as open until the guard is
+    /// dropped, so that its "taken" line is not listed as a request.
+    pub fn count_call(self: &Arc<Self>) -> CountCall {
+        let mut counting = self.counting.lock().unwrap();
+        counting.next += 1;
+        let serial = counting.next;
+        counting.calls.push((serial, None));
+        CountCall {
+            requests: self.clone(),
+            serial,
+        }
+    }
+
+    /// Whether a "taken" line just read belongs to a count-only call: the
+    /// oldest open one is matched.
+    fn claim_count_call(&self) -> bool {
+        let now = Instant::now();
+        let mut counting = self.counting.lock().unwrap();
+        counting
+            .calls
+            .retain(|(_, answered)| answered.is_none_or(|t| now.duration_since(t) < COUNT_GRACE));
+        if counting.calls.is_empty() {
+            return false;
+        }
+        counting.calls.remove(0);
+        true
+    }
+
+    /// The listed request `id`, or one matched to a count-only call that
+    /// Ares logs more about, put back in the list: the match was wrong.
+    fn listed(&self, list: &mut VecDeque<Request>, id: &str) -> Option<usize> {
+        if let Some(index) = list.iter().rposition(|r| r.id == id) {
+            return Some(index);
+        }
+        let mut counting = self.counting.lock().unwrap();
+        let index = counting.counted.iter().position(|r| r.id == id)?;
+        let request = counting.counted.remove(index)?;
+        list.push_back(request);
+        while list.len() > KEPT {
+            list.pop_front();
+        }
+        Some(list.len() - 1)
+    }
+
     /// Reads one log line, json or text, logged at `at` (seconds).
     pub fn observe(&self, line: &str, at: u64) {
         if !line.contains("request ") && !line.contains(" /v1/") {
@@ -127,7 +213,7 @@ impl Requests {
                 .find_map(|p| p.strip_prefix("model "))
                 .unwrap_or_default()
                 .to_owned();
-            list.push_back(Request {
+            let request = Request {
                 id: id.to_owned(),
                 model,
                 kind,
@@ -135,15 +221,25 @@ impl Requests {
                 taken_at: at,
                 last_seen: at,
                 ..Request::default()
-            });
+            };
+            if self.claim_count_call() {
+                let mut counting = self.counting.lock().unwrap();
+                counting.counted.push_back(request);
+                while counting.counted.len() > COUNTED_KEPT {
+                    counting.counted.pop_front();
+                }
+                return;
+            }
+            list.push_back(request);
             while list.len() > KEPT {
                 list.pop_front();
             }
             return;
         }
-        let Some(request) = list.iter_mut().rev().find(|r| r.id == id) else {
+        let Some(index) = self.listed(&mut list, id) else {
             return;
         };
+        let request = &mut list[index];
         request.last_seen = at;
         if let Some(started) = what.strip_prefix("started after ") {
             request.status = "running".into();
@@ -182,7 +278,8 @@ impl Requests {
         let known = refusal
             .request
             .as_deref()
-            .and_then(|id| list.iter_mut().rev().find(|r| r.id == id));
+            .and_then(|id| self.listed(&mut list, id));
+        let known = known.map(|index| &mut list[index]);
         let finish = format!("{} {}", refusal.status, refusal.code);
         match known {
             Some(request) => {
@@ -393,5 +490,60 @@ mod tests {
         assert_eq!(requests.summary(10, 200).waiting, 1);
         assert_eq!(requests.summary(10, 150 + STALE_SECS).running, 0);
         assert_eq!(requests.summary(10, 200 + STALE_SECS).waiting, 0);
+    }
+
+    #[test]
+    fn a_count_only_call_is_not_listed_as_waiting() {
+        // Ares 8ec55ba's `/tokenize` with messages logs a "taken" line and
+        // nothing more (2026-12-10).
+        let requests = Arc::new(Requests::default());
+        let taken = |id: &str| line(&format!("request {id} taken: chat, model x"));
+        {
+            let _call = requests.count_call();
+            requests.observe(&taken("c1"), 100);
+        }
+        // Answered, its line read just after.
+        let call = requests.count_call();
+        drop(call);
+        requests.observe(&taken("c2"), 100);
+        let s = requests.summary(10, 100);
+        assert_eq!((s.waiting, s.recent.len()), (0, 0));
+
+        // With no call open, a "taken" line is a request that waits.
+        requests.observe(&taken("r1"), 101);
+        assert_eq!(requests.summary(10, 101).waiting, 1);
+
+        // A call answered longer ago than the grace claims nothing.
+        let call = requests.count_call();
+        drop(call);
+        for c in requests.counting.lock().unwrap().calls.iter_mut() {
+            c.1 = Instant::now().checked_sub(COUNT_GRACE * 2);
+        }
+        requests.observe(&taken("r2"), 102);
+        assert_eq!(requests.summary(10, 102).waiting, 2);
+
+        // A real request taken while a call was open is matched wrongly,
+        // and comes back with its next line.
+        {
+            let _call = requests.count_call();
+            requests.observe(&taken("r3"), 103);
+        }
+        assert_eq!(requests.summary(10, 103).waiting, 2);
+        requests.observe(
+            &line("request r3 started after 2 s: prompt of 20 tokens, 0 from the cache, 20 to compute"),
+            105,
+        );
+        let s = requests.summary(10, 105);
+        assert_eq!((s.waiting, s.running), (2, 1));
+        assert_eq!(s.recent[0].request.id, "r3");
+        assert!(
+            requests
+                .counting
+                .lock()
+                .unwrap()
+                .counted
+                .iter()
+                .all(|r| r.id != "r3")
+        );
     }
 }

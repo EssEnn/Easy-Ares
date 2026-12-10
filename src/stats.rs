@@ -130,6 +130,8 @@ pub struct Stats {
     latest: Arc<RwLock<Option<Snapshot>>>,
     history: Arc<RwLock<VecDeque<HistoryPoint>>>,
     side: Arc<RwLock<Option<SideAres>>>,
+    /// The requests of the Ares Easy-Ares supervises, from its log.
+    pub requests: Arc<crate::requests::Requests>,
 }
 
 /// An Ares started for a test run or tuning job, on a port of its own. While
@@ -152,11 +154,12 @@ impl Stats {
             latest: Arc::new(RwLock::new(None)),
             history: Arc::new(RwLock::new(VecDeque::new())),
             side: Arc::new(RwLock::new(None)),
+            requests: crate::requests::Requests::spawn(supervisor.subscribe_logs()),
         };
         let latest = stats.latest.clone();
         let history = stats.history.clone();
         let side_ares = stats.side.clone();
-        let requests = crate::requests::Requests::spawn(supervisor.subscribe_logs());
+        let requests = stats.requests.clone();
         tokio::spawn(async move {
             let mut previous: HashMap<String, Prev> = HashMap::new();
             let mut idle = crate::idle::IdleWatch::default();

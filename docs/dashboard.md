@@ -94,6 +94,10 @@ finished (`stop`, `length`, …), its prompt tokens and how many came from the
 prompt cache, the time to its first token (its wait plus reading what was not
 cached), writing speed, tokens generated (and how many were thinking) and
 drafts accepted. A request Ares refused or that failed is listed as **failed** with its HTTP status and Ares' reason, such as `503 model_load_failed` when the model could not be loaded. Ares logs only counts and timings here, never the text.
+Token counts (a client's `count_tokens`, `/tokenize`) are not listed.
+While a test run or tuning job runs, a banner says so: clients get 503 until
+it ends, and both request cards show the job's own test requests (**Recent
+test requests**).
 
 The **1 min / 5 min / 30 min** switch beside the title sets how much history
 the charts show. The default comes from **Settings → Appearance → Chart

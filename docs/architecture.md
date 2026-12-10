@@ -312,6 +312,15 @@ The same loop feeds three more parts:
   log keeps the last 100 requests from the lines Ares writes for each one
   (taken, started, eval times, finished, refusals): counts and timings,
   never text. The snapshot carries the newest 12 and the open count.
+  Ares also logs "taken" for calls that only count tokens (`/tokenize`
+  with messages, `/v1/messages/count_tokens`, the `input_tokens` routes)
+  and then nothing more. It reports no queue and does not admit requests
+  in order, so Easy-Ares matches these lines to the counting calls it
+  makes or passes on (`Requests::count_call`, from the gateway and the
+  tuning client): a "taken" line read while one is open, or up to 2 s after
+  it was answered, is left out of the list. A real request matched wrongly
+  comes back with its next line. While a test run or tuning job runs, the
+  snapshot carries that Ares' requests instead, and the Overview says so.
 
 ### Moved model files (`src/relocate.rs`)
 

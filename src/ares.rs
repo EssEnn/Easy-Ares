@@ -13,6 +13,9 @@ pub struct AresClient {
     pub http: reqwest::Client,
     pub base: String,
     pub api_key: Option<String>,
+    /// The log of this Ares' requests, told of the token counts this client
+    /// asks for (`Requests::count_call`).
+    pub requests: Option<std::sync::Arc<crate::requests::Requests>>,
 }
 
 impl AresClient {
@@ -30,7 +33,14 @@ impl AresClient {
             // Ares takes any of the keys of Settings, which may be several
             // separated by commas; one is enough for Easy-Ares' requests.
             api_key: crate::preset::api_keys(data).into_iter().next(),
+            requests: None,
         }
+    }
+
+    /// The same client, telling `requests` of the token counts it asks for.
+    pub fn with_requests(mut self, requests: std::sync::Arc<crate::requests::Requests>) -> Self {
+        self.requests = Some(requests);
+        self
     }
 
     pub fn base(&self) -> &str {
@@ -179,6 +189,7 @@ impl AresClient {
     /// How many tokens a one-message chat prompt is for `model`, with its
     /// chat template (Ares' `/tokenize` with `messages`).
     pub async fn count_prompt_tokens(&self, model: &str, prompt: &str) -> Result<u64> {
+        let _call = self.requests.as_ref().map(|r| r.count_call());
         let response = self
             .post("/tokenize")
             .json(&serde_json::json!({
@@ -208,6 +219,7 @@ impl AresClient {
             http: self.http.clone(),
             base: format!("http://{address}"),
             api_key: self.api_key.clone(),
+            requests: None,
         }
     }
 
