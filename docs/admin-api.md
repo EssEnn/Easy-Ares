@@ -350,7 +350,10 @@ Returns `server`, `ui`, `ares` and `models` sections. Secrets are masked.
 Accepts the full sections. `admin_token` and `api_key` may be `null` to keep the
 stored value; an `admin_token` of only spaces keeps it too. A new admin token
 needs at least 16 characters and no spaces (400 otherwise). `api_key` is one
-key or several separated by commas, none with a space. `tuning` (`heat_guard`, `max_gpu_temp`
+key or several separated by commas, none with a space (Ares refuses one; a
+stored key with a space, saved before this was checked, does not stop other
+settings from saving, but Ares does not start and an apply is refused, with
+a message saying to set a new key). `tuning` (`heat_guard`, `max_gpu_temp`
 from 50 to 100 °C) is optional; left out, it stays as it is. The response includes
 `ares_restart_required`, `easy_ares_restart_required` and, when changed,
 `admin_token`.
@@ -543,7 +546,8 @@ The checks are the ones Ares makes when it loads the model
 Read-only directory listing, folders first, then by name. Returns entries with
 `name`, `path`, `is_dir` and `size` (a link is shown as what it points to),
 plus `parent`, and `truncated`: true when the folder held more than the 4,000
-entries returned. Disabled when `allow_fs_browse = false`.
+entries returned. Of a folder with more than 100,000 entries, only the first
+100,000 are read. Disabled when `allow_fs_browse = false`.
 
 ## Ares lifecycle
 
@@ -616,9 +620,12 @@ Easy-Ares version information.
 - Ares' status code, body and headers are preserved except hop-by-hop headers.
 - `accept-encoding` is forced to `identity`; encoding headers are not forwarded.
 - `/health` is answered by Easy-Ares and reports the upstream state.
-- Only Ares' API passes: `/v1/*`, `/tokenize`, `/detokenize`, `GET /props`.
-  Its control routes (loading, unloading and downloading models, tools,
-  slots, metrics) answer 404 on the public port.
+- Only Ares' API passes: `/v1/*`, `/tokenize`, `/detokenize`, `GET /props`
+  (and `OPTIONS /props`). Its control routes (loading, unloading and
+  downloading models, tools, slots, metrics) answer 404 on the public port,
+  however the path is written: it is checked after dot segments, also
+  percent-encoded ones, are resolved.
+- A CORS preflight needs no API key; the request it is for does.
 
 ## Hardware and recommendations
 

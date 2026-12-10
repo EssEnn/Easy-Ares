@@ -14,7 +14,7 @@
 //! often starts programs without the shell's `PATH`, so the usual places of
 //! each tool are searched too and added to the build's `PATH`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -343,18 +343,28 @@ impl Source {
                 .args(["clone", "--progress", "--branch", branch, "--", repository])
                 .arg(&checkout)
                 .current_dir(&self.dir);
-            self.run(command, cancel.clone(), &ToolPaths::default())
-                .await
-                .context("git clone failed")?;
+            self.run(
+                command,
+                cancel.clone(),
+                &ToolPaths::default(),
+                &BTreeMap::new(),
+            )
+            .await
+            .context("git clone failed")?;
         } else {
             self.step(&format!("fetching {branch} from {repository}"));
             let mut command = tokio::process::Command::new(git);
             command
                 .args(["fetch", "--progress", "--", repository, branch])
                 .current_dir(&checkout);
-            self.run(command, cancel.clone(), &ToolPaths::default())
-                .await
-                .context("git fetch failed")?;
+            self.run(
+                command,
+                cancel.clone(),
+                &ToolPaths::default(),
+                &BTreeMap::new(),
+            )
+            .await
+            .context("git fetch failed")?;
         }
         let rev = if checkout.join(".git/FETCH_HEAD").is_file() {
             "FETCH_HEAD"
@@ -459,7 +469,7 @@ impl Source {
         command
             .args(["checkout", "--force", "--detach", &target, "--"])
             .current_dir(self.checkout());
-        self.run(command, cancel.clone(), &tools)
+        self.run(command, cancel.clone(), &tools, &BTreeMap::new())
             .await
             .context("git checkout failed")?;
         let head = self
@@ -488,11 +498,8 @@ impl Source {
             .env("CARGO_TARGET_DIR", self.checkout().join("target"))
             .env("CARGO_TERM_COLOR", "never")
             .env("CARGO_TERM_PROGRESS_WHEN", "never");
-        for (key, value) in &source.env {
-            command.env(key, value);
-        }
         let made = self
-            .run(command, cancel.clone(), &tools)
+            .run(command, cancel.clone(), &tools, &source.env)
             .await
             .context("cargo build failed; the log above has the compiler's message")?;
         let binary = made
@@ -501,6 +508,9 @@ impl Source {
             .context("cargo built nothing named ares; check the build arguments")?;
 
         self.step("storing the build");
+        // Counted before this build is stored. Not "no active build": that is
+        // also a program just chosen in Settings, which the next start runs.
+        let none_stored = state.builds.list().is_empty();
         let record = state
             .builds
             .import(
@@ -517,7 +527,7 @@ impl Source {
         }
         // The first build is the one Ares runs; later ones wait for the user
         // to switch (docs/ares-builds.md §3).
-        let activated = state.builds.active_id().is_none();
+        let activated = none_stored;
         if activated {
             state.builds.set_active(&record.id)?;
         }
@@ -551,18 +561,23 @@ impl Source {
     /// Runs `command`, its output into the job's log, until it ends or the
     /// job is cancelled (the whole process group is stopped then). Returns
     /// the programs named `ares` that cargo reported making, from its JSON
-    /// messages on stdout; those lines are not logged.
+    /// messages on stdout; those lines are not logged. `env` is the build
+    /// variables of the source settings.
     async fn run(
         &self,
         mut command: tokio::process::Command,
         mut cancel: watch::Receiver<bool>,
         tools: &ToolPaths,
+        env: &BTreeMap<String, String>,
     ) -> Result<Vec<PathBuf>> {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .env("PATH", tools.path_var())
+            .env(
+                "PATH",
+                tools.path_var(env.get("PATH").map(std::ffi::OsStr::new)),
+            )
             .env("GIT_TERMINAL_PROMPT", "0")
             .kill_on_drop(true);
         // ssh asks for a host key or passphrase on the terminal, which nobody
@@ -571,6 +586,12 @@ impl Source {
             command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
         }
         clean_appimage_env(&mut command);
+        // The user's build variables come last, so nothing above undoes them
+        // (an LD_LIBRARY_PATH for CUDA under the AppImage); their PATH comes
+        // first in the one above, before the tools' folders.
+        for (key, value) in env.iter().filter(|(key, _)| *key != "PATH") {
+            command.env(key, value);
+        }
         #[cfg(unix)]
         command.process_group(0);
         let mut child = command.spawn().context("starting the command")?;
@@ -847,9 +868,12 @@ impl ToolPaths {
         })
     }
 
-    /// The process `PATH` with every found tool's folder after it.
-    fn path_var(&self) -> std::ffi::OsString {
-        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+    /// `PATH`, the process's or `first` (the source settings' own), with
+    /// every found tool's folder after it.
+    fn path_var(&self, first: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+        let mut dirs: Vec<PathBuf> = first
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("PATH"))
             .map(|p| std::env::split_paths(&p).collect())
             .unwrap_or_default();
         for (_, path) in &self.found {
@@ -921,6 +945,32 @@ mod tests {
         assert_eq!(list[0].id, "abc123d");
         assert_eq!(list[0].at, 1_700_000_000);
         assert_eq!(list[0].subject, "ares-cuda: faster\tstill subject");
+    }
+
+    #[test]
+    fn a_path_of_the_source_settings_comes_before_the_tools() {
+        let tools = ToolPaths {
+            found: vec![
+                ("cargo", Some(PathBuf::from("/home/u/.cargo/bin/cargo"))),
+                ("nvcc", Some(PathBuf::from("/opt/cuda/bin/nvcc"))),
+                ("git", None),
+            ],
+        };
+        let path = tools.path_var(Some(std::ffi::OsStr::new("/opt/cuda-13/bin:/opt/cuda/bin")));
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(
+            dirs,
+            [
+                PathBuf::from("/opt/cuda-13/bin"),
+                PathBuf::from("/opt/cuda/bin"),
+                PathBuf::from("/home/u/.cargo/bin"),
+            ]
+        );
+        // Without one, the process PATH, with the tools' folders after it.
+        let path = tools.path_var(None);
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert!(dirs.contains(&PathBuf::from("/home/u/.cargo/bin")));
+        assert!(dirs.contains(&PathBuf::from("/opt/cuda/bin")));
     }
 
     #[test]

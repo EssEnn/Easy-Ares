@@ -204,6 +204,13 @@ impl Supervisor {
         // The previous preset goes back on the build it ran on.
         let previous = self.inner.builds.running_id();
 
+        // 0. What no preset can fix (a key Ares refuses, a bad listen address
+        //    or extra argument) is refused while the running Ares still serves:
+        //    the rollback would fail on it the same way.
+        let data = self.inner.store.snapshot();
+        crate::preset::check_api_keys(&data)?;
+        crate::preset::build_args(&data, &paths.preset, crate::preset::active_vram(&data))?;
+
         // 1. Stop first. Nothing has been written yet, so a failed stop leaves
         //    the running Ares and its preset untouched.
         self.stop_locked().await?;
@@ -285,6 +292,19 @@ impl Supervisor {
         self.start_on(self.planned_build()).await
     }
 
+    /// A start that failed before Ares ran: the state and the log say why,
+    /// and nothing waits for an Ares that is not coming.
+    fn start_failed(&self, error: anyhow::Error) -> anyhow::Error {
+        let message = format!("{error:#}");
+        self.set_state(|state| {
+            state.desired = false;
+            state.status = "failed".into();
+            state.last_error = Some(message.clone());
+        });
+        self.append_log("easy-ares", message);
+        error
+    }
+
     async fn start_on(&self, wanted: Option<String>) -> Result<()> {
         if self.state().pid.is_some() {
             return Ok(());
@@ -328,16 +348,7 @@ impl Supervisor {
             .await
         {
             Ok(found) => found,
-            Err(error) => {
-                let message = format!("{error:#}");
-                self.set_state(|state| {
-                    state.desired = false;
-                    state.status = "failed".into();
-                    state.last_error = Some(message.clone());
-                });
-                self.append_log("easy-ares", message);
-                return Err(error);
-            }
+            Err(error) => return Err(self.start_failed(error)),
         };
         let binary_text = binary.to_string_lossy().into_owned();
 
@@ -358,8 +369,13 @@ impl Supervisor {
             state.version = version.clone();
         });
 
-        let args = crate::preset::build_args(&data, &preset, crate::preset::active_vram(&data))?;
-        crate::preset::write_api_key_file(&data, &preset)?;
+        let args =
+            match crate::preset::build_args(&data, &preset, crate::preset::active_vram(&data))
+                .and_then(|args| crate::preset::write_api_key_file(&data, &preset).map(|_| args))
+            {
+                Ok(args) => args,
+                Err(error) => return Err(self.start_failed(error)),
+            };
         // Never start Ares with a flag this build does not take: it would
         // exit at once with "unknown option". When the build cannot be
         // probed, its own start reports the problem.
@@ -371,14 +387,7 @@ impl Supervisor {
         .await
             && let Err(error) = crate::capabilities::check_args(&args, &build)
         {
-            let message = format!("{error:#}");
-            self.set_state(|state| {
-                state.desired = false;
-                state.status = "failed".into();
-                state.last_error = Some(message.clone());
-            });
-            self.append_log("easy-ares", message);
-            return Err(error);
+            return Err(self.start_failed(error));
         }
         self.append_log(
             "easy-ares",
@@ -386,7 +395,10 @@ impl Supervisor {
         );
 
         let mut command = ares_command(&binary, &args, &data);
-        let mut child = command.spawn().context("spawning Ares")?;
+        let mut child = match command.spawn().context("spawning Ares") {
+            Ok(child) => child,
+            Err(error) => return Err(self.start_failed(error)),
+        };
         let pid = child.id();
         self.inner.builds.run_started(&build_id);
         self.inner

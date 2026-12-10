@@ -208,12 +208,15 @@ pub async fn health(State(state): State<AppState>) -> Response {
 }
 
 async fn proxy(State(state): State<AppState>, request: Request) -> Response {
-    let path = request.uri().path().to_owned();
-    if !public_route(request.method(), &path) {
+    let Some(target) = forwarded_target(request.method(), request.uri()) else {
         return openai_error(StatusCode::NOT_FOUND, "not_found", "unknown route");
-    }
+    };
     let headers = request.headers().clone();
-    if let Some(error) = api_key_error(&state, &headers) {
+    // A browser sends a CORS preflight without credentials, whatever the
+    // request it asks about carries; Ares answers it and runs nothing.
+    if !is_preflight(request.method(), &headers)
+        && let Some(error) = api_key_error(&state, &headers)
+    {
         return error;
     }
     if state.tuning.busy() {
@@ -242,12 +245,7 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
             );
         }
     };
-    let path_and_query = parts
-        .uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/");
-    let url = format!("{upstream_base}{path_and_query}");
+    let url = format!("{upstream_base}{target}");
     let method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
         Ok(method) => method,
         Err(_) => return openai_error(StatusCode::BAD_REQUEST, "bad_method", "invalid method"),
@@ -378,7 +376,35 @@ fn public_route(method: &Method, path: &str) -> bool {
     }
     path.starts_with("/v1/")
         || matches!(path, "/tokenize" | "/detokenize")
-        || (path == "/props" && matches!(*method, Method::GET | Method::HEAD))
+        // OPTIONS is a browser's preflight for a request with a key.
+        || (path == "/props" && matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS))
+}
+
+/// Whether a request is a browser's CORS preflight.
+fn is_preflight(method: &Method, headers: &HeaderMap) -> bool {
+    *method == Method::OPTIONS
+        && headers.contains_key(axum::http::header::ORIGIN)
+        && headers.contains_key(axum::http::header::ACCESS_CONTROL_REQUEST_METHOD)
+}
+
+/// The path and query Ares is sent for a request on a public route, or
+/// `None`. The URL parser that sends the request resolves dot segments,
+/// percent-encoded ones (`%2e%2e`) too, and reads `\` as `/`: the route is
+/// checked on its result, which is what Ares receives, and on the path as
+/// written, and the request goes to Ares in the parsed form.
+fn forwarded_target(method: &Method, uri: &axum::http::Uri) -> Option<String> {
+    if !public_route(method, uri.path()) {
+        return None;
+    }
+    let path_and_query = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let parsed = reqwest::Url::parse(&format!("http://ares{path_and_query}")).ok()?;
+    if !public_route(method, parsed.path()) {
+        return None;
+    }
+    Some(match parsed.query() {
+        Some(query) => format!("{}?{query}", parsed.path()),
+        None => parsed.path().to_owned(),
+    })
 }
 
 /// Seconds to wait before each retry of a request Ares refused for want of
@@ -507,6 +533,45 @@ mod retry_tests {
         ] {
             assert!(!public_route(&method, path), "{method} {path}");
         }
+        assert!(public_route(&Method::OPTIONS, "/props"));
+    }
+
+    #[test]
+    fn a_route_is_checked_as_ares_receives_it() {
+        let target = |method: Method, uri: &str| {
+            let uri: axum::http::Uri = uri.parse().unwrap();
+            forwarded_target(&method, &uri)
+        };
+        // Encoded dot segments and backslashes, which the URL parser
+        // resolves on the way to Ares.
+        for uri in [
+            "/v1/%2e%2e/models/unload",
+            "/v1/%2E%2E/models/unload",
+            "/v1/.%2e/models/unload",
+            "/v1/%2e./models/load",
+            "/v1/chat/%2e%2e/%2e%2e/metrics",
+            "/v1/%2e/%2e%2e/tools",
+        ] {
+            assert_eq!(target(Method::POST, uri), None, "{uri}");
+        }
+        assert_eq!(
+            target(Method::POST, "/v1/chat/completions?stream=1"),
+            Some("/v1/chat/completions?stream=1".to_owned())
+        );
+        // A dot segment that stays inside the API reaches Ares resolved.
+        assert_eq!(
+            target(Method::POST, "/v1/models/%2e%2e/chat/completions"),
+            Some("/v1/chat/completions".to_owned())
+        );
+        let mut preflight = HeaderMap::new();
+        preflight.insert("origin", HeaderValue::from_static("http://ui.test"));
+        assert!(!is_preflight(&Method::OPTIONS, &preflight));
+        preflight.insert(
+            "access-control-request-method",
+            HeaderValue::from_static("GET"),
+        );
+        assert!(is_preflight(&Method::OPTIONS, &preflight));
+        assert!(!is_preflight(&Method::GET, &preflight));
     }
 
     #[test]

@@ -723,6 +723,7 @@ dependencies = [
  "directories",
  "fs2",
  "futures-util",
+ "gtk",
  "ksni",
  "libc",
  "png",

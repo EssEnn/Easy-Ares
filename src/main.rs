@@ -193,6 +193,13 @@ async fn run(cli: Cli, command: Command, paths: Paths) -> Result<()> {
             let exe = std::env::current_exe()
                 .and_then(|p| p.canonicalize())
                 .context("finding this program's path")?;
+            let env_path = |key: &str| {
+                std::env::var_os(key)
+                    .map(std::path::PathBuf::from)
+                    .and_then(|path| path.canonicalize().ok())
+            };
+            let exe =
+                easy_ares::service::unit_program(exe, env_path("APPDIR"), env_path("APPIMAGE"));
             let stop = if paths.config_file.exists() {
                 Store::read_unlocked(&paths)?.ares.graceful_stop_seconds
             } else {

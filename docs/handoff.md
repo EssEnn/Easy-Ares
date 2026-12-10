@@ -58,7 +58,8 @@ Needs a recent Rust toolchain (the development machine has 1.100) on Linux.
 Running Ares needs an NVIDIA RTX 30/40 GPU and an Ares binary built from its
 repository: Easy-Ares builds it on request (Settings → Ares from GitHub,
 `src/source.rs`), or uses one built by hand. The desktop app (window, tray,
-AppImage) is on the `desktop` branch; see [desktop.md](desktop.md).
+AppImage) is built with the `desktop` feature
+(`cargo build --release --features desktop`); see [desktop.md](desktop.md).
 
 ```sh
 cargo build --release

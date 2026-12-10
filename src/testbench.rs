@@ -585,6 +585,7 @@ pub struct TestBench {
 impl TestBench {
     pub fn open(state_dir: &Path) -> Self {
         let dir = state_dir.join("tests");
+        crate::tuning::remove_left_keys(&dir);
         let mut runs = BTreeMap::new();
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {

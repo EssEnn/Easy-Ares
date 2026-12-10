@@ -38,9 +38,9 @@ easy-ares (no command, in a desktop session)
 
 | Command | What runs |
 |---|---|
-| `easy-ares` in a desktop session (`DISPLAY` or `WAYLAND_DISPLAY` set), desktop build | the desktop app |
-| `easy-ares` without a desktop session, or a build without the `desktop` feature | `serve` |
-| `easy-ares desktop` | the desktop app |
+| `easy-ares` in a desktop session (`DISPLAY` or `WAYLAND_DISPLAY` set, and GTK opens it), desktop build | the desktop app |
+| `easy-ares` without a desktop session (also a `DISPLAY` that nothing answers, as a tmux or ssh shell can keep), or a build without the `desktop` feature | `serve` |
+| `easy-ares desktop` | the desktop app; without a display it says so and exits |
 | `easy-ares serve` | headless, as before (systemd, servers) |
 
 ### Window and tray
@@ -129,6 +129,10 @@ cargo_args = []          # more cargo build arguments, e.g. ["--features", "x"]
 # CUDA_PATH = "/opt/cuda"
 ```
 
+The build variables are set last, after Easy-Ares' own (also under the
+AppImage, whose `LD_LIBRARY_PATH` is otherwise dropped). A `PATH` there comes
+first, before the folders where Easy-Ares found the tools.
+
 Branch names are limited to letters, digits, `.`, `_`, `-` and `/` and may
 not start with `-`; a commit to build is a hash (4 to 64 hex digits), since
 a branch name would name the checkout's own stale branch. Repositories must
@@ -163,6 +167,11 @@ The AppImage links the system's WebKitGTK and GTK instead of carrying them
 patching), so the machine needs `webkit2gtk-4.1`, which desktop
 distributions ship. It runs on systems with a glibc at least as new as the
 one it was built on; build it on the oldest system to support.
+
+The launcher runs `easy-ares desktop`. `<AppImage> systemd-unit` writes a
+unit that starts the `.AppImage` file itself (`$APPIMAGE`), not the program
+in its mount, which goes away when the AppImage exits; move the AppImage
+first if it is to live elsewhere.
 
 ## Next
 

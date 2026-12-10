@@ -207,10 +207,16 @@ failure does not fail the operation but is appended to its message.
 ### Gateway (`src/gateway.rs`)
 
 - Owns `GET /v1/models` and `GET /v1/models/{id}`.
-- Proxies Ares' API: `/v1/*`, `/tokenize`, `/detokenize` and `GET /props`.
-  Every other path is answered 404: Ares' control routes (`/models/load`,
-  `/models/unload`, `/models`, `/tools`, `/slots`, `/metrics`) are Easy-Ares'
-  alone, so an API client cannot change what it runs.
+- Proxies Ares' API: `/v1/*`, `/tokenize`, `/detokenize` and `GET /props`
+  (and its CORS preflight). Every other path is answered 404: Ares' control
+  routes (`/models/load`, `/models/unload`, `/models`, `/tools`, `/slots`,
+  `/metrics`) are Easy-Ares' alone, so an API client cannot change what it
+  runs. The path is checked as Ares will receive it, after dot segments
+  (also percent-encoded ones such as `%2e%2e`) and backslashes are resolved,
+  and the request is sent to Ares in that form.
+- A CORS preflight (`OPTIONS` with `Origin` and
+  `Access-Control-Request-Method`) passes without an API key: browsers send
+  none with it. Ares answers it from `cors_origins`.
 - Buffers a request body up to 64 MiB (Ares' limit) so it can enforce auth and
   instrument the request. Response bodies are streamed without buffering.
 - Strips hop-by-hop headers, credentials and `accept-encoding`; injects the

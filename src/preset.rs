@@ -204,6 +204,22 @@ pub fn api_key_file(preset_path: &Path) -> std::path::PathBuf {
     preset_path.with_file_name("ares-api-keys")
 }
 
+/// Whether Ares takes the keys of Settings: it refuses a key with a space,
+/// in its key file as on its command line, and does not start. A key saved
+/// before Easy-Ares checked this is reported here, before Ares is stopped.
+pub fn check_api_keys(data: &FileData) -> Result<()> {
+    if api_keys(data)
+        .iter()
+        .any(|key| key.contains(char::is_whitespace))
+    {
+        anyhow::bail!(
+            "the API key in Settings → Easy-Ares address and access has a space, which Ares \
+             refuses: set a key without spaces (separate several keys with commas)"
+        );
+    }
+    Ok(())
+}
+
 /// Writes the keys, one per line as Ares reads them, readable by this user
 /// only, or removes the file when there are none. Call before starting Ares
 /// with `build_args` for the same preset path.
@@ -211,21 +227,26 @@ pub fn write_api_key_file(data: &FileData, preset_path: &Path) -> Result<()> {
     let path = api_key_file(preset_path);
     let keys = api_keys(data);
     if keys.is_empty() {
-        return match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                Err(anyhow::Error::new(error)
-                    .context(format!("removing the API key file {}", path.display())))
-            }
-            _ => Ok(()),
-        };
+        return remove_api_key_file(preset_path);
     }
-    if keys.iter().any(|key| key.contains(char::is_whitespace)) {
-        anyhow::bail!("an API key must not contain spaces; separate several keys with commas");
-    }
+    check_api_keys(data)?;
     let mut text = keys.join("\n");
     text.push('\n');
     crate::util::atomic_write_private(&path, text.as_bytes())
         .map_err(|e| anyhow::Error::new(e).context(format!("writing {}", path.display())))
+}
+
+/// Removes the key file of an Ares started with `preset_path`, once it has
+/// read it or when there are no keys, so no copy of the keys is left behind.
+pub fn remove_api_key_file(preset_path: &Path) -> Result<()> {
+    let path = api_key_file(preset_path);
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(anyhow::Error::new(error)
+                .context(format!("removing the API key file {}", path.display())))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Build the Ares command line. `vram_override` is the active config's
@@ -518,6 +539,21 @@ mod tests {
                 .unwrap()
                 .contains(&"--api-key-file".to_owned())
         );
+
+        // A key with a space, saved before Easy-Ares checked it: Ares
+        // refuses it, so it is reported and no file is written.
+        data.server.api_key = "my secret key, other".into();
+        let refused = check_api_keys(&data).unwrap_err().to_string();
+        assert!(refused.contains("Settings"), "{refused}");
+        assert!(write_api_key_file(&data, &preset).is_err());
+        assert!(!file.exists());
+
+        // The file goes once its Ares has read it.
+        data.server.api_key = "first".into();
+        write_api_key_file(&data, &preset).unwrap();
+        remove_api_key_file(&preset).unwrap();
+        assert!(!file.exists());
+        remove_api_key_file(&preset).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

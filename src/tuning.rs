@@ -251,6 +251,7 @@ fn read_gpu_temperatures() -> Vec<(String, f64)> {
 impl Tuning {
     pub fn open(state_dir: &Path) -> Self {
         let dir = state_dir.join("tuning");
+        remove_left_keys(&dir);
         let mut jobs = BTreeMap::new();
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -783,6 +784,31 @@ pub(crate) struct TestAres {
     pub args: Vec<String>,
     pub build: std::sync::Arc<crate::capabilities::Build>,
     started: Instant,
+    /// Where the preset is, and the key file beside it.
+    preset_path: PathBuf,
+}
+
+/// Removes the key files left in the job or run folders under `dir`, by a
+/// test Ares that did not stop cleanly or an earlier Easy-Ares that kept
+/// them. Called while Easy-Ares opens, when no test Ares runs.
+pub(crate) fn remove_left_keys(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && let Err(error) = crate::preset::remove_api_key_file(&entry.path().join("preset.ini"))
+        {
+            tracing::warn!("{error:#}");
+        }
+    }
+}
+
+/// A test Ares dropped without `stop` (a job ended early) leaves no keys.
+impl Drop for TestAres {
+    fn drop(&mut self) {
+        let _ = crate::preset::remove_api_key_file(&self.preset_path);
+    }
 }
 
 impl TestAres {
@@ -815,7 +841,6 @@ impl TestAres {
         let preset = crate::preset::write_preset(&preset_path, &data)?;
         let args =
             crate::preset::build_args(&data, &preset_path, crate::preset::active_vram(&data))?;
-        crate::preset::write_api_key_file(&data, &preset_path)?;
         // A configuration runs on its own build.
         let saved = crate::builds::saved(&state.store.snapshot().configs);
         let wanted = config.build_on(state.builds.active_id().as_deref());
@@ -837,11 +862,24 @@ impl TestAres {
         .await?;
         crate::capabilities::check_args(&args, &build)?;
 
+        // The keys stay on disk only while this Ares runs: the folder is
+        // kept with the run, and a key changed since must not be left in it.
+        crate::preset::write_api_key_file(&data, &preset_path)?;
         let started = Instant::now();
-        let mut child = crate::supervisor::ares_command(&binary, &args, &data)
+        let spawned = crate::supervisor::ares_command(&binary, &args, &data)
             .spawn()
-            .context("starting the test Ares")?;
-        let pid = child.id().context("the test Ares has no pid")?;
+            .context("starting the test Ares")
+            .and_then(|child| {
+                let pid = child.id().context("the test Ares has no pid")?;
+                Ok((child, pid))
+            });
+        let (mut child, pid) = match spawned {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                let _ = crate::preset::remove_api_key_file(&preset_path);
+                return Err(error);
+            }
+        };
         let (line_tx, lines) = tokio::sync::mpsc::unbounded_channel::<String>();
         let requests = std::sync::Arc::new(crate::requests::Requests::default());
         for stream in [
@@ -896,6 +934,7 @@ impl TestAres {
             args,
             build,
             started,
+            preset_path,
         })
     }
 
@@ -973,6 +1012,9 @@ impl TestAres {
     pub async fn stop(&mut self, state: &AppState, gpu_baseline: Option<u64>) {
         if self.exited.is_none() {
             stop_child(&mut self.child, self.pid, self.grace).await;
+        }
+        if let Err(error) = crate::preset::remove_api_key_file(&self.preset_path) {
+            tracing::warn!("{error:#}");
         }
         state.stats.clear_side(self.pid);
         wait_gpu_released(gpu_baseline).await;

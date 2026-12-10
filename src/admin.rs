@@ -1422,19 +1422,21 @@ async fn put_settings(
     };
     let new_key = match payload.server.api_key.as_deref() {
         Some("••••••••") | None => old.server.api_key.clone(),
+        // Ares refuses a key with a space. Only a key given now is checked:
+        // one saved earlier must not block saving other settings, and Ares'
+        // start says what to do about it.
+        Some(value)
+            if value
+                .split(',')
+                .any(|key| key.trim().contains(char::is_whitespace)) =>
+        {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "api_key must not contain spaces; separate several keys with commas",
+            );
+        }
         Some(value) => value.trim().to_owned(),
     };
-    // Ares reads the keys one per line from a file, and a key with a space
-    // could never be sent in a header.
-    if new_key
-        .split(',')
-        .any(|key| key.trim().contains(char::is_whitespace))
-    {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "api_key must not contain spaces; separate several keys with commas",
-        );
-    }
     let server = ServerSettings {
         listen: payload.server.listen.trim().to_owned(),
         admin_auth: payload.server.admin_auth,
@@ -1464,9 +1466,11 @@ async fn put_settings(
     match state.store.update(|data| {
         data.server = server.clone();
         data.ui = payload.ui.clone();
+        // The source settings have their own route: they stay as the store
+        // has them now, which a save there may have changed since `old`.
+        let source = data.ares.source.clone();
         data.ares = payload.ares.clone();
-        // The source settings have their own route.
-        data.ares.source = old.ares.source.clone();
+        data.ares.source = source;
         data.models = payload.models.clone();
         if let Some(tuning) = &payload.tuning {
             data.tuning = tuning.clone();
@@ -1754,37 +1758,61 @@ async fn browse(State(state): State<AppState>, Query(query): Query<BrowseQuery>)
 /// The most entries a folder listing returns.
 const MOST_ENTRIES: usize = 4000;
 
+/// The most entries read from one folder; a folder with more is listed from
+/// those, without reading the rest.
+const MOST_READ: usize = 100_000;
+
 /// A folder's entries, folders first, then by name; and whether there were
 /// more than `MOST_ENTRIES`. A link is shown as what it points to, so a
-/// linked model folder can be opened.
+/// linked model folder can be opened. The kinds come with the folder's own
+/// listing (only links are followed) and sizes are read for the entries
+/// returned alone, so a large folder costs little more than its names.
 fn list_folder(path: &std::path::Path, hidden: bool) -> std::io::Result<(Vec<Value>, bool)> {
-    let mut entries: Vec<(bool, String, Value)> = Vec::new();
-    for entry in std::fs::read_dir(path)?.filter_map(std::result::Result::ok) {
+    let mut entries: Vec<(bool, String, String, std::path::PathBuf)> = Vec::new();
+    let mut truncated = false;
+    for (read, entry) in std::fs::read_dir(path)?
+        .filter_map(std::result::Result::ok)
+        .enumerate()
+    {
+        if read == MOST_READ {
+            truncated = true;
+            break;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         if !hidden && name.starts_with('.') {
             continue;
         }
-        // `metadata` follows links; a broken link falls back to the link's own.
         let entry_path = entry.path();
-        let meta = std::fs::metadata(&entry_path)
-            .or_else(|_| entry.metadata())
-            .ok();
-        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-        let value = json!({
-            "name": name,
-            "path": entry_path.to_string_lossy(),
-            "is_dir": is_dir,
-            "size": meta.as_ref().filter(|m| m.is_file()).map(|m| m.len()).unwrap_or(0),
-        });
-        entries.push((is_dir, name.to_lowercase(), value));
+        // `is_dir` follows links; a broken one is not a folder.
+        let is_dir = match entry.file_type() {
+            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => entry_path.is_dir(),
+        };
+        entries.push((is_dir, name.to_lowercase(), name, entry_path));
     }
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let truncated = entries.len() > MOST_ENTRIES;
+    truncated |= entries.len() > MOST_ENTRIES;
     entries.truncate(MOST_ENTRIES);
-    Ok((
-        entries.into_iter().map(|(_, _, value)| value).collect(),
-        truncated,
-    ))
+    let listed = entries
+        .into_iter()
+        .map(|(is_dir, _, name, entry_path)| {
+            let size = if is_dir {
+                0
+            } else {
+                std::fs::metadata(&entry_path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map_or(0, |m| m.len())
+            };
+            json!({
+                "name": name,
+                "path": entry_path.to_string_lossy(),
+                "is_dir": is_dir,
+                "size": size,
+            })
+        })
+        .collect();
+    Ok((listed, truncated))
 }
 
 // ---------------------------------------------------------------------------
@@ -3439,5 +3467,60 @@ async fn cancel_source(State(state): State<AppState>) -> Response {
         Json(json!({ "success": true })).into_response()
     } else {
         json_error(StatusCode::CONFLICT, "no Ares check or build is running")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_lists_folders_first_with_links_followed() {
+        let dir = std::env::temp_dir().join(format!("easy-ares-browse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Models")).unwrap();
+        std::fs::write(dir.join("b.gguf"), b"12345").unwrap();
+        std::fs::write(dir.join("A.gguf"), b"1").unwrap();
+        std::fs::write(dir.join(".hidden"), b"").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("Models"), dir.join("linked")).unwrap();
+            std::os::unix::fs::symlink(dir.join("gone"), dir.join("broken")).unwrap();
+        }
+        let (listed, truncated) = list_folder(&dir, false).unwrap();
+        assert!(!truncated);
+        let shown: Vec<(&str, bool, u64)> = listed
+            .iter()
+            .map(|v| {
+                (
+                    v["name"].as_str().unwrap(),
+                    v["is_dir"].as_bool().unwrap(),
+                    v["size"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        #[cfg(unix)]
+        assert_eq!(
+            shown,
+            [
+                ("linked", true, 0),
+                ("Models", true, 0),
+                ("A.gguf", false, 1),
+                ("b.gguf", false, 5),
+                ("broken", false, 0),
+            ]
+        );
+        let (listed, _) = list_folder(&dir, true).unwrap();
+        assert!(listed.iter().any(|v| v["name"] == ".hidden"));
+
+        // A folder with more than it returns is cut after sorting.
+        for n in 0..MOST_ENTRIES + 1 {
+            std::fs::write(dir.join(format!("f{n:05}")), b"").unwrap();
+        }
+        let (listed, truncated) = list_folder(&dir, false).unwrap();
+        assert!(truncated);
+        assert_eq!(listed.len(), MOST_ENTRIES);
+        assert_eq!(listed[0]["name"], "linked");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

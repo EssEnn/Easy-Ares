@@ -17,6 +17,23 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// An HTTP/1.1 request with its target sent exactly as written, and the
+/// reply's text.
+async fn raw_request(port: u16, method: &str, target: &str, body: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let request = format!(
+        "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await.unwrap();
+    String::from_utf8_lossy(&reply).into_owned()
+}
+
 fn paths(home: &std::path::Path) -> Paths {
     Paths {
         home: home.to_path_buf(),
@@ -182,6 +199,31 @@ async fn gateway_and_supervisor_work_against_the_fake_ares() {
             "{method} {path}"
         );
     }
+    // Nor through dot segments the URL parser resolves on the way to Ares;
+    // sent as written, since reqwest would resolve them before sending.
+    for path in [
+        "/v1/%2e%2e/models/unload",
+        "/v1/.%2E/models/unload",
+        "/v1\\..\\models/unload",
+    ] {
+        let reply = raw_request(public_port, "POST", path, r#"{"model":"test-model"}"#).await;
+        assert!(
+            reply.starts_with("HTTP/1.1 404") || reply.starts_with("HTTP/1.1 400"),
+            "{path}: {reply}"
+        );
+    }
+    let behind: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{fake_port}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        behind["data"][0]["status"]["value"], "loaded",
+        "an unload reached Ares: {behind}"
+    );
 
     // Mutating admin calls need the cross-site protection header on loopback.
     let denied = client
@@ -366,6 +408,82 @@ async fn the_supervisor_starts_no_ares_while_a_job_has_it() {
         .start()
         .await
         .expect("start once the job is done");
+    state.supervisor.stop().await.unwrap();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_ares_refuses_fails_the_start_and_leaves_a_running_ares_alone() {
+    let (store, home) = fake_store(true);
+    let good = read(&store.paths.preset);
+    let state = AppState::new(store.clone());
+    let set_key = |key: &str| {
+        store
+            .update(|data| {
+                data.server.api_key = key.to_owned();
+                Ok(())
+            })
+            .unwrap();
+    };
+    // A key with a space, saved before Easy-Ares checked keys: the start
+    // fails, and says so, instead of staying at "starting".
+    set_key("my secret key");
+    let error = state.supervisor.start().await.unwrap_err();
+    let shown = state.supervisor.state();
+    assert_eq!(shown.status, "failed", "{error:#}");
+    assert!(!shown.desired);
+    assert!(shown.pid.is_none());
+    let reason = shown.last_error.unwrap_or_default();
+    assert!(reason.contains("Settings"), "{reason}");
+    assert!(
+        state
+            .supervisor
+            .logs(50)
+            .iter()
+            .any(|line| line.line == reason)
+    );
+
+    // An apply that could not start Ares again leaves the running one be.
+    set_key("first");
+    state.supervisor.start().await.unwrap();
+    let pid = state.supervisor.state().pid;
+    assert!(pid.is_some());
+    set_key("my secret key");
+    assert!(state.supervisor.apply(&good, None).await.is_err());
+    assert_eq!(state.supervisor.state().pid, pid);
+    assert_eq!(state.supervisor.state().status, "running");
+    assert_eq!(read(&store.paths.preset), good);
+
+    // Other settings still save with the key field left blank, and a new
+    // key with a space is refused.
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    let settings: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/settings"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for (given, status) in [
+        (serde_json::Value::Null, reqwest::StatusCode::OK),
+        ("still a space".into(), reqwest::StatusCode::BAD_REQUEST),
+    ] {
+        let mut payload = settings.clone();
+        payload["server"]["api_key"] = given.clone();
+        let put = client
+            .put(format!("{base}/_easy/api/v1/settings"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), status, "{given}");
+        assert_eq!(store.snapshot().server.api_key, "my secret key");
+    }
+
+    server.abort();
     state.supervisor.stop().await.unwrap();
     let _ = std::fs::remove_dir_all(home);
 }
@@ -2361,6 +2479,14 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
     assert_eq!(refused.status(), 400);
     assert!(refused.text().await.unwrap().contains("'nope'"));
 
+    // With an API key, which the test Ares gets in a key file of its own.
+    store
+        .update(|data| {
+            data.server.api_key = "run-key".into();
+            Ok(())
+        })
+        .unwrap();
+
     // A custom run of all four tests: one configuration that loads and one
     // that does not fit.
     let started: serde_json::Value = post(
@@ -2388,6 +2514,7 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
     // While it runs, clients get 503 and no other run or tuning job starts.
     let busy = client
         .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("run-key")
         .json(&serde_json::json!({ "model": "test-model", "messages": [] }))
         .send()
         .await
@@ -2411,6 +2538,16 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
     let run = test_run(&client, &base, &id).await;
     assert_eq!(run["status"], "done", "{run}");
     assert_eq!(run["plan"]["kind"], "custom");
+    // No keys stay behind: not from this run, nor from a run that Easy-Ares
+    // stopped in the middle of (its folder stays), once Easy-Ares opens.
+    let run_dir = store.paths.state_dir.join("tests").join(&id);
+    let keys = easy_ares::preset::api_key_file(&run_dir.join("preset.ini"));
+    assert!(!keys.exists(), "{} was left behind", keys.display());
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::write(&keys, "old-key\n").unwrap();
+    let _ = easy_ares::testbench::TestBench::open(&store.paths.state_dir);
+    assert!(!keys.exists());
+    std::fs::remove_dir_all(&run_dir).unwrap();
     assert!(run["hardware_fingerprint"].is_string());
     let good = &run["results"][0];
     assert_eq!(good["status"], "done", "{good}");
@@ -2963,8 +3100,14 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
         .await
         .unwrap();
     assert!(saved.status().is_success());
+    // A program chosen in Settings while it builds (which leaves no build
+    // active) is what the next start runs, not this build.
+    state.builds.clear_active().unwrap();
     let source = source_job(&client, &base, "build").await;
     assert_eq!(source["job"]["status"], "done", "{source:#}");
+    assert_eq!(source["job"]["activated"], false);
+    assert_eq!(state.builds.active_id(), None);
+    state.builds.set_active(&first_build).unwrap();
     assert_eq!(source["checked_current"], true);
     assert_eq!(source["checked"]["latest"]["subject"], "on dev");
     assert_eq!(source["checked"]["built"]["subject"], "on dev");

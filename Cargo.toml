@@ -14,7 +14,7 @@ default = []
 test-fixture = []
 # The desktop app: a native window on the dashboard and a tray icon (Linux,
 # WebKitGTK). `easy-ares` with no command opens it; `serve` stays headless.
-desktop = ["dep:tao", "dep:wry", "dep:ksni", "dep:png"]
+desktop = ["dep:tao", "dep:wry", "dep:ksni", "dep:png", "dep:gtk"]
 
 [[bin]]
 name = "fake-ares"
@@ -45,6 +45,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 walkdir = "2"
 tao = { version = "0.38", optional = true }
 wry = { version = "0.58", optional = true }
+# The GTK tao and wry run on; only to check a display answers before
+# choosing the window.
+gtk = { version = "0.19", optional = true }
 ksni = { version = "0.3", optional = true }
 png = { version = "0.18", optional = true }
 

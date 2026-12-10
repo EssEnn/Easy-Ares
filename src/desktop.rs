@@ -55,12 +55,24 @@ pub fn prepare_environment() {
     }
 }
 
-/// Whether a desktop session is there to open a window in.
+/// Whether a desktop session is there to open a window in: a display is
+/// named and GTK can open it. A variable alone is not enough (a tmux or ssh
+/// shell can keep `DISPLAY` of a session that ended), and the window would
+/// then panic. Call on the main thread, after `prepare_environment`.
 pub fn available() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
+    let named =
+        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+    named && gtk::init().is_ok()
 }
 
 pub fn run(paths: Paths) -> Result<()> {
+    // tao panics when GTK cannot start; `easy-ares desktop` says why instead.
+    gtk::init().map_err(|_| {
+        anyhow::anyhow!(
+            "no display to open a window on (DISPLAY or WAYLAND_DISPLAY is not set, or \
+             nothing answers there); run `easy-ares serve` and open the dashboard in a browser"
+        )
+    })?;
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
