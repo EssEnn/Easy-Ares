@@ -26,6 +26,16 @@ several repeats with the median kept.
    own on a free port, from that configuration's build, with a one-model
    preset in `state/tests/<run>/` and a prompt cache of its own. It waits
    for the load, runs the tests, and stops that Ares by pid.
+
+   After each stop (the supervised Ares in step 2, each test Ares here),
+   Easy-Ares waits until that process is gone from nvidia-smi's list of
+   processes on the GPUs, for up to two minutes. An Ares can keep its
+   memory for a while after it is told to stop, and the next load must
+   find the card free. A supervised Ares that still holds memory then
+   fails the run before anything loads. A test Ares that still holds it
+   is killed and waited for again. If it is still there, the run goes on
+   and the line is added to that configuration's log tail. Without
+   nvidia-smi there is nothing to wait for.
 4. It puts Ares back. The applied preset is never written, so this is
    starting Ares again, or leaving it stopped if it was stopped before.
 

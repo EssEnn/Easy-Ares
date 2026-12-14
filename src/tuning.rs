@@ -204,9 +204,6 @@ pub struct Job {
     /// Configurations made from this job's candidates.
     #[serde(default)]
     pub created: Vec<String>,
-    /// VRAM in use when the job had stopped Ares, to wait for after each load.
-    #[serde(skip)]
-    pub gpu_baseline: Option<u64>,
     pub created_at: u64,
     pub ended_at: Option<u64>,
     pub ares_was_running: bool,
@@ -530,11 +527,9 @@ async fn run(
     job.stage = "stopping Ares".into();
     state.tuning.put(state, &job);
     let mut failure: Option<String> = None;
-    if let Err(error) = state.supervisor.stop().await {
-        failure = Some(format!("could not stop Ares: {error:#}"));
+    if let Err(error) = stop_supervised(state).await {
+        failure = Some(error);
     }
-
-    job.gpu_baseline = gpu_used().await;
 
     // The heat safeguard: stop the job when a GPU reaches the limit.
     let limits = state.store.snapshot().tuning;
@@ -759,7 +754,7 @@ async fn probe(
         Ok(_) => Ok(()),
         Err(error) => Err(error),
     };
-    ares.stop(state, job.gpu_baseline).await;
+    ares.stop(state).await;
     ares.copy_log(&mut job.candidates[index]);
     outcome
 }
@@ -1009,9 +1004,10 @@ impl TestAres {
         candidate.log_tail = self.log_tail.clone();
     }
 
-    /// Stops Ares and waits until its VRAM is back (Ares can take half a
-    /// minute to give it back; the next load must not see it still taken).
-    pub async fn stop(&mut self, state: &AppState, gpu_baseline: Option<u64>) {
+    /// Stops Ares and waits until it holds no GPU memory: the next load,
+    /// or the supervised Ares started after the last one, must find the
+    /// card free.
+    pub async fn stop(&mut self, state: &AppState) {
         if self.exited.is_none() {
             stop_child(&mut self.child, self.pid, self.grace).await;
         }
@@ -1019,7 +1015,17 @@ impl TestAres {
             tracing::warn!("{error:#}");
         }
         state.stats.clear_side(self.pid);
-        wait_gpu_released(gpu_baseline).await;
+        let what = format!("the test Ares (pid {})", self.pid);
+        if let Err(message) = wait_off_gpu(&[self.pid], &what, GPU_RELEASE_WAIT).await {
+            // Still there: make sure it is gone, then give it one more try.
+            let _ = crate::supervisor::signal(self.pid, libc::SIGKILL);
+            if let Err(message) = wait_off_gpu(&[self.pid], &what, GPU_RELEASE_WAIT).await {
+                tracing::warn!("{message}");
+                self.log_tail.push(format!("easy-ares: {message}"));
+            } else {
+                tracing::warn!("{message}; it was killed");
+            }
+        }
         self.drain(state);
     }
 }
@@ -1444,6 +1450,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compute_apps_are_read_by_pid() {
+        let apps = parse_compute_apps("3219, 163\n669361, 14120\n20625, [N/A]\nnoise\n");
+        assert_eq!(
+            apps,
+            vec![
+                (3219, 163 * 1024 * 1024),
+                (669361, 14120 * 1024 * 1024),
+                (20625, 1)
+            ]
+        );
+    }
+
+    /// A stopped Ares that keeps its memory a while: the wait ends once it
+    /// is gone, ignores other processes, and gives up with who holds what.
+    #[tokio::test]
+    async fn the_wait_for_the_gpu_follows_the_pid() {
+        let reads = std::sync::atomic::AtomicU32::new(0);
+        let read = || {
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                let mut apps = vec![(3219, 163 << 20)];
+                if n < 3 {
+                    apps.push((42, 14000 << 20));
+                }
+                Some(apps)
+            }
+        };
+        let poll = Duration::from_millis(1);
+        let wait = wait_until_off_gpu(&[42], "Ares", Duration::from_secs(5), poll, read).await;
+        assert_eq!(wait, Ok(()));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+        let stuck = || async { Some(vec![(42, 14000 << 20), (3219, 163 << 20)]) };
+        let wait = wait_until_off_gpu(&[42], "Ares (pid 42)", Duration::ZERO, poll, stuck).await;
+        assert_eq!(
+            wait,
+            Err("Ares (pid 42) still holds 14000 MiB of GPU memory after 0 s".into())
+        );
+
+        // No nvidia-smi: nothing to wait for.
+        let none = || async { None };
+        assert_eq!(
+            wait_until_off_gpu(&[42], "Ares", Duration::ZERO, poll, none).await,
+            Ok(())
+        );
+    }
+
+    #[test]
     fn a_candidate_overrides_and_removes_options_of_the_base() {
         let mut base = Config {
             id: "chat".into(),
@@ -1747,28 +1801,104 @@ impl Tuning {
 }
 
 /// VRAM in use on all GPUs, when `nvidia-smi` answers.
-pub(crate) async fn gpu_used() -> Option<u64> {
-    let gpus = tokio::task::spawn_blocking(|| crate::stats::sample_gpus().0)
+/// How long a stopped Ares may take to give its GPU memory back.
+const GPU_RELEASE_WAIT: Duration = Duration::from_secs(120);
+
+/// Stops the supervised Ares for a tuning job or test run and waits until
+/// it holds no GPU memory, so the job's own Ares finds the card free.
+pub(crate) async fn stop_supervised(state: &AppState) -> Result<(), String> {
+    let pid = state.supervisor.state().pid;
+    state
+        .supervisor
+        .stop()
         .await
-        .ok()?;
-    if gpus.is_empty() {
-        return None;
+        .map_err(|error| format!("could not stop Ares: {error:#}"))?;
+    match pid {
+        Some(pid) => wait_off_gpu(&[pid], &format!("Ares (pid {pid})"), GPU_RELEASE_WAIT).await,
+        None => Ok(()),
     }
-    Some(gpus.iter().filter_map(|g| g.memory_used).sum())
 }
 
-/// Waits (at most a minute) until the VRAM in use is back to what it was
-/// when the job started, give or take 512 MiB.
-async fn wait_gpu_released(baseline: Option<u64>) {
-    let Some(baseline) = baseline else {
-        return;
+/// Waits until none of `pids` holds GPU memory, by nvidia-smi's list of
+/// processes on the GPUs. A process can keep its memory for a while after
+/// it was told to stop, or after it exited. Without nvidia-smi there is
+/// nothing to wait for. An error says who still holds how much.
+pub(crate) async fn wait_off_gpu(pids: &[u32], what: &str, limit: Duration) -> Result<(), String> {
+    let read = || async {
+        tokio::task::spawn_blocking(gpu_processes)
+            .await
+            .ok()
+            .flatten()
     };
-    for _ in 0..60 {
-        match gpu_used().await {
-            Some(used) if used > baseline + 512 * 1024 * 1024 => {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            _ => return,
-        }
+    wait_until_off_gpu(pids, what, limit, Duration::from_secs(1), read).await
+}
+
+async fn wait_until_off_gpu<F, Fut>(
+    pids: &[u32],
+    what: &str,
+    limit: Duration,
+    poll: Duration,
+    read: F,
+) -> Result<(), String>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<(u32, u64)>>>,
+{
+    if pids.is_empty() {
+        return Ok(());
     }
+    let started = Instant::now();
+    loop {
+        let Some(processes) = read().await else {
+            return Ok(());
+        };
+        let ours: Vec<u64> = processes
+            .into_iter()
+            .filter_map(|(pid, bytes)| pids.contains(&pid).then_some(bytes))
+            .collect();
+        if ours.is_empty() {
+            return Ok(());
+        }
+        let held: u64 = ours.iter().sum();
+        if started.elapsed() >= limit {
+            return Err(format!(
+                "{what} still holds {} MiB of GPU memory after {} s",
+                held / (1024 * 1024),
+                limit.as_secs()
+            ));
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// The processes holding GPU memory, as (pid, bytes). Blocking; None
+/// when nvidia-smi is missing or fails.
+fn gpu_processes() -> Option<Vec<(u32, u64)>> {
+    let output = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| parse_compute_apps(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Reads `pid, MiB` lines; a process whose memory nvidia-smi cannot tell
+/// ("[N/A]") counts as holding some.
+fn parse_compute_apps(text: &str) -> Vec<(u32, u64)> {
+    text.lines()
+        .filter_map(|line| {
+            let (pid, used) = line.split_once(',')?;
+            let pid = pid.trim().parse().ok()?;
+            let used = used
+                .trim()
+                .parse::<u64>()
+                .map_or(1, |mib| mib * 1024 * 1024);
+            Some((pid, used))
+        })
+        .collect()
 }

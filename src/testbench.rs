@@ -849,10 +849,9 @@ async fn execute(state: &AppState, mut run: Run, mut cancel: watch::Receiver<boo
     run.stage = "stopping Ares".into();
     state.tests.put(state, &run);
     let mut failure: Option<String> = None;
-    if let Err(error) = state.supervisor.stop().await {
-        failure = Some(format!("could not stop Ares: {error:#}"));
+    if let Err(error) = crate::tuning::stop_supervised(state).await {
+        failure = Some(error);
     }
-    let baseline = crate::tuning::gpu_used().await;
     let too_hot: Arc<Mutex<Option<String>>> = Arc::default();
 
     if failure.is_none() {
@@ -869,7 +868,7 @@ async fn execute(state: &AppState, mut run: Run, mut cancel: watch::Receiver<boo
             run.results[index].status = "starting".into();
             run.results[index].started_at = Some(now_secs());
             state.tests.put(state, &run);
-            let result = test_config(state, &mut run, index, &mut cancel, baseline, &too_hot).await;
+            let result = test_config(state, &mut run, index, &mut cancel, &too_hot).await;
             let entry = &mut run.results[index];
             entry.ended_at = Some(now_secs());
             entry.stage.clear();
@@ -946,7 +945,6 @@ async fn test_config(
     run: &mut Run,
     index: usize,
     cancel: &mut watch::Receiver<bool>,
-    baseline: Option<u64>,
     too_hot: &Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
     let config = run.results[index].config.clone();
@@ -999,7 +997,7 @@ async fn test_config(
         Err(error) => Err(error),
     };
     watching.store(false, Ordering::SeqCst);
-    ares.stop(state, baseline).await;
+    ares.stop(state).await;
     let entry = &mut run.results[index];
     entry.peaks = peaks.lock().unwrap().clone();
     if ares.measured.is_some() {
