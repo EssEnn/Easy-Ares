@@ -540,48 +540,47 @@ Existing modules to extend:
 Parsing human help text is the weakest part of this design. Since Ares and
 Easy-Ares are developed together, two small Ares additions would make it
 robust (1 and 2). Easy-Ares would use them when the capability probe finds
-them, and fall back to `--help` parsing otherwise. Items 3 to 5 are
+them, and fall back to `--help` parsing otherwise. Items 3 to 5 and 17 are
 behaviour Easy-Ares works around; items 6 to 16 are figures Easy-Ares reads
-from Ares' log text, estimates, or cannot get at all.
+from Ares' log text, estimates, or cannot get at all; item 18 is releases.
+Each names its issue in prometheion/ares; those from 2026-12-14 were checked
+against Ares main `4557d218`.
 
-1. **`ares --help-json`** — every option with name, value kind, default,
-   scope (server/model/both), choices and, ideally, the commit that
-   introduced it.
-2. **`ares --check-preset <FILE>`** — parse and validate a preset (including
-   model files) and exit, without loading anything. Easy-Ares could then
-   validate a preset against the target build **before** stopping the running
-   Ares, which removes most rollback restarts.
+1. **`ares --help-json`** (prometheion/ares#309) — every option with name,
+   value kind, default, scope (server/model/both), choices and, ideally,
+   the commit that introduced it.
+2. **`ares --check-preset <FILE>`** (prometheion/ares#308) — parse and
+   validate a preset (including model files) and exit, without loading
+   anything. Easy-Ares could then validate a preset against the target
+   build **before** stopping the running Ares, which removes most rollback
+   restarts.
 
 Found while running Easy-Ares on Ares `192928b` (2026-12-03):
 
-3. **Reads are not use.** `GET /metrics?model=` and `/props?model=` take a
-   hold on a loaded model, and releasing it sets its `last_used`
-   (`crates/server/src/models.rs`, `Hold::drop`), so a monitor that polls
-   them keeps `idle-unload` from ever running out. Easy-Ares works around
-   it by unloading idle models itself (`src/idle.rs`); if reads stopped
-   counting, the preset's `idle-unload` would do it.
-4. **VRAM back at once after an unload.** After unloading Flash-Next, Ares
-   logged "8.07 GiB of what the model took did not come back", and the 27B
-   it loaded next was refused twice ("the devices hold about 0 tokens", 503
-   `model_load_failed`); a minute later it loaded. Easy-Ares now retries
-   such a refusal after 10 and 20 s.
+3. **Reads are not use** (prometheion/ares#306). `GET /metrics?model=`,
+   `/props?model=` and `/slots?model=` take a hold on a loaded model, and
+   releasing it sets its `last_used` (`crates/server/src/models.rs`,
+   `Hold::drop`), so a monitor that polls them keeps `idle-unload` from
+   ever running out. Easy-Ares works around it by unloading idle models
+   itself (`src/idle.rs`); if reads stopped counting, the preset's
+   `idle-unload` would do it.
+4. **VRAM back at once after an unload** (prometheion/ares#157, fixed on
+   Ares main on 2026-12-06; the check on hardware is in #191). After
+   unloading Flash-Next, Ares logged "8.07 GiB of what the model took did
+   not come back", and the 27B it loaded next was refused twice ("the
+   devices hold about 0 tokens", 503 `model_load_failed`); a minute later
+   it loaded. Easy-Ares retries such a refusal after 10 and 20 s, and keeps
+   doing so for builds from before the fix.
    Reproduced on 192928b (2026-12-03), 1 in 11 Flash-Next unloads: 6.25 of
    14.40 GiB came back, 8.01 GiB did not, and 44.6 GiB of RSS stayed; a
-   second later the process held no VRAM and 1.9 GiB of RSS. Nothing leaks:
-   the expert tier (`Flow`: the expert slots and the RAM tier) is freed late.
-   `Loaded::unload` waits only for the runtime's `Arc`
-   (`crates/server/src/load/mod.rs`), while the RAM watch (`ares-ram`, every
-   50 ms) upgrades the tier through the hook of `PinnedRam::on_experts`
-   (`crates/model/src/qwen4exp/device/runtime/parts.rs`), and the VRAM watch
-   through `VramWatch::admit`. When an unload lands during such a look, the
-   last reference to the tier is dropped on that thread, after Ares has
-   measured and started the next load. The ask: wait for the tier too (keep a
-   `Weak<Flow>` and wait until it has no strong references, as for the
-   runtime), or take the hooks out before dropping the runtime. Tracked
-   upstream in prometheion/ares#157 (these findings are in a comment there).
-5. **Unknown metadata keys.** A GGUF merge (Qwen3.8-27B Omnimerge v6) adds
-   `qwen35.attention.recurrent_layers`, which Ares refuses as an unknown
-   key of the architecture. When its values match the layout Ares already
+   second later the process held no VRAM and 1.9 GiB of RSS. Nothing leaked:
+   the expert tier (`Flow`: the expert slots and the RAM tier) was freed
+   late, because `Loaded::unload` waited only for the runtime's `Arc` while
+   the RAM and VRAM watches could still hold the tier.
+5. **Unknown metadata keys** (prometheion/ares#307). A GGUF merge
+   (Qwen3.8-27B Omnimerge v6) adds `qwen35.attention.recurrent_layers`,
+   which Ares refuses as an unknown key of the architecture; `qwen4exp`
+   already reads the same array. When its values match the layout Ares
    derives from `full_attention_interval`, Ares could accept it, and refuse
    it only when it differs.
 
@@ -593,73 +592,91 @@ Easy-Ares starts Ares with `--log-format json`, but the figures are in the
 English `message` of each line (only `path` is a field of its own), so a
 reworded line makes Easy-Ares lose the figure without an error.
 
-6. **`/metrics` during a step.** `GET /metrics` (plain or `?model=`) is
-   answered only between the model's steps. One step of a long prompt (32K
-   tokens, near a minute at 1M) outlasts the collector's 5 s timeout, so
-   the statistics stand still and the dashboard estimates how far a prompt
-   read has got from the time since it started (`web/app.js`). The ask:
-   answer `/metrics` during a step, or report each running request's
-   prompt tokens read so far.
-7. **A gauge of waiting requests.** `ares_request_queue_seconds` counts a
-   request once it has waited, and `ares_sequences` counts those running;
-   nothing counts the requests waiting now. Calls that only count tokens are
-   logged `request … taken` and answered with no `started` or `finished`
-   line (8ec55ba), so `src/requests.rs` matches them to the counting calls
-   Easy-Ares makes or passes on. The ask: an `ares_requests_waiting` gauge,
-   and count-only calls logged as counts or not as taken.
-8. **The load plan as data.** `src/memory.rs` (`LoadRecorder`) reads about
-   ten differently worded lines ("a plan may take", "plan: context of",
-   "plan: K in", "plan: RAM", "estimate, device … room for expert slots",
-   "steps of up to", "; taken", "loaded in") for the device, the weights,
-   K and V per 1000 tokens, recurrent state per sequence, the expert slot
-   room, the RAM buffers and what the load took. The memory estimate and
-   the recommendations rest on these. The ask: the plan and what the load
-   took as JSON in `/props?model=` or `/v1/models`, or as fields of one log
-   event.
-9. **Each request's record as data.** `src/requests.rs` reads "taken",
-   "started after", "prompt eval time =", "eval time =", "draft acceptance
-   =" and "finished (…)" for the model, queue time, prompt and cached
-   tokens, prompt time, writing speed, draft acceptance, tokens generated
-   and thinking tokens. The ask: the same values as fields of the JSON log
-   line, with the request ID and how it ended (stop, length, cancelled,
-   refused).
-10. **Memory Ares holds, per model and device.** Easy-Ares has only
-    `nvidia-smi` for the whole card and its own estimate for the split; on
-    2026-12-13 the share of Qwen4-35B Q6_K_XL's experts in RAM (61 %) came
-    from the estimate, not a measurement. The ask: gauges of the VRAM per
-    device and the RAM each loaded model holds (`ares_vram_bytes{device}`,
-    `ares_ram_bytes`), and the model's number of experts next to
-    `expert_vram_experts` and `expert_ram_experts`.
-11. **Load progress.** `/v1/models` says `loading`, at times with
-    "fetching …" or "waiting for room: …", and nothing more. A Q6_K_XL load
-    took 158 s against 12 s for IQ3_XXS, and nothing told whether the time
-    went to reading the file or to uploading it. The ask: the phase and the
-    bytes done of the total in `/v1/models` and `/models/sse`, and the time
-    the last load took as a metric.
-12. **Unloaded means the memory is back.** `/models/sse` reports an unload
-    before the memory is free (item 4), so the gateway sends a load Ares
-    refused for want of room again after 10 s and 20 s. The ask: report the
-    unload once the memory is back, or add an event for it.
-13. **Expert figures per request.** The expert counters cover the whole
-    model, so with several requests running they cannot be told apart, and
-    on 2026-12-13 three 64K decode runs of one configuration (125, 87 and 91
-    tok/s) could not be explained. The ask: the expert hit rate and the
-    time spent waiting for experts in each request's `finished` record.
-14. **Why Ares exited.** Easy-Ares gets the exit code or signal and the
-    log tail; a CUDA out-of-memory, a panic and a kill look alike. The
-    ask: a last log line with the kind of failure (out of memory, CUDA
-    error, panic, bad preset) and the model, as fields.
-15. **Thinking tokens as a counter.** The tokens spent thinking are only in
-    each request's `finished` line. The ask:
+6. **`/metrics` during a step** (prometheion/ares#311). `GET /metrics`
+   (plain or `?model=`) is answered only between the model's steps. One
+   step of a long prompt (32K tokens, near a minute at 1M) outlasts the
+   collector's 5 s timeout, so the statistics stand still and the dashboard
+   estimates how far a prompt read has got from the time since it started
+   (`web/app.js`). The ask: answer `/metrics` during a step, or report each
+   running request's prompt tokens read so far.
+7. **A gauge of waiting requests** (prometheion/ares#311).
+   `ares_request_queue_seconds` counts a request once it has waited, and
+   `ares_sequences` counts those running; nothing counts the requests
+   waiting now. Calls that only count tokens are logged `request … taken`
+   and answered with no `started` or `finished` line (8ec55ba), so
+   `src/requests.rs` matches them to the counting calls Easy-Ares makes or
+   passes on. The ask: an `ares_requests_waiting` gauge, and count-only
+   calls logged as counts or not as taken.
+8. **The load plan as data** (prometheion/ares#310). `src/memory.rs`
+   (`LoadRecorder`) reads about ten differently worded lines ("a plan may
+   take", "plan: context of", "plan: K in", "plan: RAM", "estimate, device
+   … room for expert slots", "steps of up to", "; taken", "loaded in") for
+   the device, the weights, K and V per 1000 tokens, recurrent state per
+   sequence, the expert slot room, the RAM buffers and what the load took.
+   The memory estimate and the recommendations rest on these. The ask: the
+   plan and what the load took as JSON in `/props?model=` or `/v1/models`,
+   or as fields of one log event.
+9. **Each request's record as data** (prometheion/ares#310).
+   `src/requests.rs` reads "taken", "started after", "prompt eval time =",
+   "eval time =", "draft acceptance =" and "finished (…)" for the model,
+   queue time, prompt and cached tokens, prompt time, writing speed, draft
+   acceptance, tokens generated and thinking tokens. The ask: the same
+   values as fields of the JSON log line, with the request ID and how it
+   ended (stop, length, cancelled, refused).
+10. **Memory Ares holds, per model and device** (prometheion/ares#312).
+    Easy-Ares has only `nvidia-smi` for the whole card and its own estimate
+    for the split; on 2026-12-13 the share of Qwen4-35B Q6_K_XL's experts in
+    RAM (61 %) came from the estimate, not a measurement. The ask: gauges of
+    the VRAM per device and the RAM each loaded model holds
+    (`ares_vram_bytes{device}`, `ares_ram_bytes`), and the model's number of
+    experts next to `expert_vram_experts` and `expert_ram_experts`.
+11. **Load progress** (prometheion/ares#312). `/v1/models` says `loading`,
+    at times with "fetching …" or "waiting for room: …", and nothing more. A
+    Q6_K_XL load took 158 s against 12 s for IQ3_XXS, and nothing told
+    whether the time went to reading the file or to uploading it. The ask:
+    the phase and the bytes done of the total in `/v1/models` and
+    `/models/sse`, and the time the last load took as a metric.
+12. **Unloaded means the memory is back** (not filed). `/models/sse`
+    reported an unload before the memory was free (item 4), so the gateway
+    sends a load Ares refused for want of room again after 10 s and 20 s.
+    The fix for #157 makes the unload wait for the memory, so this was not
+    filed; the retry stays for older builds.
+13. **Expert figures per request** (prometheion/ares#310). The expert
+    counters cover the whole model, so with several requests running they
+    cannot be told apart, and on 2026-12-13 three 64K decode runs of one
+    configuration (125, 87 and 91 tok/s) could not be explained. The ask:
+    the expert hit rate and the time spent waiting for experts in each
+    request's `finished` record.
+14. **Why Ares exited** (prometheion/ares#310). Easy-Ares gets the exit
+    code or signal and the log tail; a CUDA out-of-memory, a panic and a
+    kill look alike. The ask: a last log line with the kind of failure (out
+    of memory, CUDA error, panic, bad preset) and the model, as fields.
+15. **Thinking tokens as a counter** (prometheion/ares#313). The tokens
+    spent thinking are only in each request's `finished` line. The ask:
     `ares_thinking_tokens_total` next to `ares_generated_tokens_total`.
-16. **Tool calls the model wrote badly.** Nothing counts a tool call Ares
-    could not read. The ask: a counter of them.
+16. **Tool calls the model wrote badly** (prometheion/ares#313). Nothing
+    counts a tool call Ares could not read. The ask: a counter of them.
 
 Ares `c8eaf75` already reports these, and Easy-Ares does not read them yet:
 `requests_refused_total`, `requests_cancelled_total`,
 `requests_outranked_total`, `requests_displaced_total`, `prefix_hits_total`,
 `graph_failures_total`, the SSD cache (`cache_ssd_*`),
 `checkpoint_ram_bytes`, `expert_ahead_wasted_total` and `GET /slots`.
+
+### Also filed on 2026-12-14
+
+17. **Checkpoints out of RAM are a 500** (prometheion/ares#305). When
+    `--ram` has no room for more K and V, the request ends with a 507
+    `insufficient_memory`; when it has no room for more checkpoints, with a
+    500 internal error (`crates/runtime/src/ram.rs`: `book_checkpoints` maps
+    the refusal to `ModelError::Invalid`). Seen on `0a8ffef` with
+    Flash-Next on a machine made to look like 16 GB of RAM
+    ([auto-tune-small-machines.md](research/auto-tune-small-machines.md)).
+    Auto-tune treats both as "this context does not fit".
+18. **Releases** (prometheion/ares#314). Ares has no tags and no releases,
+    so Easy-Ares builds it from source ([desktop.md](desktop.md), "Next").
+    The ask: tagged releases with a Linux x86_64 CUDA build, and a version
+    in `ares --version` that names the tag.
 
 ## 16. Testing
 

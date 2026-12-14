@@ -175,7 +175,8 @@ first if it is to live elsewhere.
 
 ## Next
 
-1. **Releases.** When Ares publishes GitHub releases: a source mode
+1. **Releases.** When Ares publishes GitHub releases (asked in
+   prometheion/ares#314): a source mode
    *Releases* that checks `api.github.com/repos/<owner>/ares/releases`,
    lists newer ones, downloads the asset for this machine (checksum checked)
    and stores it in the build store like a built one. Building from source

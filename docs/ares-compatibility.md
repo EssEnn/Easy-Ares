@@ -59,8 +59,8 @@ Ares has no release. Treat this as a snapshot, not a version guarantee.
      idle. Easy-Ares therefore unloads idle models itself (`src/idle.rs`):
      a model whose request counters and running requests stand still for its
      `idle-unload` is unloaded through `POST /models/unload`. The preset
-     still carries `idle-unload`. Upstream ask: do not count reads of
-     `/metrics` and `/props` as use.
+     still carries `idle-unload`. Upstream ask (prometheion/ares#306): do not
+     count reads of `/metrics`, `/props` and `/slots` as use.
    - `/v1/models` status is used as the source of truth for loaded/loading/
      failed.
    - `GET /metrics` (plain or `?model=`) is answered only between the
@@ -69,22 +69,24 @@ Ares has no release. Treat this as a snapshot, not a version guarantee.
      until it ends. A test Ares' running request is therefore followed by
      its log lines (`started after …`, `prompt eval time`, `finished`),
      which arrive whatever the model is doing; how far a prompt read has got
-     is estimated from the time since it started. Upstream ask: answer
-     `/metrics` during a step.
+     is estimated from the time since it started. Upstream ask (prometheion/ares#311):
+     answer `/metrics` during a step.
    - A call that only counts tokens (`/tokenize` with messages,
      `/v1/messages/count_tokens`, `/v1/chat/completions/input_tokens`,
      `/v1/responses/input_tokens`) is prepared as a chat request and logged
      `request … taken` with an id of its own, then answered with no
      `started` or `finished` line (8ec55ba). Ares reports no queue length,
      so Easy-Ares matches these lines to the counting calls it makes or
-     passes on (`src/requests.rs`). Upstream ask: log them as counts, or
-     not as taken.
+     passes on (`src/requests.rs`). Upstream ask (prometheion/ares#311): log
+     them as counts, or not as taken.
    - Ares gives an unloaded model's VRAM back with a delay at times (8 GiB
      after about a minute, Flash-Next on 192928b), and refuses the next load
      meanwhile (503 `model_load_failed`, "the devices hold about 0 tokens").
      The gateway sends such a POST again after 10 s and then 20 s, only for
      refusals about room ("hold about", "no room", "do not fit"), and logs it;
      Ares refuses before it streams, so the client has received nothing yet.
+     Fixed in Ares main on 2026-12-06 (prometheion/ares#157); the retry
+     stays for older builds.
 
 5. **Ares counters reset when a model loads.**
    - The statistics collector treats a counter decrease as a reset, not a
