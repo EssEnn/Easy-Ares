@@ -164,6 +164,12 @@ text; they are validated generically and passed through to Ares.
 - Ares' per-model VRAM cap does not exist; use the exclusive profile.
 - Request-level live progress is limited to the normal Ares stream and
   aggregate counters.
+- The memory estimate's load measurements (`LoadRecorder` in
+  `src/memory.rs`) and the recent requests (`src/requests.rs`) are read
+  from the English text of Ares' log lines. When Ares rewords one, the
+  figure is lost without an error: check both after an Ares upgrade.
+  [ares-builds.md](ares-builds.md) §15 lists what Ares could report as data
+  instead.
 - Ares' experimental API may add or rename fields. Easy-Ares reads unknown
   model fields tolerantly, but a renamed core field needs an adapter update.
 - Ares currently runs only `qwen35` and `qwen4exp` architectures. The scanner

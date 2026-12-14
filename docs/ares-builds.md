@@ -539,8 +539,10 @@ Existing modules to extend:
 
 Parsing human help text is the weakest part of this design. Since Ares and
 Easy-Ares are developed together, two small Ares additions would make it
-robust. Easy-Ares uses them when the capability probe finds them, and falls
-back to `--help` parsing otherwise.
+robust (1 and 2). Easy-Ares would use them when the capability probe finds
+them, and fall back to `--help` parsing otherwise. Items 3 to 5 are
+behaviour Easy-Ares works around; items 6 to 16 are figures Easy-Ares reads
+from Ares' log text, estimates, or cannot get at all.
 
 1. **`ares --help-json`** — every option with name, value kind, default,
    scope (server/model/both), choices and, ideally, the commit that
@@ -582,6 +584,82 @@ Found while running Easy-Ares on Ares `192928b` (2026-12-03):
    key of the architecture. When its values match the layout Ares already
    derives from `full_attention_interval`, Ares could accept it, and refuse
    it only when it differs.
+
+### Telemetry
+
+Found by going through the Easy-Ares work up to 2026-12-14 and checking
+against Ares `c8eaf75`'s `/metrics`, `/props`, `/v1/models` and `/slots`.
+Easy-Ares starts Ares with `--log-format json`, but the figures are in the
+English `message` of each line (only `path` is a field of its own), so a
+reworded line makes Easy-Ares lose the figure without an error.
+
+6. **`/metrics` during a step.** `GET /metrics` (plain or `?model=`) is
+   answered only between the model's steps. One step of a long prompt (32K
+   tokens, near a minute at 1M) outlasts the collector's 5 s timeout, so
+   the statistics stand still and the dashboard estimates how far a prompt
+   read has got from the time since it started (`web/app.js`). The ask:
+   answer `/metrics` during a step, or report each running request's
+   prompt tokens read so far.
+7. **A gauge of waiting requests.** `ares_request_queue_seconds` counts a
+   request once it has waited, and `ares_sequences` counts those running;
+   nothing counts the requests waiting now. Calls that only count tokens are
+   logged `request … taken` and answered with no `started` or `finished`
+   line (8ec55ba), so `src/requests.rs` matches them to the counting calls
+   Easy-Ares makes or passes on. The ask: an `ares_requests_waiting` gauge,
+   and count-only calls logged as counts or not as taken.
+8. **The load plan as data.** `src/memory.rs` (`LoadRecorder`) reads about
+   ten differently worded lines ("a plan may take", "plan: context of",
+   "plan: K in", "plan: RAM", "estimate, device … room for expert slots",
+   "steps of up to", "; taken", "loaded in") for the device, the weights,
+   K and V per 1000 tokens, recurrent state per sequence, the expert slot
+   room, the RAM buffers and what the load took. The memory estimate and
+   the recommendations rest on these. The ask: the plan and what the load
+   took as JSON in `/props?model=` or `/v1/models`, or as fields of one log
+   event.
+9. **Each request's record as data.** `src/requests.rs` reads "taken",
+   "started after", "prompt eval time =", "eval time =", "draft acceptance
+   =" and "finished (…)" for the model, queue time, prompt and cached
+   tokens, prompt time, writing speed, draft acceptance, tokens generated
+   and thinking tokens. The ask: the same values as fields of the JSON log
+   line, with the request ID and how it ended (stop, length, cancelled,
+   refused).
+10. **Memory Ares holds, per model and device.** Easy-Ares has only
+    `nvidia-smi` for the whole card and its own estimate for the split; on
+    2026-12-13 the share of Qwen4-35B Q6_K_XL's experts in RAM (61 %) came
+    from the estimate, not a measurement. The ask: gauges of the VRAM per
+    device and the RAM each loaded model holds (`ares_vram_bytes{device}`,
+    `ares_ram_bytes`), and the model's number of experts next to
+    `expert_vram_experts` and `expert_ram_experts`.
+11. **Load progress.** `/v1/models` says `loading`, at times with
+    "fetching …" or "waiting for room: …", and nothing more. A Q6_K_XL load
+    took 158 s against 12 s for IQ3_XXS, and nothing told whether the time
+    went to reading the file or to uploading it. The ask: the phase and the
+    bytes done of the total in `/v1/models` and `/models/sse`, and the time
+    the last load took as a metric.
+12. **Unloaded means the memory is back.** `/models/sse` reports an unload
+    before the memory is free (item 4), so the gateway sends a load Ares
+    refused for want of room again after 10 s and 20 s. The ask: report the
+    unload once the memory is back, or add an event for it.
+13. **Expert figures per request.** The expert counters cover the whole
+    model, so with several requests running they cannot be told apart, and
+    on 2026-12-13 three 64K decode runs of one configuration (125, 87 and 91
+    tok/s) could not be explained. The ask: the expert hit rate and the
+    time spent waiting for experts in each request's `finished` record.
+14. **Why Ares exited.** Easy-Ares gets the exit code or signal and the
+    log tail; a CUDA out-of-memory, a panic and a kill look alike. The
+    ask: a last log line with the kind of failure (out of memory, CUDA
+    error, panic, bad preset) and the model, as fields.
+15. **Thinking tokens as a counter.** The tokens spent thinking are only in
+    each request's `finished` line. The ask:
+    `ares_thinking_tokens_total` next to `ares_generated_tokens_total`.
+16. **Tool calls the model wrote badly.** Nothing counts a tool call Ares
+    could not read. The ask: a counter of them.
+
+Ares `c8eaf75` already reports these, and Easy-Ares does not read them yet:
+`requests_refused_total`, `requests_cancelled_total`,
+`requests_outranked_total`, `requests_displaced_total`, `prefix_hits_total`,
+`graph_failures_total`, the SSD cache (`cache_ssd_*`),
+`checkpoint_ram_bytes`, `expert_ahead_wasted_total` and `GET /slots`.
 
 ## 16. Testing
 
