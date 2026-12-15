@@ -68,7 +68,6 @@ impl AppState {
         ));
         crate::memory::spawn_recorder(memory.clone(), supervisor.subscribe_logs());
         let history = Arc::new(crate::history::History::open(&store.paths.state_dir));
-        spawn_build_watch(store.clone(), builds.clone(), events.clone());
         let source = Arc::new(crate::source::Source::open(
             store.paths.source_dir.clone(),
             &store.paths.state_dir,
@@ -163,42 +162,4 @@ impl AppState {
     pub fn emit(&self, kind: &str, data: Value) {
         self.events.send(kind, data);
     }
-}
-
-/// Every 30 s, looks at the configured Ares program. A build there that
-/// differs from the one Ares runs is announced once as a `builds` event; it
-/// is never switched to on its own. The probe is cached by size, time and
-/// inode, so an unchanged file costs a `stat`.
-fn spawn_build_watch(store: Arc<Store>, builds: Arc<crate::builds::Builds>, events: EventBus) {
-    tokio::spawn(async move {
-        let mut announced: Option<String> = None;
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            let data = store.snapshot();
-            let Some(active) = builds.active_id() else {
-                continue;
-            };
-            let Ok(build) = crate::capabilities::probe(
-                &data.ares.binary,
-                &data.ares.working_dir,
-                &store.paths.state_dir,
-            )
-            .await
-            else {
-                continue;
-            };
-            let id = build.identity.id.clone();
-            if id != active && announced.as_deref() != Some(id.as_str()) {
-                events.send(
-                    "builds",
-                    serde_json::json!({ "new_build": {
-                        "id": id,
-                        "name": build.identity.label(),
-                        "path": data.ares.binary,
-                    }}),
-                );
-                announced = Some(id);
-            }
-        }
-    });
 }

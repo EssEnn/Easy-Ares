@@ -2,9 +2,11 @@
 //! keeps, updates on request and builds with the machine's own Rust and CUDA
 //! toolchains. A finished build is stored in the build store
 //! (`src/builds.rs`) like any other; it is not switched to by itself, except
-//! when no build is stored yet.
+//! when there is no build to run yet.
 //!
-//! Until Ares publishes releases, this is how the desktop app gets Ares. The
+//! This is the `experimental` update channel, and until Ares publishes
+//! releases the only way Easy-Ares gets Ares: it never runs an Ares
+//! installed elsewhere (docs/updates.md). The
 //! checkout lives next to the stored builds
 //! (`~/.local/share/easy-ares/source/ares`); `target/` inside it keeps the
 //! compiler's work between builds, so a build after a small update is quick.
@@ -99,7 +101,14 @@ struct Inner {
     /// The last tool report and when it was made: `--version` of four tools
     /// is too slow to run on every refresh of the dashboard.
     tools: Option<(std::time::Instant, Vec<Tool>)>,
+    /// The last branch list: when, of which repository, and the names.
+    branches: Option<(std::time::Instant, String, Vec<String>)>,
 }
+
+/// How long a branch list is reused.
+const BRANCHES_FRESH: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long `git ls-remote` may take.
+const BRANCHES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How long a tool report is reused.
 const TOOLS_FRESH: std::time::Duration = std::time::Duration::from_secs(60);
@@ -129,6 +138,7 @@ impl Source {
                 job: None,
                 cancel: None,
                 tools: None,
+                branches: None,
             }),
             events,
         }
@@ -508,9 +518,9 @@ impl Source {
             .context("cargo built nothing named ares; check the build arguments")?;
 
         self.step("storing the build");
-        // Counted before this build is stored. Not "no active build": that is
-        // also a program just chosen in Settings, which the next start runs.
-        let none_stored = state.builds.list().is_empty();
+        // Looked at before this build is stored: with nothing to run yet, the
+        // new build becomes the one Ares runs.
+        let none_active = state.builds.current_binary().is_none();
         let record = state
             .builds
             .import(
@@ -527,7 +537,7 @@ impl Source {
         }
         // The first build is the one Ares runs; later ones wait for the user
         // to switch (docs/ares-builds.md §3).
-        let activated = none_stored;
+        let activated = none_active;
         if activated {
             state.builds.set_active(&record.id)?;
         }
@@ -657,6 +667,55 @@ impl Source {
         Ok(made)
     }
 
+    /// The branches of `repository` (`git ls-remote --heads`), sorted; the
+    /// list is reused for a minute. Names that are not valid branch names
+    /// here are left out.
+    pub async fn branches(&self, repository: &str) -> Result<Vec<String>> {
+        validate_repository(repository)?;
+        if let Some((at, repo, list)) = &self.inner.lock().unwrap().branches
+            && repo == repository
+            && at.elapsed() < BRANCHES_FRESH
+        {
+            return Ok(list.clone());
+        }
+        let git = ToolPaths::find().await.require("git")?;
+        let mut command = tokio::process::Command::new(git);
+        command
+            .args(["ls-remote", "--heads", "--", repository])
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .kill_on_drop(true);
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+            command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        }
+        clean_appimage_env(&mut command);
+        let output = tokio::time::timeout(BRANCHES_TIMEOUT, command.output())
+            .await
+            .with_context(|| format!("listing the branches of {repository} took too long"))?
+            .context("starting git ls-remote")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!(
+                "listing the branches of {repository} failed: {}",
+                stderr
+                    .lines()
+                    .last()
+                    .unwrap_or("git ls-remote failed")
+                    .trim()
+            );
+        }
+        let list = parse_heads(&String::from_utf8_lossy(&output.stdout));
+        self.inner.lock().unwrap().branches = Some((
+            std::time::Instant::now(),
+            repository.to_owned(),
+            list.clone(),
+        ));
+        Ok(list)
+    }
+
     /// The tools the build needs, found or not; the report is reused for a
     /// minute.
     pub async fn tools(&self) -> Vec<Tool> {
@@ -669,6 +728,20 @@ impl Source {
         self.inner.lock().unwrap().tools = Some((std::time::Instant::now(), tools.clone()));
         tools
     }
+}
+
+/// Branch names from `git ls-remote --heads` output, sorted.
+fn parse_heads(text: &str) -> Vec<String> {
+    let mut list: Vec<String> = text
+        .lines()
+        .filter_map(|line| line.split('\t').nth(1))
+        .filter_map(|r| r.trim().strip_prefix("refs/heads/"))
+        .filter(|name| validate_ref(name).is_ok())
+        .map(str::to_owned)
+        .collect();
+    list.sort();
+    list.dedup();
+    list
 }
 
 /// A JSON message of `cargo --message-format=json`: None for any other line,
@@ -763,6 +836,22 @@ pub fn validate_commit(commit: &str) -> Result<()> {
         anyhow::bail!("'{commit}' is not a commit hash; leave it out to build the newest commit");
     }
     Ok(())
+}
+
+/// The update channel: `experimental` builds a branch; `releases` waits for
+/// Ares to publish releases.
+pub fn validate_channel(channel: &str) -> Result<()> {
+    match channel {
+        crate::store::CHANNEL_EXPERIMENTAL => Ok(()),
+        crate::store::CHANNEL_RELEASES => anyhow::bail!(
+            "the releases channel is not available yet: Ares publishes no releases; \
+             use experimental, which builds a branch of the repository"
+        ),
+        other => anyhow::bail!(
+            "channel '{other}' is not an update channel: experimental, or releases once Ares \
+             publishes them"
+        ),
+    }
 }
 
 /// An https or ssh URL of a git repository, or a local path.
@@ -988,6 +1077,20 @@ mod tests {
         assert!(validate_repository("--upload-pack=x").is_err());
         assert!(validate_repository("ext::sh -c x").is_err());
         assert!(validate_repository("github.com/x").is_err());
+    }
+
+    #[test]
+    fn branch_names_come_from_the_heads() {
+        let text = "aaa\trefs/heads/main\nbbb\trefs/heads/feature/x\nccc\trefs/heads/-bad\nddd\trefs/tags/v1\n";
+        assert_eq!(parse_heads(text), ["feature/x", "main"]);
+    }
+
+    #[test]
+    fn only_the_experimental_channel_is_offered_until_ares_has_releases() {
+        assert!(validate_channel("experimental").is_ok());
+        let releases = validate_channel("releases").unwrap_err().to_string();
+        assert!(releases.contains("not available yet"), "{releases}");
+        assert!(validate_channel("nightly").is_err());
     }
 
     #[test]

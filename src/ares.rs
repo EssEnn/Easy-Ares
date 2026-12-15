@@ -327,47 +327,6 @@ pub async fn help_text(binary: &str, working_dir: &str, timeout: Duration) -> Re
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-pub fn detect_binaries(data: &FileData) -> Vec<String> {
-    let mut candidates = Vec::new();
-    if let Some(path) = crate::util::which(&data.ares.binary) {
-        candidates.push(path.to_string_lossy().into_owned());
-    }
-    for dir in std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .unwrap_or_default()
-    {
-        let candidate = dir.join("ares");
-        if crate::util::is_executable(&candidate) {
-            candidates.push(candidate.to_string_lossy().into_owned());
-        }
-    }
-    for path in [
-        "/usr/local/bin/ares",
-        "/usr/bin/ares",
-        "/opt/ares/ares",
-        "/opt/ares/bin/ares",
-    ] {
-        if crate::util::is_executable(std::path::Path::new(path)) {
-            candidates.push(path.to_owned());
-        }
-    }
-    let mut roots = vec![crate::util::home_dir().join("ares")];
-    if !data.ares.working_dir.trim().is_empty() {
-        roots.push(std::path::PathBuf::from(&data.ares.working_dir));
-    }
-    for root in roots {
-        for rel in ["target/release/ares", "target/debug/ares"] {
-            let candidate = root.join(rel);
-            if crate::util::is_executable(&candidate) {
-                candidates.push(candidate.to_string_lossy().into_owned());
-            }
-        }
-    }
-    candidates.sort();
-    candidates.dedup();
-    candidates
-}
-
 /// Copies the fields of `extra` (an object) into `body`.
 fn merge(body: &mut Value, extra: &Value) {
     if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {

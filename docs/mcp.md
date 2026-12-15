@@ -136,8 +136,9 @@ Details:
 
 - the whole `server` section: listen address, admin access, admin token,
   public API key, filesystem browser, theme
-- `ares.binary`, `ares.working_dir`, `ares.extra_args`, `ares.env`: they
-  choose what gets executed
+- `ares.source` (the update channel, repository, branch, build arguments
+  and variables), `ares.working_dir`, `ares.extra_args`, `ares.env`: they
+  choose what gets built and executed
 - `ares.internal_listen`, `ares.server.allowed_hosts`,
   `ares.server.cors_origins`: they decide who can reach Ares directly
 - `ares.log.text` and `ares.log.file`: prompt logging stays off unless the

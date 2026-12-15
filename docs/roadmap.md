@@ -24,6 +24,7 @@
 | Tests page: test runs of chosen configurations (speed 1K to 1M, several at once, recall at depths, answers), a versioned standard test, kept and compared | Done | [tests.md](tests.md) |
 | Search stops when no context helps, keeps a load for the drafter; measured profiles shown and forgettable; a context margin for tuned configurations; Flash-Next loads recorded and its estimate calibrated by them; a systemd user unit (`easy-ares systemd-unit`); recent requests on the Overview; `easy-ares tune` | Done | [auto-tune.md](auto-tune.md) §17 |
 | Desktop app: a window on the dashboard, a tray icon, an AppImage; Ares fetched from GitHub and built on request (branch `desktop`) | Done, not merged | [desktop.md](desktop.md) |
+| Ares updates: Easy-Ares owns Ares (no program path; it runs only what it builds), update channels `experimental` now and `releases` later (branch `updates`) | First step done, not merged | [updates.md](updates.md) |
 
 Locked decisions (owner): [auto-tune.md](auto-tune.md) §2 and
 [ares-builds.md](ares-builds.md) §3. Do not change them without the owner.
@@ -35,7 +36,7 @@ overwrites a configuration.
 
 | # | Piece | Why | Where |
 |---|---|---|---|
-| 0 | Ares releases: check GitHub releases and download a release build once Ares publishes them | Building from source is the stopgap until then | [desktop.md](desktop.md) "Next" |
+| 0 | Ares releases: the `releases` update channel, which downloads a release build once Ares publishes them | Building from source is the stopgap until then | [updates.md](updates.md) "Next" |
 | 1 | Ares upstream asks: [ares-builds.md](ares-builds.md) §15, filed as prometheion/ares#305 to #314 on 2026-12-14: help in JSON, a preset check, reads not counted as use, unknown metadata keys, checkpoints out of RAM answered with a 500, telemetry (`/metrics` during a step, waiting requests, the load plan and each request's record as data, memory held per model, load progress, expert figures per request, why Ares exited, thinking tokens, bad tool calls) and releases. VRAM back after an unload is fixed (#157) | Parsing human help text is the weakest part of build detection; a preset check would avoid most rollback restarts; Easy-Ares unloads idle models itself because its own polling keeps Ares' idle timer from running out; the memory estimate and the request list read figures from Ares' English log lines, which a rewording breaks without an error | [ares-builds.md](ares-builds.md) §15 |
 | 2 | Read the Ares figures Easy-Ares ignores: refused, cancelled, outranked and displaced requests, prefix hits, graph failures, the SSD cache, checkpoint RAM, wasted expert reads, `/slots` | Ares already reports them; the Overview could show refusals and SSD cache activity | `src/stats.rs`; [ares-builds.md](ares-builds.md) §15, end of "Telemetry" |
 | 3 | Recommendations for several models sharing RAM, multi-GPU splits | Not needed on the development machine (one GPU) | `src/recommend.rs`; [auto-tune.md](auto-tune.md) §17 Phase 1 |

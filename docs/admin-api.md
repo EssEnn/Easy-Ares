@@ -45,7 +45,7 @@ The public `/v1` API uses a separate client API key. See
   "version": "0.1.0",
   "default_theme": "system",
   "setup_required": true,
-  "binary_found": false,
+  "build_stored": false,
   "has_configs": false,
   "has_applied": false,
   "listen": "127.0.0.1:8080"
@@ -56,7 +56,8 @@ The public `/v1` API uses a separate client API key. See
 
 ### `GET /status`
 
-Process, active configuration, counts, pending state, binary resolution,
+Process, active configuration, counts, pending state, the stored build Ares
+runs (`build`: `id`, `name`, or `null` before Easy-Ares has made one),
 request counters and masked settings.
 
 ### `GET /stats`
@@ -553,24 +554,24 @@ entries returned. Of a folder with more than 100,000 entries, only the first
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/ares/detect` | candidate binaries |
-| `POST` | `/ares/validate` | `{"binary":"...","working_dir":""}` |
 | `POST` | `/ares/start` | start the child |
 | `POST` | `/ares/stop` | graceful stop |
 | `POST` | `/ares/restart` | stop + start with current settings/preset |
 
-### Ares from GitHub
+### Ares updates
 
-Easy-Ares keeps a checkout of the Ares repository and builds it on request;
-see [desktop.md](desktop.md). One check or build runs at a time (409
+Easy-Ares runs only the Ares it makes itself: it keeps a checkout of the Ares
+repository and builds it on request; see [updates.md](updates.md) and
+[desktop.md](desktop.md). One check or build runs at a time (409
 otherwise).
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/ares/source` | `settings` (`repository`, `branch`, `cargo_args`, `env`), `checkout`, `cloned`, `checked` (`at`, `repository`, `branch`, `latest`, `new_commits`, `built`, `built_build`, `built_at`; commits are `id`, `hash`, `at`, `subject`), `checked_current` (the check was of these settings), `update_available`, `built_stored`, `builds_stored`, `job` (`id`, `kind` `check`/`build`, `status` running/done/failed/cancelled, `step`, `started_at`, `ended_at`, `error`, `commit`, `build_id`, `activated`, `log`: the last 400 lines), `tools` (`name`, `path`, `version`, `hint`, `required`) |
-| `PUT` | `/ares/source/settings` | `{"repository", "branch", "cargo_args", "env"}`; 400 for a repository or branch name that is not one, 409 while a job runs. `PUT /settings` keeps these |
+| `GET` | `/ares/source` | `settings` (`channel`, `repository`, `branch`, `cargo_args`, `env`), `checkout`, `cloned`, `checked` (`at`, `repository`, `branch`, `latest`, `new_commits`, `built`, `built_build`, `built_at`; commits are `id`, `hash`, `at`, `subject`), `checked_current` (the check was of these settings), `update_available`, `built_stored`, `builds_stored`, `job` (`id`, `kind` `check`/`build`, `status` running/done/failed/cancelled, `step`, `started_at`, `ended_at`, `error`, `commit`, `build_id`, `activated`, `log`: the last 400 lines), `tools` (`name`, `path`, `version`, `hint`, `required`) |
+| `GET` | `/ares/source/branches?repository=` | `repository`, `branches`: the branch names the repository has now (`git ls-remote --heads`, sorted, kept for a minute); the saved repository when `repository` is left out; 502 with git's message when it cannot be listed |
+| `PUT` | `/ares/source/settings` | `{"channel", "repository", "branch", "cargo_args", "env"}`; 400 for a repository or branch name that is not one, and for a channel other than `experimental` (`releases` is refused until Ares publishes releases), 409 while a job runs. `PUT /settings` keeps these |
 | `POST` | `/ares/source/check` | clones or fetches the branch and lists the commits after the last build; returns `job_id` |
-| `POST` | `/ares/source/build` | body (optional) `{"commit"}`, a commit hash (4 to 64 hex digits; 400 otherwise), the newest commit of the branch when left out: fetches, checks it out, builds and stores it; the first build becomes the active one. Afterwards `checked` is current for the settings built. Returns `job_id`, or 409 while a job runs; SSE `builds` follows a finished build |
+| `POST` | `/ares/source/build` | body (optional) `{"commit"}`, a commit hash (4 to 64 hex digits; 400 otherwise), the newest commit of the branch when left out: fetches, checks it out, builds and stores it; it becomes the active one when there is no build to run yet. Afterwards `checked` is current for the settings built. Returns `job_id`, or 409 while a job runs; SSE `builds` follows a finished build |
 | `POST` | `/ares/source/cancel` | stops the running job; 409 when none runs |
 
 SSE `source` events (`kind`, `status`, `step`) mark each step; poll
@@ -584,11 +585,11 @@ or `<home>/builds` with `--home` or `EASY_ARES_HOME`). See
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/ares/builds` | `builds` (newest first: `id`, `name`, `raw_version`, `version`, `commit`, `date`, `size`, `imported_at`, `last_used_at`, `proven_at`, `crashes`, `last_crash_at`, `enabled`, `label`, `active`, `previous`, `needed_by`), `active`, `previous`, `dir`, `keep_recent`, and `source`: the program at the configured path (`id`, `name`, `stored`, `differs`, or `error`, or `absent` when it names nothing and a stored build runs) |
+| `GET` | `/ares/builds` | `builds` (newest first: `id`, `name`, `raw_version`, `version`, `commit`, `date`, `size`, `imported_at`, `last_used_at`, `proven_at`, `crashes`, `last_crash_at`, `enabled`, `label`, `active`, `previous`, `needed_by`), `active`, `previous`, `dir`, `keep_recent`, and `newer`: the newest stored build when it is newer than the one Ares runs (`id`, `name`, `label`), else `null` |
 | `PUT` | `/ares/builds/{id}` | `{"enabled": bool, "label": "..."}`; the running build cannot be disabled (409) |
 | `DELETE` | `/ares/builds/{id}?force=true` | deletes the stored copy; 409 for the running build, and 409 with `needed_by` for a build a saved configuration last worked on unless `force` |
-| `POST` | `/ares/builds/{id}/activate` | an operation (`switch-build`) that restarts Ares on that build; `id` `source` stores and uses the program at the configured path. Body (optional): `{"keep": [config ids]}` sets those configurations to the build they run on now (a revision each, action `kept on build`) before the switch. Options the build lacks in the configurations moving to it are refused before Ares is stopped, naming each. A build that fails to start is not rolled back; the error names the build to switch back to. |
-| `GET` | `/ares/builds/{id}/compat` | every configuration's compatibility with the build (`id` may be `source`): `build`, `build_name`, `blocked` (configurations a switch would move that it cannot run), `configs` (the fields of `/configs/{id}/compat` plus `name` and `moves`) |
+| `POST` | `/ares/builds/{id}/activate` | an operation (`switch-build`) that restarts Ares on that build. Body (optional): `{"keep": [config ids]}` sets those configurations to the build they run on now (a revision each, action `kept on build`) before the switch. Options the build lacks in the configurations moving to it are refused before Ares is stopped, naming each. A build that fails to start is not rolled back; the error names the build to switch back to. |
+| `GET` | `/ares/builds/{id}/compat` | every configuration's compatibility with the build: `build`, `build_name`, `blocked` (configurations a switch would move that it cannot run), `configs` (the fields of `/configs/{id}/compat` plus `name` and `moves`) |
 | `GET` | `/profiles` | what test loads measured: `machine` (this machine's fingerprint) and `profiles` (newest first: `key`, `machine`, `this_machine`, `model`, `model_name`, `kv`, `parallel`, `vram_limit`, `loaded`, `held`, `room`, `decode_tps`, `at`, `job`); recommendations use the ones of this machine and build |
 | `DELETE` | `/profiles?key=` | forgets one profile, so recommendations go back to the estimate; 404 when there is none |
 | `GET` | `/configs/{id}/compat?build=` | `config`, `build`, `build_name`, `status` (`verified`, `compatible`, `needs-migration`, `incompatible`, `failed`), `missing` (options the build lacks), `migrations` (`key`, `kind` `renamed`/`removed`, `to`, `value`, `since_commit`, `note`), `notes` (options whose meaning changed), `failure` (Ares' reason); the build defaults to the one the configuration runs on |
@@ -596,15 +597,14 @@ or `<home>/builds` with `--home` or `EASY_ARES_HOME`). See
 
 A build is proven once a configuration has run on it without a crash (5
 minutes loaded, or a requested stop after a load). SSE `builds` events
-announce a new build at the configured path (`new_build`) and changes to the
-store.
+announce changes to the store (`built` after a build from the updates card).
 
 ## Doctor and version
 
 ### `GET /doctor`
 
-Runs checks for the Ares program (the active stored build, else the program
-path), `ares --version`, NVIDIA GPUs, model
+Runs checks for the Ares build (the active stored build; none before
+Easy-Ares has made one), `ares --version`, NVIDIA GPUs, model
 directories, configuration validity, applied preset, internal address, and
 process state.
 

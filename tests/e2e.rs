@@ -76,9 +76,7 @@ async fn gateway_and_supervisor_work_against_the_fake_ares() {
         ..Config::default()
     };
 
-    let binary = env!("CARGO_BIN_EXE_fake-ares");
     let mut data = store.snapshot();
-    data.ares.binary = binary.to_owned();
     data.ares.internal_listen = format!("127.0.0.1:{fake_port}");
     data.ares.startup_timeout_seconds = 10;
     data.ares.graceful_stop_seconds = 2;
@@ -100,6 +98,7 @@ async fn gateway_and_supervisor_work_against_the_fake_ares() {
             Ok(())
         })
         .unwrap();
+    store_build(&store, env!("CARGO_BIN_EXE_fake-ares"));
     assert!(preset_text.contains("[test-model]"));
 
     let state = AppState::new(store.clone());
@@ -343,10 +342,47 @@ async fn gateway_and_supervisor_work_against_the_fake_ares() {
     server.abort();
 }
 
-/// A store wired to the fake Ares with one valid configuration. When
-/// `write_initial` is true a good preset is already installed, as after a
-/// previous successful apply.
+/// A store wired to the fake Ares with one valid configuration: the fake is
+/// the stored build Ares runs. When `write_initial` is true a good preset is
+/// already installed, as after a previous successful apply.
 fn fake_store(write_initial: bool) -> (Arc<Store>, std::path::PathBuf) {
+    let (store, home) = fake_store_without_build(write_initial);
+    store_build(&store, env!("CARGO_BIN_EXE_fake-ares"));
+    (store, home)
+}
+
+/// Stores `program` in the build store as Easy-Ares stores a build it made,
+/// and makes it the build Ares runs; returns its id. Before `AppState::new`,
+/// which reads the build store.
+fn store_build(store: &Store, program: &str) -> String {
+    let builds_dir = store.paths.builds_dir.clone();
+    let state_dir = store.paths.state_dir.clone();
+    let program = program.to_owned();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let builds = easy_ares::builds::Builds::open(builds_dir);
+            let record = builds.import(&program, "", &state_dir).await.unwrap();
+            builds.set_active(&record.id).unwrap();
+            record.id
+        })
+    })
+    .join()
+    .unwrap()
+}
+
+/// A new build made while Easy-Ares runs: stored, not switched to.
+async fn new_build(state: &AppState, program: &str) -> String {
+    state
+        .builds
+        .import(program, "", &state.store.paths.state_dir)
+        .await
+        .unwrap()
+        .id
+}
+
+/// `fake_store` with no Ares build stored.
+fn fake_store_without_build(write_initial: bool) -> (Arc<Store>, std::path::PathBuf) {
     let home = std::env::temp_dir().join(format!("easy-ares-e2e-{}", random_token()));
     std::fs::create_dir_all(home.join("state")).unwrap();
     let model = home.join("model.gguf");
@@ -362,7 +398,6 @@ fn fake_store(write_initial: bool) -> (Arc<Store>, std::path::PathBuf) {
         ..Config::default()
     };
     let mut data = store.snapshot();
-    data.ares.binary = env!("CARGO_BIN_EXE_fake-ares").to_owned();
     data.ares.internal_listen = format!("127.0.0.1:{}", free_port());
     data.ares.startup_timeout_seconds = 5;
     data.ares.graceful_stop_seconds = 2;
@@ -700,12 +735,7 @@ fn fake_variant(home: &std::path::Path, name: &str) -> String {
 async fn a_build_without_an_option_refuses_it_before_ares_is_stopped() {
     let (store, home) = fake_store(true);
     let binary = fake_variant(&home, "no-vram,kv");
-    store
-        .update(|data| {
-            data.ares.binary = binary.clone();
-            Ok(())
-        })
-        .unwrap();
+    store_build(&store, &binary);
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
     let client = reqwest::Client::new();
@@ -1166,11 +1196,11 @@ async fn mcp_tools_drive_the_admin_api() {
     let (error, message) = mcp_tool(
         &mcp,
         "update_settings",
-        serde_json::json!({ "ares": { "binary": "/bin/sh" } }),
+        serde_json::json!({ "ares": { "source": { "repository": "/tmp/elsewhere" } } }),
     )
     .await;
     assert!(
-        error && message.to_string().contains("/ares/binary"),
+        error && message.to_string().contains("/ares/source"),
         "{message}"
     );
     let (error, changed) = mcp_tool(
@@ -1182,8 +1212,8 @@ async fn mcp_tools_drive_the_admin_api() {
     assert!(!error, "{changed}");
     assert_eq!(store.snapshot().ui.density, "compact");
     assert_eq!(
-        store.snapshot().ares.binary,
-        env!("CARGO_BIN_EXE_fake-ares"),
+        store.snapshot().ares.source.repository,
+        easy_ares::store::AresSourceSettings::default().repository,
         "a refused change leaked through"
     );
 
@@ -1318,9 +1348,9 @@ async fn switch_build(client: &reqwest::Client, base: &str, id: &str) -> serde_j
 async fn ares_runs_a_stored_build_and_switches_without_rollback() {
     let (store, home) = fake_store(true);
     let program = fake_variant(&home, "first");
+    store_build(&store, &program);
     store
         .update(|data| {
-            data.ares.binary = program.clone();
             data.applied = Some(Applied {
                 at: now_secs(),
                 preset_hash: String::new(),
@@ -1347,9 +1377,9 @@ async fn ares_runs_a_stored_build_and_switches_without_rollback() {
         std::fs::read_link(format!("/proc/{pid}/exe")).unwrap()
     };
 
-    // The first start stores the program and runs the copy.
+    // Ares runs the copy in the build store.
     state.supervisor.start().await.expect("start fake Ares");
-    let first = state.builds.active_id().expect("the program was stored");
+    let first = state.builds.active_id().expect("a build is stored");
     assert_eq!(exe(&state), state.builds.binary_path(&first));
 
     // A load followed by a requested stop proves the build.
@@ -1368,33 +1398,32 @@ async fn ares_runs_a_stored_build_and_switches_without_rollback() {
     assert!(state.builds.get(&first).unwrap().proven_at.is_some());
     assert_eq!(state.builds.last_good("test-model"), Some(first.clone()));
 
-    // Rebuilding Ares at the program path changes nothing that runs; it is
-    // reported as a new build.
-    std::fs::rename(fake_variant(&home, "second"), &program).unwrap();
+    // A new build changes nothing that runs: it is stored, not switched to.
+    let second = new_build(&state, &fake_variant(&home, "second")).await;
+    assert_ne!(second, first);
     let list = builds().await;
-    assert_eq!(list["source"]["differs"], true, "{list}");
-    assert_eq!(list["source"]["stored"], false, "{list}");
+    assert!(list.get("source").is_none(), "{list}");
+    assert_eq!(list["active"], first.as_str(), "{list}");
     state.supervisor.start().await.unwrap();
     assert_eq!(exe(&state), state.builds.binary_path(&first));
 
-    // Switching stores the new build and restarts Ares on it.
-    let done = switch_build(&client, &base, "source").await;
+    // Switching restarts Ares on it.
+    let done = switch_build(&client, &base, &second).await;
     assert_eq!(done["status"], "done", "{done}");
-    let second = state.builds.active_id().unwrap();
-    assert_ne!(second, first);
+    assert_eq!(state.builds.active_id(), Some(second.clone()));
     assert_eq!(exe(&state), state.builds.binary_path(&second));
     assert_eq!(state.builds.previous_id(), Some(first.clone()));
 
     // A build that fails to start stays selected: nothing is rolled back.
-    std::fs::rename(fake_variant(&home, "broken"), &program).unwrap();
-    let failed = switch_build(&client, &base, "source").await;
+    let broken = new_build(&state, &fake_variant(&home, "broken")).await;
+    let failed = switch_build(&client, &base, &broken).await;
     assert_eq!(failed["status"], "failed", "{failed}");
     let error = failed["error"].as_str().unwrap();
     assert!(
         error.contains("stays selected") && error.contains(&second),
         "{error}"
     );
-    let broken = state.builds.active_id().unwrap();
+    assert_eq!(state.builds.active_id(), Some(broken.clone()));
     assert!(broken != first && broken != second);
     assert!(state.supervisor.state().pid.is_none());
 
@@ -1491,13 +1520,7 @@ async fn apply_all(client: &reqwest::Client, base: &str) -> serde_json::Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_configuration_runs_on_its_own_build() {
     let (store, home) = fake_store(true);
-    let program = fake_variant(&home, "first");
-    store
-        .update(|data| {
-            data.ares.binary = program.clone();
-            Ok(())
-        })
-        .unwrap();
+    store_build(&store, &fake_variant(&home, "first"));
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
     let client = reqwest::Client::new();
@@ -1516,7 +1539,7 @@ async fn a_configuration_runs_on_its_own_build() {
     let preset = || std::fs::read_to_string(&store.paths.preset).unwrap();
 
     state.supervisor.start().await.expect("start fake Ares");
-    let first = state.builds.active_id().expect("the program was stored");
+    let first = state.builds.active_id().expect("a build is stored");
 
     // A new configuration stays on the build it was made on, unless it is
     // told to follow Settings.
@@ -1550,10 +1573,10 @@ async fn a_configuration_runs_on_its_own_build() {
 
     // A new build in Settings: what follows moves to it, the pinned
     // configuration leaves the preset.
-    std::fs::rename(fake_variant(&home, "second"), &program).unwrap();
-    let done = switch_build(&client, &base, "source").await;
+    let second = new_build(&state, &fake_variant(&home, "second")).await;
+    let done = switch_build(&client, &base, &second).await;
     assert_eq!(done["status"], "done", "{done}");
-    let second = state.builds.active_id().unwrap();
+    assert_eq!(state.builds.active_id(), Some(second.clone()));
     assert_ne!(second, first);
     assert_eq!(exe(&state), state.builds.binary_path(&second));
     assert!(preset().contains("[follows]") && !preset().contains("[on-first]"));
@@ -1878,13 +1901,7 @@ async fn tuning_probes_candidates_and_puts_ares_back() {
 #[tokio::test(flavor = "multi_thread")]
 async fn undoing_an_apply_goes_back_to_the_build_that_ran_it() {
     let (store, home) = applied_store();
-    let program = fake_variant(&home, "one");
-    store
-        .update(|data| {
-            data.ares.binary = program.clone();
-            Ok(())
-        })
-        .unwrap();
+    store_build(&store, &fake_variant(&home, "one"));
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
     let client = reqwest::Client::new();
@@ -1906,10 +1923,10 @@ async fn undoing_an_apply_goes_back_to_the_build_that_ran_it() {
         .unwrap();
     let (error, applied) = mcp_tool(&mcp, "apply", serde_json::json!({})).await;
     assert!(!error, "{applied}");
-    std::fs::rename(fake_variant(&home, "two"), &program).unwrap();
-    let done = switch_build(&client, &base, "source").await;
+    let second = new_build(&state, &fake_variant(&home, "two")).await;
+    let done = switch_build(&client, &base, &second).await;
     assert_eq!(done["status"], "done", "{done}");
-    let second = state.builds.active_id().unwrap();
+    assert_eq!(state.builds.active_id(), Some(second.clone()));
     assert_ne!(first, second);
 
     // Undoing the apply restarts Ares on the first build again.
@@ -2180,10 +2197,9 @@ async fn switch_build_keeping(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_lacking_an_option_is_flagged_and_offers_a_migration_or_keep() {
     let (store, home) = fake_store(true);
-    let program = fake_variant(&home, "first");
+    store_build(&store, &fake_variant(&home, "first"));
     store
         .update(|data| {
-            data.ares.binary = program.clone();
             data.configs[0]
                 .options
                 .insert("window".into(), serde_json::json!(4));
@@ -2234,20 +2250,20 @@ async fn a_build_lacking_an_option_is_flagged_and_offers_a_migration_or_keep() {
     let compat = get(api("/configs/test-model/compat")).await;
     assert_eq!(compat["status"], "verified", "{compat}");
 
-    // A new build without --window at the program path is flagged before
-    // any switch: the configuration needs a migration.
-    std::fs::rename(fake_variant(&home, "no-window"), &program).unwrap();
-    let report = get(api("/ares/builds/source/compat")).await;
+    // A new build without --window is flagged before any switch: the
+    // configuration needs a migration.
+    let new_build = new_build(&state, &fake_variant(&home, "no-window")).await;
+    let report = get(api(&format!("/ares/builds/{new_build}/compat"))).await;
     assert_eq!(report["blocked"], 1, "{report}");
     assert_eq!(
         report["configs"][0]["status"], "needs-migration",
         "{report}"
     );
     assert_eq!(report["configs"][0]["moves"], true, "{report}");
-    let new_build = report["build"].as_str().unwrap().to_owned();
+    assert_eq!(report["build"], new_build.as_str(), "{report}");
 
     // Switching to it is refused before Ares stops.
-    let refused = switch_build(&client, &base, "source").await;
+    let refused = switch_build(&client, &base, &new_build).await;
     assert_eq!(refused["status"], "failed", "{refused}");
     assert!(
         refused["error"].as_str().unwrap().contains("'window'"),
@@ -2258,13 +2274,16 @@ async fn a_build_lacking_an_option_is_flagged_and_offers_a_migration_or_keep() {
 
     // The migration, accepted, drops the option as a revision; undo puts
     // it back.
-    let compat = get(api("/configs/test-model/compat?build=source")).await;
+    let compat = get(api(&format!(
+        "/configs/test-model/compat?build={new_build}"
+    )))
+    .await;
     assert_eq!(compat["migrations"][0]["key"], "window", "{compat}");
     assert_eq!(compat["migrations"][0]["kind"], "removed", "{compat}");
     let migrated: serde_json::Value = client
         .post(api("/configs/test-model/migrate"))
         .header("X-Easy-Ares-Request", "1")
-        .json(&serde_json::json!({ "build": "source", "accept": ["window"] }))
+        .json(&serde_json::json!({ "build": new_build, "accept": ["window"] }))
         .send()
         .await
         .unwrap()
@@ -2292,7 +2311,7 @@ async fn a_build_lacking_an_option_is_flagged_and_offers_a_migration_or_keep() {
 
     // Or the switch keeps it on the build it runs on, as its own build: the
     // new build is selected and Ares stays where the configuration works.
-    let kept = switch_build_keeping(&client, &base, "source", &["test-model"]).await;
+    let kept = switch_build_keeping(&client, &base, &new_build, &["test-model"]).await;
     assert_eq!(kept["status"], "done", "{kept}");
     assert_eq!(store.snapshot().configs[0].ares_build, first);
     assert_eq!(state.builds.active_id(), Some(new_build));
@@ -2875,7 +2894,7 @@ fn process_gone(pid: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_in_progress_stops_with_easy_ares() {
-    let (store, home) = fake_store(false);
+    let (store, home) = fake_store_without_build(false);
     let repo = ares_source_repo(&home);
     // A build script that says it runs, then waits far longer than the test.
     let pid_file = home.join("build-script.pid");
@@ -2927,15 +2946,9 @@ async fn a_build_in_progress_stops_with_easy_ares() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ares_is_fetched_built_and_stored_from_its_source() {
-    let (store, home) = fake_store(false);
+    // No build yet: the build made here is the only Ares.
+    let (store, home) = fake_store_without_build(false);
     let repo = ares_source_repo(&home);
-    store
-        .update(|data| {
-            // No program to fall back on: the build is the only Ares.
-            data.ares.binary = home.join("no-ares-here").to_string_lossy().into_owned();
-            Ok(())
-        })
-        .unwrap();
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
     let client = reqwest::Client::new();
@@ -2949,6 +2962,16 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
         .await
         .unwrap();
     assert_eq!(refused.status(), 400);
+    // Releases are a channel to come: refused until Ares publishes them.
+    let refused = client
+        .put(format!("{base}/_easy/api/v1/ares/source/settings"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "channel": "releases", "repository": repo, "branch": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+    assert!(refused.text().await.unwrap().contains("not available yet"));
     let saved = client
         .put(format!("{base}/_easy/api/v1/ares/source/settings"))
         .header("X-Easy-Ares-Request", "1")
@@ -2966,14 +2989,14 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
         .json()
         .await
         .unwrap();
-    assert_eq!(bootstrap["binary_found"], false);
+    assert_eq!(bootstrap["build_stored"], false);
+    assert_eq!(bootstrap["setup_required"], true);
 
-    // No stored build and a program path that names nothing: Ares cannot
-    // start, and the apply says where to get it.
+    // No stored build: Ares cannot start, and the apply says where to get it.
     let applied = apply_all(&client, &base).await;
     assert_eq!(applied["status"], "failed", "{applied:#}");
     let error = applied["error"].as_str().unwrap();
-    assert!(error.contains("Ares from GitHub"), "{error}");
+    assert!(error.contains("Ares updates"), "{error}");
     assert!(state.supervisor.state().pid.is_none());
 
     // A commit must be a hash: a branch name would build the checkout's own
@@ -3020,8 +3043,7 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
         .json()
         .await
         .unwrap();
-    assert_eq!(bootstrap["binary_found"], true);
-    // A program path that names nothing is no error once a build is stored.
+    assert_eq!(bootstrap["build_stored"], true);
     let builds: serde_json::Value = client
         .get(format!("{base}/_easy/api/v1/ares/builds"))
         .send()
@@ -3030,7 +3052,6 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
         .json()
         .await
         .unwrap();
-    assert_eq!(builds["source"]["absent"], true, "{builds:#}");
     assert!(
         builds["builds"][0]["label"]
             .as_str()
@@ -3100,14 +3121,13 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
         .await
         .unwrap();
     assert!(saved.status().is_success());
-    // A program chosen in Settings while it builds (which leaves no build
-    // active) is what the next start runs, not this build.
-    state.builds.clear_active().unwrap();
     let source = source_job(&client, &base, "build").await;
     assert_eq!(source["job"]["status"], "done", "{source:#}");
     assert_eq!(source["job"]["activated"], false);
-    assert_eq!(state.builds.active_id(), None);
-    state.builds.set_active(&first_build).unwrap();
+    assert_eq!(
+        state.builds.active_id().as_deref(),
+        Some(first_build.as_str())
+    );
     assert_eq!(source["checked_current"], true);
     assert_eq!(source["checked"]["latest"]["subject"], "on dev");
     assert_eq!(source["checked"]["built"]["subject"], "on dev");

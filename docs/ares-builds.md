@@ -10,6 +10,11 @@
 
 All admin routes in this document are under `/_easy/api/v1`.
 
+> The program path this document starts from (`settings.ares.binary`) was
+> removed on the `updates` branch: Easy-Ares runs only the Ares it builds
+> itself. See [updates.md](updates.md); sections 9 and 10 are the first
+> proposal and keep it as written.
+
 ## 1. Problem
 
 Ares has no releases. It changes every few commits, and its options change
@@ -740,9 +745,9 @@ tools `list_builds` and `switch_build`. It follows the owner's decisions in
 section 3, which differ from the first proposal in sections 9 and 10:
 
 - Ares **always** runs from a copy in the store, not only after a build is
-  proven. The configured program is copied at the first start (or when
-  another program is chosen in Settings) and the copy is checked against its
-  hash before every start. A build is then marked proven by the rule in
+  proven. Since [updates.md](updates.md) there is no program path: every
+  stored build is one Easy-Ares built itself (`src/source.rs`), and the copy
+  is checked against its hash before every start. A build is then marked proven by the rule in
   section 3; until then it shows "not proven yet".
 - A failed switch is **not rolled back**: the build stays selected, the error
   names the build to switch back to, and switching back also starts Ares.
@@ -756,9 +761,9 @@ section 3, which differ from the first proposal in sections 9 and 10:
 - No new settings keys: the active build lives in `index.json`, so saving
   Settings cannot overwrite it; `keep_unreferenced_builds`, `auto_fallback`
   and `on_new_build` are fixed by the decisions above.
-- New builds are noticed by a check of the configured program every 30 s
-  (a `stat`; hashed only when it changed), sent as a `builds` event, and
-  shown in a banner and in Settings → Ares builds.
+- A new build is one Easy-Ares made from the updates card; a stored build
+  newer than the active one is `newer` in `GET /ares/builds` and shown in a
+  banner and in Settings → Ares builds.
 
 Each apply snapshot records the build that ran it, and undo of an apply
 switches back to that build when it is still kept and enabled (otherwise
@@ -804,7 +809,7 @@ Depends on the revision system from auto-tune Phase 2 for undo.
   on), `POST /configs/{id}/migrate {"build", "accept": [keys]}` (a revision
   with action `migrated`), `GET /ares/builds/{id}/compat` (every
   configuration, `moves` for those a switch would move, `blocked` for
-  those of them it cannot run; `id` may be `source`).
+  those of them it cannot run).
 - **Switching** (§9.4): instead of leaving configurations out of the
   preset (`exclude`), `POST /ares/builds/{id}/activate {"keep": [ids]}`
   sets them to the build they run on now as their own build (Phase D), a
@@ -814,7 +819,7 @@ Depends on the revision system from auto-tune Phase 2 for undo.
 - **Dashboard:** a Compatibility field under the Ares build on each
   configuration, with the migration lines to tick and apply; a
   configurations × builds table under Settings → Ares builds, with a line
-  on what the new build at the program path cannot run; Switch asks to keep
+  on what the newer build cannot run; Switch asks to keep
   those configurations where they run.
 - **MCP:** `build_compat`, `migrate_config`, and `keep` on
   `switch_build`.

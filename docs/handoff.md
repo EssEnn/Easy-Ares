@@ -44,6 +44,9 @@ From [AGENTS.md](../AGENTS.md) and the owner, in short:
   format** (it is q8 or what the user set; fewer bits are only suggested).
   Tuning never overwrites a configuration.
 - A failed Ares build switch is not rolled back (the owner's choice).
+- Easy-Ares runs only the Ares it builds itself (branch `updates`,
+  [updates.md](updates.md)): no program path, nothing on `PATH`, no other
+  installation read or changed.
 - Check features by hand against the **real Ares**, not only the fake (see
   "Testing by hand").
 - Commit, push and restart the owner's running Easy-Ares only when the owner
@@ -55,9 +58,9 @@ Locked decisions: [auto-tune.md](auto-tune.md) §2 and
 ## Build and run
 
 Needs a recent Rust toolchain (the development machine has 1.100) on Linux.
-Running Ares needs an NVIDIA RTX 30/40 GPU and an Ares binary built from its
-repository: Easy-Ares builds it on request (Settings → Ares from GitHub,
-`src/source.rs`), or uses one built by hand. The desktop app (window, tray,
+Running Ares needs an NVIDIA RTX 30/40 GPU and an Ares build: Easy-Ares
+builds Ares itself on request (Settings → Ares updates, `src/source.rs`) and
+runs nothing else ([updates.md](updates.md)). The desktop app (window, tray,
 AppImage) is built with the `desktop` feature
 (`cargo build --release --features desktop`); see [desktop.md](desktop.md).
 
@@ -67,7 +70,7 @@ cargo build --release
 ./target/release/easy-ares --home /tmp/easy-ares-dev   # isolated data folder
 ```
 
-Then follow the README quick start (Settings → Ares program, model folders,
+Then follow the README quick start (Setup → Build Ares, model folders,
 Configurations → New configuration, Apply & restart).
 
 ## Checks before every commit
@@ -165,10 +168,13 @@ settings stay untouched:
 listen = "127.0.0.1:8093"
 
 [ares]
-binary = "/home/mo/ares/target/release/ares"
 internal_listen = "127.0.0.1:18093"
 start_on_launch = false
 preload_active = false
+
+[ares.source]
+repository = "/home/mo/ares"   # the local checkout; cloned, never changed
+branch = "main"
 
 [ares.server]
 vram = "14.8G"
@@ -177,6 +183,11 @@ vram = "14.8G"
 ```sh
 ./target/release/easy-ares --home /tmp/easy-ares-test serve
 ```
+
+- The test instance runs only an Ares it built itself: build one first
+  (`POST /_easy/api/v1/ares/source/build` on port 8093, or its Settings →
+  Ares updates). The first build there takes several minutes; keep the
+  folder between sessions so its `source/ares/target` stays warm.
 
 - Copy a configuration into it through the admin API, pointing its
   `cache` at a folder of the test, and apply it.

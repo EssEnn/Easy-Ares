@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use crate::ares::AresClient;
 use crate::events::EventBus;
 use crate::store::Store;
-use crate::util::{now_secs, which};
+use crate::util::now_secs;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProcessState {
@@ -315,38 +315,10 @@ impl Supervisor {
             anyhow::bail!("no applied configuration: press Apply & restart first");
         }
         let preset = self.inner.store.paths.preset.clone();
-        // The program path matters only when no stored build is there to run
-        // (a build made from the source needs none).
-        let stored = wanted.is_some()
-            || self
-                .inner
-                .builds
-                .active_id()
-                .is_some_and(|id| self.inner.builds.binary_path(&id).is_file());
-        if !stored {
-            which(&data.ares.binary).with_context(|| {
-                format!(
-                    "Ares binary not found or not executable: {}; build Ares in Settings → \
-                     Ares from GitHub, or set the path of an Ares you built",
-                    data.ares.binary
-                )
-            })?;
-        }
-        // Ares runs from its copy in the build store, so rebuilding Ares
-        // cannot change the program under a running Easy-Ares.
-        let saved = crate::builds::saved(&data.configs);
-        let (binary, build_id) = match self
-            .inner
-            .builds
-            .run_binary(
-                &data.ares.binary,
-                &data.ares.working_dir,
-                &self.inner.store.paths.state_dir,
-                &saved,
-                wanted.as_deref(),
-            )
-            .await
-        {
+        // Ares runs only from a build Easy-Ares made, from its copy in the
+        // build store, so a new build cannot change the program under a
+        // running Easy-Ares.
+        let (binary, build_id) = match self.inner.builds.run_binary(wanted.as_deref()).await {
             Ok(found) => found,
             Err(error) => return Err(self.start_failed(error)),
         };

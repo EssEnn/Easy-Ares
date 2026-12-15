@@ -404,7 +404,6 @@ mod tests {
 
     fn data() -> FileData {
         let mut data = FileData::default();
-        data.ares.binary = "/bin/true".into();
         data.ares.internal_listen = "127.0.0.1:18000".into();
         data.configs.push(Config {
             id: "demo".into(),

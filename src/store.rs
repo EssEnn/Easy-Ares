@@ -182,7 +182,6 @@ impl Default for UiSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AresSettings {
-    pub binary: String,
     pub working_dir: String,
     pub internal_listen: String,
     pub extra_args: Vec<String>,
@@ -195,7 +194,8 @@ pub struct AresSettings {
     pub max_restarts: u32,
     pub preload_active: bool,
     pub start_on_launch: bool,
-    /// Where Easy-Ares fetches and builds Ares from (`src/source.rs`).
+    /// Where Easy-Ares gets Ares from (`src/source.rs`): Easy-Ares runs only
+    /// the builds it made itself, never an Ares installed elsewhere.
     /// Edited through `PUT /ares/source/settings`; `PUT /settings` keeps it.
     pub source: AresSourceSettings,
 }
@@ -203,7 +203,6 @@ pub struct AresSettings {
 impl Default for AresSettings {
     fn default() -> Self {
         Self {
-            binary: "ares".into(),
             working_dir: String::new(),
             internal_listen: "127.0.0.1:18000".into(),
             extra_args: Vec::new(),
@@ -221,10 +220,19 @@ impl Default for AresSettings {
     }
 }
 
-/// The Ares repository Easy-Ares builds from.
+/// The update channel that builds a branch of the Ares repository.
+pub const CHANNEL_EXPERIMENTAL: &str = "experimental";
+/// The update channel for published Ares releases; not available yet.
+pub const CHANNEL_RELEASES: &str = "releases";
+
+/// Where Easy-Ares gets Ares updates from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AresSourceSettings {
+    /// `experimental`: build the newest commit of `branch`. `releases`
+    /// (download a published Ares release) is refused until Ares publishes
+    /// releases (docs/updates.md).
+    pub channel: String,
     pub repository: String,
     pub branch: String,
     /// More `cargo build` arguments, for example `--features` of Ares.
@@ -236,6 +244,7 @@ pub struct AresSourceSettings {
 impl Default for AresSourceSettings {
     fn default() -> Self {
         Self {
+            channel: CHANNEL_EXPERIMENTAL.into(),
             repository: "https://github.com/prometheion/ares".into(),
             branch: "main".into(),
             cargo_args: Vec::new(),
@@ -483,8 +492,8 @@ fn normalize(mut data: FileData) -> FileData {
     if data.server.listen.trim().is_empty() {
         data.server.listen = "127.0.0.1:8080".into();
     }
-    if data.ares.binary.trim().is_empty() {
-        data.ares.binary = "ares".into();
+    if data.ares.source.channel.trim().is_empty() {
+        data.ares.source.channel = CHANNEL_EXPERIMENTAL.into();
     }
     if data.ares.source.repository.trim().is_empty() {
         data.ares.source.repository = AresSourceSettings::default().repository;
@@ -797,7 +806,7 @@ mod build_tests {
         assert_eq!(build.as_deref(), Some("0a8ffef00000"));
         assert_eq!(view.configs.len(), 1);
         assert_eq!(view.configs[0].id, "b");
-        // Before any build is stored everything follows the configured program.
+        // Before any build is stored nothing names a build.
         data.active = None;
         let (build, view) = data.for_build(&[config("a", "")], None);
         assert_eq!(build, None);
