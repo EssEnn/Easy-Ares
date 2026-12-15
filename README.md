@@ -96,7 +96,9 @@ Ares**. Easy-Ares fetches Ares from GitHub, builds it with your Rust and CUDA
 tools and keeps the program; the first build takes several minutes. Later,
 **Check for updates** lists the new commits and **Build** builds the newest;
 a new build is kept, and Ares switches to it when you choose it under
-**Ares builds**. See [docs/updates.md](docs/updates.md).
+**Ares builds**. To build another branch, pick it under **Channel, source and
+tools** (the menu lists the branches the repository has now). See
+[docs/updates.md](docs/updates.md).
 
 Easy-Ares runs only the Ares it builds itself and keeps it in its own data
 folder; it never runs or changes an Ares installed elsewhere on the machine.
@@ -238,8 +240,9 @@ The [dashboard guide](docs/dashboard.md) explains every page and button.
 - **Recent requests** on the Overview: prompt tokens and cache use, time to
   the first token, writing speed, and refusals with Ares' reason.
 - **Sampling templates**: the settings a model's makers recommend per mode.
-- **Ares builds**: Ares runs from a kept copy, so rebuilding it changes
-  nothing until you switch; the options each build accepts are read from it,
+- **Ares updates and builds**: Easy-Ares fetches and builds Ares itself, only
+  when you ask, from the branch you pick, and never touches another Ares on
+  the machine. A new build changes nothing until you switch; the options each build accepts are read from it,
   each configuration shows whether a build can run it, renamed or removed
   options are migrated on your say-so, and a configuration can stay on a
   build of its own.

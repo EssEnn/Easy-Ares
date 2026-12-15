@@ -12,8 +12,8 @@ All admin routes in this document are under `/_easy/api/v1`.
 
 > The program path this document starts from (`settings.ares.binary`) was
 > removed on the `updates` branch: Easy-Ares runs only the Ares it builds
-> itself. See [updates.md](updates.md); sections 9 and 10 are the first
-> proposal and keep it as written.
+> itself. See [updates.md](updates.md). Sections 6 to 13 are the first
+> proposal and keep it as written; section 17 says what was built.
 
 ## 1. Problem
 
@@ -65,7 +65,7 @@ Confirmed by the owner (2026-11-29):
 | Question | Decision |
 |---|---|
 | When is a build "proven"? | When a config has loaded on it and Ares has not crashed while using it: proven after 5 minutes with a model loaded, or at a requested stop or restart after a load. A model being swapped out or unloaded, or the user stopping Ares, is not a crash. A later crash is counted and shown on the build. |
-| Is a new build adopted automatically? | No. Easy-Ares reports it; the user switches. Choosing another program in Settings → Ares program is such a switch. |
+| Is a new build adopted automatically? | No. Easy-Ares reports it; the user switches. (A new build is one Easy-Ares made from Settings → Ares updates: [updates.md](updates.md).) |
 | Fallback if the new build fails to start | **None.** The user may be trying settings out, so nothing is reset behind their back: the build stays selected, the error and log tail are shown, and the previous build is one click away. Before stopping Ares, a switch still refuses a build that lacks an option the applied configs or server settings use. |
 | Which builds are kept | The newest 5, the active build, and every build that is a saved config's last known good build. Settings → Ares builds lists them, and each can be disabled (kept, but not offered for switching), enabled again, or deleted. |
 | Per-config build pinning | Done (2026-11-30): a configuration runs on a kept build of its own; a new one stays on the build it was made on unless set to follow Settings |

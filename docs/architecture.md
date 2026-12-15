@@ -140,7 +140,8 @@ card and recommendations read the Settings build.
 ### Ares updates (`src/source.rs`)
 
 The `experimental` update channel, and for now the only way Easy-Ares gets
-Ares (`releases` is refused until Ares publishes releases). A checkout of the Ares repository next to the build store. A check fetches
+Ares (`releases` is refused until Ares publishes releases). The branches
+for the menu come from `git ls-remote --heads`, kept for a minute. A checkout of the Ares repository next to the build store. A check fetches
 the configured branch and lists the commits after the last build; a build
 checks a commit out, runs `cargo build --release` there and hands
 `target/release/ares` to `Builds::import`. Jobs run one at a time on the

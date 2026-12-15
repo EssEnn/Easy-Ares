@@ -39,12 +39,12 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/lib.rs` | Axum router composition |
 | `src/server.rs` | Running Easy-Ares: listener, Ares at launch, orderly stop (`serve` and the desktop app) |
 | `src/desktop.rs` | Feature `desktop`: the window (wry/tao, WebKitGTK) on the dashboard and the tray icon (ksni) |
-| `src/source.rs` | Ares updates, channel `experimental`: checkout, check for new commits, `cargo build`, store the program |
+| `src/source.rs` | Ares updates, channel `experimental`: the repository's branches, checkout, check for new commits, `cargo build`, store the program |
 | `src/state.rs` | `AppState`, operation records, shared counters |
 | `src/store.rs` | Settings + configuration schema, validation, atomic persistence |
 | `src/preset.rs` | Deterministic preset renderer and Ares CLI arguments |
 | `src/options.rs` | The complete Ares option catalog: group, scope, control, tooltip, default, restart behavior |
-| `src/ares.rs` | Small, tolerant HTTP client for Ares + binary detection/validation |
+| `src/ares.rs` | Small, tolerant HTTP client for Ares + `--version` and `--help` of a build |
 | `src/capabilities.rs` | Ares build identity (SHA-256, version) and the options it accepts, parsed from `ares --help` |
 | `src/compat.rs` | A configuration's status on a build (verified … failed) and migrations for renamed or removed options |
 | `src/builds.rs` | Stored Ares builds: the copy Ares runs, proven builds, retention, switching |
@@ -204,7 +204,8 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - Ares from its source: a local git repository with a tiny crate whose
   `ares` hands its arguments to the fake is checked, built, stored and
   applied; a second commit is found, built and stored but not switched to;
-  bad source settings are refused and `PUT /settings` keeps them
+  bad source settings and the `releases` channel are refused, and
+  `PUT /settings` keeps them; with no build stored, apply says to build Ares
 - an Ares build without some options (a copy of the fake with a marker
   appended): the dashboard marks them, save and apply refuse them before Ares
   is stopped, a start with an unsupported server flag is refused
@@ -302,7 +303,7 @@ asks (`src/source.rs`): it runs the user's `git` and `cargo` without a
 shell, with validated repository and ref names, and stores the result in
 the build store; a new build is not switched to unless none can run. When
 Ares publishes releases, downloading them is the next step (updates.md,
-"Next").
+"Next"). The AppImage links the system WebKitGTK; do not bundle it.
 
 ## Ares updates: Easy-Ares owns Ares
 
@@ -313,4 +314,5 @@ Ares installed elsewhere (`PATH`, a checkout's `target/`). Before the first
 build, starts refuse with `builds::NO_BUILD`. Update channels live in
 `[ares.source] channel`: `experimental` (a branch, built on request) works;
 `releases` is refused until Ares publishes releases. Updates happen only
-when the user asks. `ares.source` is dashboard-only for MCP, like `ares.env`. The AppImage links the system WebKitGTK; do not bundle it.
+when the user asks. `ares.source` is dashboard-only for MCP, like `ares.env`. The Branch menu
+lists the repository's live branches (`Source::branches`, `git ls-remote`).
