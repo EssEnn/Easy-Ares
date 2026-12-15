@@ -1,6 +1,7 @@
 # Ares updates: Easy-Ares owns Ares
 
-> Branch `updates`, started 2026-12-15. To be merged later.
+> Started 2026-12-15 on the branch `updates`; merged into `main` the same day
+> (EssEnn/Easy-Ares#5). The first step is done; "Next" lists what is left.
 
 ## What the owner asked for
 

@@ -44,8 +44,8 @@ From [AGENTS.md](../AGENTS.md) and the owner, in short:
   format** (it is q8 or what the user set; fewer bits are only suggested).
   Tuning never overwrites a configuration.
 - A failed Ares build switch is not rolled back (the owner's choice).
-- Easy-Ares runs only the Ares it builds itself (branch `updates`,
-  [updates.md](updates.md)): no program path, nothing on `PATH`, no other
+- Easy-Ares runs only the Ares it builds itself
+  ([updates.md](updates.md)): no program path, nothing on `PATH`, no other
   installation read or changed.
 - Check features by hand against the **real Ares**, not only the fake (see
   "Testing by hand").

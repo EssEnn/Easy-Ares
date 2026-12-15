@@ -23,8 +23,8 @@
 | Auto-tune for several users: a concurrency benchmark and `parallel` 2 and 4 in the search | Done | [auto-tune.md](auto-tune.md) §17 |
 | Tests page: test runs of chosen configurations (speed 1K to 1M, several at once, recall at depths, answers), a versioned standard test, kept and compared | Done | [tests.md](tests.md) |
 | Search stops when no context helps, keeps a load for the drafter; measured profiles shown and forgettable; a context margin for tuned configurations; Flash-Next loads recorded and its estimate calibrated by them; a systemd user unit (`easy-ares systemd-unit`); recent requests on the Overview; `easy-ares tune` | Done | [auto-tune.md](auto-tune.md) §17 |
-| Desktop app: a window on the dashboard, a tray icon, an AppImage; Ares fetched from GitHub and built on request (branch `desktop`) | Done, not merged | [desktop.md](desktop.md) |
-| Ares updates: Easy-Ares owns Ares (no program path; it runs only what it builds), update channels `experimental` now and `releases` later (branch `updates`) | First step done, not merged | [updates.md](updates.md) |
+| Desktop app: a window on the dashboard, a tray icon, an AppImage; Ares fetched from GitHub and built on request | Done | [desktop.md](desktop.md) |
+| Ares updates: Easy-Ares owns Ares (no program path; it runs only what it builds), update channels `experimental` now and `releases` later | First step done | [updates.md](updates.md) |
 
 Locked decisions (owner): [auto-tune.md](auto-tune.md) §2 and
 [ares-builds.md](ares-builds.md) §3. Do not change them without the owner.

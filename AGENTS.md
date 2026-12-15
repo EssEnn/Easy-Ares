@@ -306,7 +306,7 @@ Ares publishes releases, downloading them is the next step (updates.md,
 
 ## Ares updates: Easy-Ares owns Ares
 
-`docs/updates.md` is the design (branch `updates`). Easy-Ares runs only the
+`docs/updates.md` is the design. Easy-Ares runs only the
 Ares it builds itself (later also releases it downloads) and keeps it in its
 data folder. There is no program path: never run, import, watch or change an
 Ares installed elsewhere (`PATH`, a checkout's `target/`). Before the first
