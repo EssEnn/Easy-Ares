@@ -78,6 +78,7 @@ pub fn router() -> Router<AppState> {
         .route("/ares/builds", get(list_builds))
         .route("/ares/source", get(get_source))
         .route("/ares/source/settings", put(put_source_settings))
+        .route("/ares/source/branches", get(source_branches))
         .route("/ares/source/check", post(check_source))
         .route("/ares/source/build", post(build_source))
         .route("/ares/source/cancel", post(cancel_source))
@@ -3348,6 +3349,32 @@ async fn put_source_settings(
     }) {
         Ok(()) => Json(json!({ "success": true, "settings": settings })).into_response(),
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct BranchesQuery {
+    /// The repository to list; the saved one when left out.
+    #[serde(default)]
+    repository: Option<String>,
+}
+
+/// The branches of the repository, for the Branch menu of Ares updates.
+async fn source_branches(
+    State(state): State<AppState>,
+    Query(query): Query<BranchesQuery>,
+) -> Response {
+    let saved = state.store.snapshot().ares.source.repository;
+    let repository = query
+        .repository
+        .map(|r| r.trim().to_owned())
+        .filter(|r| !r.is_empty())
+        .unwrap_or(saved);
+    match state.source.branches(&repository).await {
+        Ok(branches) => {
+            Json(json!({ "repository": repository, "branches": branches })).into_response()
+        }
+        Err(error) => json_error(StatusCode::BAD_GATEWAY, &format!("{error:#}")),
     }
 }
 

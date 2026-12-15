@@ -501,7 +501,9 @@ newest and keeps the program under **Ares builds**; the output shows while it
 builds, and **Cancel** stops it. Ares keeps running meanwhile, and a new build
 waits until you switch to it, except the very first. **Channel, source and
 tools** holds the channel (**Experimental** builds a branch; **Releases** is
-offered once Ares publishes releases), the repository, branch and extra
+offered once Ares publishes releases), the repository, the branch (a menu
+of the branches the repository has now; when they cannot be listed, a text
+field and the reason) and extra
 `cargo build` arguments, and whether `git`, `cargo`, `nvcc` and `glslc` were
 found. See [updates.md](updates.md) and [desktop.md](desktop.md).
 

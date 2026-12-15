@@ -101,7 +101,14 @@ struct Inner {
     /// The last tool report and when it was made: `--version` of four tools
     /// is too slow to run on every refresh of the dashboard.
     tools: Option<(std::time::Instant, Vec<Tool>)>,
+    /// The last branch list: when, of which repository, and the names.
+    branches: Option<(std::time::Instant, String, Vec<String>)>,
 }
+
+/// How long a branch list is reused.
+const BRANCHES_FRESH: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long `git ls-remote` may take.
+const BRANCHES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How long a tool report is reused.
 const TOOLS_FRESH: std::time::Duration = std::time::Duration::from_secs(60);
@@ -131,6 +138,7 @@ impl Source {
                 job: None,
                 cancel: None,
                 tools: None,
+                branches: None,
             }),
             events,
         }
@@ -659,6 +667,55 @@ impl Source {
         Ok(made)
     }
 
+    /// The branches of `repository` (`git ls-remote --heads`), sorted; the
+    /// list is reused for a minute. Names that are not valid branch names
+    /// here are left out.
+    pub async fn branches(&self, repository: &str) -> Result<Vec<String>> {
+        validate_repository(repository)?;
+        if let Some((at, repo, list)) = &self.inner.lock().unwrap().branches
+            && repo == repository
+            && at.elapsed() < BRANCHES_FRESH
+        {
+            return Ok(list.clone());
+        }
+        let git = ToolPaths::find().await.require("git")?;
+        let mut command = tokio::process::Command::new(git);
+        command
+            .args(["ls-remote", "--heads", "--", repository])
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .kill_on_drop(true);
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+            command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        }
+        clean_appimage_env(&mut command);
+        let output = tokio::time::timeout(BRANCHES_TIMEOUT, command.output())
+            .await
+            .with_context(|| format!("listing the branches of {repository} took too long"))?
+            .context("starting git ls-remote")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!(
+                "listing the branches of {repository} failed: {}",
+                stderr
+                    .lines()
+                    .last()
+                    .unwrap_or("git ls-remote failed")
+                    .trim()
+            );
+        }
+        let list = parse_heads(&String::from_utf8_lossy(&output.stdout));
+        self.inner.lock().unwrap().branches = Some((
+            std::time::Instant::now(),
+            repository.to_owned(),
+            list.clone(),
+        ));
+        Ok(list)
+    }
+
     /// The tools the build needs, found or not; the report is reused for a
     /// minute.
     pub async fn tools(&self) -> Vec<Tool> {
@@ -671,6 +728,20 @@ impl Source {
         self.inner.lock().unwrap().tools = Some((std::time::Instant::now(), tools.clone()));
         tools
     }
+}
+
+/// Branch names from `git ls-remote --heads` output, sorted.
+fn parse_heads(text: &str) -> Vec<String> {
+    let mut list: Vec<String> = text
+        .lines()
+        .filter_map(|line| line.split('\t').nth(1))
+        .filter_map(|r| r.trim().strip_prefix("refs/heads/"))
+        .filter(|name| validate_ref(name).is_ok())
+        .map(str::to_owned)
+        .collect();
+    list.sort();
+    list.dedup();
+    list
 }
 
 /// A JSON message of `cargo --message-format=json`: None for any other line,
@@ -1006,6 +1077,12 @@ mod tests {
         assert!(validate_repository("--upload-pack=x").is_err());
         assert!(validate_repository("ext::sh -c x").is_err());
         assert!(validate_repository("github.com/x").is_err());
+    }
+
+    #[test]
+    fn branch_names_come_from_the_heads() {
+        let text = "aaa\trefs/heads/main\nbbb\trefs/heads/feature/x\nccc\trefs/heads/-bad\nddd\trefs/tags/v1\n";
+        assert_eq!(parse_heads(text), ["feature/x", "main"]);
     }
 
     #[test]

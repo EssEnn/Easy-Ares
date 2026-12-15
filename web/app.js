@@ -5068,6 +5068,38 @@ function sourceJobHtml(job) {
 
 let sourceTimer = null;
 
+// The repository's branches for the Branch menu, kept per repository; the
+// card re-renders often while a job runs.
+const sourceBranches = { repository: null, list: null, error: null, loading: false };
+
+function branchControlHtml(repository, current, lock) {
+  const b = sourceBranches;
+  if (b.repository === repository && b.error) {
+    return `<input id="source-branch" value="${esc(current)}" ${lock}><span class="error small">${esc(b.error)}</span>`;
+  }
+  const list = b.repository === repository && b.list ? b.list : [];
+  const names = list.includes(current) || !current ? list : [current, ...list];
+  const options = names.map((name) => `<option value="${esc(name)}" ${name === current ? 'selected' : ''}>${esc(name)}${b.list && !list.includes(name) ? ' (not on the repository now)' : ''}</option>`).join('');
+  const loading = b.loading || b.repository !== repository;
+  return `<select id="source-branch" ${lock}>${options}</select>${loading ? '<span class="muted small">Loading branches…</span>' : ''}`;
+}
+
+async function loadBranches(repository, current, lock) {
+  if (sourceBranches.loading && sourceBranches.repository === repository) return;
+  Object.assign(sourceBranches, { repository, list: null, error: null, loading: true });
+  try {
+    const result = await api(`/_easy/api/v1/ares/source/branches?repository=${encodeURIComponent(repository)}`);
+    if (sourceBranches.repository !== repository) return;
+    sourceBranches.list = result.branches || [];
+  } catch (error) {
+    if (sourceBranches.repository !== repository) return;
+    sourceBranches.error = `Could not list the branches: ${error.message}`;
+  }
+  sourceBranches.loading = false;
+  const box = $('#source-branch-box');
+  if (box) box.innerHTML = branchControlHtml(repository, $('#source-branch')?.value || current, lock);
+}
+
 async function loadSource() {
   const box = $('#source-box');
   clearTimeout(sourceTimer);
@@ -5111,13 +5143,18 @@ async function loadSource() {
       <div class="form-grid">
         ${field('Channel', `<select id="source-channel" ${lock}><option value="experimental" ${s.settings.channel !== 'releases' ? 'selected' : ''}>Experimental: a branch of the repository</option><option value="releases" disabled>Releases: once Ares publishes them</option></select>`, 'Where Ares updates come from.', 'Experimental builds the newest commit of the branch below. Releases will download a published Ares build once Ares has releases.')}
         ${field('Repository', `<input id="source-repo" value="${esc(s.settings.repository)}" ${lock}>`, 'The Ares git repository.', 'An https or ssh URL, or a local path. Changing it fetches from the new place at the next check.')}
-        ${field('Branch', `<input id="source-branch" value="${esc(s.settings.branch)}" ${lock}>`, 'The branch to build.', 'Check for updates compares its newest commit with the last one built here.')}
+        ${field('Branch', `<span id="source-branch-box">${branchControlHtml(s.settings.repository, s.settings.branch, lock)}</span>`, 'The branch to build.', 'The branches the repository has now. Check for updates compares the newest commit of the chosen one with the last one built here.')}
         ${field('Build arguments', `<input id="source-args" value="${esc((s.settings.cargo_args || []).join(' '))}" placeholder="--features …" ${lock}>`, 'More cargo build arguments, separated by spaces.', 'Easy-Ares runs cargo build --release --locked --bin ares in the checkout.')}
       </div>
       <div class="actions"><button type="button" class="small" id="source-save" ${running ? 'disabled' : ''}>Save source</button></div>
       ${toolsHtml(s.tools)}
       <p class="muted small">Checkout: <code>${esc(s.checkout)}</code>. Its <code>target</code> folder keeps the compiler's work, so later builds are quicker.</p>
     </details>`;
+  if (sourceBranches.repository !== s.settings.repository) loadBranches(s.settings.repository, s.settings.branch, lock);
+  $('#source-repo')?.addEventListener('change', (event) => {
+    const repository = event.target.value.trim();
+    if (repository) loadBranches(repository, $('#source-branch')?.value || s.settings.branch, lock);
+  });
   $('#source-cancel')?.addEventListener('click', async () => {
     try { await api('/_easy/api/v1/ares/source/cancel', { method: 'POST' }); } catch (error) { toast(error.message, 'error'); }
     loadSource();

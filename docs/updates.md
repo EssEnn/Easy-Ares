@@ -89,10 +89,9 @@ source settings; MCP `update_settings` refuses any change under
    with the release tag. Same rule as builds: the first becomes active,
    later ones wait for a switch. No toolchain needed, so the Setup page
    offers it first once it exists.
-2. **Experimental, more choice.** The branch is free text today. A list of
-   the repository's branches (`git ls-remote --heads`) in the card, and a
-   tag or commit to build, would make "experimental from another branch" a
-   choice rather than typing.
+2. **Experimental, more choice.** The Branch field is a menu of the
+   repository's live branches (`git ls-remote --heads`, `GET
+   /ares/source/branches`). Still to do: a tag or a chosen commit to build.
 3. **An update notice.** An opt-in check at start (or daily) for new commits
    or a new release, shown like the newer-build banner. Still never builds
    or downloads on its own.
