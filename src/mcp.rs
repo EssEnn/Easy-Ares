@@ -262,7 +262,7 @@ fn tools() -> &'static [ToolSpec] {
         ToolSpec {
             name: "doctor",
             title: "Doctor",
-            description: "Environment checks: Ares binary, GPUs, model directories, configuration validity and process state.",
+            description: "Environment checks: the stored Ares build, GPUs, model directories, configuration validity and process state.",
             effect: Read,
             input: no_input,
         },
@@ -467,7 +467,7 @@ fn tools() -> &'static [ToolSpec] {
         ToolSpec {
             name: "update_settings",
             title: "Update settings",
-            description: "Change server-wide settings in the ui, ares, models and tuning sections; nested objects are merged. tuning.max_gpu_temp (50 to 100 °C) is the GPU temperature that stops a tuning job; turning the heat safeguard (tuning.heat_guard) off is dashboard-only. Access, security and executable settings (the server section, Ares binary, working directory, extra arguments, environment, listen address, allowed hosts, CORS and prompt logging) are refused here and must be changed in the dashboard.",
+            description: "Change server-wide settings in the ui, ares, models and tuning sections; nested objects are merged. tuning.max_gpu_temp (50 to 100 °C) is the GPU temperature that stops a tuning job; turning the heat safeguard (tuning.heat_guard) off is dashboard-only. Access, security and executable settings (the server section, the Ares update source, working directory, extra arguments, environment, listen address, allowed hosts, CORS and prompt logging) are refused here and must be changed in the dashboard.",
             effect: Write,
             input: || {
                 object(
@@ -559,19 +559,19 @@ fn tools() -> &'static [ToolSpec] {
         ToolSpec {
             name: "list_builds",
             title: "Ares builds",
-            description: "The stored Ares builds, newest first: which one Ares runs, which was before, whether each is proven (a configuration ran on it without a crash), crashes, and the configurations whose last good build it is. `source` is the program at the configured path; `differs` with `stored` false means a new build there that Ares does not run yet.",
+            description: "The stored Ares builds, newest first: which one Ares runs, which was before, whether each is proven (a configuration ran on it without a crash), crashes, and the configurations whose last good build it is. Easy-Ares runs only builds it made itself (Settings → Ares updates).",
             effect: Read,
             input: no_input,
         },
         ToolSpec {
             name: "switch_build",
             title: "Switch Ares build",
-            description: "Restart Ares on another stored build, or on the program at the configured path with id `source`. A build that lacks an option the configurations moving to it use is refused before Ares is stopped, unless those configurations are listed in `keep`: they are set to stay on the build they run on now (a revision each). Call build_compat first to see which they are. A build that then fails to start is not rolled back: it stays selected and the error says how to switch back. Waits for the restart and returns the operation.",
+            description: "Restart Ares on another stored build. A build that lacks an option the configurations moving to it use is refused before Ares is stopped, unless those configurations are listed in `keep`: they are set to stay on the build they run on now (a revision each). Call build_compat first to see which they are. A build that then fails to start is not rolled back: it stays selected and the error says how to switch back. Waits for the restart and returns the operation.",
             effect: Destructive,
             input: || {
                 object(
                     json!({
-                        "id": { "type": "string", "description": "A build id from list_builds, or `source`." },
+                        "id": { "type": "string", "description": "A build id from list_builds." },
                         "keep": { "type": "array", "items": { "type": "string" }, "description": "Configuration ids to keep on the build they run on now." }
                     }),
                     &["id"],
@@ -592,7 +592,7 @@ fn tools() -> &'static [ToolSpec] {
             effect: Read,
             input: || {
                 object(
-                    json!({ "id": { "type": "string", "description": "A build id from list_builds, or `source`." } }),
+                    json!({ "id": { "type": "string", "description": "A build id from list_builds." } }),
                     &["id"],
                 )
             },
@@ -606,7 +606,7 @@ fn tools() -> &'static [ToolSpec] {
                 object(
                     json!({
                         "id": { "type": "string", "description": "The configuration id." },
-                        "build": { "type": "string", "description": "A build id, or `source`; default the build the configuration runs on." },
+                        "build": { "type": "string", "description": "A build id; default the build the configuration runs on." },
                         "accept": { "type": "array", "items": { "type": "string" }, "description": "Option keys whose change to apply." }
                     }),
                     &["id", "accept"],
@@ -873,7 +873,8 @@ fn merge(target: &mut Value, patch: &Value) {
 /// Settings an agent may not change through MCP: they control who can reach
 /// Easy-Ares or Ares, what gets executed, and whether prompts are logged.
 const PROTECTED_SETTINGS: &[&str] = &[
-    "/ares/binary",
+    // What Easy-Ares builds and runs: changed in the dashboard only.
+    "/ares/source",
     // A safety limit on the hardware: switched in the dashboard only.
     "/tuning/heat_guard",
     "/ares/working_dir",
@@ -1156,7 +1157,7 @@ impl McpServer {
                 Some(id) if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) => {
                     client.get(&format!("/ares/builds/{id}/compat")).await
                 }
-                _ => Err("id must be a build id from list_builds, or source".into()),
+                _ => Err("id must be a build id from list_builds".into()),
             },
             "migrate_config" => {
                 let id = id_arg(args, "id")?;
@@ -1428,7 +1429,7 @@ impl McpServer {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
-            .ok_or("id must be a build id from list_builds, or source")?;
+            .ok_or("id must be a build id from list_builds")?;
         let started = self
             .client
             .post(

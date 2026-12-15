@@ -7,7 +7,7 @@ Easy-Ares serves its dashboard on the same address as the API, by default
 |---|---|
 | **Overview** | See what Ares is serving, how fast, and how much memory it uses |
 | **Configurations** | Create and edit model configurations, check that they fit, apply them |
-| **Settings** | Choose the Ares program, the memory limits, access and appearance |
+| **Settings** | Update Ares, the memory limits, access and appearance |
 | **Logs** | Read the live output of Ares and Easy-Ares |
 
 The card at the bottom of the sidebar always shows whether Ares is running,
@@ -19,11 +19,10 @@ for the admin token (`easy-ares token` prints it).
 
 ## First run
 
-1. **Setup → Build Ares** (or Settings → Ares from GitHub). Easy-Ares fetches
+1. **Setup → Build Ares** (or Settings → Ares updates). Easy-Ares fetches
    Ares and builds it with this machine's tools; the first build becomes the
-   one Ares runs. Or, for an Ares you built yourself, **Settings → Ares
-   program**: press **Detect** to find `ares` on `PATH` and in the usual
-   build folders, or type the path; **Validate** runs `ares --version`.
+   one Ares runs. Easy-Ares runs only the Ares it builds itself, never one
+   installed elsewhere on the machine.
 2. **Settings → Model discovery.** List the folders that hold your GGUF files.
 3. **Settings → Memory limits.** Optional. Set a **VRAM limit** if you want to
    keep some GPU memory for other programs, such as your desktop. Every
@@ -469,8 +468,8 @@ effect.
 
 | Section | Contains |
 |---|---|
-| **Ares program** | The `ares` path, its working folder, extra arguments and environment |
-| **Ares from GitHub** | Check the Ares repository for new commits, build the newest, and see the build's output; the repository, branch and the tools the build uses |
+| **Running Ares** | The folder Ares runs in, extra arguments and environment |
+| **Ares updates** | Check the Ares repository for new commits, build the newest, and see the build's output; the channel, repository, branch and the tools the build uses |
 | **Ares builds** | The Ares builds kept to run and switch between |
 | **Memory limits** | The RAM and VRAM limits for Ares as a whole, and the GPU backend (CUDA or Vulkan; empty lets Ares choose, and Vulkan takes no VRAM limit) |
 | **Ares network** | The private address Easy-Ares uses for Ares, client timeout, CORS and host names |
@@ -494,26 +493,26 @@ VRAM to spare can fail on another day (on the RTX 4080 the room for the
 27B moved by about 1,000 tokens as the desktop took 200 MiB more). That is
 why recommendations keep 512 MiB to spare.
 
-### Ares from GitHub
+### Ares updates
 
 **Check for updates** fetches the branch (the first time it clones Ares)
 and lists the commits after the last one built here. **Build** builds the
 newest and keeps the program under **Ares builds**; the output shows while it
 builds, and **Cancel** stops it. Ares keeps running meanwhile, and a new build
-waits until you switch to it, except the very first. **Source and tools**
-holds the repository, branch and extra `cargo build` arguments, and whether
-`git`, `cargo`, `nvcc` and `glslc` were found. See [desktop.md](desktop.md).
+waits until you switch to it, except the very first. **Channel, source and
+tools** holds the channel (**Experimental** builds a branch; **Releases** is
+offered once Ares publishes releases), the repository, branch and extra
+`cargo build` arguments, and whether `git`, `cargo`, `nvcc` and `glslc` were
+found. See [updates.md](updates.md) and [desktop.md](desktop.md).
 
 ### Ares builds
 
 ![Settings → Ares builds](assets/builds.jpg)
 
-Ares runs from a copy of its program that Easy-Ares keeps, so rebuilding
-Ares in its folder does not change what runs. The first start stores the
-program set in **Ares program**; choosing another program there switches to
-it at the next restart.
+Ares runs from a copy of a program Easy-Ares built and keeps, so a new
+build does not change what runs until you switch.
 
-- When a different build appears at the program path, a banner says so and
+- When a build newer than the one Ares runs is stored, a banner says so and
   **Ares builds** offers **Switch to it**. Ares keeps running its current
   build until you switch.
 - Each build shows whether Ares runs it, whether it is **proven** (a
@@ -531,13 +530,12 @@ it at the next restart.
   configuration is set to run on it.
 - **Label** names a build, such as "before the K/V rework".
 - **Which build runs which configuration** is a table of every configuration
-  against every build (and the new build at the program path, when there is
-  one): **verified** (it has loaded there), **not loaded yet** (the build
+  against every build (the newer build marked, when there is one): **verified** (it has loaded there), **not loaded yet** (the build
   takes every option it uses), **needs changes** (Ares renamed or removed an
   option it uses), **cannot run** (an option the build lacks with no known
   replacement) or **failed** (it failed to load there). Point at a tag for
   the options a build lacks or Ares' reason. A line above it says how many
-  configurations the new build could not run.
+  configurations the newer build could not run.
 - **Switch** to a build that cannot run some of the configurations that
   would move to it asks first, naming them: OK keeps them on the build they
   run on now (it becomes their **Ares build**, a version you can undo) and

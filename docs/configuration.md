@@ -32,7 +32,6 @@ reduce_motion = false
 time_format = "24h"
 
 [ares]
-binary = "/home/mo/ares/target/release/ares"   # not needed once a build is stored
 working_dir = ""
 internal_listen = "127.0.0.1:18000"
 extra_args = []
@@ -43,7 +42,8 @@ max_restarts = 10                 # unexpected exits in a row; reset after 5 hea
 preload_active = true
 start_on_launch = true
 
-[ares.source]                     # where Easy-Ares builds Ares from (docs/desktop.md)
+[ares.source]                     # where Easy-Ares gets Ares updates (docs/updates.md)
+channel = "experimental"          # a branch of the repository; "releases" once Ares publishes them
 repository = "https://github.com/prometheion/ares"
 branch = "main"
 cargo_args = []
@@ -247,8 +247,10 @@ Server options are edited in Settings and are never hidden.
   settings file.
 - Ares builds are kept in `~/.local/share/easy-ares/builds/` (or
   `<home>/builds/` with `--home` or `EASY_ARES_HOME`): a read-only copy per
-  build, and `index.json` with the build Ares runs. `ares.binary` is the
-  program new builds are taken from.
+  build, and `index.json` with the build Ares runs. Ares runs only from
+  these: Easy-Ares makes them itself (Settings → Ares updates) and never runs
+  an Ares installed elsewhere. An `ares.binary` key from an earlier version
+  is ignored.
 - The settings file can be exported/imported through the API. Treat it as a
   secret because it contains tokens and API keys.
 

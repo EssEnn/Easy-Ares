@@ -420,7 +420,10 @@ pub async fn start(state: &AppState, request: JobRequest) -> Result<String> {
         Some(id) if state.builds.binary_path(&id).is_file() => {
             state.builds.binary_path(&id).to_string_lossy().into_owned()
         }
-        _ => state.builds.current_binary(&data.ares.binary),
+        _ => state
+            .builds
+            .current_binary()
+            .ok_or_else(|| anyhow::anyhow!(crate::builds::NO_BUILD))?,
     };
     let build = crate::capabilities::probe(
         &binary,
@@ -837,18 +840,8 @@ impl TestAres {
         let args =
             crate::preset::build_args(&data, &preset_path, crate::preset::active_vram(&data))?;
         // A configuration runs on its own build.
-        let saved = crate::builds::saved(&state.store.snapshot().configs);
         let wanted = config.build_on(state.builds.active_id().as_deref());
-        let (binary, _) = state
-            .builds
-            .run_binary(
-                &data.ares.binary,
-                &data.ares.working_dir,
-                &state.store.paths.state_dir,
-                &saved,
-                wanted.as_deref(),
-            )
-            .await?;
+        let (binary, _) = state.builds.run_binary(wanted.as_deref()).await?;
         let build = crate::capabilities::probe(
             &binary.to_string_lossy(),
             &data.ares.working_dir,

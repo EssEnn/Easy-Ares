@@ -258,7 +258,7 @@ pub fn forget() {
 
 /// Reads the machine. `storage_path` is where the prompt cache would go.
 pub async fn read(
-    binary: &str,
+    binary: Option<&str>,
     working_dir: &str,
     state_dir: &Path,
     storage_path: &Path,
@@ -290,10 +290,13 @@ pub async fn read(
     })
     .await
     .unwrap_or_default();
-    hw.ares.binary = binary.to_owned();
-    match crate::capabilities::probe(binary, working_dir, state_dir).await {
-        Ok(build) => hw.ares.build = Some(build.identity.clone()),
-        Err(error) => hw.ares.error = Some(format!("{error:#}")),
+    hw.ares.binary = binary.unwrap_or_default().to_owned();
+    match binary {
+        Some(binary) => match crate::capabilities::probe(binary, working_dir, state_dir).await {
+            Ok(build) => hw.ares.build = Some(build.identity.clone()),
+            Err(error) => hw.ares.error = Some(format!("{error:#}")),
+        },
+        None => hw.ares.error = Some(crate::builds::NO_BUILD.to_owned()),
     }
     hw.ares.supported = hw.gpus.iter().any(|g| g.ares_supported);
     hw.fingerprint = fingerprint(&hw.gpus, hw.ares.build.as_ref().map(|b| b.id.as_str()));

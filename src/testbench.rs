@@ -751,13 +751,16 @@ pub async fn start(state: &AppState, request: RunRequest) -> Result<String> {
         // Each configuration runs on its own build; refuse one with an
         // option its build does not take now, not after Ares is stopped.
         let binary = match config.build_on(state.builds.active_id().as_deref()) {
-            Some(build) if state.builds.binary_path(&build).is_file() => state
-                .builds
-                .binary_path(&build)
-                .to_string_lossy()
-                .into_owned(),
-            _ => state.builds.current_binary(&data.ares.binary),
+            Some(build) if state.builds.binary_path(&build).is_file() => Some(
+                state
+                    .builds
+                    .binary_path(&build)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            _ => state.builds.current_binary(),
         };
+        let binary = binary.ok_or_else(|| anyhow::anyhow!(crate::builds::NO_BUILD))?;
         if let Ok(build) = crate::capabilities::probe(
             &binary,
             &data.ares.working_dir,

@@ -1,10 +1,10 @@
 //! Kept Ares builds (`docs/ares-builds.md` Phase B).
 //!
-//! Ares always runs from a copy in the build store, never from the program
-//! the user builds into: rebuilding Ares then cannot change the binary under
-//! a running or restarting Easy-Ares, and an earlier build stays available
-//! to switch back to. The configured program (`settings.ares.binary`) is
-//! where new builds are found; Easy-Ares reports one and the user switches.
+//! Ares always runs from a copy in the build store, and only from a build
+//! Easy-Ares made itself (`src/source.rs`; later a downloaded release): an
+//! Ares installed elsewhere is never run, read or watched (docs/updates.md).
+//! A new build cannot change the program under a running or restarting
+//! Easy-Ares, and an earlier build stays available to switch back to.
 //!
 //! Layout: `<builds>/<id>/ares` (read-only copy), `<builds>/<id>/build.json`
 //! (identity and bookkeeping) and `<builds>/index.json` (active and previous
@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::capabilities::BuildIdentity;
 use crate::util::now_secs;
+
+/// The error before Easy-Ares has made a build.
+pub const NO_BUILD: &str = "no Ares build yet: build Ares in Settings → Ares updates \
+     (Easy-Ares runs only the Ares it builds itself)";
 
 /// Builds kept regardless of use: the newest this many.
 pub const KEEP_RECENT: usize = 5;
@@ -311,15 +315,12 @@ impl Builds {
             .cloned()
     }
 
-    /// The program Ares runs for capability checks: the active stored build,
-    /// or the configured program while none is stored yet.
-    pub fn current_binary(&self, configured: &str) -> String {
-        match self.active_id() {
-            Some(id) if self.binary_path(&id).is_file() => {
-                self.binary_path(&id).to_string_lossy().into_owned()
-            }
-            _ => configured.to_owned(),
-        }
+    /// The program of the active stored build, for capability checks; none
+    /// before Easy-Ares has made a build.
+    pub fn current_binary(&self) -> Option<String> {
+        let id = self.active_id()?;
+        let path = self.binary_path(&id);
+        path.is_file().then(|| path.to_string_lossy().into_owned())
     }
 
     fn save_index(&self, index: &Index) -> Result<()> {
@@ -339,8 +340,8 @@ impl Builds {
         .with_context(|| format!("writing build.json of {}", record.id))
     }
 
-    /// Copies the program at `source` into the store, unless that build is
-    /// already there, and returns its record.
+    /// Copies a program Easy-Ares made (`src/source.rs`) into the store,
+    /// unless that build is already there, and returns its record.
     pub async fn import(
         &self,
         source: &str,
@@ -384,17 +385,9 @@ impl Builds {
 
     /// The stored binary Ares starts from, and its build id: `wanted` (the
     /// build of the configuration Ares runs for), else the active build.
-    /// With neither (first run, or another program chosen in Settings), the
-    /// configured program is stored and becomes active. The copy is checked
-    /// against its hash before every start.
-    pub async fn run_binary(
-        &self,
-        configured: &str,
-        working_dir: &str,
-        state_dir: &Path,
-        saved: &[Saved],
-        wanted: Option<&str>,
-    ) -> Result<(PathBuf, String)> {
+    /// Before Easy-Ares has made a build there is nothing to run. The copy is
+    /// checked against its hash before every start.
+    pub async fn run_binary(&self, wanted: Option<&str>) -> Result<(PathBuf, String)> {
         let id = match (wanted, self.active_id()) {
             (Some(id), _) if self.active_id().as_deref() != Some(id) => {
                 let record = self.get(id).with_context(|| {
@@ -409,12 +402,7 @@ impl Builds {
                 id.to_owned()
             }
             (_, Some(id)) if self.binary_path(&id).is_file() => id,
-            _ => {
-                let record = self.import(configured, working_dir, state_dir).await?;
-                self.set_active(&record.id)?;
-                self.prune(saved);
-                record.id
-            }
+            _ => anyhow::bail!("{NO_BUILD}"),
         };
         let record = self
             .get(&id)
@@ -441,16 +429,6 @@ impl Builds {
         if inner.index.active.as_deref() != Some(id) {
             inner.index.previous = inner.index.active.take();
             inner.index.active = Some(id.to_owned());
-        }
-        self.save_index(&inner.index)
-    }
-
-    /// Another program was chosen in Settings: the next start stores it and
-    /// runs it.
-    pub fn clear_active(&self) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(active) = inner.index.active.take() {
-            inner.index.previous = Some(active);
         }
         self.save_index(&inner.index)
     }

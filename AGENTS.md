@@ -39,7 +39,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/lib.rs` | Axum router composition |
 | `src/server.rs` | Running Easy-Ares: listener, Ares at launch, orderly stop (`serve` and the desktop app) |
 | `src/desktop.rs` | Feature `desktop`: the window (wry/tao, WebKitGTK) on the dashboard and the tray icon (ksni) |
-| `src/source.rs` | Ares from its repository: checkout, check for new commits, `cargo build`, store the program |
+| `src/source.rs` | Ares updates, channel `experimental`: checkout, check for new commits, `cargo build`, store the program |
 | `src/state.rs` | `AppState`, operation records, shared counters |
 | `src/store.rs` | Settings + configuration schema, validation, atomic persistence |
 | `src/preset.rs` | Deterministic preset renderer and Ares CLI arguments |
@@ -73,6 +73,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
 | `packaging/appimage/` | AppImage: `build.sh`, `AppRun`, the `.desktop` file |
 | `docs/desktop.md` | The desktop app and Ares from GitHub: decisions, design, AppImage, next steps |
+| `docs/updates.md` | Ares updates: Easy-Ares owns Ares (no program path), the update channels, next steps |
 | `docs/auto-tune.md` | Auto-tune: safe defaults, undo, tuning jobs, search and profiles (done) |
 | `docs/tests.md` | Test runs: the tests, the standard plan, storage and comparison |
 | `docs/ares-builds.md` | Ares builds: identity, capabilities, the build store, config compatibility and a build per configuration (done) |
@@ -214,9 +215,9 @@ The end-to-end test starts the Rust fake Ares and exercises:
   cut to the context, verdicts refused and saved, the mean score)
 - tuning jobs: a good and a failing candidate, 503 and refused restarts
   while a job runs, cancel, and Ares put back afterwards
-- the build store: Ares runs from a stored copy, a rebuild at the program
-  path is reported and used only after a switch, a build that fails to start
-  stays selected (no rollback) and switching back restarts Ares
+- the build store: Ares runs from a stored copy, a new build is stored and
+  used only after a switch, a build that fails to start stays selected (no
+  rollback) and switching back restarts Ares
 - a build per configuration: a new configuration takes the running build,
   activating one on another build restarts Ares there with only its
   configurations, loading it before is refused, and its build cannot be
@@ -281,7 +282,7 @@ future tuning fixtures stay in Rust.
 and the options a build accepts, `src/capabilities.rs`) and Phase B (the
 build store and switching, `src/builds.rs`) are done; section 3 has the
 owner's decisions. Ares always runs from a stored copy: anything that needs
-the running build uses `Builds::current_binary`, not `ares.binary`. A failed
+the running build uses `Builds::current_binary`. A failed
 switch is deliberately not rolled back. Phase D is done: a configuration
 has an `ares_build` (empty follows Settings; a new one takes the build Ares
 runs), Ares runs the active configuration's build, and the preset holds
@@ -299,6 +300,17 @@ runs (`src/server.rs`); keep Easy-Ares logic out of it. Closing the window
 keeps Ares running; Quit stops it. Easy-Ares builds Ares only when the user
 asks (`src/source.rs`): it runs the user's `git` and `cargo` without a
 shell, with validated repository and ref names, and stores the result in
-the build store; a new build is not switched to unless none is stored. When
-Ares publishes releases, downloading them is the next step (desktop.md,
-"Next"). The AppImage links the system WebKitGTK; do not bundle it.
+the build store; a new build is not switched to unless none can run. When
+Ares publishes releases, downloading them is the next step (updates.md,
+"Next").
+
+## Ares updates: Easy-Ares owns Ares
+
+`docs/updates.md` is the design (branch `updates`). Easy-Ares runs only the
+Ares it builds itself (later also releases it downloads) and keeps it in its
+data folder. There is no program path: never run, import, watch or change an
+Ares installed elsewhere (`PATH`, a checkout's `target/`). Before the first
+build, starts refuse with `builds::NO_BUILD`. Update channels live in
+`[ares.source] channel`: `experimental` (a branch, built on request) works;
+`releases` is refused until Ares publishes releases. Updates happen only
+when the user asks. `ares.source` is dashboard-only for MCP, like `ares.env`. The AppImage links the system WebKitGTK; do not bundle it.

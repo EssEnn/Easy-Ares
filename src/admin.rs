@@ -18,7 +18,7 @@ use crate::options;
 use crate::preset;
 use crate::state::AppState;
 use crate::store::{AresSettings, Config, ModelSettings, ServerSettings, UiSettings, parse_listen};
-use crate::util::{expand_path, now_secs, random_token, valid_id, which};
+use crate::util::{expand_path, now_secs, random_token, valid_id};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -72,8 +72,6 @@ pub fn router() -> Router<AppState> {
         .route("/models/scan", get(scan_models))
         .route("/models/companions", get(model_companions))
         .route("/fs/browse", get(browse))
-        .route("/ares/detect", get(detect_ares))
-        .route("/ares/validate", post(validate_ares))
         .route("/ares/start", post(start_ares))
         .route("/ares/stop", post(stop_ares))
         .route("/ares/restart", post(restart_ares))
@@ -209,15 +207,16 @@ fn origin_host(origin: &str) -> Option<String> {
 
 pub async fn bootstrap(State(state): State<AppState>) -> Response {
     let data = state.store.snapshot();
-    let binary = which(&data.ares.binary).is_some() || state.builds.active_id().is_some();
-    let setup = !binary || data.configs.is_empty() || data.applied.is_none();
+    // Ares runs only from a build Easy-Ares made: none yet is a setup step.
+    let build = state.builds.current_binary().is_some();
+    let setup = !build || data.configs.is_empty() || data.applied.is_none();
     Json(json!({
         "name": "Easy-Ares",
         "version": env!("CARGO_PKG_VERSION"),
         "default_theme": data.server.default_theme,
         "theme": data.server.default_theme,
         "setup_required": setup,
-        "binary_found": binary,
+        "build_stored": build,
         "has_configs": !data.configs.is_empty(),
         "has_applied": data.applied.is_some(),
         "listen": data.server.listen,
@@ -249,11 +248,7 @@ async fn status(State(state): State<AppState>) -> Response {
         "favorites": data.configs.iter().filter(|c| c.favorite).count(),
         "applied_at": data.applied.as_ref().map(|a| a.at),
         "applied_hash": data.applied.as_ref().map(|a| a.preset_hash.clone()),
-        "binary": {
-            "configured": data.ares.binary,
-            "resolved": which(&data.ares.binary).map(|p| p.to_string_lossy().into_owned()),
-            "found": which(&data.ares.binary).is_some(),
-        },
+        "build": state.builds.active().map(|b| json!({ "id": b.id, "name": b.name() })),
         "active_requests": state.active_requests(),
         "proxy_errors": state.proxy_errors.load(std::sync::atomic::Ordering::Relaxed),
         "settings": settings,
@@ -552,22 +547,17 @@ async fn update_config(
 // ---------------------------------------------------------------------------
 // Compatibility of configurations with Ares builds (docs/ares-builds.md §8)
 
-/// A stored build by id, or `source`: the program at the Ares path, which a
-/// switch would store. Returns its id and what it accepts.
+/// A stored build by id. Returns its id and what it accepts.
 async fn probe_build(
     state: &AppState,
     id: &str,
 ) -> Result<(String, std::sync::Arc<crate::capabilities::Build>), String> {
     let data = state.store.snapshot();
-    let binary = if id == "source" {
-        data.ares.binary.clone()
-    } else {
-        let path = state.builds.binary_path(id);
-        if state.builds.get(id).is_none() || !path.is_file() {
-            return Err(format!("build '{id}' is not stored"));
-        }
-        path.to_string_lossy().into_owned()
-    };
+    let path = state.builds.binary_path(id);
+    if state.builds.get(id).is_none() || !path.is_file() {
+        return Err(format!("build '{id}' is not stored"));
+    }
+    let binary = path.to_string_lossy().into_owned();
     let build = crate::capabilities::probe(
         &binary,
         &data.ares.working_dir,
@@ -696,8 +686,7 @@ async fn migrate_config(
     .into_response()
 }
 
-/// Every configuration's compatibility with a build (`source` for the new
-/// build at the Ares program path). `moves` marks the configurations a
+/// Every configuration's compatibility with a stored build. `moves` marks the configurations a
 /// switch to it would move there: those that follow Settings and those set
 /// to it.
 async fn build_compat(State(state): State<AppState>, Path(id): Path<String>) -> Response {
@@ -1388,9 +1377,6 @@ async fn put_settings(
             );
         }
     }
-    if payload.ares.binary.trim().is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "Ares binary is required");
-    }
     if let Some(tuning) = &payload.tuning
         && !(50..=100).contains(&tuning.max_gpu_temp)
     {
@@ -1445,8 +1431,7 @@ async fn put_settings(
         allow_fs_browse: payload.server.allow_fs_browse,
         default_theme: payload.server.default_theme,
     };
-    let ares_restart = old.ares.binary != payload.ares.binary
-        || old.ares.internal_listen != payload.ares.internal_listen
+    let ares_restart = old.ares.internal_listen != payload.ares.internal_listen
         || old.ares.working_dir != payload.ares.working_dir
         || old.ares.extra_args != payload.ares.extra_args
         || old.ares.env != payload.ares.env
@@ -1456,13 +1441,6 @@ async fn put_settings(
         || old.ares.server.timeout != payload.ares.server.timeout
         || old.server.api_key != server.api_key;
     let listen_changed = old.server.listen != server.listen;
-    // Choosing another Ares program is choosing its build: the next start
-    // stores it and runs it, and the build before stays to switch back to.
-    if old.ares.binary != payload.ares.binary
-        && let Err(error) = state.builds.clear_active()
-    {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}"));
-    }
     match state.store.update(|data| {
         data.server = server.clone();
         data.ui = payload.ui.clone();
@@ -1520,7 +1498,7 @@ async fn build_for(
         Some(id) if state.builds.binary_path(id).is_file() => {
             state.builds.binary_path(id).to_string_lossy().into_owned()
         }
-        _ => state.builds.current_binary(&data.ares.binary),
+        _ => state.builds.current_binary()?,
     };
     match crate::capabilities::probe(
         &binary,
@@ -1641,8 +1619,11 @@ fn build_only_option(flag: &crate::capabilities::Flag) -> Value {
 /// capability record. The response keeps the fields of the earlier check.
 async fn check_options(State(state): State<AppState>) -> Response {
     let data = state.store.snapshot();
+    let Some(program) = state.builds.current_binary() else {
+        return Json(json!({ "error": crate::builds::NO_BUILD })).into_response();
+    };
     let build = match crate::capabilities::probe(
-        &state.builds.current_binary(&data.ares.binary),
+        &program,
         &data.ares.working_dir,
         &state.store.paths.state_dir,
     )
@@ -1818,25 +1799,6 @@ fn list_folder(path: &std::path::Path, hidden: bool) -> std::io::Result<(Vec<Val
 // ---------------------------------------------------------------------------
 // Ares lifecycle
 
-async fn detect_ares(State(state): State<AppState>) -> Response {
-    let data = state.store.snapshot();
-    Json(json!({ "candidates": crate::ares::detect_binaries(&data) })).into_response()
-}
-
-#[derive(Debug, Deserialize)]
-struct ValidateRequest {
-    binary: String,
-    #[serde(default)]
-    working_dir: String,
-}
-
-async fn validate_ares(Json(request): Json<ValidateRequest>) -> Response {
-    match crate::ares::validate_binary(&request.binary, &request.working_dir).await {
-        Ok(info) => Json(json!({ "ok": true, "version": info })).into_response(),
-        Err(error) => Json(json!({ "ok": false, "error": error.to_string() })).into_response(),
-    }
-}
-
 async fn start_ares(State(state): State<AppState>) -> Response {
     if let Some(busy) = tuning_busy(&state) {
         return busy;
@@ -1879,28 +1841,18 @@ async fn restart_ares(State(state): State<AppState>) -> Response {
 async fn doctor(State(state): State<AppState>) -> Response {
     let data = state.store.snapshot();
     let mut checks = Vec::new();
-    // Ares runs from the build store; a build made from the source is only
-    // there, so the program path may name nothing.
-    let stored = state
-        .builds
-        .active()
-        .filter(|b| state.builds.binary_path(&b.id).is_file());
-    let program = state.builds.current_binary(&data.ares.binary);
-    let binary = which(&program);
+    // Ares runs only from a build Easy-Ares made and stored.
+    let program = state.builds.current_binary();
     checks.push(json!({
-        "name": "Ares binary",
-        "ok": binary.is_some(),
-        "detail": match (&stored, &binary) {
-            (Some(build), _) => format!("stored build {}", build.name()),
-            (None, Some(path)) => path.to_string_lossy().into_owned(),
-            (None, None) => format!(
-                "not found: {}; build Ares in Settings → Ares from GitHub",
-                data.ares.binary
-            ),
+        "name": "Ares build",
+        "ok": program.is_some(),
+        "detail": match (state.builds.active(), &program) {
+            (Some(build), Some(_)) => format!("stored build {}", build.name()),
+            _ => crate::builds::NO_BUILD.to_owned(),
         },
     }));
-    if binary.is_some() {
-        match crate::ares::validate_binary(&program, &data.ares.working_dir).await {
+    if let Some(program) = &program {
+        match crate::ares::validate_binary(program, &data.ares.working_dir).await {
             Ok(info) => checks.push(json!({"name":"ares --version","ok":true,"detail":info.raw})),
             Err(error) => {
                 checks.push(json!({"name":"ares --version","ok":false,"detail":error.to_string()}))
@@ -2293,7 +2245,7 @@ pub(crate) async fn read_hardware(state: &AppState) -> crate::hardware::Hardware
     let data = state.store.snapshot();
     let cache = expand_path(&shared_cache_dir(&data), None);
     crate::hardware::read(
-        &state.builds.current_binary(&data.ares.binary),
+        state.builds.current_binary().as_deref(),
         &data.ares.working_dir,
         &state.store.paths.state_dir,
         &cache,
@@ -2382,9 +2334,9 @@ struct RecommendRequest {
 
 /// Ares' draft-vocabulary files, beside its source tree:
 /// `<ares>/target/release/ares` → `<ares>/docs/user/draft-vocab`. Looked for
-/// beside the configured program, the program the active build was copied
-/// from, and the checkout Easy-Ares builds Ares in.
-fn draft_vocab_dir(state: &AppState, binary: &str) -> Option<std::path::PathBuf> {
+/// beside the program the active build was copied from, and in the checkout
+/// Easy-Ares builds Ares in.
+fn draft_vocab_dir(state: &AppState) -> Option<std::path::PathBuf> {
     let beside_program = |path: std::path::PathBuf| {
         let path = path.canonicalize().unwrap_or(path);
         path.ancestors()
@@ -2392,12 +2344,10 @@ fn draft_vocab_dir(state: &AppState, binary: &str) -> Option<std::path::PathBuf>
             .map(|dir| dir.join("docs/user/draft-vocab"))
             .find(|dir| dir.is_dir())
     };
-    crate::util::which(binary)
-        .and_then(beside_program)
-        .or_else(|| {
-            let build = state.builds.active()?;
-            beside_program(std::path::PathBuf::from(build.source_path))
-        })
+    state
+        .builds
+        .active()
+        .and_then(|build| beside_program(std::path::PathBuf::from(build.source_path)))
         .or_else(|| {
             Some(state.source.checkout().join("docs/user/draft-vocab")).filter(|dir| dir.is_dir())
         })
@@ -2447,7 +2397,7 @@ async fn recommend_config(
                 .map(|room| (room, format!("test load job {}", p.job)))
         })
     };
-    let vocab = draft_vocab_dir(&state, &data.ares.binary);
+    let vocab = draft_vocab_dir(&state);
     let result = tokio::task::spawn_blocking(move || {
         let scanned = crate::gguf::scan(&models);
         let env = crate::memory::Environment {
@@ -2678,36 +2628,6 @@ async fn follow_active_build(state: &AppState) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// The program at the configured path, against the stored builds.
-async fn source_build(state: &AppState) -> Value {
-    let data = state.store.snapshot();
-    // Builds made from the source (src/source.rs) need no program path; a
-    // path that names nothing is then not an error.
-    if crate::util::which(&data.ares.binary).is_none() && state.builds.active_id().is_some() {
-        return json!({ "path": data.ares.binary, "absent": true });
-    }
-    match crate::capabilities::probe(
-        &data.ares.binary,
-        &data.ares.working_dir,
-        &state.store.paths.state_dir,
-    )
-    .await
-    {
-        Ok(build) => {
-            let id = build.identity.id.clone();
-            json!({
-                "path": data.ares.binary,
-                "id": id,
-                "name": build.identity.label(),
-                "raw_version": build.identity.raw_version,
-                "stored": state.builds.get(&id).is_some(),
-                "differs": state.builds.active_id().is_some_and(|a| a != id),
-            })
-        }
-        Err(error) => json!({ "path": data.ares.binary, "error": format!("{error:#}") }),
-    }
-}
-
 async fn list_builds(State(state): State<AppState>) -> Response {
     let data = state.store.snapshot();
     let saved = saved_ids(&data);
@@ -2726,13 +2646,22 @@ async fn list_builds(State(state): State<AppState>) -> Response {
             value
         })
         .collect();
+    // The newest stored build, when it is newer than the one Ares runs: a
+    // build Easy-Ares made that waits for the user to switch.
+    let newer = state.builds.list().into_iter().next().filter(|newest| {
+        newest.enabled
+            && state
+                .builds
+                .active()
+                .is_some_and(|a| a.id != newest.id && a.imported_at < newest.imported_at)
+    });
     Json(json!({
         "builds": builds,
         "active": active,
         "previous": previous,
         "dir": state.builds.dir(),
         "keep_recent": crate::builds::KEEP_RECENT,
-        "source": source_build(&state).await,
+        "newer": newer.map(|b| json!({ "id": b.id, "name": b.name(), "label": b.label })),
     }))
     .into_response()
 }
@@ -2824,8 +2753,7 @@ async fn delete_build(
     }
 }
 
-/// Switches Ares to a stored build, or to the program at the configured
-/// path with `source`. An operation like apply. A build that lacks an option
+/// Switches Ares to a stored build. An operation like apply. A build that lacks an option
 /// the applied configurations or server settings use is refused before Ares
 /// is stopped; a build that then fails to start is not rolled back.
 #[derive(Debug, Default, Deserialize)]
@@ -2873,21 +2801,10 @@ async fn do_switch_build(
     keep: &[String],
 ) -> anyhow::Result<String> {
     let mut data = state.store.snapshot();
-    let record = if target == "source" {
-        state
-            .builds
-            .import(
-                &data.ares.binary,
-                &data.ares.working_dir,
-                &state.store.paths.state_dir,
-            )
-            .await?
-    } else {
-        state
-            .builds
-            .get(target)
-            .ok_or_else(|| anyhow::anyhow!("build '{target}' is not stored"))?
-    };
+    let record = state
+        .builds
+        .get(target)
+        .ok_or_else(|| anyhow::anyhow!("build '{target}' is not stored"))?;
     let name = record.name();
     if !record.enabled {
         anyhow::bail!("{name} is disabled; enable it in Settings → Ares builds first");
@@ -3406,10 +3323,15 @@ async fn put_source_settings(
     State(state): State<AppState>,
     Json(mut settings): Json<crate::store::AresSourceSettings>,
 ) -> Response {
+    settings.channel = match settings.channel.trim() {
+        "" => crate::store::CHANNEL_EXPERIMENTAL.to_owned(),
+        channel => channel.to_owned(),
+    };
     settings.repository = settings.repository.trim().to_owned();
     settings.branch = settings.branch.trim().to_owned();
     settings.cargo_args.retain(|a| !a.trim().is_empty());
-    if let Err(error) = crate::source::validate_repository(&settings.repository)
+    if let Err(error) = crate::source::validate_channel(&settings.channel)
+        .and_then(|()| crate::source::validate_repository(&settings.repository))
         .and_then(|()| crate::source::validate_ref(&settings.branch))
     {
         return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));

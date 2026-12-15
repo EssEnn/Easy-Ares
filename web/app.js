@@ -321,7 +321,7 @@ function updateSideStatus() {
     } else if (state.bootstrap?.setup_required) {
       banner.innerHTML = `<div class="banner">
         <strong>Setup needed.</strong>
-        ${!state.bootstrap.binary_found ? 'Ares binary was not found. Check <a href="/settings" data-link>Settings → Ares binary</a>.' : ''}
+        ${!state.bootstrap.build_stored ? 'No Ares build yet: <a href="/setup" data-link>build Ares</a>.' : ''}
         ${!state.bootstrap.has_configs ? ' Create your first <a href="/configs" data-link>configuration</a>.' : ''}
         ${!state.bootstrap.has_applied ? ' Then press <em>Apply &amp; restart</em>.' : ''}
       </div>`;
@@ -422,7 +422,7 @@ function connectEvents() {
     } else if (event.kind === 'source') {
       if (['/settings', '/setup'].includes(state.page) && !sourceTimer) loadSource();
     } else if (event.kind === 'builds') {
-      if (event.data.new_build) { state.newBuild = event.data.new_build; updateSideStatus(); }
+      checkNewBuild();
       if (state.page === '/settings') loadBuilds();
     } else if (event.kind === 'configs') {
       if (state.page === '/configs') loadConfigs().then(renderConfigs).catch(() => {});
@@ -3097,26 +3097,25 @@ async function renderSettingsPage() {
   view.innerHTML = `
     <form id="settings-form">
       <div class="card">
-        <h2>Ares program</h2>
-        <p class="group-note muted small">Which Ares Easy-Ares runs, and how it is started.</p>
+        <h2>Running Ares</h2>
+        <p class="group-note muted small">How Easy-Ares starts Ares. Ares itself comes from Ares updates below: Easy-Ares runs only the Ares it builds itself, never one installed elsewhere.</p>
         <div class="form-grid">
-          ${field('Program', `<div class="input-row"><input id="set-binary" value="${esc(ares.binary || '')}" placeholder="ares or /path/to/ares"><button type="button" id="detect-binary" class="ghost">Detect</button><button type="button" id="validate-binary" class="ghost">Validate</button></div>`, 'The Ares program to run: a full path, or a name found on PATH.', withEffect('Detect looks on PATH and in the usual build folders. Validate runs it with --version to check it works.', 'Ares restart'))}
           ${field('Working folder', `<input id="set-working-dir" value="${esc(ares.working_dir || '')}" placeholder="the folder Easy-Ares started in">`, 'The folder Ares runs in.', withEffect('Relative paths to models, caches and the log file are read from this folder.', 'Ares restart'))}
           ${field('Extra arguments', `<textarea id="set-extra-args" rows="3" placeholder="--option value">${esc((ares.extra_args || []).join('\n'))}</textarea>`, 'More Ares command-line options, one per line.', withEffect('For options that have no field here. Options Easy-Ares sets itself, such as --models-preset and --port, are refused, and per-model options belong in a configuration.', 'Ares restart'))}
           ${field('Environment', `<textarea id="set-env" rows="3" placeholder="NAME=value">${esc(Object.entries(ares.env || {}).map(([k, v]) => `${k}=${v}`).join('\n'))}</textarea>`, 'Environment variables for Ares, one NAME=value per line.', withEffect('For example ARES_LIBCUDA to load a particular CUDA driver library.', 'Ares restart'))}
         </div>
-        <div id="binary-result" class="muted small">${state.build ? `Installed build: <code>${esc(buildLabel(state.build))}</code>${state.build.date ? `, built ${esc(state.build.date)}` : ''}. Its options decide what the Configurations page offers.` : ''}</div>
+        <div id="binary-result" class="muted small">${state.build ? `Ares runs build: <code>${esc(buildLabel(state.build))}</code>${state.build.date ? `, built ${esc(state.build.date)}` : ''}. Its options decide what the Configurations page offers.` : ''}</div>
       </div>
 
       <div class="card" id="source-card">
-        <h2>Ares from GitHub</h2>
-        <p class="group-note muted small">Easy-Ares fetches the Ares source and builds it with this machine's Rust and CUDA tools, then keeps the program under Ares builds. Your first build becomes the one Ares runs; later builds wait until you switch to them.</p>
+        <h2>Ares updates</h2>
+        <p class="group-note muted small">Easy-Ares fetches Ares and builds it with this machine's Rust and CUDA tools, only when you ask, and keeps the program under Ares builds. Your first build becomes the one Ares runs; later builds wait until you switch to them.</p>
         <div id="source-box"><p class="muted small">Loading…</p></div>
       </div>
 
       <div class="card" id="builds-card">
         <h2>Ares builds</h2>
-        <p class="group-note muted small">Ares runs from a copy kept here, so rebuilding Ares does not change what runs until you switch. The newest 5 builds, the one Ares runs, the builds configurations are set to run on and the last build each configuration worked on are kept.</p>
+        <p class="group-note muted small">Ares runs from a copy kept here, so a new build does not change what runs until you switch. The newest 5 builds, the one Ares runs, the builds configurations are set to run on and the last build each configuration worked on are kept.</p>
         <div id="builds-list"><p class="muted small">Loading…</p></div>
       </div>
 
@@ -3217,38 +3216,11 @@ async function renderSettingsPage() {
     </form>`;
 
   $('#set-theme')?.addEventListener('change', (e) => { state.theme = e.target.value; applyTheme(); });
-  $('#detect-binary')?.addEventListener('click', detectBinary);
-  $('#validate-binary')?.addEventListener('click', validateBinary);
   $('#rotate-token')?.addEventListener('click', rotateToken);
   $('#settings-form')?.addEventListener('submit', saveSettings);
   loadBuilds();
   loadSource();
   loadProfiles();
-}
-
-async function detectBinary() {
-  try {
-    const result = await api('/_easy/api/v1/ares/detect');
-    const list = result.candidates || [];
-    const box = $('#binary-result');
-    if (list.length) {
-      box.innerHTML = `Found:<br>${list.map((p) => `<code>${esc(p)}</code>`).join('<br>')}`;
-      if (list.length === 1) $('#set-binary').value = list[0];
-    } else {
-      box.textContent = 'No Ares program found on PATH or in the usual build folders.';
-    }
-  } catch (error) { toast(error.message, 'error'); }
-}
-
-async function validateBinary() {
-  const binary = $('#set-binary')?.value.trim();
-  const working_dir = $('#set-working-dir')?.value.trim();
-  try {
-    const result = await api('/_easy/api/v1/ares/validate', { method: 'POST', body: { binary, working_dir } });
-    $('#binary-result').innerHTML = result.ok
-      ? `<span class="status loaded">valid</span> <code>${esc(result.version.raw)}</code><br><span class="muted">${esc(result.version.path)}</span>`
-      : `<span class="status failed">invalid</span> ${esc(result.error)}`;
-  } catch (error) { toast(error.message, 'error'); }
 }
 
 async function rotateToken() {
@@ -3280,7 +3252,6 @@ async function saveSettings(event) {
       time_format: current.ui?.time_format || '24h',
     },
     ares: {
-      binary: $('#set-binary').value.trim(),
       working_dir: $('#set-working-dir').value.trim(),
       internal_listen: $('#set-internal').value.trim(),
       extra_args: $('#set-extra-args').value.split('\n').map((s) => s.trim()).filter(Boolean),
@@ -3433,7 +3404,7 @@ function renderSetupPage() {
     <div class="card">
       <h2>Getting started</h2>
       <ol class="steps">
-        <li>Build Ares below: Easy-Ares fetches it from GitHub and builds it with this machine's Rust and CUDA tools. Or <a href="/settings" data-link>set the path of an Ares you built yourself</a>. Ares needs Linux and an NVIDIA card with CUDA 13, or a Vulkan card.</li>
+        <li>Build Ares below: Easy-Ares fetches it from GitHub and builds it with this machine's Rust and CUDA tools. Easy-Ares runs only the Ares it builds itself, never one installed elsewhere. Ares needs Linux and an NVIDIA card with CUDA 13, or a Vulkan card.</li>
         <li>Add model directories, then create a configuration under <a href="/configs" data-link>Configurations</a>.</li>
         <li>Press <strong>Apply &amp; restart</strong>. Favorite configurations appear in <code>/v1/models</code>.</li>
       </ol>
@@ -3526,7 +3497,7 @@ boot();
 
 function newBuildBannerHtml(build) {
   return `<div class="banner">
-    <span><strong>A new Ares build was found:</strong> <code>${esc(build.name || build.id)}</code>. Ares keeps running its current build until you switch.</span>
+    <span><strong>A newer Ares build is ready:</strong> <code>${esc(build.name || build.id)}</code>. Ares keeps running its current build until you switch.</span>
     <a href="/settings" data-link>Review in Settings → Ares builds</a>
     <button type="button" class="small ghost" id="dismiss-build">Dismiss</button>
   </div>`;
@@ -3540,11 +3511,11 @@ document.addEventListener('click', (event) => {
 });
 try { state.dismissedBuild = localStorage.getItem('easy-ares-dismissed-build') || null; } catch { /* optional */ }
 
-// The banner also shows a new build found before this page was opened.
+// A build Easy-Ares made that is newer than the one Ares runs.
 async function checkNewBuild() {
   try {
-    const { source } = await api('/_easy/api/v1/ares/builds');
-    state.newBuild = source && source.differs && !source.stored ? source : null;
+    const { newer } = await api('/_easy/api/v1/ares/builds');
+    state.newBuild = newer || null;
     updateSideStatus();
   } catch { /* the banner is optional */ }
 }
@@ -3607,15 +3578,10 @@ async function loadBuilds() {
   if (!box) return;
   try {
     const result = await api('/_easy/api/v1/ares/builds');
-    const source = result.source || {};
-    let notice = '';
-    if (source.error) {
-      notice = `<p class="error small">The Ares program could not be read: ${esc(source.error)}</p>`;
-    } else if (source.differs && !source.stored) {
-      notice = `<div class="banner"><span><strong>New build at the Ares program path:</strong> <code>${esc(source.name)}</code>, not used until you switch.</span> <button type="button" class="small primary" data-switch-build="source" data-name="${esc(source.name)}">Switch to it</button></div>`;
-    } else if (source.differs) {
-      notice = `<p class="muted small">The Ares program path holds <code>${esc(source.name)}</code>, a stored build Ares does not run now.</p>`;
-    }
+    const newer = result.newer;
+    const notice = newer
+      ? `<div class="banner"><span><strong>A newer build is stored:</strong> <code>${esc(newer.name)}</code>${newer.label ? ` (${esc(newer.label)})` : ''}, not used until you switch.</span> <button type="button" class="small primary" data-switch-build="${esc(newer.id)}" data-name="${esc(newer.name)}">Switch to it</button></div>`
+      : '';
     const rows = result.builds.map((b) => `<li>
         <span><span><strong>${esc(b.name)}</strong> ${buildTags(b)}</span>
         <span class="muted small">${esc(buildDetail(b))}</span></span>
@@ -3627,11 +3593,10 @@ async function loadBuilds() {
         </span></li>`).join('');
     box.innerHTML = `${notice}${result.builds.length
       ? `<ul class="revisions">${rows}</ul>`
-      : '<p class="muted small">No build stored yet. The Ares program is stored the first time Ares starts.</p>'}
+      : '<p class="muted small">No build stored yet. Build Ares under Ares updates above; the first build becomes the one Ares runs.</p>'}
       <div id="compat-matrix"></div>
       <p class="muted small">Stored in <code>${esc(result.dir)}</code>.</p>`;
-    const columns = result.builds.filter((b) => b.enabled).map((b) => ({ id: b.id, name: b.commit || b.id }));
-    if (source.differs && !source.stored && !source.error) columns.unshift({ id: 'source', name: 'new build' });
+    const columns = result.builds.filter((b) => b.enabled).map((b) => ({ id: b.id, name: b.commit || b.id, newer: b.id === newer?.id }));
     loadCompatMatrix(columns);
     $$('[data-switch-build]', box).forEach((b) => b.addEventListener('click', () => switchBuild(b.dataset.switchBuild, b.dataset.name)));
     $$('[data-label-build]', box).forEach((b) => b.addEventListener('click', () => labelBuild(b.dataset.labelBuild, b.dataset.label)));
@@ -3648,15 +3613,15 @@ async function loadCompatMatrix(columns) {
   if ($('#compat-matrix') !== box) return;
   const configs = reports.find(Boolean)?.configs || [];
   if (!configs.length) return;
-  const source = columns.findIndex((c) => c.id === 'source');
+  const source = columns.findIndex((c) => c.newer);
   const blocked = source >= 0 ? reports[source]?.blocked || 0 : 0;
-  const head = columns.map((c) => `<th>${esc(c.name)}</th>`).join('');
+  const head = columns.map((c) => `<th>${esc(c.name)}${c.newer ? ' (newer)' : ''}</th>`).join('');
   const body = configs.map((config, row) => `<tr><td><strong>${esc(config.config)}</strong></td>${reports.map((report) => {
     const cell = report?.configs?.[row];
     return `<td>${cell ? compatTag(cell, true) : '—'}</td>`;
   }).join('')}</tr>`).join('');
   box.innerHTML = `<h3 class="small-heading">Which build runs which configuration</h3>
-    ${source >= 0 ? `<p class="small ${blocked ? 'error' : 'muted'}">The new build ${blocked ? `cannot run ${plural(blocked, 'configuration')} that would move to it as saved; Switch offers to keep them on the build they run on now.` : 'runs every configuration that would move to it.'}</p>` : ''}
+    ${source >= 0 ? `<p class="small ${blocked ? 'error' : 'muted'}">The newer build ${blocked ? `cannot run ${plural(blocked, 'configuration')} that would move to it as saved; Switch offers to keep them on the build they run on now.` : 'runs every configuration that would move to it.'}</p>` : ''}
     <div class="table-wrap"><table class="compat-table"><thead><tr><th>Configuration</th>${head}</tr></thead><tbody>${body}</tbody></table></div>
     <p class="muted small">Verified: it has loaded on that build. Not loaded yet: the build takes every option it uses. Point at a tag for the options a build lacks.</p>`;
 }
@@ -5067,7 +5032,7 @@ new MutationObserver(() => {
 }).observe(document.body, { childList: true, subtree: true });
 
 // ---------------------------------------------------------------------------
-// Ares from GitHub: check the branch for new commits, build, store
+// Ares updates: check the branch for new commits, build, store
 
 function commitLine(c) {
   if (!c) return '';
@@ -5142,8 +5107,9 @@ async function loadSource() {
     </div>
     ${missing.length ? `<p class="error small">Install ${missing.map((t) => esc(t.name)).join(' and ')} to build Ares.</p>` : ''}
     ${sourceJobHtml(job)}
-    <details class="source-settings" data-keep="settings" ${open.has('settings') ? 'open' : ''}><summary class="muted small">Source and tools</summary>
+    <details class="source-settings" data-keep="settings" ${open.has('settings') ? 'open' : ''}><summary class="muted small">Channel, source and tools</summary>
       <div class="form-grid">
+        ${field('Channel', `<select id="source-channel" ${lock}><option value="experimental" ${s.settings.channel !== 'releases' ? 'selected' : ''}>Experimental: a branch of the repository</option><option value="releases" disabled>Releases: once Ares publishes them</option></select>`, 'Where Ares updates come from.', 'Experimental builds the newest commit of the branch below. Releases will download a published Ares build once Ares has releases.')}
         ${field('Repository', `<input id="source-repo" value="${esc(s.settings.repository)}" ${lock}>`, 'The Ares git repository.', 'An https or ssh URL, or a local path. Changing it fetches from the new place at the next check.')}
         ${field('Branch', `<input id="source-branch" value="${esc(s.settings.branch)}" ${lock}>`, 'The branch to build.', 'Check for updates compares its newest commit with the last one built here.')}
         ${field('Build arguments', `<input id="source-args" value="${esc((s.settings.cargo_args || []).join(' '))}" placeholder="--features …" ${lock}>`, 'More cargo build arguments, separated by spaces.', 'Easy-Ares runs cargo build --release --locked --bin ares in the checkout.')}
@@ -5174,6 +5140,7 @@ async function loadSource() {
   }));
   $('#source-save')?.addEventListener('click', async () => {
     const body = {
+      channel: $('#source-channel').value,
       repository: $('#source-repo').value.trim(),
       branch: $('#source-branch').value.trim(),
       cargo_args: $('#source-args').value.split(/\s+/).filter(Boolean),

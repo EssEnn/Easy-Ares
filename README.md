@@ -91,15 +91,15 @@ or open it to the network: see **Use it from another machine** under
 
 ### 3. Build Ares
 
-On the **Setup** page (or Settings → **Ares from GitHub**) press **Build
+On the **Setup** page (or Settings → **Ares updates**) press **Build
 Ares**. Easy-Ares fetches Ares from GitHub, builds it with your Rust and CUDA
 tools and keeps the program; the first build takes several minutes. Later,
 **Check for updates** lists the new commits and **Build** builds the newest;
 a new build is kept, and Ares switches to it when you choose it under
-**Ares builds**. See [docs/desktop.md](docs/desktop.md).
+**Ares builds**. See [docs/updates.md](docs/updates.md).
 
-An Ares you built yourself works too: set its path under Settings → **Ares
-program**.
+Easy-Ares runs only the Ares it builds itself and keeps it in its own data
+folder; it never runs or changes an Ares installed elsewhere on the machine.
 
 ### 4. Tell it where your models are
 
@@ -211,7 +211,7 @@ Other clients and the list of tools: [docs/mcp.md](docs/mcp.md).
   it**, and keeps the old one to switch back to. A configuration can also be
   kept on a build of its own (its **Ares build** field).
 - **Something is wrong:** run `./target/release/easy-ares doctor`; it checks
-  the Ares program, the GPU, the model folders and every configuration.
+  the stored Ares build, the GPU, the model folders and every configuration.
 - **Use it from another machine:** set the public address under **Settings →
   Easy-Ares address and access** and set an API key. The dashboard then asks
   for the admin token, which `easy-ares token` prints. Do not put it on the
@@ -269,7 +269,7 @@ described in [docs/configuration.md](docs/configuration.md).
 easy-ares                 # the desktop app in a desktop session; else the same as serve
 easy-ares desktop         # the dashboard in a window, Ares behind a tray icon
 easy-ares serve           # the dashboard and the API, headless
-easy-ares doctor          # check the Ares program, GPU, model folders and configurations
+easy-ares doctor          # check the Ares build, GPU, model folders and configurations
 easy-ares token           # print the admin token
 easy-ares mcp             # MCP server on stdio for AI agents
 easy-ares model-info F    # what is inside a GGUF file

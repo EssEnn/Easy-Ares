@@ -60,8 +60,9 @@ A single TOML file at `~/.config/easy-ares/easy-ares.toml` by default:
 
 - `server` — public listen, admin auth/token, client API key
 - `ui` — density, chart window, reduce motion, time format
-- `ares` — binary, internal listen, environment, log, timeouts, restart policy,
-  shared server options
+- `ares` — internal listen, environment, log, timeouts, restart policy,
+  shared server options, and `source`: where Ares updates come from (channel,
+  repository, branch)
 - `models` — model directories and scan behavior
 - `configs` — a list of self-contained model configurations
 - `applied` — the last configuration snapshot and preset hash Ares accepted
@@ -127,24 +128,26 @@ flag the build lacks, before anything is stopped.
 The build store keeps a read-only copy of each build
 (`~/.local/share/easy-ares/builds/<id>/ares`) and the supervisor always starts
 Ares from a kept copy, after checking its hash: the active configuration's
-own build (`ares_build`), else the build chosen in Settings; the configured program is
-only where new builds are found. The supervisor reports each run's start and
+own build (`ares_build`), else the build chosen in Settings. Every build in
+the store is one Easy-Ares made itself (`src/source.rs`); no Ares outside the
+data folder is run or watched ([updates.md](updates.md)). The supervisor reports each run's start and
 end, and the stats loop reports loaded models, so a build is marked proven
 once a configuration ran on it without a crash, and each configuration
-remembers its last good build. A check every 30 s announces a new build at
-the configured program; switching is the user's choice and is not rolled
-back. Capability checks of a configuration read its own build; the hardware
+remembers its last good build. A new build waits for the user to switch;
+switching is not rolled back. Capability checks of a configuration read its own build; the hardware
 card and recommendations read the Settings build.
 
-### Ares from its source (`src/source.rs`)
+### Ares updates (`src/source.rs`)
 
-A checkout of the Ares repository next to the build store. A check fetches
+The `experimental` update channel, and for now the only way Easy-Ares gets
+Ares (`releases` is refused until Ares publishes releases). A checkout of the Ares repository next to the build store. A check fetches
 the configured branch and lists the commits after the last build; a build
 checks a commit out, runs `cargo build --release` there and hands
 `target/release/ares` to `Builds::import`. Jobs run one at a time on the
 runtime, their output kept for the dashboard; the processes are the user's
 `git` and `cargo`, started without a shell, in their own process group so a
-cancel stops the compiler too. See [desktop.md](desktop.md).
+cancel stops the compiler too. See [updates.md](updates.md) and
+[desktop.md](desktop.md).
 
 ### Ares adapter (`src/ares.rs`)
 
@@ -155,7 +158,7 @@ A small tolerant HTTP client:
 - `GET /metrics?model=<id>`
 - `GET /props`
 - `POST /models/load` / `POST /models/unload`
-- `ares --version` validation and binary discovery
+- `ares --version` of a stored build
 
 Everything that assumes an Ares HTTP shape lives here. When Ares changes,
 this is the first file to inspect.
@@ -173,7 +176,8 @@ stopped ──start──▶ starting ──health──▶ running
 
 Details:
 
-- resolves the configured binary from PATH or an absolute path
+- runs only a stored build (`Builds::run_binary`): one Easy-Ares made; with
+  none stored it refuses to start and says to build Ares
 - starts Ares in its own session (`setsid`) and sets a parent-death signal
 - captures stdout/stderr into a bounded ring buffer and a broadcast stream
 - waits for `/health` until the startup timeout
@@ -366,7 +370,8 @@ The dashboard has four pages:
   everyday options with tooltips (a slider for the context length, buttons
   for short choices), advanced options behind a switch (always shown when
   the config sets them), and the memory fit panel
-- Settings: binary discovery/validation, shared Ares settings, UI settings
+- Settings: Ares updates (check, build) and builds, shared Ares settings, UI
+  settings
 - Logs: live Ares and Easy-Ares output
 
 ### GGUF scanner (`src/gguf.rs`)

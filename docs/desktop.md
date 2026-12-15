@@ -71,7 +71,9 @@ easy-ares (no command, in a desktop session)
 
 ## Ares from GitHub (`src/source.rs`)
 
-Settings → **Ares from GitHub**, and the Setup page:
+Settings → **Ares updates**, and the Setup page. This is the `experimental`
+channel; Easy-Ares runs only the Ares it builds this way
+([updates.md](updates.md)):
 
 1. **Check for updates** clones the repository the first time
    (`~/.local/share/easy-ares/source/ares`, or `<home>/source/ares` with
@@ -85,8 +87,8 @@ Settings → **Ares from GitHub**, and the Setup page:
    the build store like any other build, labelled `<branch> <commit>`. The
    check is then current: the newest commit of the branch and the commits
    after the one built.
-3. The first build becomes the build Ares runs. Later builds are only
-   stored: switching stays the user's choice
+3. A build becomes the build Ares runs when there is none to run yet (the
+   first). Later builds are only stored: switching stays the user's choice
    ([ares-builds.md](ares-builds.md) §3).
 
 The build's output streams into the card; a check or build can be
@@ -116,11 +118,12 @@ AppImage, the AppImage's own variables (`APPDIR`, `APPIMAGE`,
 
 ### Settings
 
-`[ares.source]` in `easy-ares.toml`, edited in the card's **Source and
-tools** (or `PUT /ares/source/settings`; `PUT /settings` keeps them):
+`[ares.source]` in `easy-ares.toml`, edited in the card's **Channel, source
+and tools** (or `PUT /ares/source/settings`; `PUT /settings` keeps them):
 
 ```toml
 [ares.source]
+channel = "experimental"   # "releases" once Ares publishes them (updates.md)
 repository = "https://github.com/prometheion/ares"   # https, ssh or a local path
 branch = "main"
 cargo_args = []          # more cargo build arguments, e.g. ["--features", "x"]
@@ -140,16 +143,14 @@ be https, ssh, `git@…`, `file://` or an absolute path. Commands are run
 without a shell. The tool list (with each tool's `--version`) is kept for a
 minute and made again when a check or build starts.
 
-### The program path
+### No other Ares
 
-With a stored build, `ares.binary` (Settings → Ares program) is not needed:
-Apply, start and the build list no longer report a missing program while a
-stored build is there to run, and `easy-ares doctor` (which also works while
-Easy-Ares runs) checks the stored build. Recommendations find Ares'
-`docs/user/draft-vocab` beside the program path, beside the program the
-active build was copied from, or in the checkout. A program path that names
-an Ares still works as before (an Ares built by hand is stored at its first
-start).
+Easy-Ares has no program path: it never runs, imports or watches an Ares
+installed elsewhere ([updates.md](updates.md)). Before the first build, Apply
+and start say to build Ares, and `easy-ares doctor` (which also works while
+Easy-Ares runs) says the same. Recommendations find Ares'
+`docs/user/draft-vocab` beside the folder the active build was built in, or
+in the checkout.
 
 ## The AppImage
 
@@ -176,9 +177,9 @@ first if it is to live elsewhere.
 ## Next
 
 1. **Releases.** When Ares publishes GitHub releases (asked in
-   prometheion/ares#314): a source mode
-   *Releases* that checks `api.github.com/repos/<owner>/ares/releases`,
-   lists newer ones, downloads the asset for this machine (checksum checked)
+   prometheion/ares#314): the `releases` channel
+   ([updates.md](updates.md)), which checks
+   `api.github.com/repos/<owner>/ares/releases`, lists newer ones, downloads the asset for this machine (checksum checked)
    and stores it in the build store like a built one. Building from source
    stays for branches and commits.
 2. A *new commits* notice: a check at start (opt-in), shown like the new

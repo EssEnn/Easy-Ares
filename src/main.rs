@@ -234,23 +234,22 @@ async fn doctor(paths: Paths) -> Result<()> {
     println!("running:        {}", if running { "yes" } else { "no" });
     println!("listen:         {}", data.server.listen);
     println!("Ares internal:  {}", data.ares.internal_listen);
-    println!("Ares binary:    {}", data.ares.binary);
-    match easy_ares::util::which(&data.ares.binary) {
-        Some(path) => println!("resolved:       {}", path.display()),
-        None => println!("resolved:       not found"),
-    }
-    // Ares runs from the build store; a build made from the source is only
-    // there.
+    // Ares runs only from a build Easy-Ares made and stored.
     let builds = easy_ares::builds::Builds::open(paths.builds_dir.clone());
-    let program = builds.current_binary(&data.ares.binary);
-    match builds.active() {
-        Some(build) => println!("stored build:   {} ({program})", build.name()),
-        None => println!("stored build:   none"),
+    match (builds.active(), builds.current_binary()) {
+        (Some(build), Some(program)) => {
+            println!("Ares build:     {} ({program})", build.name());
+            match easy_ares::ares::validate_binary(&program, &data.ares.working_dir).await {
+                Ok(info) => println!("ares --version: {}", info.raw),
+                Err(error) => println!("ares --version: {error}"),
+            }
+        }
+        _ => println!("Ares build:     {}", easy_ares::builds::NO_BUILD),
     }
-    match easy_ares::ares::validate_binary(&program, &data.ares.working_dir).await {
-        Ok(info) => println!("ares --version: {}", info.raw),
-        Err(error) => println!("ares --version: {error}"),
-    }
+    println!(
+        "Ares updates:   {} ({} {})",
+        data.ares.source.channel, data.ares.source.repository, data.ares.source.branch
+    );
     let output = tokio::process::Command::new("nvidia-smi")
         .args([
             "--query-gpu=index,name,memory.total",

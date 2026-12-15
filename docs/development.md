@@ -116,13 +116,15 @@ started, like a build that fails at startup.
 
 ## Manual test against real Ares
 
-1. Build Ares according to its quickstart (CUDA 13+, `glslc`).
-2. Start Easy-Ares with an isolated home.
-3. Settings → Ares binary → Detect/Validate.
-4. Settings → Model directories.
-5. Configurations → new configuration → choose a GGUF.
-6. Apply & restart.
-7. Verify:
+1. Start Easy-Ares with an isolated home.
+2. Settings → Ares updates: build Ares (CUDA 13+, `glslc`). To test a local
+   Ares checkout, set the repository to its path: Easy-Ares clones it into
+   its own data folder and builds there, without changing the checkout.
+   Easy-Ares runs only builds it stored, never `ares` on `PATH`.
+3. Settings → Model directories.
+4. Configurations → new configuration → choose a GGUF.
+5. Apply & restart.
+6. Verify:
    - process state becomes `running`
    - `/v1/models` lists the favorite with status `loaded`
    - a chat completion works

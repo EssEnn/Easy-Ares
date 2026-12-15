@@ -20,7 +20,7 @@ Ares has no release. Treat this as a snapshot, not a version guarantee.
 
 | Area | What Easy-Ares uses |
 |---|---|
-| Binary | `ares --version` output, exit behavior, PATH/absolute path resolution |
+| Binary | `ares --version` output and exit behavior of a stored build (Easy-Ares builds Ares itself; it does not look on `PATH`) |
 | Startup | `--models-preset`, `--host`, `--port`, `--timeout`, `--ram`, `--vram`, `--api-key-file`, `--allowed-hosts`, `--cors-origins`, `--backend`, `--log-format`, `--log-file`, `--log-text`. `--self-check` and its options are refused in extra arguments: Ares would check the machine instead of serving |
 | Preset | INI sections; `model`, `aliases`, `load-on-startup`, `idle-unload`; all model-scoped options |
 | Model state | `GET /v1/models`, `GET /models/sse`, `POST /models/load`, `POST /models/unload` |
@@ -184,14 +184,14 @@ Easy-Ares runs `ares --version` when starting and exposes it in `/status` and
 the process state. It does not block startup on a mismatch. Use `doctor` and
 `GET /options/check` after upgrading Ares.
 
-A real example from development: a configured Ares binary at commit `29c277e`
+A real example from development: an Ares build at commit `29c277e`
 rejected `--vram` with `error: unknown option '--vram'`, while `0a8ffef`
 accepted it. Easy-Ares now refuses such a start itself, naming the flag and
 the build. Hardware defaults and tuning use the capability record, not their
 own `--help` parsing.
 
 Build identity, per-build options and the build store (Phases A and B) are
-implemented: Ares runs from a stored copy, so an Ares rebuild is reported
-rather than picked up. Each configuration's compatibility with each build,
+implemented: Ares runs from a stored copy of a build Easy-Ares made, so a new
+build waits for a switch. Each configuration's compatibility with each build,
 and migrations for renamed or removed options, are in
 [ares-builds.md](ares-builds.md) (Phase C).

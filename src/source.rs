@@ -2,9 +2,11 @@
 //! keeps, updates on request and builds with the machine's own Rust and CUDA
 //! toolchains. A finished build is stored in the build store
 //! (`src/builds.rs`) like any other; it is not switched to by itself, except
-//! when no build is stored yet.
+//! when there is no build to run yet.
 //!
-//! Until Ares publishes releases, this is how the desktop app gets Ares. The
+//! This is the `experimental` update channel, and until Ares publishes
+//! releases the only way Easy-Ares gets Ares: it never runs an Ares
+//! installed elsewhere (docs/updates.md). The
 //! checkout lives next to the stored builds
 //! (`~/.local/share/easy-ares/source/ares`); `target/` inside it keeps the
 //! compiler's work between builds, so a build after a small update is quick.
@@ -508,9 +510,9 @@ impl Source {
             .context("cargo built nothing named ares; check the build arguments")?;
 
         self.step("storing the build");
-        // Counted before this build is stored. Not "no active build": that is
-        // also a program just chosen in Settings, which the next start runs.
-        let none_stored = state.builds.list().is_empty();
+        // Looked at before this build is stored: with nothing to run yet, the
+        // new build becomes the one Ares runs.
+        let none_active = state.builds.current_binary().is_none();
         let record = state
             .builds
             .import(
@@ -527,7 +529,7 @@ impl Source {
         }
         // The first build is the one Ares runs; later ones wait for the user
         // to switch (docs/ares-builds.md §3).
-        let activated = none_stored;
+        let activated = none_active;
         if activated {
             state.builds.set_active(&record.id)?;
         }
@@ -765,6 +767,22 @@ pub fn validate_commit(commit: &str) -> Result<()> {
     Ok(())
 }
 
+/// The update channel: `experimental` builds a branch; `releases` waits for
+/// Ares to publish releases.
+pub fn validate_channel(channel: &str) -> Result<()> {
+    match channel {
+        crate::store::CHANNEL_EXPERIMENTAL => Ok(()),
+        crate::store::CHANNEL_RELEASES => anyhow::bail!(
+            "the releases channel is not available yet: Ares publishes no releases; \
+             use experimental, which builds a branch of the repository"
+        ),
+        other => anyhow::bail!(
+            "channel '{other}' is not an update channel: experimental, or releases once Ares \
+             publishes them"
+        ),
+    }
+}
+
 /// An https or ssh URL of a git repository, or a local path.
 pub fn validate_repository(url: &str) -> Result<()> {
     let url = url.trim();
@@ -988,6 +1006,14 @@ mod tests {
         assert!(validate_repository("--upload-pack=x").is_err());
         assert!(validate_repository("ext::sh -c x").is_err());
         assert!(validate_repository("github.com/x").is_err());
+    }
+
+    #[test]
+    fn only_the_experimental_channel_is_offered_until_ares_has_releases() {
+        assert!(validate_channel("experimental").is_ok());
+        let releases = validate_channel("releases").unwrap_err().to_string();
+        assert!(releases.contains("not available yet"), "{releases}");
+        assert!(validate_channel("nightly").is_err());
     }
 
     #[test]
