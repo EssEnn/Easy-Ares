@@ -640,5 +640,7 @@ body:not(.show-advanced) .advanced-card { display: none; }
 .source-log { max-height: 320px; overflow: auto; white-space: pre-wrap; font-size: 12px; }
 .source-commits { margin: 6px 0 0; padding-left: 18px; max-height: 240px; overflow: auto; }
 .source-tools li { padding: 6px 0; }
+/* name, badge and version on one line; as grid items the badge stretched to the version's width */
+.source-tools li > span:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
 .source-settings { margin-top: 12px; }
 .source-job { margin-top: 8px; }
