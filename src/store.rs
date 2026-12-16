@@ -636,7 +636,7 @@ impl Config {
             anyhow::bail!("max-tokens ({max}) is above max-tokens-limit ({limit})");
         }
         if check_files {
-            for key in ["mmproj", "draft-vocab", "chat-template-file"] {
+            for key in ["mmproj", "draft-vocab", "ngram-table", "chat-template-file"] {
                 if let Some(value) = self.options.get(key).and_then(|v| v.as_str())
                     && !value.trim().is_empty()
                 {

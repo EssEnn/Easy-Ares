@@ -15,13 +15,18 @@ placement, and a load recorded on an earlier build is translated to it. Its
 options are those of `192928b` with only help texts changed; the reasoning
 effort follows one rule (`none` and `off` switch thinking off, `medium` or
 `high` that a template does not know is its default, prometheion/ares#202).
+The catalog follows `fc3b54d` (2026-12-16): it adds `cache-write-budget`,
+`max-request-context`, `mtp-window`, `ngram-table` and `step-profile`, and
+`ares --check-preset` of that build accepts them as Easy-Ares writes them.
+`--quant` and `--models-dir` serve only a model given by name, so Easy-Ares
+leaves them out.
 
 Ares has no release. Treat this as a snapshot, not a version guarantee.
 
 | Area | What Easy-Ares uses |
 |---|---|
 | Binary | `ares --version` output and exit behavior of a stored build (Easy-Ares builds Ares itself; it does not look on `PATH`) |
-| Startup | `--models-preset`, `--host`, `--port`, `--timeout`, `--ram`, `--vram`, `--api-key-file`, `--allowed-hosts`, `--cors-origins`, `--backend`, `--log-format`, `--log-file`, `--log-text`. `--self-check` and its options are refused in extra arguments: Ares would check the machine instead of serving |
+| Startup | `--models-preset`, `--host`, `--port`, `--timeout`, `--ram`, `--vram`, `--api-key-file`, `--allowed-hosts`, `--cors-origins`, `--backend`, `--log-format`, `--log-file`, `--log-text`. `--self-check` and its options, `--help-json`, `--check-preset` and `--list-devices` are refused in extra arguments: Ares would report and exit instead of serving |
 | Preset | INI sections; `model`, `aliases`, `load-on-startup`, `idle-unload`; all model-scoped options |
 | Model state | `GET /v1/models`, `GET /models/sse`, `POST /models/load`, `POST /models/unload` |
 | Runtime | `GET /health`, `GET /props`, `GET /metrics?model=<id>` |

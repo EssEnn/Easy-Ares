@@ -106,6 +106,7 @@ fn render_value(key: &str, value: &Value, base: &Path) -> Result<String> {
             if key == "cache"
                 || key == "mmproj"
                 || key == "draft-vocab"
+                || key == "ngram-table"
                 || key == "chat-template-file"
             {
                 return ini_value(&absolute_path(&text, base));
@@ -354,6 +355,9 @@ pub static MANAGED_FLAGS: &[&str] = &[
     "--help",
     "-V",
     "--version",
+    "--help-json",
+    "--check-preset",
+    "--list-devices",
 ];
 
 pub fn active_vram(data: &FileData) -> Option<&str> {
@@ -441,6 +445,20 @@ mod tests {
     }
 
     #[test]
+    fn an_ngram_table_is_rendered_as_an_absolute_path() {
+        let mut data = data();
+        data.ares.working_dir = "/srv/ares".into();
+        data.configs[0]
+            .options
+            .insert("ngram-table".into(), serde_json::json!("tables/q8.gguf"));
+        let preset = render_preset_for_ares(&data).unwrap();
+        assert!(
+            preset.contains("ngram-table = /srv/ares/tables/q8.gguf"),
+            "{preset}"
+        );
+    }
+
+    #[test]
     fn a_new_configuration_unloads_after_ten_idle_minutes() {
         let mut data = data();
         let preset = render_preset_for_ares(&data).unwrap();
@@ -488,7 +506,14 @@ mod tests {
     #[test]
     fn a_self_check_cannot_be_started_through_extra_arguments() {
         // Ares would check the machine instead of serving.
-        for flag in ["--self-check", "--self-check=quick", "--backend"] {
+        for flag in [
+            "--self-check",
+            "--self-check=quick",
+            "--backend",
+            "--help-json",
+            "--check-preset=/tmp/p.ini",
+            "--list-devices",
+        ] {
             let mut data = data();
             data.ares.extra_args.push(flag.into());
             assert!(

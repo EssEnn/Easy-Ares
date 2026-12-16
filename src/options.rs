@@ -271,6 +271,17 @@ pub static OPTIONS: &[OptionSpec] = &[
         "The most disk space the prompt cache folder may use.",
         "At least 1G. When it is full, the least recently used prompts are removed first."
     ),
+    opt!(
+        "cache-write-budget",
+        "--cache-write-budget",
+        "Daily cache writes",
+        "Memory and prompt cache",
+        Model,
+        Size,
+        "no limit",
+        "The most the prompt cache may write to disk in one day, to spare an SSD that wears.",
+        "At least 1G, such as 20G. The day counts what every model wrote to the prompt cache folder, across unloads and restarts. Once the budget is used, new prompts stay only in RAM until the oldest write is a day old; prompts already on disk are still read."
+    ),
     // Ares has only a server-wide --vram, so this takes effect by restarting
     // Ares when the configuration is activated.
     OptionSpec {
@@ -297,7 +308,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         List,
         "Ares decides",
         "Draft models that guess ahead so replies are generated faster.",
-        "mtp uses the MTP block built into the model file; a file name uses a separate drafter (MTP or DFlash2); none turns drafting off. Separate several with commas. A cheap n-gram drafter always runs alongside them. By default the 27B uses its MTP block if it has one, and Flash-Next drafts only with a drafter named here."
+        "mtp uses the MTP block built into the model file; a file name uses a separate drafter (MTP or DFlash2); none turns drafting off. Separate several with commas. A cheap n-gram drafter always runs alongside them. By default the 27B uses its MTP block if it has one, and Flash-Next and Qwen4-35B-A3B draft only with a drafter named here."
     ),
     opt!(
         "draft-vocab",
@@ -351,8 +362,30 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         Text,
         "off",
-        "Flash-Next only: avoid waiting for experts that only the SSD holds.",
+        "Mixture-of-experts models only: avoid waiting for experts that only the SSD holds.",
         "A rule and a rank such as similar:8. skip leaves such an expert out, router uses the next-best expert already in memory, and similar uses the most similar one in memory, from that rank of pick onward. Faster, but it changes the output."
+    ),
+    opt!(
+        "ngram-table",
+        "--ngram-table",
+        "N-gram table file",
+        "Speculative decoding and batching",
+        Model,
+        Path,
+        "the model's own",
+        "Qwen4-35B-A3B: read the model's n-gram table from another file.",
+        "A GGUF that holds only per_layer_token_embd.weight, in BF16, Q8_0, Q5_1 or IQ4_NL; its own precision is used. With it, the quant's second file, which holds only the table, need not be there. RAM and VRAM use stay the same: rows are read from the file as tokens need them."
+    ),
+    select!(
+        "mtp-window",
+        "--mtp-window",
+        "MTP long-context window",
+        "Speculative decoding and batching",
+        Model,
+        "off",
+        "At long context, MTP drafts attend over the newest tokens, not the indexer's picks.",
+        "For mixture-of-experts models with an MTP block (Qwen4-35B-A3B, Flash-Next). On, the MTP block's drafts past the first 2,051 tokens attend over a window of the newest tokens instead of the indexer's picks, as wide as the load measures to cost no more. In Ares' measurements the 35B drafted no faster with it from 128K to 508K tokens.",
+        ["on", "off"]
     ),
     // Images.
     opt!(
@@ -444,6 +477,17 @@ pub static OPTIONS: &[OptionSpec] = &[
         "600",
         "Seconds one step may take before Ares treats the model as stuck.",
         "When a step takes longer, the requests in progress fail with 503 and the reason, and Ares reloads the model in place. 0 turns the watchdog off."
+    ),
+    opt!(
+        "step-profile",
+        "--step-profile",
+        "Step profile",
+        "Request queue",
+        Model,
+        Number,
+        "off",
+        "Logs a profile of the model's steps every this many steps.",
+        "For diagnosing speed: the log shows the host's time recording and waiting, and on Vulkan also the GPU's time in commands and between them. At least 1. It costs the GPU a little time between commands, so leave it empty in normal use."
     ),
     // Thinking.
     basic!(select!(
@@ -834,6 +878,17 @@ pub static OPTIONS: &[OptionSpec] = &[
         "A request that asks for more is capped, and the response header x-ares-max-tokens-limit says so. A request with no limit gets the default reply limit, or this. Must not be below the default reply limit."
     ),
     opt!(
+        "max-request-context",
+        "--max-request-context",
+        "Context per request",
+        "Context and parallel requests",
+        Model,
+        Number,
+        "none (the whole context)",
+        "The most context one request may hold, its prompt and reply together.",
+        "At least 2. A prompt this long or longer is refused with 400 (context_length_exceeded), and a reply ends with length when prompt and reply reach it. It reserves nothing: set it to the context length divided by the agents that must run side by side, so one long conversation cannot take the whole context. Ares reports it as the model's context length in /v1/models and /props."
+    ),
+    opt!(
         "repeat-run-tokens",
         "--repeat-run-tokens",
         "Repeat guard",
@@ -1191,6 +1246,20 @@ pub fn validate_value(key: &str, value: &Value) -> Result<(), String> {
         "reasoning-loop-passages" if !value.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)) => {
             return Err("must be from 0 to 1".into());
         }
+        "max-request-context" if !value.as_u64().is_some_and(|n| n >= 2) => {
+            return Err("must be at least 2 tokens".into());
+        }
+        "step-profile" if !value.as_u64().is_some_and(|n| n >= 1) => {
+            return Err("must be at least 1 step".into());
+        }
+        "cache-write-budget"
+            if !as_text(value)
+                .ok()
+                .and_then(|text| crate::memory::parse_size(&text))
+                .is_some_and(|bytes| bytes >= 1 << 30) =>
+        {
+            return Err("must be at least 1G".into());
+        }
         _ => {}
     }
     Ok(())
@@ -1250,8 +1319,19 @@ pub fn valid_size(text: &str) -> bool {
 }
 
 /// Ares flags that are not options a configuration could set: they print
-/// information, or name a file of options that Easy-Ares never uses.
-pub const NOT_OPTIONS: &[&str] = &["--help", "--version", "--config"];
+/// information and exit, name a file of options that Easy-Ares never uses,
+/// or serve only a model given by name (fetched from Hugging Face), while a
+/// configuration always names a model file.
+pub const NOT_OPTIONS: &[&str] = &[
+    "--help",
+    "--version",
+    "--config",
+    "--help-json",
+    "--check-preset",
+    "--list-devices",
+    "--quant",
+    "--models-dir",
+];
 
 /// Compare the flags in an `ares --help` text with the catalog.
 ///
@@ -1444,5 +1524,31 @@ OPTIONS:
         assert!(validate_value("reasoning-loop-passages", &json!(1.5)).is_err());
         assert!(validate_value("backend", &json!("vulkan")).is_ok());
         assert!(validate_value("backend", &json!("rocm")).is_err());
+    }
+
+    #[test]
+    fn the_options_ares_added_in_december_keep_to_its_ranges() {
+        use serde_json::json;
+        assert!(validate_value("max-request-context", &json!(32768)).is_ok());
+        assert!(validate_value("max-request-context", &json!(1)).is_err());
+        assert!(validate_value("step-profile", &json!(64)).is_ok());
+        assert!(validate_value("step-profile", &json!(0)).is_err());
+        assert!(validate_value("cache-write-budget", &json!("20G")).is_ok());
+        assert!(validate_value("cache-write-budget", &json!("512M")).is_err());
+        assert!(validate_value("cache-write-budget", &json!("lots")).is_err());
+        assert!(validate_value("mtp-window", &json!("on")).is_ok());
+        assert!(validate_value("mtp-window", &json!("auto")).is_err());
+        assert!(validate_value("ngram-table", &json!("/m/table-Q8_0.gguf")).is_ok());
+        for key in [
+            "max-request-context",
+            "step-profile",
+            "cache-write-budget",
+            "mtp-window",
+            "ngram-table",
+        ] {
+            let spec = find(key).unwrap();
+            assert_eq!(spec.scope, Scope::Model, "{key}");
+            assert!(spec.advanced, "{key}");
+        }
     }
 }

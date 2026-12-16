@@ -16,7 +16,7 @@ use crate::store::{Config, FileData, ModelSettings};
 use crate::util::expand_path;
 
 /// Option keys that hold one file path.
-const FILE_OPTIONS: &[&str] = &["mmproj", "draft-vocab", "chat-template-file"];
+const FILE_OPTIONS: &[&str] = &["mmproj", "draft-vocab", "ngram-table", "chat-template-file"];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Moved {

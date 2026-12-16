@@ -561,6 +561,31 @@ mod tests {
     }
 
     #[test]
+    fn the_help_of_fc3b54d_parses_and_the_catalog_covers_it() {
+        let caps = parse_help(include_str!("../tests/fixtures/ares-help/fc3b54d.txt"));
+        assert!(caps.parse_warnings.is_empty(), "{:?}", caps.parse_warnings);
+        for option in [
+            "--cache-write-budget",
+            "--max-request-context",
+            "--mtp-window",
+            "--ngram-table",
+            "--step-profile",
+        ] {
+            assert!(caps.accepts(option), "{option}");
+        }
+        let old = parse_help(include_str!("../tests/fixtures/ares-help/192928b.txt"));
+        for name in old.flags.keys() {
+            assert!(caps.flags.contains_key(name), "{name} is gone");
+        }
+        let report = crate::options::flag_coverage(
+            include_str!("../tests/fixtures/ares-help/fc3b54d.txt"),
+            crate::preset::MANAGED_FLAGS,
+        );
+        assert_eq!(report["missing_from_catalog"], serde_json::json!([]));
+        assert_eq!(report["not_in_this_build"], serde_json::json!([]));
+    }
+
+    #[test]
     fn the_real_help_parses_without_warnings() {
         let caps = parse_help(HELP);
         assert!(caps.parse_warnings.is_empty(), "{:?}", caps.parse_warnings);

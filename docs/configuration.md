@@ -128,13 +128,13 @@ After that, the values are copied and independent.
 |---|---|---|
 | `context`, `parallel`, `kv` | model | configuration |
 | `devices`, `split`, `shares` | model | configuration |
-| `ram`, `cache`, `cache-size` | model | configuration |
-| `queue`, `generation-floor`, `watchdog` | model | configuration |
-| `drafters`, `draft-vocab`, `batch-size`, `ubatch-size`, `window`, `expert-prune` | model | configuration |
+| `ram`, `cache`, `cache-size`, `cache-write-budget` | model | configuration |
+| `queue`, `generation-floor`, `watchdog`, `step-profile` | model | configuration |
+| `drafters`, `draft-vocab`, `batch-size`, `ubatch-size`, `window`, `expert-prune`, `ngram-table`, `mtp-window` | model | configuration |
 | `mmproj`, `mmproj-weights`, `image-max-tokens` | model | configuration |
 | `chat-var`, `chat-template-file` | model | configuration |
 | all sampling fields | model | configuration |
-| `max-tokens`, `max-tokens-limit` | model | configuration |
+| `max-tokens`, `max-tokens-limit`, `max-request-context` | model | configuration |
 | `aliases`, `load-on-startup`, `idle-unload` | preset-only | configuration |
 | `vram` | server | Settings |
 | `host`, `port`, `timeout` | server | Settings |
