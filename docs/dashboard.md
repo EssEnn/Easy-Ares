@@ -68,7 +68,7 @@ The tiles below it:
 | **Generating** | Tokens written per second now and, on the right, the running request's average so far, or the last request's speed when none is running. Below: how many drafted tokens were accepted |
 | **Reading prompts** | Prompt tokens processed per second now and, on the right, the running or last request's reading speed (the tokens not taken from the cache over the time spent reading them). Below: that request's prompt tokens and how many were cached |
 | **First token** and **Reuse** | Time from a request to its first token over recent requests and, under **Reuse** on the right, the share of prompt tokens taken from the prompt cache instead of being read again |
-| **Context in use** and **Requests** | Tokens the running requests hold, of what the model's pages hold (its context times `parallel`; counted in whole pages of 128 tokens), and, under **Requests**, the requests running now, with the parallel slots and requests per minute |
+| **Context in use** and **Requests** | Tokens the running requests hold (each one's prompt and what it wrote so far; Ares counts written tokens for all requests together, so they are shared evenly among those running), of what the model's pages hold (its context times `parallel`), and, under **Requests**, the requests running now, with the parallel slots and requests per minute |
 
 With two or more requests running, the right-hand figures are their combined
 average since the first of them was taken.
