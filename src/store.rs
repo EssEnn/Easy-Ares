@@ -635,6 +635,7 @@ impl Config {
         {
             anyhow::bail!("max-tokens ({max}) is above max-tokens-limit ({limit})");
         }
+        self.check_draft_device()?;
         if check_files {
             for key in ["mmproj", "draft-vocab", "ngram-table", "chat-template-file"] {
                 if let Some(value) = self.options.get(key).and_then(|v| v.as_str())
@@ -646,18 +647,11 @@ impl Config {
                     }
                 }
             }
-            if let Some(value) = self.options.get("drafters") {
-                let text = match value {
-                    Value::String(s) => s.clone(),
-                    Value::Array(items) => items
-                        .iter()
-                        .filter_map(|v| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    _ => String::new(),
-                };
-                for drafter in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    if matches!(drafter, "mtp" | "none") {
+            if let Some(drafters) = self.list_option("drafters") {
+                for drafter in drafters.iter().map(String::as_str) {
+                    // Kinds, not files: Ares fetches the model's own DFlash2
+                    // drafter for `dflash`.
+                    if options::is_drafter_kind(drafter) {
                         continue;
                     }
                     let path = expand_path(drafter, Some(Path::new(&data.ares.working_dir)));
@@ -681,6 +675,74 @@ impl Config {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The items of a list option such as `drafters` or `devices`, stored as
+    /// a list or as comma-separated text; `None` when it is not set.
+    fn list_option(&self, key: &str) -> Option<Vec<String>> {
+        let text = match self.options.get(key)? {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => String::new(),
+        };
+        Some(
+            text.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    /// What Ares refuses of `draft-device` at load and the configuration
+    /// alone shows (Ares `load::qwen4exp`): it moves a DFlash drafter, so one
+    /// must be named; the MTP block cannot go to a GPU of its own yet; and
+    /// that GPU must be one `devices` leaves out. A drafter file's kind is
+    /// Ares' to check.
+    fn check_draft_device(&self) -> Result<()> {
+        let Some(device) = self
+            .options
+            .get("draft-device")
+            .and_then(|v| options::as_text(v).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let drafters = self.list_option("drafters").unwrap_or_default();
+        let named_dflash = drafters
+            .iter()
+            .any(|d| !matches!(d.as_str(), "mtp" | "none"));
+        if !named_dflash {
+            anyhow::bail!(
+                "draft-device moves a DFlash drafter, and drafters names none: add dflash (or a DFlash2 file) to drafters, or leave draft-device empty"
+            );
+        }
+        if device.eq_ignore_ascii_case("head") {
+            return Ok(());
+        }
+        if drafters.iter().any(|d| d == "mtp") {
+            anyhow::bail!(
+                "draft-device {device}: Ares cannot run the MTP block on a GPU of its own yet; take mtp out of drafters, or set draft-device to head"
+            );
+        }
+        let ordinal = device.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        let uses = self.list_option("devices").is_some_and(|devices| {
+            devices
+                .iter()
+                .any(|d| d.trim_start_matches(|c: char| c.is_ascii_alphabetic()) == ordinal)
+        });
+        if uses {
+            anyhow::bail!(
+                "draft-device {device} is a GPU the model uses (devices); name one that devices leaves out, or head"
+            );
         }
         Ok(())
     }
@@ -827,6 +889,46 @@ mod build_tests {
         );
         c.ares_build = "4b5ba3c0c963".into();
         assert!(c.validate(&data, false).is_ok());
+    }
+
+    #[test]
+    fn a_draft_device_is_refused_where_ares_would_refuse_the_load() {
+        let data = FileData::default();
+        let check = |options: serde_json::Value| {
+            let mut c = config("a", "");
+            c.name = "A".into();
+            c.model = "/nonexistent.gguf".into();
+            c.options = serde_json::from_value(options).unwrap();
+            c.validate(&data, false).map_err(|e| e.to_string())
+        };
+        use serde_json::json;
+        // It moves a DFlash drafter, so one must be named.
+        let none = check(json!({ "draft-device": "1" })).unwrap_err();
+        assert!(none.contains("drafters names none"), "{none}");
+        let mtp_only = check(json!({ "draft-device": "head", "drafters": ["mtp"] })).unwrap_err();
+        assert!(mtp_only.contains("drafters names none"), "{mtp_only}");
+        assert!(check(json!({ "draft-device": "1", "drafters": ["dflash"] })).is_ok());
+        assert!(check(json!({ "draft-device": "CUDA1", "drafters": "/m/dflash.gguf" })).is_ok());
+        // The MTP block cannot go to a GPU of its own yet; beside the head it can.
+        let mtp = check(json!({ "draft-device": "1", "drafters": ["mtp", "dflash"] })).unwrap_err();
+        assert!(mtp.contains("MTP block"), "{mtp}");
+        assert!(check(json!({ "draft-device": "head", "drafters": ["mtp", "dflash"] })).is_ok());
+        // Not a GPU the model uses, by number or by name.
+        let used = check(
+            json!({ "draft-device": "CUDA1", "drafters": ["dflash"], "devices": ["0", "1"] }),
+        )
+        .unwrap_err();
+        assert!(used.contains("a GPU the model uses"), "{used}");
+        let used = check(json!({ "draft-device": "1", "drafters": "dflash", "devices": "0,1" }))
+            .unwrap_err();
+        assert!(used.contains("a GPU the model uses"), "{used}");
+        assert!(
+            check(json!({ "draft-device": "2", "drafters": ["dflash"], "devices": ["0", "1"] }))
+                .is_ok()
+        );
+        // A value Ares cannot read is refused before any of that.
+        let bad = check(json!({ "draft-device": "gpu1", "drafters": ["dflash"] })).unwrap_err();
+        assert!(bad.contains("draft-device"), "{bad}");
     }
 }
 
@@ -999,6 +1101,11 @@ mod drafter_tests {
         builtin
             .options
             .insert("drafters".into(), serde_json::json!(["mtp"]));
+        assert!(builtin.validate(&data, true).is_ok());
+        // dflash is a kind too: Ares fetches the model's DFlash2 drafter.
+        builtin
+            .options
+            .insert("drafters".into(), serde_json::json!(["dflash"]));
         assert!(builtin.validate(&data, true).is_ok());
     }
 }

@@ -237,6 +237,17 @@ pub static OPTIONS: &[OptionSpec] = &[
         "f16 is exact. q8 down to q4 use fewer bits, so more context fits in the same memory, with a small loss of accuracy at each step down.",
         ["", "f16", "q8", "q7", "q6", "q5", "q4"]
     ),
+    select!(
+        "keys",
+        "--keys",
+        "Indexer key precision",
+        "Context and parallel requests",
+        Model,
+        "f32",
+        "How precisely a sparse-attention model's indexer stores the keys it picks context with.",
+        "The indexer keeps one key per block of the whole context in VRAM and scores them all at every step to choose which blocks of K/V to read. f16 halves their VRAM and the time spent scoring them at depth, and may swap two blocks whose scores are nearly equal. In Ares' measurements on Qwen4-35B-A3B, f16 changed the next token at 128K tokens about as much as f16 context instead of q8 does, and decoded 10 to 13 % faster at 512K tokens; it is not measured on Flash-Next. f16 is for mixture-of-experts models with an indexer (Qwen4-35B-A3B, Flash-Next): a dense Qwen4 takes only f32, and a model without an indexer, such as the 27B, refuses the setting.",
+        ["", "f32", "f16"]
+    ),
     // Memory and prompt cache.
     opt!(
         "ram",
@@ -308,7 +319,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         List,
         "Ares decides",
         "Draft models that guess ahead so replies are generated faster.",
-        "mtp uses the MTP block built into the model file; a file name uses a separate drafter (MTP or DFlash2); none turns drafting off. Separate several with commas. A cheap n-gram drafter always runs alongside them. By default the 27B uses its MTP block if it has one, and Flash-Next and Qwen4-35B-A3B draft only with a drafter named here."
+        "mtp uses the MTP block built into the model file; dflash uses the model's own DFlash2 drafter, which Ares downloads; a file name uses a separate drafter (MTP or DFlash2); none turns drafting off. Separate several with commas. A cheap n-gram drafter always runs alongside them. By default the 27B uses its MTP block if it has one, and Flash-Next and Qwen4-35B-A3B draft only with a drafter named here."
     ),
     opt!(
         "draft-vocab",
@@ -320,6 +331,17 @@ pub static OPTIONS: &[OptionSpec] = &[
         "all tokens",
         "Limits which tokens the drafters may propose.",
         "A file with one token id per line. A shorter list makes each draft cheaper. Only used with an MTP or DFlash drafter."
+    ),
+    opt!(
+        "draft-device",
+        "--draft-device",
+        "Drafter GPU",
+        "Speculative decoding and batching",
+        Model,
+        Text,
+        "measured at the first load when GPUs leaves a GPU unused, else beside the model's output head",
+        "Runs a mixture-of-experts model's DFlash drafter on a GPU the model does not use.",
+        "For Flash-Next and Qwen4-35B-A3B with a DFlash drafter. A GPU number (1) or name (CUDA1) that GPUs leaves out, or head to keep the drafter beside the model's output head. The drafter's weights and context then use that GPU, leaving the model's GPU more room for experts; a slower card there drafts more slowly. Not yet for the MTP block, the 27B, or a GPU of another backend than the model's."
     ),
     opt!(
         "batch-size",
@@ -1246,6 +1268,9 @@ pub fn validate_value(key: &str, value: &Value) -> Result<(), String> {
         "reasoning-loop-passages" if !value.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)) => {
             return Err("must be from 0 to 1".into());
         }
+        "draft-device" if !as_text(value).is_ok_and(|text| valid_draft_device(text.trim())) => {
+            return Err("must be a GPU number (1), a GPU name (CUDA1) or head".into());
+        }
         "max-request-context" if !value.as_u64().is_some_and(|n| n >= 2) => {
             return Err("must be at least 2 tokens".into());
         }
@@ -1263,6 +1288,28 @@ pub fn validate_value(key: &str, value: &Value) -> Result<(), String> {
         _ => {}
     }
     Ok(())
+}
+
+/// The words `drafters` takes besides file names: the model's MTP block,
+/// the model's own DFlash2 drafter (Ares downloads it) and no drafting.
+pub const DRAFTER_KINDS: &[&str] = &["mtp", "dflash", "none"];
+
+/// Whether an item of `drafters` is a kind rather than a file.
+pub fn is_drafter_kind(item: &str) -> bool {
+    DRAFTER_KINDS.contains(&item)
+}
+
+/// One device as Ares reads `--draft-device` (`plan::device_names`): its
+/// number (`1`), its name (`CUDA1`, `Vulkan1`, in any case) or `head`.
+fn valid_draft_device(text: &str) -> bool {
+    if text.eq_ignore_ascii_case("head") {
+        return true;
+    }
+    let digits = text.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let backend = text[..text.len() - digits.len()].to_ascii_lowercase();
+    matches!(backend.as_str(), "" | "cuda" | "vulkan")
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub fn as_text(value: &Value) -> Result<String, String> {
@@ -1546,6 +1593,33 @@ OPTIONS:
             "mtp-window",
             "ngram-table",
         ] {
+            let spec = find(key).unwrap();
+            assert_eq!(spec.scope, Scope::Model, "{key}");
+            assert!(spec.advanced, "{key}");
+        }
+    }
+
+    #[test]
+    fn keys_and_draft_device_keep_to_what_ares_takes() {
+        use serde_json::json;
+        assert!(validate_value("keys", &json!("f16")).is_ok());
+        assert!(validate_value("keys", &json!("f32")).is_ok());
+        assert!(validate_value("keys", &json!("q8")).is_err());
+        assert!(validate_value("keys", &json!("f32,f16")).is_err());
+        for good in ["1", "CUDA1", "cuda1", "Vulkan0", "head", "Head"] {
+            assert!(
+                validate_value("draft-device", &json!(good)).is_ok(),
+                "{good}"
+            );
+        }
+        assert!(validate_value("draft-device", &json!(1)).is_ok());
+        for bad in ["", "CUDA", "1,2", "cuda 1", "gpu1", "ROCm0", "tail"] {
+            assert!(
+                validate_value("draft-device", &json!(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        for key in ["keys", "draft-device"] {
             let spec = find(key).unwrap();
             assert_eq!(spec.scope, Scope::Model, "{key}");
             assert!(spec.advanced, "{key}");

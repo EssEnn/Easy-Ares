@@ -275,8 +275,10 @@ The switches stand for a few advanced settings each, and set them:
   layers and shapes), marked **made for it**. Tick **Show all** to also list
   the others, each with the reason Ares would refuse it.
   - **Drafters**: **Ares decides** (the default), **Off**, the **Built-in MTP
-    block** (listed when the model file has one), or one drafter file. A
-    configuration that names several drafters keeps them until you pick one.
+    block** (listed when the model file has one), the **DFlash drafter from
+    Ares** (listed for Qwen3.8 27B and Flash-Next, which Ares has one of to
+    download at the first load), or one drafter file. A configuration that
+    names several drafters keeps them until you pick one.
   - **Image projector**: **No projector** (requests with images are refused)
     or one projector file.
   - A file the configuration names that is not in the model folders stays

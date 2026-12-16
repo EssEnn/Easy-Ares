@@ -44,6 +44,7 @@ These were agreed with the project owner and must be preserved.
 | Sampling / chat template | **Not tuned** |
 | `expert-prune` | **Never** enabled automatically; it changes model output |
 | K/V format (`kv`) | **Never** tuned or chosen: q8 (the default) or what the user set. Fewer bits change how the model answers; they are only suggested, with the context they would hold (owner, 2026-11-29) |
+| Indexer keys' format (`keys`) | **Never** tuned or chosen, by the same rule as `kv`: f16 changes how the model answers too. f32 (the Ares default) or what the user set |
 | New-config defaults | Autofilled, editable, clearly marked |
 | Reset | Per field and whole runtime section |
 | Undo | Drafts, saved revisions, deletes, last apply |

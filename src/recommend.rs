@@ -703,6 +703,7 @@ mod tests {
             architecture: Some("qwen35".into()),
             problem: None,
             mtp_block: Some(companions::MtpBlock { bytes: 351_008_768 }),
+            dflash_download: true,
             drafters: vec![],
             projectors: vec![
                 candidate("projector", "/m/mmproj-Qwen3.8-27B-F16.gguf", true),

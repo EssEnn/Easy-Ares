@@ -136,7 +136,7 @@ fn file_fields(config: &Config) -> Vec<(String, String)> {
         _ => Vec::new(),
     };
     for drafter in drafters {
-        if !matches!(drafter.as_str(), "" | "mtp" | "none") {
+        if !drafter.is_empty() && !crate::options::is_drafter_kind(&drafter) {
             out.push(("drafters".to_string(), drafter));
         }
     }
@@ -208,7 +208,7 @@ mod tests {
             .insert("mmproj".into(), json!(old("mmproj.gguf")));
         moved
             .options
-            .insert("drafters".into(), json!(["mtp", old("mtp.gguf")]));
+            .insert("drafters".into(), json!(["mtp", "dflash", old("mtp.gguf")]));
         let ambiguous = config("twice", &old("twice.gguf"));
         let gone = config("gone", &old("nowhere.gguf"));
 
@@ -246,7 +246,10 @@ mod tests {
         assert!(apply(&mut fixed, &moves));
         assert_eq!(fixed.model, new("q.gguf"));
         assert_eq!(fixed.options["mmproj"], json!(new("mmproj.gguf")));
-        assert_eq!(fixed.options["drafters"], json!(["mtp", new("mtp.gguf")]));
+        assert_eq!(
+            fixed.options["drafters"],
+            json!(["mtp", "dflash", new("mtp.gguf")])
+        );
         let mut untouched = data.configs[1].clone();
         assert!(!apply(&mut untouched, &moves));
 

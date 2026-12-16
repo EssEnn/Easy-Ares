@@ -2025,9 +2025,10 @@ const FILE_MENUS = {
     control: 'list',
     noun: 'drafter files',
     fixed: (info) => [
-      { value: '', title: 'Ares decides', detail: 'The 27B uses its MTP block if it has one; Flash-Next drafts only with a file named here.' },
+      { value: '', title: 'Ares decides', detail: 'The 27B uses its MTP block if it has one; Flash-Next and Qwen4-35B-A3B draft only with a drafter named here.' },
       { value: 'none', title: 'Off', detail: 'No model drafter. The cheap n-gram drafter still runs.' },
       ...(info?.mtp_block ? [{ value: 'mtp', title: 'Built-in MTP block', detail: `In the model file · ${bytes(info.mtp_block.bytes)}`, tag: 'built in' }] : []),
+      ...(info?.dflash_download ? [{ value: 'dflash', title: 'DFlash drafter from Ares', detail: 'Ares downloads the model’s DFlash2 drafter at the first load.', tag: 'download' }] : []),
     ],
     kindLabel: (f) => (f.kind === 'dflash' ? 'DFlash drafter' : 'MTP drafter'),
     empty: (info) => (info?.mtp_block ? '' : 'No MTP block in this model, and no drafter made for it in the model folders.'),

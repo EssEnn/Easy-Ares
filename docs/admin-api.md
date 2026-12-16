@@ -500,6 +500,7 @@ model folders, each marked whether Ares would take it for this model.
   "architecture": "qwen35",
   "problem": null,
   "mtp_block": { "bytes": 351008768 },
+  "dflash_download": true,
   "drafters": [
     {
       "path": "/models/mtp-q2_0.gguf",
@@ -528,6 +529,9 @@ model folders, each marked whether Ares would take it for this model.
 - `problem`: why nothing can match (the model file cannot be read, or Ares
   does not run its architecture); `null` otherwise.
 - `mtp_block`: the block inside the model file, `null` when it has none.
+- `dflash_download`: whether Ares has a DFlash2 drafter of this model to
+  download (`drafters = dflash`), by the model's name: Qwen3.8 27B and
+  Flash-Next, not Qwen4-35B-A3B.
 - `kind`: `mtp`, `dflash` or `projector`.
 - `matches` is true when Ares would take the file for this model; `reason`
   says why it would refuse it otherwise. Matching files come first.
@@ -747,9 +751,10 @@ budget; see [auto-tune.md](auto-tune.md) Phase 4. `objective` is `balanced`
 `repeats` 1 to 5 (default 3 for a search, else 1); `time_budget_seconds`
 (default 1800).
 
-`kv` is refused: the K/V format changes how the model answers, so it stays
-as the configuration sets it. When a candidate does not fit, the job's
-`suggestions` say what fewer K/V bits would hold, from Ares' own figure.
+`kv` and `keys` are refused: the K/V format and the indexer keys' format
+change how the model answers, so they stay as the configuration sets them.
+When a candidate does not fit, the job's `suggestions` say what fewer K/V
+bits would hold, from Ares' own figure.
 
 With `benchmark`, each loaded candidate gets a short untimed warm-up reply,
 then a prompt that fills `fill` of its context (0.01 to 0.9, default 0.25;

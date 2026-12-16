@@ -147,7 +147,7 @@ fn abbreviate_drafters(text: &str, base: &Path) -> String {
     text.split(',')
         .map(|part| {
             let part = part.trim();
-            if part.is_empty() || part == "mtp" || part == "none" {
+            if part.is_empty() || crate::options::is_drafter_kind(part) {
                 part.to_owned()
             } else {
                 absolute_path(part, base)
@@ -456,6 +456,19 @@ mod tests {
             preset.contains("ngram-table = /srv/ares/tables/q8.gguf"),
             "{preset}"
         );
+    }
+
+    #[test]
+    fn keys_and_draft_device_are_written_as_ares_reads_them() {
+        let mut data = data();
+        let options = &mut data.configs[0].options;
+        options.insert("keys".into(), serde_json::json!("f16"));
+        options.insert("drafters".into(), serde_json::json!(["dflash"]));
+        options.insert("draft-device".into(), serde_json::json!("CUDA1"));
+        let preset = render_preset_for_ares(&data).unwrap();
+        for line in ["keys = f16", "draft-device = CUDA1", "drafters = dflash"] {
+            assert!(preset.lines().any(|l| l == line), "{line}:\n{preset}");
+        }
     }
 
     #[test]

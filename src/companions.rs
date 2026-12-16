@@ -58,6 +58,10 @@ pub struct Companions {
     pub problem: Option<String>,
     /// The MTP block inside the model file, when it has one.
     pub mtp_block: Option<MtpBlock>,
+    /// Whether Ares can download a DFlash2 drafter of this model
+    /// (`drafters = dflash`): it has one of Qwen3.8 27B and Flash-Next, not
+    /// of Qwen4-35B-A3B (Ares `hub::table`).
+    pub dflash_download: bool,
     /// Drafter files in the model folders, matching ones first.
     pub drafters: Vec<Candidate>,
     /// Image projectors in the model folders, matching ones first.
@@ -416,6 +420,10 @@ pub fn layout(path: &Path) -> anyhow::Result<Arc<GgufLayout>> {
 
 /// The drafters and projectors for the model at `model`, from the files
 /// the model folders hold.
+/// The models Ares has a DFlash2 drafter of to download, by name (as
+/// `sampling::names_model` matches them): Qwen3.8 27B and Flash-Next.
+const ARES_DFLASH_MODELS: &[&str] = &["qwen3827b", "qwen38flashnext"];
+
 pub fn for_model(model: &Path, scanned: &[ScannedModel]) -> Companions {
     let shape = layout(model).map(|l| ModelShape::from_layout(&l));
     let (architecture, problem) = match &shape {
@@ -489,6 +497,7 @@ pub fn for_model(model: &Path, scanned: &[ScannedModel]) -> Companions {
         architecture,
         problem,
         mtp_block: shape.ok().and_then(|s| s.mtp_block),
+        dflash_download: crate::sampling::path_names_model(model, ARES_DFLASH_MODELS),
         drafters,
         projectors,
     }
@@ -515,6 +524,21 @@ pub fn best<'a>(model: &Path, matching: &[&'a Candidate]) -> Option<&'a Candidat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ares_downloads_a_dflash_drafter_of_the_27b_and_flash_next_only() {
+        let has = |file: &str| crate::sampling::names_model(None, file, ARES_DFLASH_MODELS);
+        assert!(has("Qwen3.8-27B-UD-Q4_K_XL.gguf"));
+        assert!(has("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"));
+        assert!(!has("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"));
+        assert!(!has("Qwen3.8-270B.gguf"));
+        // The metadata name counts too, whatever the file is called.
+        assert!(crate::sampling::names_model(
+            Some("Qwen3.8 Flash Next"),
+            "model.gguf",
+            ARES_DFLASH_MODELS
+        ));
+    }
     use serde_json::{Value, json};
 
     /// A GGUF header with `meta` and tensors of the given dimensions.

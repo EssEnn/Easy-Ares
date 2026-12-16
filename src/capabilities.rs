@@ -582,6 +582,29 @@ mod tests {
             crate::preset::MANAGED_FLAGS,
         );
         assert_eq!(report["missing_from_catalog"], serde_json::json!([]));
+        // Added in 31ab584; the catalog merged with this build hides them.
+        assert_eq!(
+            report["not_in_this_build"],
+            serde_json::json!(["--draft-device", "--keys"])
+        );
+    }
+
+    #[test]
+    fn the_help_of_31ab584_parses_and_the_catalog_covers_it() {
+        let caps = parse_help(include_str!("../tests/fixtures/ares-help/31ab584.txt"));
+        assert!(caps.parse_warnings.is_empty(), "{:?}", caps.parse_warnings);
+        for option in ["--keys", "--draft-device"] {
+            assert!(caps.accepts(option), "{option}");
+        }
+        let old = parse_help(include_str!("../tests/fixtures/ares-help/fc3b54d.txt"));
+        for name in old.flags.keys() {
+            assert!(caps.flags.contains_key(name), "{name} is gone");
+        }
+        let report = crate::options::flag_coverage(
+            include_str!("../tests/fixtures/ares-help/31ab584.txt"),
+            crate::preset::MANAGED_FLAGS,
+        );
+        assert_eq!(report["missing_from_catalog"], serde_json::json!([]));
         assert_eq!(report["not_in_this_build"], serde_json::json!([]));
     }
 
