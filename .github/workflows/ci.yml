@@ -10,7 +10,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Desktop libraries (WebKitGTK, GTK)
         run: |
           sudo apt-get update
@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-22.04
     needs: test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Desktop libraries (WebKitGTK, GTK) and FUSE
         run: |
           sudo apt-get update
