@@ -46,7 +46,7 @@ jobs:
           chmod +x appimagetool
       - name: Build the AppImage
         run: APPIMAGETOOL="$PWD/appimagetool" packaging/appimage/build.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: Easy-Ares-AppImage
           path: dist/*.AppImage
