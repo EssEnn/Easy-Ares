@@ -396,9 +396,12 @@ impl Inputs {
                             }
                         }
                         // Ares downloads the model's DFlash2 drafter at the
-                        // first load; its size is not known before.
+                        // first load; its size is not known before. A
+                        // mixture's drafter costs are its MTP block's, so
+                        // none is counted there; the 27B's drafting buffers
+                        // are the same for any drafter.
                         "dflash" => {
-                            model_drafter = true;
+                            model_drafter |= !facts.moe();
                             notes.push(
                                 "The DFlash drafter Ares downloads (dflash) is not counted: its size is known only once it is there.".into(),
                             );
@@ -414,6 +417,25 @@ impl Inputs {
                         },
                     }
                 }
+            }
+        }
+        // A mixture's DFlash drafter on a GPU of its own (`draft-device`)
+        // takes nothing of the model's GPU; the MTP block stays (Ares
+        // refuses to move it).
+        if let Some(device) = text_option(options, "draft-device")
+            && facts.moe()
+            && !device.eq_ignore_ascii_case("head")
+        {
+            notes.push(format!(
+                "The drafter runs on GPU {device} (draft-device): its memory there is not counted."
+            ));
+            if mtp {
+                drafter_file_bytes = facts.mtp_bytes;
+                drafter_expert_bytes = facts.mtp_expert_bytes;
+            } else {
+                drafter_file_bytes = 0;
+                drafter_expert_bytes = 0;
+                model_drafter = false;
             }
         }
         let draft_rows = if model_drafter {
@@ -473,6 +495,19 @@ pub fn indexer_key_bytes(keys: &str) -> f64 {
     match keys {
         "f16" => 2.0 / BLOCK_TOKENS,
         _ => 4.0 / BLOCK_TOKENS,
+    }
+}
+
+/// Why Ares would refuse `keys` for this model, if it would: a model
+/// without an indexer (the 27B) refuses the setting, and a dense one with
+/// an indexer (a dense Qwen4) takes only f32.
+pub fn keys_refusal(facts: &ModelFacts, keys: &str) -> Option<&'static str> {
+    if facts.indexer_layers == 0 {
+        Some("this model has no indexer, so Ares refuses the setting; leave keys empty")
+    } else if !facts.moe() && keys != "f32" {
+        Some("a dense model with an indexer takes only f32; set keys to f32 or leave it empty")
+    } else {
+        None
     }
 }
 
@@ -2630,6 +2665,73 @@ mod tests {
     fn near(actual: u64, measured: u64, share: f64) {
         let off = (actual as f64 - measured as f64).abs() / measured as f64;
         assert!(off <= share, "{actual}, measured {measured}");
+    }
+
+    #[test]
+    fn a_downloaded_or_moved_dflash_drafter_takes_no_mtp_block_room() {
+        let facts = flash_next();
+        let mut notes = Vec::new();
+        // The DFlash drafter Ares downloads is not the MTP block: none of its
+        // per-token state is booked.
+        let options = BTreeMap::from([("drafters".to_owned(), serde_json::json!(["dflash"]))]);
+        let inputs = Inputs::from_options(&options, &facts, None, &mut notes);
+        assert!(!inputs.model_drafter);
+        let parts = formula(&facts, &inputs);
+        assert_eq!(
+            (
+                parts.drafter,
+                parts.drafter_per_token,
+                parts.drafter_kv_per_token
+            ),
+            (0.0, 0.0, 0.0)
+        );
+        assert!(notes.iter().any(|n| n.contains("dflash")), "{notes:?}");
+        // A drafter file on a GPU of its own leaves the model's GPU.
+        let mut notes = Vec::new();
+        let options = BTreeMap::from([
+            (
+                "drafters".to_owned(),
+                serde_json::json!(["/nowhere/dflash.gguf"]),
+            ),
+            ("draft-device".to_owned(), serde_json::json!("1")),
+        ]);
+        let inputs = Inputs::from_options(&options, &facts, None, &mut notes);
+        assert!(!inputs.model_drafter);
+        assert_eq!(
+            (inputs.drafter_file_bytes, inputs.drafter_expert_bytes),
+            (0, 0)
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("draft-device")),
+            "{notes:?}"
+        );
+        // Beside the head it stays counted.
+        let facts = qwen4_35b();
+        let mut notes = Vec::new();
+        let options = BTreeMap::from([
+            ("drafters".to_owned(), serde_json::json!(["mtp"])),
+            ("draft-device".to_owned(), serde_json::json!("head")),
+        ]);
+        let inputs = Inputs::from_options(&options, &facts, None, &mut notes);
+        assert!(inputs.model_drafter);
+        assert_eq!(inputs.drafter_file_bytes, facts.mtp_bytes);
+    }
+
+    #[test]
+    fn keys_is_refused_where_ares_refuses_it() {
+        // A mixture with an indexer takes both formats.
+        let mixture = qwen4_35b();
+        assert_eq!(keys_refusal(&mixture, "f16"), None);
+        assert_eq!(keys_refusal(&mixture, "f32"), None);
+        // A dense model with an indexer takes only f32.
+        let mut dense = mixture.clone();
+        dense.expert_bytes = 0;
+        assert_eq!(keys_refusal(&dense, "f32"), None);
+        assert!(keys_refusal(&dense, "f16").is_some());
+        // A model without an indexer refuses the setting.
+        let mut plain = dense.clone();
+        plain.indexer_layers = 0;
+        assert!(keys_refusal(&plain, "f32").is_some());
     }
 
     #[test]

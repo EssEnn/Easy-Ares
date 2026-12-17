@@ -418,12 +418,12 @@ pub fn layout(path: &Path) -> anyhow::Result<Arc<GgufLayout>> {
     Ok(layout)
 }
 
-/// The drafters and projectors for the model at `model`, from the files
-/// the model folders hold.
 /// The models Ares has a DFlash2 drafter of to download, by name (as
 /// `sampling::names_model` matches them): Qwen3.8 27B and Flash-Next.
 const ARES_DFLASH_MODELS: &[&str] = &["qwen3827b", "qwen38flashnext"];
 
+/// The drafters and projectors for the model at `model`, from the files
+/// the model folders hold.
 pub fn for_model(model: &Path, scanned: &[ScannedModel]) -> Companions {
     let shape = layout(model).map(|l| ModelShape::from_layout(&l));
     let (architecture, problem) = match &shape {

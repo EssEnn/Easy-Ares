@@ -309,13 +309,30 @@ impl Requests {
         }
     }
 
-    /// The requests running now, oldest first.
-    pub fn running(&self, now: u64) -> Vec<Request> {
+    /// The requests running now, oldest first, of those taken at or after
+    /// `since` (when the Ares running now started: a request an earlier Ares
+    /// was running when it stopped never finishes).
+    pub fn running(&self, now: u64, since: u64) -> Vec<Request> {
         self.list
             .lock()
             .unwrap()
             .iter()
-            .filter(|r| r.status == "running" && now.saturating_sub(r.last_seen) < STALE_SECS)
+            .filter(|r| {
+                r.status == "running"
+                    && r.taken_at >= since
+                    && now.saturating_sub(r.last_seen) < STALE_SECS
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The finished requests still listed, oldest first.
+    pub fn finished(&self) -> Vec<Request> {
+        self.list
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.status == "done")
             .cloned()
             .collect()
     }
@@ -438,8 +455,10 @@ mod tests {
         requests.observe(&line(&format!("{r} started after 5.4 ms: prompt of 34971 tokens, 33464 from the cache, 1507 to compute")), 100);
         requests.observe(&line(&format!("{r} prompt eval time =    1715.93 ms /  1507 tokens (    1.14 ms per token,   878.24 tokens per second)")), 102);
         assert_eq!(requests.summary(10, 102).running, 1);
-        let running = requests.running(102);
+        let running = requests.running(102, 0);
         assert_eq!(running.len(), 1);
+        // An Ares started after it was taken is not running it.
+        assert!(requests.running(102, 101).is_empty());
         assert_eq!(
             (running[0].model.as_str(), running[0].prompt_tokens),
             ("qwen38-27b", Some(34_971))
@@ -454,7 +473,8 @@ mod tests {
         );
         let s = requests.summary(10, 111);
         assert_eq!((s.waiting, s.running), (0, 0));
-        assert!(requests.running(111).is_empty());
+        assert!(requests.running(111, 0).is_empty());
+        assert_eq!(requests.finished()[0].generated, Some(716));
         let done = &s.recent[0].request;
         assert_eq!(done.model, "qwen38-27b");
         assert_eq!(done.kind, "chat");

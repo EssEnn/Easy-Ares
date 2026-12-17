@@ -637,6 +637,17 @@ impl Config {
         }
         self.check_draft_device()?;
         if check_files {
+            if let Some(keys) = self
+                .options
+                .get("keys")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                && let Ok(facts) = crate::memory::model_facts(&model)
+                && let Some(problem) = crate::memory::keys_refusal(&facts, keys)
+            {
+                anyhow::bail!("keys {keys} for {}: {problem}", model.display());
+            }
             for key in ["mmproj", "draft-vocab", "ngram-table", "chat-template-file"] {
                 if let Some(value) = self.options.get(key).and_then(|v| v.as_str())
                     && !value.trim().is_empty()
@@ -734,11 +745,15 @@ impl Config {
             );
         }
         let ordinal = device.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-        let uses = self.list_option("devices").is_some_and(|devices| {
-            devices
-                .iter()
-                .any(|d| d.trim_start_matches(|c: char| c.is_ascii_alphabetic()) == ordinal)
-        });
+        // Without devices the model uses every GPU.
+        let Some(devices) = self.list_option("devices").filter(|d| !d.is_empty()) else {
+            anyhow::bail!(
+                "draft-device {device}: devices is not set, so the model uses every GPU; set devices to the GPUs the model uses, leaving {device} out, or set draft-device to head"
+            );
+        };
+        let uses = devices
+            .iter()
+            .any(|d| d.trim_start_matches(|c: char| c.is_ascii_alphabetic()) == ordinal);
         if uses {
             anyhow::bail!(
                 "draft-device {device} is a GPU the model uses (devices); name one that devices leaves out, or head"
@@ -907,8 +922,17 @@ mod build_tests {
         assert!(none.contains("drafters names none"), "{none}");
         let mtp_only = check(json!({ "draft-device": "head", "drafters": ["mtp"] })).unwrap_err();
         assert!(mtp_only.contains("drafters names none"), "{mtp_only}");
-        assert!(check(json!({ "draft-device": "1", "drafters": ["dflash"] })).is_ok());
-        assert!(check(json!({ "draft-device": "CUDA1", "drafters": "/m/dflash.gguf" })).is_ok());
+        assert!(
+            check(json!({ "draft-device": "1", "drafters": ["dflash"], "devices": ["0"] })).is_ok()
+        );
+        assert!(
+            check(json!({ "draft-device": "CUDA1", "drafters": "/m/dflash.gguf", "devices": "0" }))
+                .is_ok()
+        );
+        // Without devices the model uses every GPU, that one too.
+        let all = check(json!({ "draft-device": "1", "drafters": ["dflash"] })).unwrap_err();
+        assert!(all.contains("devices is not set"), "{all}");
+        assert!(check(json!({ "draft-device": "head", "drafters": ["dflash"] })).is_ok());
         // The MTP block cannot go to a GPU of its own yet; beside the head it can.
         let mtp = check(json!({ "draft-device": "1", "drafters": ["mtp", "dflash"] })).unwrap_err();
         assert!(mtp.contains("MTP block"), "{mtp}");

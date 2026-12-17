@@ -29,7 +29,7 @@ format: the memory estimate prices them so (1 byte per token and key
 value, half with `keys = f16`) and reads the format from the load's plan
 line. Save refuses what Ares refuses of `draft-device` at load: without a
 DFlash drafter, with the MTP block on a GPU of its own, or on a GPU
-`devices` names. `drafters = dflash` is the model's DFlash2 drafter that
+the model uses (one `devices` names, or any GPU when `devices` is unset). `drafters = dflash` is the model's DFlash2 drafter that
 Ares downloads (since `fc3b54d`), not a file. The line that ends a load
 changed from "loaded in N s" to "weights on the devices and the engine
 started in N s" (Ares `2a17813`); Easy-Ares ends a recorded load at its
