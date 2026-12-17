@@ -68,7 +68,7 @@ The tiles below it:
 | **Generating** | Tokens written per second now and, on the right, the running request's average so far, or the last request's speed when none is running. Below: how many drafted tokens were accepted |
 | **Reading prompts** | Prompt tokens processed per second now and, on the right, the running or last request's reading speed (the tokens not taken from the cache over the time spent reading them). Below: that request's prompt tokens and how many were cached |
 | **First token** and **Reuse** | Time from a request to its first token over recent requests and, under **Reuse** on the right, the share of prompt tokens taken from the prompt cache instead of being read again |
-| **Context in use** and **Requests** | Tokens the running requests hold, of what the model's pages hold (its context times `parallel`; counted in whole pages of 128 tokens), and, under **Requests**, the requests running now, with the parallel slots and requests per minute |
+| **Context in use** and **Requests** | Tokens the running requests hold (each one's prompt and what it wrote so far; Ares counts written tokens for all requests together, so they are shared evenly among those running), of what the model's pages hold (its context times `parallel`), and, under **Requests**, the requests running now, with the parallel slots and requests per minute |
 
 With two or more requests running, the right-hand figures are their combined
 average since the first of them was taken.
@@ -157,8 +157,9 @@ machine: the most context that fits with 512 MiB to spare (with K and V in
 q8, or in the format you set),
 its MTP drafter (the block in the model file, else the MTP file made for
 it nearest the model) and draft vocabulary, an image projector made for it,
-the shared prompt cache, Flash-Next's RAM budget, the request queue and the
-reply length (a quarter of the context). Sampling comes from the model's
+the shared prompt cache, a mixture's RAM budget and micro-batch (1,024
+rows for Flash-Next and 2,048 for the 35B on CUDA, which reads prompts 15–25 % faster than Ares' default), the
+request queue and the reply length (a quarter of the context). Sampling comes from the model's
 first [sampling template](#sampling-templates) when it has one; chat settings
 stay at Ares' defaults.
 
@@ -275,8 +276,10 @@ The switches stand for a few advanced settings each, and set them:
   layers and shapes), marked **made for it**. Tick **Show all** to also list
   the others, each with the reason Ares would refuse it.
   - **Drafters**: **Ares decides** (the default), **Off**, the **Built-in MTP
-    block** (listed when the model file has one), or one drafter file. A
-    configuration that names several drafters keeps them until you pick one.
+    block** (listed when the model file has one), the **DFlash drafter from
+    Ares** (listed for Qwen3.8 27B and Flash-Next, which Ares has one of to
+    download at the first load), or one drafter file. A configuration that
+    names several drafters keeps them until you pick one.
   - **Image projector**: **No projector** (requests with images are refused)
     or one projector file.
   - A file the configuration names that is not in the model folders stays

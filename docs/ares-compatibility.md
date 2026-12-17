@@ -20,6 +20,20 @@ The catalog follows `fc3b54d` (2026-12-16): it adds `cache-write-budget`,
 `ares --check-preset` of that build accepts them as Easy-Ares writes them.
 `--quant` and `--models-dir` serve only a model given by name, so Easy-Ares
 leaves them out.
+`31ab584` (2026-12-16) adds `keys` (the format of the indexer's pooled
+keys, `f32` or `f16`) and `draft-device` (a mixture's DFlash drafter on a
+GPU of its own); its `--check-preset` accepts them as Easy-Ares writes
+them, and earlier builds refuse `keys`. Ares has kept the pooled keys in
+`f32` since the indexer was built, one key per 4 tokens whatever the K/V
+format: the memory estimate prices them so (1 byte per token and key
+value, half with `keys = f16`) and reads the format from the load's plan
+line. Save refuses what Ares refuses of `draft-device` at load: without a
+DFlash drafter, with the MTP block on a GPU of its own, or on a GPU
+the model uses (one `devices` names, or any GPU when `devices` is unset). `drafters = dflash` is the model's DFlash2 drafter that
+Ares downloads (since `fc3b54d`), not a file. The line that ends a load
+changed from "loaded in N s" to "weights on the devices and the engine
+started in N s" (Ares `2a17813`); Easy-Ares ends a recorded load at its
+event, `model_loaded`, which stayed.
 
 Ares has no release. Treat this as a snapshot, not a version guarantee.
 

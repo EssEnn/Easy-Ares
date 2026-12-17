@@ -281,6 +281,8 @@ pub struct Inputs {
     pub context: Option<u64>,
     pub parallel: u64,
     pub kv: (String, String),
+    /// The format of the indexer's pooled keys (`keys`): f32 or f16.
+    pub keys: String,
     pub mtp: bool,
     pub drafter_file_bytes: u64,
     /// Experts inside the drafter files (Flash-Next's MTP block); they take
@@ -393,6 +395,17 @@ impl Inputs {
                                 drafter_expert_bytes += facts.mtp_expert_bytes;
                             }
                         }
+                        // Ares downloads the model's DFlash2 drafter at the
+                        // first load; its size is not known before. A
+                        // mixture's drafter costs are its MTP block's, so
+                        // none is counted there; the 27B's drafting buffers
+                        // are the same for any drafter.
+                        "dflash" => {
+                            model_drafter |= !facts.moe();
+                            notes.push(
+                                "The DFlash drafter Ares downloads (dflash) is not counted: its size is known only once it is there.".into(),
+                            );
+                        }
                         file => match model_facts(&path(file)) {
                             Ok(drafter) => {
                                 drafter_file_bytes += drafter_bytes(&drafter);
@@ -404,6 +417,25 @@ impl Inputs {
                         },
                     }
                 }
+            }
+        }
+        // A mixture's DFlash drafter on a GPU of its own (`draft-device`)
+        // takes nothing of the model's GPU; the MTP block stays (Ares
+        // refuses to move it).
+        if let Some(device) = text_option(options, "draft-device")
+            && facts.moe()
+            && !device.eq_ignore_ascii_case("head")
+        {
+            notes.push(format!(
+                "The drafter runs on GPU {device} (draft-device): its memory there is not counted."
+            ));
+            if mtp {
+                drafter_file_bytes = facts.mtp_bytes;
+                drafter_expert_bytes = facts.mtp_expert_bytes;
+            } else {
+                drafter_file_bytes = 0;
+                drafter_expert_bytes = 0;
+                model_drafter = false;
             }
         }
         let draft_rows = if model_drafter {
@@ -434,6 +466,7 @@ impl Inputs {
             context: number_option(options, "context").filter(|c| *c > 0),
             parallel: number_option(options, "parallel").unwrap_or(4).max(1),
             kv,
+            keys: text_option(options, "keys").unwrap_or_else(|| "f32".into()),
             mtp,
             drafter_file_bytes,
             drafter_expert_bytes,
@@ -452,6 +485,31 @@ impl Inputs {
 
 // ---------------------------------------------------------------------------
 // The formula
+
+/// Bytes per token and key value of an indexer's pooled keys: Ares pools one
+/// key of 128 values per block of 4 tokens (`IndexerShape::block`), in f32
+/// (4 bytes a value) unless `--keys f16` (2), whatever the K/V format; the
+/// MTP block's keys follow the same format.
+pub fn indexer_key_bytes(keys: &str) -> f64 {
+    const BLOCK_TOKENS: f64 = 4.0;
+    match keys {
+        "f16" => 2.0 / BLOCK_TOKENS,
+        _ => 4.0 / BLOCK_TOKENS,
+    }
+}
+
+/// Why Ares would refuse `keys` for this model, if it would: a model
+/// without an indexer (the 27B) refuses the setting, and a dense one with
+/// an indexer (a dense Qwen4) takes only f32.
+pub fn keys_refusal(facts: &ModelFacts, keys: &str) -> Option<&'static str> {
+    if facts.indexer_layers == 0 {
+        Some("this model has no indexer, so Ares refuses the setting; leave keys empty")
+    } else if !facts.moe() && keys != "f32" {
+        Some("a dense model with an indexer takes only f32; set keys to f32 or leave it empty")
+    } else {
+        None
+    }
+}
 
 /// Bytes per stored K or V element, measured (2026-11-29, Qwen3.8 27B and
 /// Flash-Next): q8 1.033 (34.3 MiB per 1000 tokens on the 27B), q6 0.813
@@ -526,7 +584,8 @@ const MOE_LEAST_CONTEXT: u64 = 8192;
 /// A mixture's MTP block per token: K, V and indexer keys, of which only the
 /// keys stay in VRAM. Ares measured 90.1 MiB at 131072 tokens for Flash-Next
 /// and 720 MiB at 1048576 for Qwen4-35B-A3B, which fell to 128 MiB once K and
-/// V moved to RAM (prometheion/ares#201).
+/// V moved to RAM (prometheion/ares#201); the keys were in f32, and `--keys
+/// f16` halves them (`indexer_key_bytes`).
 const MOE_MTP_STATE_PER_TOKEN: f64 = 720.0;
 const MOE_MTP_KEYS_PER_TOKEN: f64 = 128.0;
 /// What Ares books as "the step record and read-back" for Flash-Next: the
@@ -636,7 +695,7 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
         * (facts.key_length as f64 * kv_element_bytes(&inputs.kv.0)
             + facts.value_length as f64 * kv_element_bytes(&inputs.kv.1));
     let indexer_per_token =
-        (facts.indexer_layers * facts.indexer_key_length) as f64 * kv_element_bytes(&inputs.kv.0);
+        (facts.indexer_layers * facts.indexer_key_length) as f64 * indexer_key_bytes(&inputs.keys);
     let recurrent = (facts.recurrent_layers * facts.recurrent_bytes_per_layer) as f64;
     // Measured on the 27B: 244.5 MiB of step scratch at 512 rows, 3.4 MiB per
     // draft-window row and sequence, and small buffers. Flash-Next: 495.7 MiB
@@ -681,7 +740,7 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
         kv_per_token,
         indexer_per_token,
         drafter_per_token: if facts.moe() && inputs.model_drafter {
-            MOE_MTP_KEYS_PER_TOKEN
+            MOE_MTP_KEYS_PER_TOKEN * indexer_key_bytes(&inputs.keys) / indexer_key_bytes("f32")
         } else {
             0.0
         },
@@ -712,6 +771,9 @@ pub struct MeasuredLoad {
     pub context: Option<u64>,
     pub parallel: Option<u64>,
     pub kv: Option<(String, String)>,
+    /// The format of the indexer's pooled keys, where the plan names it
+    /// (Ares 31ab584 on); earlier builds kept them in f32.
+    pub keys: Option<String>,
     pub mtp: Option<bool>,
     pub draft_rows: Option<u64>,
     pub window: Option<u64>,
@@ -753,6 +815,7 @@ impl MeasuredLoad {
             context: self.context,
             parallel: self.parallel.unwrap_or(1),
             kv,
+            keys: self.keys.clone().unwrap_or_else(|| "f32".into()),
             mtp,
             drafter_file_bytes: 0,
             drafter_expert_bytes: 0,
@@ -956,6 +1019,12 @@ fn number_before(text: &str, marker: &str) -> Option<u64> {
     text[..end].split_whitespace().last()?.parse().ok()
 }
 
+/// The event of the line that ends a load (`event = "model_loaded"`, also
+/// `event=model_loaded` in text logs). Its message was "loaded in N s" until
+/// Ares 31ab584 made it "weights on the devices and the engine started in
+/// N s"; the event stayed.
+const MODEL_LOADED: &str = "model_loaded";
+
 /// Follows Ares' log through a load and returns the measurement when the
 /// device's final account ("…; taken X GiB, free Y MiB") arrives.
 #[derive(Default)]
@@ -972,6 +1041,7 @@ impl LoadRecorder {
             "opened the model",
             "plan: ",
             "loaded in ",
+            MODEL_LOADED,
             "steps of up to ",
         ];
         if !relevant.iter().any(|word| line.contains(word)) {
@@ -1021,6 +1091,11 @@ impl LoadRecorder {
             if let (Some(k), Some(v)) = (k, v) {
                 load.kv = Some((k.to_owned(), v.to_owned()));
             }
+            // "the indexer's pooled keys in f16" (Ares 31ab584 on).
+            load.keys = m
+                .find("pooled keys in ")
+                .and_then(|i| m[i + 15..].split([',', ';']).next())
+                .map(|keys| keys.trim().to_owned());
             // "no speculation: the model drafts with its MTP block (--drafters
             // mtp)" names the block without drafting.
             load.mtp = Some(m.contains("MTP block") && !m.contains("no speculation"));
@@ -1042,7 +1117,9 @@ impl LoadRecorder {
             load.moe_slot_room = size_after(m, "room for expert slots ");
         } else if m.starts_with("steps of up to ") {
             load.moe_ubatch = number_after(m, "steps of up to ");
-        } else if m.starts_with("loaded in ") && load.moe_slot_room.is_some() {
+        } else if (m.starts_with("loaded in ") || line.contains(MODEL_LOADED))
+            && load.moe_slot_room.is_some()
+        {
             load.measured_at = now_secs();
             return self.pending.take();
         } else if m.starts_with("device ") && m.contains("; taken ") {
@@ -2514,6 +2591,7 @@ mod tests {
             context: Some(context),
             parallel: 1,
             kv: ("q8".into(), "q8".into()),
+            keys: "f32".into(),
             mtp: false,
             drafter_file_bytes: 889_017_216,
             drafter_expert_bytes: 675 * MIB,
@@ -2587,6 +2665,136 @@ mod tests {
     fn near(actual: u64, measured: u64, share: f64) {
         let off = (actual as f64 - measured as f64).abs() / measured as f64;
         assert!(off <= share, "{actual}, measured {measured}");
+    }
+
+    #[test]
+    fn a_downloaded_or_moved_dflash_drafter_takes_no_mtp_block_room() {
+        let facts = flash_next();
+        let mut notes = Vec::new();
+        // The DFlash drafter Ares downloads is not the MTP block: none of its
+        // per-token state is booked.
+        let options = BTreeMap::from([("drafters".to_owned(), serde_json::json!(["dflash"]))]);
+        let inputs = Inputs::from_options(&options, &facts, None, &mut notes);
+        assert!(!inputs.model_drafter);
+        let parts = formula(&facts, &inputs);
+        assert_eq!(
+            (
+                parts.drafter,
+                parts.drafter_per_token,
+                parts.drafter_kv_per_token
+            ),
+            (0.0, 0.0, 0.0)
+        );
+        assert!(notes.iter().any(|n| n.contains("dflash")), "{notes:?}");
+        // A drafter file on a GPU of its own leaves the model's GPU.
+        let mut notes = Vec::new();
+        let options = BTreeMap::from([
+            (
+                "drafters".to_owned(),
+                serde_json::json!(["/nowhere/dflash.gguf"]),
+            ),
+            ("draft-device".to_owned(), serde_json::json!("1")),
+        ]);
+        let inputs = Inputs::from_options(&options, &facts, None, &mut notes);
+        assert!(!inputs.model_drafter);
+        assert_eq!(
+            (inputs.drafter_file_bytes, inputs.drafter_expert_bytes),
+            (0, 0)
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("draft-device")),
+            "{notes:?}"
+        );
+        // Beside the head it stays counted.
+        let facts = qwen4_35b();
+        let mut notes = Vec::new();
+        let options = BTreeMap::from([
+            ("drafters".to_owned(), serde_json::json!(["mtp"])),
+            ("draft-device".to_owned(), serde_json::json!("head")),
+        ]);
+        let inputs = Inputs::from_options(&options, &facts, None, &mut notes);
+        assert!(inputs.model_drafter);
+        assert_eq!(inputs.drafter_file_bytes, facts.mtp_bytes);
+    }
+
+    #[test]
+    fn keys_is_refused_where_ares_refuses_it() {
+        // A mixture with an indexer takes both formats.
+        let mixture = qwen4_35b();
+        assert_eq!(keys_refusal(&mixture, "f16"), None);
+        assert_eq!(keys_refusal(&mixture, "f32"), None);
+        // A dense model with an indexer takes only f32.
+        let mut dense = mixture.clone();
+        dense.expert_bytes = 0;
+        assert_eq!(keys_refusal(&dense, "f32"), None);
+        assert!(keys_refusal(&dense, "f16").is_some());
+        // A model without an indexer refuses the setting.
+        let mut plain = dense.clone();
+        plain.indexer_layers = 0;
+        assert!(keys_refusal(&plain, "f32").is_some());
+    }
+
+    #[test]
+    fn the_indexer_keys_follow_their_own_format_not_the_kv_format() {
+        let facts = qwen4_35b();
+        let parts = |kv: &str, keys: &str| {
+            let mut inputs = flash_inputs(1_048_576, 32 * GIB);
+            inputs.kv = (kv.into(), kv.into());
+            inputs.keys = keys.into();
+            inputs.model_drafter = true;
+            formula(&facts, &inputs)
+        };
+        let f32_keys = parts("q8", "f32");
+        // One key of 128 values per block of 4 tokens, 4 bytes a value.
+        let per_token = (facts.indexer_layers * facts.indexer_key_length) as f64;
+        assert_eq!(f32_keys.indexer_per_token, per_token);
+        // K and V in another format leave the keys as they are.
+        assert_eq!(parts("f16", "f32").indexer_per_token, per_token);
+        assert_eq!(parts("q4", "f32").indexer_per_token, per_token);
+        // f16 keys halve them, the MTP block's too.
+        let f16_keys = parts("q8", "f16");
+        assert_eq!(f16_keys.indexer_per_token, per_token / 2.0);
+        assert_eq!(f16_keys.drafter_per_token, f32_keys.drafter_per_token / 2.0);
+        assert_eq!(f16_keys.drafter_kv_per_token, f32_keys.drafter_kv_per_token);
+        assert_eq!(f16_keys.kv_per_token, f32_keys.kv_per_token);
+    }
+
+    #[test]
+    fn the_key_format_is_read_from_the_plan_line() {
+        let line = |message: &str| {
+            serde_json::json!({ "level": "INFO", "fields": { "message": message } }).to_string()
+        };
+        let opened = serde_json::json!({ "fields": { "message": "opened the model file", "path": "/m/q.gguf" } }).to_string();
+        let load = |plan: &str, end: &str| {
+            let mut recorder = LoadRecorder::default();
+            assert!(recorder.observe(&opened).is_none());
+            assert!(recorder.observe(&line(plan)).is_none());
+            // Qwen4-35B-A3B on Ares 37d7152a (2026-12-15).
+            assert!(recorder.observe(&line("estimate, device 0: dense weights 2.38 GiB, recurrent state 63.1 MiB, K and V 1.6 MiB per 1000 tokens, step buffers 654.4 MiB; room for expert slots 9.35 GiB, 38.0 % of the 24.61 GiB of experts it owns; of the 14.38 GiB a plan may take")).is_none());
+            recorder.observe(end).expect("a load")
+        };
+        // Ares 31ab584 ends a load with a new message and the same event.
+        let started = serde_json::json!({ "level": "INFO", "fields": {
+            "message": "weights on the devices and the engine started in 5.0 s (5.3 s since the start); the model takes requests once its load is done",
+            "event": "model_loaded", "load_ms": 5000, "since_start_ms": 5300 } })
+        .to_string();
+        let loaded = line("loaded in 5.0 s (5.3 s since the start)");
+        // Ares 31ab584 names the keys' format after V.
+        let new = load(
+            "plan: K in q8, V in q6, the indexer's pooled keys in f16; the model's MTP block drafts, on the device that holds the output head",
+            &started,
+        );
+        assert_eq!(new.kv, Some(("q8".into(), "q6".into())));
+        assert_eq!(new.keys.as_deref(), Some("f16"));
+        assert_eq!(new.mtp, Some(true));
+        // Earlier builds did not, and kept them in f32.
+        let old = load(
+            "plan: K in q8, V in q8; the model's MTP block drafts",
+            &loaded,
+        );
+        assert_eq!(old.kv, Some(("q8".into(), "q8".into())));
+        assert_eq!(old.keys, None);
+        assert_eq!(old.inputs(&qwen4_35b()).keys, "f32");
     }
 
     #[test]
@@ -2774,6 +2982,7 @@ mod tests {
             context: Some(90112),
             parallel: 1,
             kv: ("q8".into(), "q8".into()),
+            keys: "f32".into(),
             mtp: true,
             drafter_file_bytes: 0,
             drafter_expert_bytes: 0,
@@ -2971,6 +3180,7 @@ mod tests {
             context: Some(context),
             parallel: 1,
             kv: ("q8".into(), "q8".into()),
+            keys: "f32".into(),
             mtp,
             drafter_file_bytes: if mtp { facts.mtp_bytes } else { 0 },
             drafter_expert_bytes: if mtp { facts.mtp_expert_bytes } else { 0 },
@@ -3083,6 +3293,7 @@ mod tests {
                 context: Some(context),
                 parallel: 1,
                 kv: ("q8".into(), "q8".into()),
+                keys: "f32".into(),
                 mtp: false,
                 drafter_file_bytes: 0,
                 drafter_expert_bytes: 0,
@@ -3120,7 +3331,7 @@ mod tests {
         let longer = measured(Some(&load), 1_048_576);
         let fewer = slots - longer.experts.as_ref().unwrap().in_vram as f64 / slot;
         let keys = (facts.indexer_layers * facts.indexer_key_length) as f64
-            * kv_element_bytes("q8")
+            * indexer_key_bytes("f32")
             * (1_048_576 - 90_112) as f64;
         assert!(
             (fewer * slot - keys).abs() < 2.0 * slot,

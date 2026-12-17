@@ -1710,6 +1710,22 @@ async fn tuning_probes_candidates_and_puts_ares_back() {
     .unwrap();
     assert_eq!(refused.status(), 400);
     assert!(refused.text().await.unwrap().contains("K/V format"));
+    // Nor the indexer keys' format, for the same reason.
+    let refused = post(
+        "tuning/jobs",
+        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
+                            "candidates": [{ "keys": "f16" }] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.status(), 400);
+    assert!(
+        refused
+            .text()
+            .await
+            .unwrap()
+            .contains("indexer keys' format")
+    );
     let refused = post(
         "tuning/jobs",
         serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true, "fill": 0.95 }),

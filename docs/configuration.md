@@ -126,11 +126,11 @@ After that, the values are copied and independent.
 
 | Setting | Scope | Where |
 |---|---|---|
-| `context`, `parallel`, `kv` | model | configuration |
+| `context`, `parallel`, `kv`, `keys` | model | configuration |
 | `devices`, `split`, `shares` | model | configuration |
 | `ram`, `cache`, `cache-size`, `cache-write-budget` | model | configuration |
 | `queue`, `generation-floor`, `watchdog`, `step-profile` | model | configuration |
-| `drafters`, `draft-vocab`, `batch-size`, `ubatch-size`, `window`, `expert-prune`, `ngram-table`, `mtp-window` | model | configuration |
+| `drafters`, `draft-vocab`, `draft-device`, `batch-size`, `ubatch-size`, `window`, `expert-prune`, `ngram-table`, `mtp-window` | model | configuration |
 | `mmproj`, `mmproj-weights`, `image-max-tokens` | model | configuration |
 | `chat-var`, `chat-template-file` | model | configuration |
 | all sampling fields | model | configuration |

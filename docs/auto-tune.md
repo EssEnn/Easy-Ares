@@ -44,6 +44,7 @@ These were agreed with the project owner and must be preserved.
 | Sampling / chat template | **Not tuned** |
 | `expert-prune` | **Never** enabled automatically; it changes model output |
 | K/V format (`kv`) | **Never** tuned or chosen: q8 (the default) or what the user set. Fewer bits change how the model answers; they are only suggested, with the context they would hold (owner, 2026-11-29) |
+| Indexer keys' format (`keys`) | **Never** tuned or chosen, by the same rule as `kv`: f16 changes how the model answers too. f32 (the Ares default) or what the user set |
 | New-config defaults | Autofilled, editable, clearly marked |
 | Reset | Per field and whole runtime section |
 | Undo | Drafts, saved revisions, deletes, last apply |
@@ -292,6 +293,7 @@ context/KV/parallel until it fits.
 | `drafters` | `mtp` if present and exact; else `none` |
 | `draft-vocab` | existing matching file if present, else empty |
 | `expert-prune` | off |
+| `ubatch-size` | mixtures on CUDA: 2048, else 1024 (Flash-Next 1024, its fastest), when it costs neither context nor the drafter (prompts read 15–25 % faster than at Ares' 512); left to Ares on Vulkan, which takes 8 at most for a mixture, and for dense models |
 | `mmproj` | matching file if present |
 | `mmproj-weights` | `ram` on ≤16 GiB; `vram` on ≥24 GiB |
 | `image-max-tokens` | 1024 on 16 GiB, 2048 on 24 GiB, 4096 on 32 GiB+ |

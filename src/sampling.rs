@@ -94,24 +94,41 @@ fn normalize(text: &str) -> String {
         .collect()
 }
 
+/// Whether a model's metadata name or file name names one of `patterns`
+/// (letters and digits only, lower case, such as `qwen3827b`).
+pub fn names_model(name: Option<&str>, file_name: &str, patterns: &[&str]) -> bool {
+    let candidates = [name.map(normalize), Some(normalize(file_name))];
+    candidates.iter().flatten().any(|text| {
+        patterns.iter().any(|pattern| {
+            // "27b" must not also match "270b".
+            text.match_indices(pattern).any(|(at, _)| {
+                !text[at + pattern.len()..].starts_with(|c: char| c.is_ascii_digit())
+            })
+        })
+    })
+}
+
 /// The templates for a model, from its metadata name or file name. Empty
 /// when none is known; the first is the default.
 pub fn templates_for(name: Option<&str>, file_name: &str) -> Vec<Template> {
-    let candidates = [name.map(normalize), Some(normalize(file_name))];
-    for family in FAMILIES {
-        let matched = candidates.iter().flatten().any(|text| {
-            family.names.iter().any(|pattern| {
-                // "27b" must not also match "270b".
-                text.match_indices(pattern).any(|(at, _)| {
-                    !text[at + pattern.len()..].starts_with(|c: char| c.is_ascii_digit())
-                })
-            })
-        });
-        if matched {
-            return (family.templates)();
-        }
-    }
-    Vec::new()
+    FAMILIES
+        .iter()
+        .find(|family| names_model(name, file_name, family.names))
+        .map(|family| (family.templates)())
+        .unwrap_or_default()
+}
+
+/// Whether the model file at `path` names one of `patterns`
+/// ([`names_model`]), by its metadata name or its file name.
+pub fn path_names_model(path: &std::path::Path, patterns: &[&str]) -> bool {
+    let name = crate::memory::model_facts(path)
+        .ok()
+        .and_then(|facts| facts.name.clone());
+    let file = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    names_model(name.as_deref(), &file, patterns)
 }
 
 /// The templates for the model file at `path`.

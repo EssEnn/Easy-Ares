@@ -435,10 +435,17 @@ pub async fn start(state: &AppState, request: JobRequest) -> Result<String> {
     for (n, overrides) in candidates.iter().enumerate() {
         for key in overrides.keys() {
             // Tuning changes how a model runs, never what it says. The K/V
-            // format changes the answers too: it is the user's to set.
+            // format and the indexer keys' format change the answers too:
+            // they are the user's to set.
             if key == "kv" {
                 anyhow::bail!(
                     "candidate {}: tuning never changes the K/V format (kv), because it changes how the model answers; set Context precision on the configuration instead",
+                    n + 1
+                );
+            }
+            if key == "keys" {
+                anyhow::bail!(
+                    "candidate {}: tuning never changes the indexer keys' format (keys), because it changes how the model answers; set Indexer key precision on the configuration instead",
                     n + 1
                 );
             }

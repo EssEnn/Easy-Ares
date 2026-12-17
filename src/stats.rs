@@ -35,8 +35,8 @@ pub struct ModelStats {
     pub sequences: u64,
     pub pages_used: u64,
     pub pages_total: u64,
-    /// Tokens the running requests hold, from the pages they hold (whole
-    /// pages, so up to `ARES_PAGE_TOKENS - 1` over).
+    /// Tokens the running requests hold: their prompts, from Ares' log, and
+    /// what they wrote so far, Ares' written tokens shared among them.
     pub context_used: Option<u64>,
     /// Tokens all the pages can hold: the context times `parallel`.
     pub context_room: Option<u64>,
@@ -162,6 +162,11 @@ impl Stats {
         let requests = stats.requests.clone();
         tokio::spawn(async move {
             let mut previous: HashMap<String, Prev> = HashMap::new();
+            // Per model, the tokens each running request wrote so far.
+            let mut written: HashMap<String, HashMap<String, f64>> = HashMap::new();
+            // Finished requests whose tokens were already taken out of a
+            // model's written count.
+            let mut accounted: std::collections::HashSet<String> = Default::default();
             let mut idle = crate::idle::IdleWatch::default();
             let mut sys = sysinfo::System::new().ok();
             let mut tick = 0u64;
@@ -182,6 +187,17 @@ impl Stats {
                     .unwrap_or_else(|| AresClient::from_settings(&data));
                 // GPU and RAM figures follow the Ares that is running.
                 let ares_pid = side.as_ref().map(|s| s.pid).or(process.pid);
+                let ares_requests = side.as_ref().map_or(&requests, |s| &s.requests);
+                // A request an earlier Ares was running when it stopped never
+                // finishes: count only those the running Ares took.
+                let since = if side.is_some() {
+                    0
+                } else {
+                    process.started_at.unwrap_or(0)
+                };
+                let running = ares_requests.running(now_secs(), since);
+                let finished = ares_requests.finished();
+                let names = served_names(&data.configs);
                 let mut snapshot = Snapshot {
                     at: now_secs(),
                     ares: AresStatus {
@@ -197,10 +213,7 @@ impl Stats {
                     gpu_error: None,
                     host: HostStats::default(),
                     warnings: crate::preset::warnings(&data),
-                    requests: side
-                        .as_ref()
-                        .map_or(&requests, |s| &s.requests)
-                        .summary(RECENT_REQUESTS, now_secs()),
+                    requests: ares_requests.summary(RECENT_REQUESTS, now_secs()),
                     testing: side.as_ref().map(|s| s.purpose.clone()),
                 };
 
@@ -212,6 +225,14 @@ impl Stats {
                             .and_then(|v| v.as_array())
                             .cloned()
                             .unwrap_or_default();
+                        // A request that names no model is the only loaded one's.
+                        let loaded = listed
+                            .iter()
+                            .filter(|m| {
+                                m.pointer("/status/value").and_then(|v| v.as_str())
+                                    == Some("loaded")
+                            })
+                            .count();
                         for model in listed {
                             let id = model
                                 .get("id")
@@ -249,6 +270,34 @@ impl Stats {
                                         let at = now_secs();
                                         let prev = previous.get(&id).copied();
                                         fill_model_stats(&mut stat, &metrics, prev, at);
+                                        let generated =
+                                            counter(&metrics, "ares_generated_tokens_total");
+                                        // A counter that went back started again at a load.
+                                        let new_tokens = match prev {
+                                            Some(p) if generated >= p.generated => {
+                                                generated - p.generated
+                                            }
+                                            Some(_) => generated,
+                                            None => 0.0,
+                                        };
+                                        let serves = |r: &&crate::requests::Request| {
+                                            serves(r, &id, &names, loaded == 1)
+                                        };
+                                        let mine: Vec<_> = running.iter().filter(serves).collect();
+                                        let done: Vec<_> = finished
+                                            .iter()
+                                            .filter(|r| !accounted.contains(&r.id))
+                                            .filter(serves)
+                                            .collect();
+                                        let used = context_in_use(
+                                            written.entry(id.clone()).or_default(),
+                                            &mine,
+                                            &done,
+                                            new_tokens,
+                                        );
+                                        stat.context_used = Some(
+                                            stat.context_room.map_or(used, |room| used.min(room)),
+                                        );
                                         previous.insert(
                                             id.clone(),
                                             Prev {
@@ -274,6 +323,7 @@ impl Stats {
                             snapshot.models.push(stat);
                         }
                         snapshot.models.sort_by(|a, b| a.id.cmp(&b.id));
+                        accounted = finished.iter().map(|r| r.id.clone()).collect();
                     }
                     Err(error) => {
                         snapshot.ares.error = Some(error.to_string());
@@ -477,9 +527,77 @@ struct Prev {
 }
 
 /// Tokens in one page of Ares' sequence state (its attention entries hold
-/// 128 cells each, on CUDA and Vulkan). Checked against a live Ares: 241
-/// pages held for 30,812 tokens.
+/// 128 cells each, on CUDA and Vulkan).
 const ARES_PAGE_TOKENS: u64 = 128;
+
+/// Tokens the running requests hold: each one's prompt and what it wrote so
+/// far. The pages cannot say it: Ares puts every page a request fills into
+/// its prefix cache at once, so the pages in use minus the cached ones are
+/// only the last, unfilled page of each request. Ares counts written tokens
+/// for all requests together (and logs a request's own count only when it
+/// ends), so `generated`, the tokens written since the last call, is shared
+/// among the requests running now; `written` keeps each one's share. The
+/// requests that ended since the last call (`finished`) wrote part of
+/// `generated`: what their own count says beyond their share is not shared.
+fn context_in_use(
+    written: &mut HashMap<String, f64>,
+    running: &[&crate::requests::Request],
+    finished: &[&crate::requests::Request],
+    generated: f64,
+) -> u64 {
+    let theirs: f64 = finished
+        .iter()
+        .map(|r| {
+            let share = written.get(&r.id).copied().unwrap_or(0.0);
+            (r.generated.unwrap_or(0) as f64 - share).max(0.0)
+        })
+        .sum();
+    let generated = (generated - theirs).max(0.0);
+    written.retain(|id, _| running.iter().any(|r| &r.id == id));
+    if !running.is_empty() && generated > 0.0 {
+        let share = generated / running.len() as f64;
+        for request in running {
+            *written.entry(request.id.clone()).or_default() += share;
+        }
+    }
+    running
+        .iter()
+        .map(|r| {
+            let wrote = written.get(&r.id).copied().unwrap_or(0.0).round() as u64;
+            r.prompt_tokens.unwrap_or(0) + wrote
+        })
+        .sum()
+}
+
+/// Each name a request may give, its configuration's id or an alias, and the
+/// id it reaches: Ares logs the name the client sent.
+fn served_names(configs: &[crate::store::Config]) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for config in configs {
+        names.insert(config.id.clone(), config.id.clone());
+        for alias in &config.aliases {
+            names.insert(alias.trim().to_owned(), config.id.clone());
+        }
+    }
+    names
+}
+
+/// Whether `request` runs on the model `id`. One that names no model is the
+/// model's only when it is the only one loaded.
+fn serves(
+    request: &crate::requests::Request,
+    id: &str,
+    names: &HashMap<String, String>,
+    only_loaded: bool,
+) -> bool {
+    if request.model.is_empty() {
+        return only_loaded;
+    }
+    names
+        .get(&request.model)
+        .map_or(request.model.as_str(), String::as_str)
+        == id
+}
 
 /// Whether a process still runs (a test Ares dropped without `stop` must
 /// not keep the stats pointed at a dead port).
@@ -520,10 +638,6 @@ fn fill_model_stats(stat: &mut ModelStats, metrics: &Metrics, prev: Option<Prev>
     let free = gauge(metrics, "ares_pages_free") as u64;
     stat.pages_used = stat.pages_total.saturating_sub(free);
     if stat.pages_total > 0 {
-        // Pages the prefix cache keeps are not the running requests'.
-        let cached_pages = gauge(metrics, "ares_cached_pages") as u64;
-        let held = stat.pages_used.saturating_sub(cached_pages);
-        stat.context_used = Some(held * ARES_PAGE_TOKENS);
         stat.context_room = Some(stat.pages_total * ARES_PAGE_TOKENS);
     }
     let cached = counter(metrics, "ares_cached_cells_total");
@@ -869,7 +983,6 @@ ares_time_to_first_token_seconds_count 2
             None,
             0,
         );
-        assert_eq!(stat.context_used, Some(240 * 128));
         assert_eq!(stat.context_room, Some(705 * 128));
         assert_eq!(
             mean_ms(&metrics, "ares_time_to_first_token_seconds"),
@@ -879,6 +992,59 @@ ares_time_to_first_token_seconds_count 2
             percentile_ms(&metrics, "ares_time_to_first_token_seconds", 0.5),
             Some(250.0)
         );
+    }
+
+    #[test]
+    fn context_in_use_counts_prompts_and_shares_written_tokens() {
+        let request = |id: &str, prompt: u64| {
+            let mut r = crate::requests::Request::default();
+            r.id = id.into();
+            r.prompt_tokens = Some(prompt);
+            r
+        };
+        let (a, b) = (request("a", 30_000), request("b", 10_000));
+        let mut written = HashMap::new();
+        // One stream: its prompt, then what it writes.
+        assert_eq!(context_in_use(&mut written, &[&a], &[], 0.0), 30_000);
+        assert_eq!(context_in_use(&mut written, &[&a], &[], 100.0), 30_100);
+        // A second one starts: the tokens written since are shared.
+        assert_eq!(context_in_use(&mut written, &[&a, &b], &[], 0.0), 40_100);
+        assert_eq!(context_in_use(&mut written, &[&a, &b], &[], 200.0), 40_300);
+        assert_eq!(written["b"], 100.0);
+        // The first ends having written 600 (200 credited): of the 450
+        // written since, 400 were its own, 50 the second's.
+        let mut a_done = a.clone();
+        a_done.generated = Some(600);
+        assert_eq!(
+            context_in_use(&mut written, &[&b], &[&a_done], 450.0),
+            10_150
+        );
+        assert!(!written.contains_key("a"));
+        // A request that came and went between two calls takes its tokens.
+        let mut c = request("c", 500);
+        c.generated = Some(80);
+        assert_eq!(context_in_use(&mut written, &[&b], &[&c], 100.0), 10_170);
+        assert_eq!(context_in_use(&mut written, &[], &[], 50.0), 0);
+    }
+
+    #[test]
+    fn a_request_by_alias_or_without_a_model_reaches_its_model() {
+        let config = crate::store::Config {
+            id: "qwen38-27b".into(),
+            aliases: vec!["default".into()],
+            ..Default::default()
+        };
+        let names = served_names(&[config]);
+        let mut request = crate::requests::Request::default();
+        request.model = "default".into();
+        assert!(serves(&request, "qwen38-27b", &names, false));
+        request.model = "qwen38-27b".into();
+        assert!(serves(&request, "qwen38-27b", &names, false));
+        assert!(!serves(&request, "other", &names, false));
+        // No model: only the one loaded model's.
+        request.model.clear();
+        assert!(serves(&request, "qwen38-27b", &names, true));
+        assert!(!serves(&request, "qwen38-27b", &names, false));
     }
 
     #[test]

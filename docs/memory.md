@@ -47,7 +47,7 @@ them:
 |---|---|
 | Dense layers (attention, routers, shared experts, token table, output) | VRAM |
 | Drafter (an MTP block file, or the model's own block such as Qwen4-35B-A3B's layer 40, and the head rows it drafts from); its experts take slots of their own | VRAM |
-| Indexer keys of every page of context, the model's and its MTP block's | VRAM |
+| Indexer keys of every page of context, the model's and its MTP block's: one key of 128 values per 4 tokens, in `f32` whatever the K/V format, or `f16` with `keys = f16` (half) | VRAM |
 | K and V of page 0 (128 tokens) | VRAM |
 | K and V of every other page, the model's and its MTP block's | RAM, booked before the expert tier |
 | Step buffers: a base that grows with the model's width, and 256 bytes per token of context | VRAM |
@@ -66,7 +66,7 @@ SSD, *tight* (it loads, slower) when some are, and *won't load* when the
 GPU has no room left for the experts one step needs, or the RAM budget
 cannot hold what the engine needs, the expert tier's floor and the context's
 K and V. The context costs little VRAM (Qwen4-35B-A3B: 1.25 GiB of keys for
-1,048,576 tokens) but RAM: every token of K and V in RAM is one less for
+1,048,576 tokens, 0.63 GiB with `keys = f16`) but RAM: every token of K and V in RAM is one less for
 experts. On a small card the floor is large: few slots fit in VRAM, so RAM
 keeps the rest of what a step can pick. Without it the estimate let
 UD-IQ3_XXS and UD-Q3_K_XL run with a 9G budget on a 12 GB card, where Ares
