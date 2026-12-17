@@ -1,6 +1,6 @@
 # Handoff
 
-> Updated 2026-12-03 for the next agent or developer picking up Easy-Ares.
+> Updated 2026-12-17 for the next agent or developer picking up Easy-Ares.
 > `git log` names the latest commit; CI (format, clippy, tests, release
 > build) passes on `main`.
 
@@ -58,7 +58,8 @@ Locked decisions: [auto-tune.md](auto-tune.md) §2 and
 ## Build and run
 
 Needs a recent Rust toolchain (the development machine has 1.100) on Linux.
-Running Ares needs an NVIDIA RTX 30/40 GPU and an Ares build: Easy-Ares
+Running Ares needs an NVIDIA RTX 30/40 GPU (other GPUs run only some
+models, through Vulkan) and an Ares build: Easy-Ares
 builds Ares itself on request (Settings → Ares updates, `src/source.rs`) and
 runs nothing else ([updates.md](updates.md)). The desktop app (window, tray,
 AppImage) is built with the `desktop` feature
@@ -89,8 +90,13 @@ only used for that check here, never as a build step).
 
 | Area | File |
 |---|---|
-| CLI (`serve`, `doctor`, `token`, `mcp`, `model-info`) | `src/main.rs` |
+| CLI (`desktop`, `serve`, `doctor`, `token`, `mcp`, `model-info`, `systemd-unit`, `tune`) | `src/main.rs` |
+| Running Easy-Ares (listener, Ares at launch, orderly stop), shared by `serve` and the desktop app | `src/server.rs` |
+| Desktop window and tray (feature `desktop`) | `src/desktop.rs` |
+| Ares from its repository: branches, check, build, store | `src/source.rs` |
 | Router | `src/lib.rs` |
+| Live events for SSE | `src/events.rs` |
+| Atomic writes, paths, time | `src/util.rs` |
 | Shared state, operations | `src/state.rs` |
 | Settings and configurations, persistence | `src/store.rs` |
 | Ares option catalog | `src/options.rs` |
@@ -107,6 +113,7 @@ only used for that check here, never as a build step).
 | Kept Ares builds, switching | `src/builds.rs` |
 | Hardware detection | `src/hardware.rs` |
 | Recommended settings | `src/recommend.rs` |
+| Drafters and image projectors a model can use | `src/companions.rs` |
 | Moved model files | `src/relocate.rs` |
 | Config compatibility per build, migrations | `src/compat.rs` |
 | Idle unload | `src/idle.rs` |
@@ -199,7 +206,7 @@ vram = "14.8G"
 - Stop processes by pid. Never use `pkill -f` or `pgrep -f`: they match the
   shell that runs them.
 - Ares only runs `qwen35` and `qwen4exp` models; on the development machine
-  that means the 27B or Flash-Next for any load test.
+  that means the 27B, Flash-Next or Qwen4-35B-A3B for any load test.
 
 ### Screenshots
 
@@ -215,7 +222,7 @@ abort with "Socket path too long", so start it with a short `TMPDIR` such as
 
 This is the owner's setup; do not build any of it into the application.
 
-- Easy-Ares runs from the repository on `127.0.0.1:8080`, started detached:
+- Easy-Ares runs from the repository on port 8080, started detached:
 
   ```sh
   setsid nohup ./target/release/easy-ares >> ~/.config/easy-ares/logs/easy-ares.out 2>&1 < /dev/null &
@@ -227,26 +234,24 @@ This is the owner's setup; do not build any of it into the application.
   and loads the active configuration. `easy-ares systemd-unit` prints a
   systemd user unit (README → Day to day); the owner has not installed it,
   so check with `systemctl --user status easy-ares` before assuming either.
-- Ares: program `/home/mo/ares/target/release/ares` (`192928b`), run from the
-  kept copy in `~/.local/share/easy-ares/builds/4b5ba3c0c963/` (the earlier
-  `0a8ffef` is kept as `7f4937ccfc16`), on
-  `127.0.0.1:18000`, VRAM limit 14.8G, RTX 4080 16 GB, 62.6 GiB RAM.
-- Configurations (2026-12-03; the owner adds their own, so list them with
-  the API before relying on this): `qwen38-27b` (Qwen3.8-27B UD-IQ3_XXS in
-  `~/models/Qwen3.8-27B/`, 90,112 tokens, q8, MTP, `ram 16G`) and
-  `qwen38-flash-next` (UD-IQ4_XS in `~/Strata-data/models`, 131,072 tokens,
-  `ram 50G`, Strata's MTP drafter in `~/Strata-data/mtp`) follow the
-  Settings build; the owner's `qwen3.8-27b`, `qwen3.8-flash-next` (UD-IQ3_XXS,
-  262,000 tokens, active) and `qwen3.8-27b-omnimerge-v6` are set to
-  `4b5ba3c0c963`. The Omnimerge file does not load on 192928b: its
-  `qwen35.attention.recurrent_layers` key is unknown to Ares (the owner
-  chose to leave that). All five unload after 10 minutes without a request
-  (set by the owner on 2026-12-03), as new configurations do.
-- **The 27B's 90,112 tokens are at the edge**: Ares' room for it is about
-  89,300 to 100,500 tokens depending on what else uses VRAM that day. If it
-  fails to load, lower its context (Recommended settings gives a value with
-  512 MiB to spare) or close other GPU programs.
-- OpenCode on that machine uses the provider `easy-ares/qwen38-27b`
+- Ares: built by Easy-Ares from `https://github.com/prometheion/ares`
+  (Settings → Ares updates names the branch) and run from its stored
+  builds in `~/.local/share/easy-ares/builds/`, on `127.0.0.1:18000`, VRAM
+  limit 14.8G, RTX 4080 16 GB, 62.6 GiB RAM. On 2026-12-17 the Settings
+  build was `80f3cb80f036` (Ares `31ab584`); several configurations keep
+  earlier builds of their own. List them with `GET /_easy/api/v1/ares/builds`.
+- Configurations: 32 on 2026-12-17: Flash-Next (`qwen3.8-flash-next`) and
+  Qwen4-35B-A3B in many variants (`qwen4-35b-…`: quants, contexts from 128K
+  to 1M, K/V formats, some pinned to earlier builds). The owner adds and
+  changes them, so list them with `GET /_easy/api/v1/configs` before
+  relying on any. New configurations unload after 10 minutes without a
+  request.
+- **The 27B at 90,112 tokens is at the edge** of the 16 GB card: Ares' room
+  for it is about 89,300 to 100,500 tokens depending on what else uses
+  VRAM that day. If it fails to load, lower its context (Recommended
+  settings gives a value with 512 MiB to spare) or close other GPU
+  programs.
+- OpenCode on that machine has an Easy-Ares provider
   (`http://127.0.0.1:8080/v1`), and Claude Code has Easy-Ares as an MCP
   server (`easy-ares mcp`, user scope).
 - Never print or commit the admin token from
@@ -320,7 +325,10 @@ This is the owner's setup; do not build any of it into the application.
 | [mcp.md](mcp.md) | The MCP server and its tools |
 | [memory.md](memory.md) | How the memory estimate works |
 | [auto-tune.md](auto-tune.md) | Auto-tune design, decisions and what was built |
+| [tests.md](tests.md) | Test runs: the tests, the standard plan, storage and comparison |
 | [ares-builds.md](ares-builds.md) | Ares build design, decisions, Phases A to D |
+| [desktop.md](desktop.md) | The desktop app, Ares from GitHub, the AppImage |
+| [updates.md](updates.md) | Easy-Ares owns Ares: update channels and what is next |
 | [ares-compatibility.md](ares-compatibility.md) | What Easy-Ares relies on in Ares |
 | [development.md](development.md) | Build, test and debug workflow |
 | [research/memory-measurements.md](research/memory-measurements.md) | The real loads behind the estimate |
@@ -328,4 +336,5 @@ This is the owner's setup; do not build any of it into the application.
 | [research/auto-tune-small-machines.md](research/auto-tune-small-machines.md) | Auto-tune on 6–12 GB cards and 16–32 GB RAM; batch and micro-batch measured |
 | [research/llama-cpp-comparison.md](research/llama-cpp-comparison.md) | The 27B on Ares and llama.cpp; Ares `192928b` against `0a8ffef`, with and without the drafter |
 | [research/flash-next-ram-levels.md](research/flash-next-ram-levels.md) | Flash-Next IQ4_XS at 90K with 64 to 16 GB of RAM |
+| [research/qwen4-35b.md](research/qwen4-35b.md) | Qwen4-35B-A3B on Ares at 90K to 1M tokens: speed, the MTP block, VRAM and RAM |
 | [research/tuners-and-dashboards.md](research/tuners-and-dashboards.md) | How other tools tune and estimate |

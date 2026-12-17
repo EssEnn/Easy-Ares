@@ -200,8 +200,9 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 ```
 
-The CI workflow runs those on stable Rust. There is no Python step, no Node
-step and no separate asset build.
+The CI workflow (`.github/workflows/ci.yml`) runs those on stable Rust,
+then a headless release build, and builds the AppImage as an artifact.
+There is no Python step, no Node step and no separate asset build.
 
 ## Repository
 
@@ -222,5 +223,6 @@ The current development machine used:
 
 - Rust 1.100
 - an RTX 4080 (Ada, supported by Ares)
-- the real Ares `192928b` for hands-on tests (`0a8ffef` kept as the earlier build) (see handoff.md); the Rust fake
-  Ares for the automated tests
+- the real Ares, built by Easy-Ares from its GitHub repository, for
+  hands-on tests (`31ab584` was the Settings build on 2026-12-17; see
+  handoff.md); the Rust fake Ares for the automated tests

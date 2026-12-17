@@ -21,6 +21,7 @@ This page lists the rest of the documentation.
 | [Qwen4-35B-A3B](research/qwen4-35b.md) | UD-Q4_K_M on Ares e67c0cd at 90K, 128K and 1M tokens of context: reading, writing, the MTP block, VRAM and RAM |
 | [Ares compatibility](ares-compatibility.md) | Exactly what Easy-Ares depends on and how to adapt it |
 | [Development](development.md) | Build, test, fake Ares, manual testing, debugging |
+| [Test runs](tests.md) | The Tests page: the tests, the standard plan, storage and comparison |
 | [Auto-tune and safe defaults](auto-tune.md) | Hardware detection, recommended settings, undo, tuning jobs, search and measured profiles (done) |
 | [Ares builds and compatibility](ares-builds.md) | Build detection, per-build options, kept builds, a build per configuration and config compatibility (done) |
 | [Desktop app](desktop.md) | The window and tray, Ares from GitHub (check, build, store), the AppImage, and what is next |

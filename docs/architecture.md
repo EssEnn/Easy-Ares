@@ -296,7 +296,12 @@ Derived values:
 - prompt, queue and inter-token times
 - prefix-cache hit ratio
 - draft acceptance
-- KV pages in use
+- context in use: each running request's prompt (from Ares' log) plus its
+  share of the tokens written since the last sample, less what requests
+  that ended meanwhile wrote; only requests the running Ares took count,
+  and a request sent by an alias counts for its configuration. The pages
+  cannot tell it: Ares puts every page a request fills into its prefix
+  cache at once. The room is the pages × 128 tokens.
 - Flash-Next expert hits/misses and wait time
 
 Counter resets (Ares counters restart when a model loads) produce a zero rate

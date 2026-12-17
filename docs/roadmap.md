@@ -1,6 +1,6 @@
 # Roadmap
 
-> Updated 2026-12-03. What is built, what is left, in the order to do it,
+> Updated 2026-12-17. What is built, what is left, in the order to do it,
 > and where each piece is designed. Read [handoff.md](handoff.md) first for
 > how to run and test the project.
 
@@ -24,6 +24,7 @@
 | Tests page: test runs of chosen configurations (speed 1K to 1M, several at once, recall at depths, answers), a versioned standard test, kept and compared | Done | [tests.md](tests.md) |
 | Search stops when no context helps, keeps a load for the drafter; measured profiles shown and forgettable; a context margin for tuned configurations; Flash-Next loads recorded and its estimate calibrated by them; a systemd user unit (`easy-ares systemd-unit`); recent requests on the Overview; `easy-ares tune` | Done | [auto-tune.md](auto-tune.md) §17 |
 | Desktop app: a window on the dashboard, a tray icon, an AppImage; Ares fetched from GitHub and built on request | Done | [desktop.md](desktop.md) |
+| Up to date with Ares `31ab584`: its December options (`keys`, `draft-device`, the `dflash` drafter Ares downloads), the load-end line it reworded; context in use counted from the running requests; a larger micro-batch recommended for mixtures on CUDA | Done | [ares-compatibility.md](ares-compatibility.md) |
 | Ares updates: Easy-Ares owns Ares (no program path; it runs only what it builds), update channels `experimental` now and `releases` later | First step done | [updates.md](updates.md) |
 
 Locked decisions (owner): [auto-tune.md](auto-tune.md) §2 and

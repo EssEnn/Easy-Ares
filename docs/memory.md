@@ -46,7 +46,7 @@ them:
 | Part | Where |
 |---|---|
 | Dense layers (attention, routers, shared experts, token table, output) | VRAM |
-| Drafter (an MTP block file, or the model's own block such as Qwen4-35B-A3B's layer 40, and the head rows it drafts from); its experts take slots of their own | VRAM |
+| Drafter (an MTP block file, or the model's own block such as Qwen4-35B-A3B's layer 40, and the head rows it drafts from); its experts take slots of their own. The DFlash drafter Ares downloads (`drafters = dflash`) is not counted, as its size is known only once it is there, and a drafter on a GPU of its own (`draft-device`) is counted on neither GPU; the panel's notes say so | VRAM |
 | Indexer keys of every page of context, the model's and its MTP block's: one key of 128 values per 4 tokens, in `f32` whatever the K/V format, or `f16` with `keys = f16` (half) | VRAM |
 | K and V of page 0 (128 tokens) | VRAM |
 | K and V of every other page, the model's and its MTP block's | RAM, booked before the expert tier |

@@ -69,6 +69,8 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/stats.rs` | Ares metrics parser, rates, GPU/host sampling, history |
 | `src/gguf.rs` | Minimal metadata reader and model scanner |
 | `src/web.rs` | Embedded dashboard assets |
+| `src/events.rs` | The live event bus behind `/events` (SSE) |
+| `src/util.rs` | Atomic writes, path expansion, time |
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
 | `packaging/appimage/` | AppImage: `build.sh`, `AppRun`, the `.desktop` file |
@@ -77,6 +79,9 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `docs/auto-tune.md` | Auto-tune: safe defaults, undo, tuning jobs, search and profiles (done) |
 | `docs/tests.md` | Test runs: the tests, the standard plan, storage and comparison |
 | `docs/ares-builds.md` | Ares builds: identity, capabilities, the build store, config compatibility and a build per configuration (done) |
+| `docs/memory.md` | The memory estimate: what is counted, measured and shown |
+| `docs/mcp.md` | `easy-ares mcp`: setup, tools and limits |
+| `docs/research/` | Measurements on real Ares behind the estimate, recommendations and auto-tune |
 | `docs/roadmap.md` | Status and the remaining work, in order |
 | `docs/handoff.md` | Current state and known issues for the next agent |
 | `docs/` | Architecture, configuration, API, compatibility, development |
@@ -262,7 +267,7 @@ done (`src/recommend.rs`, `src/history.rs`, `src/tuning.rs`,
 - any known config can be a tuning base or a copy source
 - tune only runtime/memory/performance, never sampling/chat behavior
 - never tune or pick the K/V format: q8 or what the user set; fewer bits are
-  only suggested
+  only suggested. The same holds for the indexer keys' format (`keys`)
 - new configs autofill hardware-safe defaults, and sampling from the model's
   first built-in template (`src/sampling.rs`)
 - reset and undo are required at draft, saved-revision, delete and apply levels
