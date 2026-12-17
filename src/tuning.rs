@@ -714,8 +714,10 @@ async fn run(
     .into();
     job.ended_at = Some(now_secs());
     *state.tuning.cancel.lock().unwrap() = None;
-    state.tuning.put(state, &job);
+    // The temporary presets go before the job reads as ended, so whoever
+    // sees it ended finds them gone.
     let _ = std::fs::remove_dir_all(state.tuning.dir.join(&job.id));
+    state.tuning.put(state, &job);
 }
 
 /// Starts Ares with one candidate, waits for the model to load, measures

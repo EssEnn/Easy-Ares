@@ -937,8 +937,10 @@ async fn execute(state: &AppState, mut run: Run, mut cancel: watch::Receiver<boo
     .into();
     run.ended_at = Some(now_secs());
     *state.tests.cancel.lock().unwrap() = None;
-    state.tests.put(state, &run);
+    // The temporary presets go before the run reads as ended, so whoever
+    // sees it ended finds them gone.
     let _ = std::fs::remove_dir_all(state.tests.dir.join(&run.id));
+    state.tests.put(state, &run);
 }
 
 /// Loads one configuration on an Ares of its own, runs the tests and stops
