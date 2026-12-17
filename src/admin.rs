@@ -2398,6 +2398,7 @@ async fn recommend_config(
                 .map(|room| (room, format!("test load job {}", p.job)))
         })
     };
+    let backend = data.ares.server.backend.clone();
     let vocab = draft_vocab_dir(&state);
     let result = tokio::task::spawn_blocking(move || {
         let scanned = crate::gguf::scan(&models);
@@ -2420,6 +2421,7 @@ async fn recommend_config(
             draft_vocab_dir: vocab,
             kv: request.kv.clone().filter(|k| !k.trim().is_empty()),
             measured_room,
+            backend: &backend,
         };
         let recommendation = crate::recommend::recommend(&model, &inputs);
         let kept = recommendation.keep();

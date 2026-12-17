@@ -665,8 +665,12 @@ Ares is not touched.
 
 Only runtime options are recommended (`context`, `parallel`, `drafters`,
 `draft-vocab`, `mmproj`, `mmproj-weights`, `image-max-tokens`, `cache`,
-`cache-size`, `ram` for Flash-Next, `queue`, `max-tokens`, and `kv` only as
-the default q8); never sampling, chat or `expert-prune`. The request may
+`cache-size`, `ram` for Flash-Next, `queue`, `max-tokens`, `ubatch-size`
+for a mixture, and `kv` only as the default q8); never sampling, chat or
+`expert-prune`. A mixture gets a micro-batch of 2,048 rows, else 1,024 (Flash-Next 1,024),
+when it costs neither context nor the drafter; on the Vulkan backend
+(Settings) it is left to Ares and named in `omitted`, because Ares refuses
+more than 8 rows for a mixture there. The request may
 carry `kv`, the K/V format set on the configuration: it is kept as the
 user's choice (left out of `options`, without a note) and the context is sized for it. Fewer
 K/V bits are never chosen, because they change how the model answers;

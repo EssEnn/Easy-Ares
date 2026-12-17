@@ -157,8 +157,9 @@ machine: the most context that fits with 512 MiB to spare (with K and V in
 q8, or in the format you set),
 its MTP drafter (the block in the model file, else the MTP file made for
 it nearest the model) and draft vocabulary, an image projector made for it,
-the shared prompt cache, Flash-Next's RAM budget, the request queue and the
-reply length (a quarter of the context). Sampling comes from the model's
+the shared prompt cache, a mixture's RAM budget and micro-batch (1,024
+rows for Flash-Next and 2,048 for the 35B on CUDA, which reads prompts 15–25 % faster than Ares' default), the
+request queue and the reply length (a quarter of the context). Sampling comes from the model's
 first [sampling template](#sampling-templates) when it has one; chat settings
 stay at Ares' defaults.
 

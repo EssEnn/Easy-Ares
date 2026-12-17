@@ -121,6 +121,8 @@ pub struct Inputs<'a> {
     /// The context room Ares reported in test loads of this model on this
     /// machine (same K/V format, parallel requests and VRAM limit), and when.
     pub measured_room: Option<(u64, String)>,
+    /// Settings' `--backend`: `cuda`, `vulkan`, or empty for Ares to choose.
+    pub backend: &'a str,
 }
 
 /// Bits of a K/V format, for comparing them.
@@ -189,6 +191,20 @@ fn moe_ram(facts: &ModelFacts, hw: &Hardware, ares_ram: u64, kv: &str) -> (u64, 
 
 /// The longest context the recommendation gives a mixture.
 const MOE_LONGEST_CONTEXT: u64 = 131_072;
+
+/// The micro-batch sizes a mixture is given on CUDA, the first that keeps
+/// its context. Against Ares' default (512 rows on a 16 GB card), measured
+/// on the RTX 4080: Flash-Next read prompts 15 % faster at 1,024 and 11 %
+/// at 2,048 (`docs/research/auto-tune-small-machines.md`), so it gets
+/// 1,024; the 35B 21 % at 1,024 and 25 % at 2,048, writing no slower
+/// (`docs/research/qwen4-35b.md`).
+fn moe_ubatch(model: &Path) -> &'static [u64] {
+    if crate::sampling::path_names_model(model, &["qwen38flashnext"]) {
+        &[1024]
+    } else {
+        &[2048, 1024]
+    }
+}
 
 /// A mixture's K and V of one token in `kv`, which lie in RAM.
 pub(crate) fn moe_kv_per_token(facts: &ModelFacts, kv: &str) -> f64 {
@@ -504,7 +520,43 @@ pub fn recommend_facts(
     } else if moe {
         let mut trial = plan.options.clone();
         trial.insert("kv".into(), json!(kv));
-        match moe_context(facts, &mut trial, &estimate_with) {
+        let mut sized = moe_context(facts, &mut trial, &estimate_with);
+        // A larger micro-batch reads prompts faster; its step buffers come
+        // from the expert slots in VRAM. Taken only where it costs neither
+        // context nor the drafter. Ares on Vulkan takes 8 rows at most for
+        // a mixture and refuses more, so there it is left to Ares.
+        let cuda = inputs.backend.trim() != "vulkan";
+        if cuda && let Ok((context, _)) = &sized {
+            let context = *context;
+            for &rows in moe_ubatch(model) {
+                let mut wider = plan.options.clone();
+                wider.insert("kv".into(), json!(kv));
+                wider.insert("ubatch-size".into(), json!(rows));
+                let Ok((at, ram_bound)) = moe_context(facts, &mut wider, &estimate_with) else {
+                    continue;
+                };
+                if at >= context && wider.contains_key("drafters") == trial.contains_key("drafters")
+                {
+                    plan.set(
+                        "ubatch-size",
+                        json!(rows),
+                        format!(
+                            "Reads a prompt in steps of {} rows: on the RTX 4080 a mixture read prompts 15 to 25 % faster than with Ares' default of 512, writing no slower. The step takes VRAM from the expert slots, not from the context.",
+                            tokens(rows)
+                        ),
+                    );
+                    trial = wider;
+                    sized = Ok((at, ram_bound));
+                    break;
+                }
+            }
+        } else if !cuda {
+            omitted.insert(
+                "ubatch-size".into(),
+                "On Vulkan Ares takes a micro-batch of 8 rows at most for a mixture and refuses more, so it is left to Ares.".into(),
+            );
+        }
+        match sized {
             Ok((context, ram_bound)) => {
                 if plan.options.contains_key("drafters") && !trial.contains_key("drafters") {
                     plan.options.remove("drafters");
@@ -790,6 +842,7 @@ mod tests {
             draft_vocab_dir: None,
             kv: kv.map(str::to_owned),
             measured_room: None,
+            backend: "",
         };
         let model = Path::new("/m/Qwen3.8-27B-UD-IQ3_XXS.gguf");
         recommend_facts(model, &qwen27b(), &inputs, Recommendation::default())
@@ -956,6 +1009,15 @@ mod tests {
     }
 
     fn flash_plan_with(free_gib: u64, ram_gib: u64, companions: &Companions) -> Recommendation {
+        flash_plan_on(free_gib, ram_gib, companions, "")
+    }
+
+    fn flash_plan_on(
+        free_gib: u64,
+        ram_gib: u64,
+        companions: &Companions,
+        backend: &str,
+    ) -> Recommendation {
         let total = 16 * 1024 * MIB;
         let reading = memory::GpuReading {
             index: 0,
@@ -1009,6 +1071,7 @@ mod tests {
             draft_vocab_dir: None,
             kv: None,
             measured_room: None,
+            backend,
         };
         let model = Path::new("/m/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf");
         recommend_facts(model, &flash_next(), &inputs, Recommendation::default())
@@ -1058,6 +1121,70 @@ mod tests {
         assert_eq!(plan.options["drafters"], json!(["none"]));
         assert!(plan.reasons["drafters"].contains("known issue"));
         assert!(!plan.options.contains_key("draft-vocab"));
+    }
+
+    #[test]
+    fn a_mixture_reads_in_larger_steps_on_cuda() {
+        // Flash-Next reads fastest at 1,024 rows, the 35B at 2,048.
+        assert_eq!(
+            moe_ubatch(Path::new(
+                "/m/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
+            )),
+            &[1024]
+        );
+        assert_eq!(
+            moe_ubatch(Path::new("/m/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf")),
+            &[2048, 1024]
+        );
+        let none = Companions::default();
+        let plan = flash_plan(15, 64);
+        assert_eq!(plan.options["ubatch-size"], json!(1024));
+        assert!(plan.reasons["ubatch-size"].contains("1,024 rows"));
+        assert_eq!(plan.options["context"], json!(131_072));
+        // On Vulkan Ares refuses more than 8 rows for a mixture: left out.
+        let vulkan = flash_plan_on(15, 64, &none, "vulkan");
+        assert!(!vulkan.options.contains_key("ubatch-size"));
+        assert!(vulkan.omitted["ubatch-size"].contains("Vulkan"));
+        // The step never costs context or the drafter, and what is
+        // recommended still loads by the estimate.
+        let own = Companions {
+            drafters: vec![candidate(
+                "mtp",
+                "/m/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf",
+                true,
+            )],
+            ..Default::default()
+        };
+        for companions in [&none, &own] {
+            for free in [7, 9, 11, 13, 15] {
+                for ram in [12, 16, 24, 32, 64] {
+                    let cuda = flash_plan_on(free, ram, companions, "");
+                    let plain = flash_plan_on(free, ram, companions, "vulkan");
+                    let why = format!("{free}/{ram}: {:?}", cuda.options);
+                    assert_eq!(
+                        cuda.options.get("context"),
+                        plain.options.get("context"),
+                        "{why}"
+                    );
+                    assert_eq!(
+                        cuda.options.get("drafters"),
+                        plain.options.get("drafters"),
+                        "{why}"
+                    );
+                    if cuda.options.contains_key("context") {
+                        assert_ne!(cuda.estimates.status, "over", "{why}");
+                    } else {
+                        assert!(!cuda.options.contains_key("ubatch-size"), "{why}");
+                    }
+                }
+            }
+        }
+        // A dense model keeps Ares' default.
+        assert!(
+            !plan_for(16 * 1024, None)
+                .options
+                .contains_key("ubatch-size")
+        );
     }
 
     #[test]
