@@ -89,7 +89,34 @@ ssh -L 8080:127.0.0.1:8080 you@the-server     # then open http://127.0.0.1:8080 
 or open it to the network: see **Use it from another machine** under
 [Day to day](#day-to-day). Every step below works the same in both.
 
-### 3. Build Ares
+### 3. The setup wizard
+
+The first time you open the dashboard, with no configuration yet, it opens
+the **setup wizard**; it is also on the **Setup** page. It takes you from
+nothing to a running model in four steps:
+
+1. **Ares.** **Download and build Ares** fetches Ares from GitHub and builds
+   it with your Rust and CUDA tools, with a progress bar; the first build
+   takes several minutes. You can go on to the next steps while it builds.
+2. **Models.** Name the folders that hold your GGUF files (**Browse…**
+   helps), and **Scan the folders**. Each model is marked **compatible** or
+   with the architecture Ares does not run. Choose the one to set up.
+3. **Set up.** Pick how you will use it: **Quick chat** (128K context, one
+   request at a time), **Agentic** (256K, two at a time) or **Power user**
+   (up to 1M, four at a time), each marked whether it fits this machine.
+   Change any of the settings below the presets: context length, parallel
+   requests, context precision, reply limit, thinking and the tuning goal.
+4. **Tune and start.** **Auto-tune and set up** saves the configuration,
+   loads it on Ares up to eight times with settings near yours (about a
+   minute each, usually a few minutes in all), times the replies, keeps the best as your configuration (a favorite) and starts
+   Ares with it. **Set up without tuning** skips the loads. The wizard ends
+   with the API address and a `curl` line to try.
+
+**Skip setup** leaves the wizard for the dashboard; the steps below do the
+same by hand.
+
+### 4. Build Ares
+
 
 On the **Setup** page (or Settings → **Ares updates**) press **Build
 Ares**. Easy-Ares fetches Ares from GitHub, builds it with your Rust and CUDA
@@ -103,17 +130,17 @@ tools** (the menu lists the branches the repository has now). See
 Easy-Ares runs only the Ares it builds itself and keeps it in its own data
 folder; it never runs or changes an Ares installed elsewhere on the machine.
 
-### 4. Tell it where your models are
+### 5. Tell it where your models are
 
 In the dashboard, open **Settings**:
 
-1. **Ares**: built in step 3, nothing to set.
+1. **Ares**: built in step 4, nothing to set.
 2. **Model discovery**: add the folders that hold your GGUF files.
 3. **Memory limits** (optional): set a **VRAM limit** to keep some GPU
    memory for your desktop, such as `14.8G` on a 16 GB card.
 4. Press **Save settings**.
 
-### 5. Make your first configuration
+### 6. Make your first configuration
 
 A configuration is one model with its settings, under a name clients use.
 
@@ -130,7 +157,7 @@ A configuration is one model with its settings, under a name clients use.
 
 ![Configuration editor with the live memory fit](docs/assets/configurations.jpg)
 
-### 6. Use it
+### 7. Use it
 
 Clients talk to Easy-Ares, not to Ares. Use the configuration's id (or one
 of its aliases) as the model name.
@@ -156,14 +183,14 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 If you have several configurations, name the one you want in the request;
 Ares loads it when needed.
 
-### 7. Optional: find the best settings
+### 8. Optional: find the best settings
 
 On a configuration, under **Test loads and auto-tune**, press **Find the best
 settings** (or run `easy-ares tune <configuration> --goal speed` in a terminal). Easy-Ares tries settings on the real Ares, measures memory and
 speed, and offers the best as a new configuration. Your configuration is not
 changed. Ares is put back afterwards.
 
-### 8. Optional: measure and compare
+### 9. Optional: measure and compare
 
 Open **Tests**, tick the configurations to compare and the tests you need
 (speed at prompt sizes from 1K to 1M tokens, several requests at once,
@@ -174,7 +201,7 @@ configuration as it was, its Ares build and the machine, so you can compare
 runs side by side later. Ares stops serving while a run goes and is put
 back afterwards. See [docs/tests.md](docs/tests.md).
 
-### 9. Optional: let an AI agent manage it
+### 10. Optional: let an AI agent manage it
 
 `easy-ares mcp` is an MCP server, so an agent can check status, edit
 configurations and apply them. For Claude Code:
@@ -208,7 +235,7 @@ Other clients and the list of tools: [docs/mcp.md](docs/mcp.md).
   and **Favorite** apply without a restart.
 - **Undo:** undo and redo while editing, the last 20 saved versions of each
   configuration, a 30-day trash, and undo of the last 5 applies.
-- **Update Ares:** **Check for updates** and **Build** as in step 3. Nothing changes until
+- **Update Ares:** **Check for updates** and **Build** as in step 4. Nothing changes until
   you choose: **Settings → Ares builds** shows the new build with **Switch to
   it**, and keeps the old one to switch back to. A configuration can also be
   kept on a build of its own (its **Ares build** field).

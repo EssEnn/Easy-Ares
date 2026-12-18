@@ -19,6 +19,55 @@ for the admin token (`easy-ares token` prints it).
 
 ## First run
 
+With no configuration yet, the dashboard opens the **setup wizard**
+(`/welcome`, also on the Setup page and in the "Setup needed" banner). It
+covers the whole first run in four steps, shown along the top:
+
+1. **Ares.** Lists the build tools found (git, cargo, the CUDA toolkit,
+   glslc) and what to install when one is missing. **Download and build
+   Ares** starts the same build as Settings → Ares updates, with a progress
+   bar: the download, then the crates compiled out of those expected (the
+   last ones are Ares itself and take the longest), then storing the build.
+   **Carry on while it builds** goes on to the next steps; a bar along the
+   top keeps showing the build.
+2. **Models.** The model folders, one per line, with **Browse…** (a
+   read-only folder picker; it is off when Settings turns folder browsing
+   off) and **Remove**. **Scan the folders** saves them as Settings → Model
+   discovery does, then lists each folder (or "not found"), the models
+   Ares runs, marked **compatible**, and under a fold the models it does not
+   run, with their architecture.
+3. **Set up.** Three presets, each marked whether it fits this machine
+   from the memory estimate:
+   - **Quick chat**: 128K context, 1 request at a time, tuned for speed.
+   - **Agentic**: 256K context, 2 requests at a time, tuned for speed.
+   - **Power user**: up to 1M context, 4 requests at a time: as much as
+     fits, tuned for the longest context.
+
+   A model trained for less gets its own length. Below them are the
+   settings the preset filled in, which you can change: **Name**, **Model
+   ID** (the name clients use), **Context length**, **Parallel requests**,
+   **Context precision** (q8 unless you choose), **Default reply limit**,
+   **Thinking** and the **Tuning goal**. The memory bar under them follows
+   your changes. Everything else is the [recommended
+   settings](#recommended-settings) and the model's first [sampling
+   template](#sampling-templates), as for a new configuration.
+4. **Tune and start.** **Auto-tune and set up** saves the settings as
+   `<id>-untuned` ("before tuning"), runs a [search](#test-loads-and-auto-tune)
+   of up to eight loads with one timed reply each (about a minute per load:
+   3 or 4 loads for a mixture of experts such as Flash-Next, up to eight for
+   a larger dense model), makes the best result
+   the configuration `<id>` (a favorite) and applies it. **Set up without
+   tuning** saves `<id>` as a favorite and applies it at once. If Ares is
+   still building, both wait for it. When nothing loads, or Ares does not
+   start, the wizard says why and offers to change the settings, try again
+   or set up without tuning. At the end it shows the API address, the model
+   ID and a `curl` line to try.
+
+The wizard remembers its step in the browser, so a reload or a closed
+window picks it up again. **Skip setup** goes to the dashboard and the
+wizard does not open by itself again in that browser; the steps below do
+the same by hand.
+
 1. **Setup → Build Ares** (or Settings → Ares updates). Easy-Ares fetches
    Ares and builds it with this machine's tools; the first build becomes the
    one Ares runs. Easy-Ares runs only the Ares it builds itself, never one

@@ -71,8 +71,9 @@ cargo build --release
 ./target/release/easy-ares --home /tmp/easy-ares-dev   # isolated data folder
 ```
 
-Then follow the README quick start (Setup → Build Ares, model folders,
-Configurations → New configuration, Apply & restart).
+A fresh data folder opens the setup wizard (`/welcome`: build Ares, model
+folders, a preset, auto-tune and start); the README quick start also has the
+same steps by hand.
 
 ## Checks before every commit
 

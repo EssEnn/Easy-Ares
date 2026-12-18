@@ -245,6 +245,7 @@ function setActiveNav() {
     '/settings': ['Settings', 'Shared by every configuration, and Easy-Ares itself'],
     '/logs': ['Logs', 'Ares and Easy-Ares process output'],
     '/setup': ['Setup', 'Get Ares running'],
+    '/welcome': ['Setup', 'Build Ares and set up your first model'],
   };
   const [title, subtitle] = titles[state.page] || titles['/'];
   $('#page-title').textContent = title;
@@ -253,7 +254,7 @@ function setActiveNav() {
 }
 
 function navigate(path, push = true) {
-  if (!['/', '/configs', '/tests', '/settings', '/logs', '/setup'].includes(path)) path = '/';
+  if (!['/', '/configs', '/tests', '/settings', '/logs', '/setup', '/welcome'].includes(path)) path = '/';
   if (push && location.pathname !== path) history.pushState({}, '', path);
   state.page = path;
   setActiveNav();
@@ -324,6 +325,7 @@ function updateSideStatus() {
         ${!state.bootstrap.build_stored ? 'No Ares build yet: <a href="/setup" data-link>build Ares</a>.' : ''}
         ${!state.bootstrap.has_configs ? ' Create your first <a href="/configs" data-link>configuration</a>.' : ''}
         ${!state.bootstrap.has_applied ? ' Then press <em>Apply &amp; restart</em>.' : ''}
+        <a class="button-link" href="/welcome" data-link>Open the setup wizard</a>
       </div>`;
     } else if (state.newBuild && state.newBuild.id !== state.dismissedBuild) {
       banner.innerHTML = newBuildBannerHtml(state.newBuild);
@@ -510,6 +512,7 @@ function connectLogs() {
 
 function render() {
   clearPageActionsFor(state.page);
+  $('.shell')?.classList.toggle('wizard-mode', state.page === '/welcome');
   if (state.page !== '/logs') stopStream('logs');
   updateSideStatus();
   if (state.page === '/') renderOverview();
@@ -518,6 +521,7 @@ function render() {
   else if (state.page === '/settings') renderSettingsPage();
   else if (state.page === '/logs') renderLogsPage();
   else if (state.page === '/setup') renderSetupPage();
+  else if (state.page === '/welcome') renderWizardPage();
 }
 
 // ---------------------------------------------------------------------------
@@ -3402,6 +3406,10 @@ function updateStatusOnly() {
 function renderSetupPage() {
   const view = $('#view');
   view.innerHTML = `
+    <div class="banner">
+      <span><strong>Setup wizard.</strong> Builds Ares, finds your models, sets up and tunes one, and starts it.</span>
+      <a class="button-link" href="/welcome" data-link id="open-wizard">Open the setup wizard</a>
+    </div>
     <div class="card">
       <h2>Getting started</h2>
       <ol class="steps">
@@ -3460,7 +3468,7 @@ async function boot() {
   } catch {
     state.bootstrap = null;
   }
-  state.page = ['/', '/configs', '/tests', '/settings', '/logs', '/setup'].includes(location.pathname) ? location.pathname : '/';
+  state.page = ['/', '/configs', '/tests', '/settings', '/logs', '/setup', '/welcome'].includes(location.pathname) ? location.pathname : '/';
   setActiveNav();
   try {
     state.status = await api('/_easy/api/v1/status');
@@ -3473,6 +3481,12 @@ async function boot() {
   loadHistory();
   if (!state.options.length) {
     try { await loadConfigs(); } catch (error) { toast(error.message, 'error'); }
+  }
+  // The first run opens the setup wizard instead of an empty overview.
+  if (state.page === '/' && wizardShouldOpen()) {
+    history.replaceState({}, '', '/welcome');
+    state.page = '/welcome';
+    setActiveNav();
   }
   window.addEventListener('resize', () => drawAllCharts());
   navigationReady();
@@ -5193,4 +5207,964 @@ async function loadSource() {
   const pre = $('.source-log', box);
   if (pre) pre.scrollTop = pre.scrollHeight;
   if (running) sourceTimer = setTimeout(loadSource, 1500);
+}
+
+// ---------------------------------------------------------------------------
+// Setup wizard (/welcome): build Ares, find the models, set up the first
+// one, tune it and start it. Every step uses the same admin API as the rest
+// of the dashboard; the wizard only remembers where it is (localStorage), so
+// a reload, or the desktop window closed and opened again, picks it up.
+
+const WIZARD_KEY = 'easy-ares-wizard';
+const WIZARD_SKIP_KEY = 'easy-ares-wizard-skipped';
+const WIZARD_STEPS = [['ares', 'Ares'], ['models', 'Models'], ['setup', 'Set up'], ['tune', 'Tune and start']];
+const WIZARD_LOADS = 8;
+// The benchmark prompt: about this many tokens, whatever the context.
+const WIZARD_PROMPT_TOKENS = 32768;
+
+const WIZARD_PRESETS = [
+  { id: 'chat', name: 'Quick chat', context: 131072, parallel: 1, objective: 'speed', detail: '128K context · 1 request at a time', blurb: 'Fast replies for everyday chat.' },
+  { id: 'agent', name: 'Agentic', context: 262144, parallel: 2, objective: 'speed', detail: '256K context · 2 requests at a time', blurb: 'Simple agents and coding tools that read long files.' },
+  { id: 'power', name: 'Power user', context: 1048576, parallel: 4, objective: 'context', upTo: true, detail: 'Up to 1M context · 4 requests at a time', blurb: 'The longest context this machine holds, shared by four requests.' },
+];
+
+const WIZARD_GOALS = [
+  ['speed', 'Fastest at this context'],
+  ['context', 'Longest context that loads'],
+  ['balanced', 'Balanced'],
+  ['throughput', 'Several users at once'],
+];
+
+// What the wizard keeps between visits.
+const wiz = (() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(WIZARD_KEY) || 'null');
+    if (saved && typeof saved === 'object') return saved;
+  } catch { /* storage blocked or damaged: start over */ }
+  return {};
+})();
+// What it reads from Easy-Ares again on each visit.
+const wizLive = { source: null, scan: null, rec: null, fits: {}, estimate: null, job: null, timer: null, busy: false, seq: 0 };
+
+function saveWizard() {
+  try { localStorage.setItem(WIZARD_KEY, JSON.stringify(wiz)); } catch { /* not kept: fine */ }
+}
+
+function resetWizard() {
+  for (const key of Object.keys(wiz)) delete wiz[key];
+  saveWizard();
+}
+
+// Opens by itself on the first run: no configuration yet and not skipped,
+// or a setup it started that has not finished.
+function wizardShouldOpen() {
+  if (wiz.run && !['done', 'failed'].includes(wiz.run.phase)) return true;
+  if (readPref(WIZARD_SKIP_KEY) === 'true') return false;
+  return !(state.configs || []).length && !state.bootstrap?.has_configs;
+}
+
+function wizardBuilt() {
+  const job = wizLive.source?.job;
+  return !!(state.bootstrap?.build_stored || (job?.kind === 'build' && job.status === 'done' && job.build_id));
+}
+
+function wizardBuilding() {
+  const job = wizLive.source?.job;
+  return job?.status === 'running' && job.kind === 'build';
+}
+
+function wizardStepIndex() {
+  return Math.max(0, WIZARD_STEPS.findIndex(([id]) => id === wiz.step));
+}
+
+function wizardGo(step) {
+  wiz.step = step;
+  saveWizard();
+  renderWizardPage();
+}
+
+function renderWizardPage() {
+  setPageActions();
+  if (!wiz.step) wiz.step = wizardBuilt() ? 'models' : 'ares';
+  const index = wizardStepIndex();
+  const view = $('#view');
+  view.innerHTML = `
+    <div class="wizard">
+      <header class="wizard-head">
+        <div class="wizard-brand"><img src="/_easy/static/logo.png" alt=""><span><strong>Easy-Ares</strong><small>Setup</small></span></div>
+        <ol class="wizard-steps">${WIZARD_STEPS.map(([id, label], i) => `
+          <li class="${wizardStepDone(i, index) ? 'done' : i === index ? 'on' : ''}"><span class="wizard-dot">${wizardStepDone(i, index) ? '✓' : i + 1}</span>${esc(label)}</li>`).join('')}
+        </ol>
+        <button type="button" class="ghost small" id="wiz-skip">${state.configs?.length ? 'Close' : 'Skip setup'}</button>
+      </header>
+      <div id="wiz-build-chip"></div>
+      <section class="card wizard-body" id="wiz-body"></section>
+    </div>`;
+  $('#wiz-skip').addEventListener('click', () => {
+    if (wiz.run && !['done', 'failed'].includes(wiz.run.phase) && !confirm('Leave the setup? What runs now carries on; open the setup again from the Setup page.')) return;
+    writePref(WIZARD_SKIP_KEY, 'true');
+    navigate('/');
+  });
+  renderWizardStep();
+  wizardPoll();
+}
+
+function renderWizardStep() {
+  const body = $('#wiz-body');
+  if (!body) return;
+  if (wiz.step === 'ares') wizardAresStep(body);
+  else if (wiz.step === 'models') wizardModelsStep(body);
+  else if (wiz.step === 'setup') wizardSetupStep(body);
+  else wizardTuneStep(body);
+  renderWizardChip();
+}
+
+// One timer for everything the wizard watches: the build, the tuning job and
+// the apply. It stops when the page is left.
+function wizardPoll() {
+  clearTimeout(wizLive.timer);
+  wizLive.timer = null;
+  if (state.page !== '/welcome') return;
+  const tick = async () => {
+    if (state.page !== '/welcome') return;
+    await refreshWizardSource();
+    if (wiz.step === 'ares') {
+      const body = $('#wiz-body');
+      // Drawn again only when the build changes state, so a click is not
+      // lost to a refresh; the progress box is updated in place.
+      if (body && body.dataset.key !== wizardAresKey()) wizardAresStep(body);
+      else if (body) updateWizardBuild(body);
+    }
+    // The build finished while the settings were open: check them against it.
+    if (wiz.step === 'setup' && wizLive.rec && !wizLive.rec.built && wizardBuilt()) {
+      const body = $('#wiz-body');
+      if (body && !body.contains(document.activeElement)) wizardSetupStep(body);
+    }
+    renderWizardChip();
+    if (wiz.step === 'tune') await wizardAdvance();
+    const watching = wizardBuilding() || (wiz.run && !['done', 'failed'].includes(wiz.run.phase));
+    if (state.page === '/welcome') wizLive.timer = setTimeout(tick, watching ? 1500 : 5000);
+  };
+  tick();
+}
+
+async function refreshWizardSource() {
+  const was = wizardBuilding();
+  try { wizLive.source = await api('/_easy/api/v1/ares/source'); } catch { return; }
+  if (was && !wizardBuilding()) {
+    try { state.bootstrap = await fetch('/_easy/api/v1/bootstrap').then((r) => r.json()); } catch { /* next tick */ }
+    updateSideStatus();
+  }
+}
+
+// ---- Step 1: Ares ---------------------------------------------------------
+
+function buildPercent(job) {
+  if (!job) return 0;
+  if (job.status === 'done') return 100;
+  const p = job.progress;
+  if (!p) return 1;
+  if (p.phase === 'fetch') return Math.round(1 + (9 * Math.min(100, p.done)) / 100);
+  if (p.phase === 'build') return Math.round(10 + 88 * Math.min(0.99, p.total ? p.done / p.total : 0));
+  return 99;
+}
+
+function buildProgressText(job) {
+  const p = job?.progress;
+  if (!p) return job?.step || 'Starting';
+  if (p.phase === 'fetch') return `Downloading the Ares source${p.done ? `, ${p.done} %` : ''}`;
+  if (p.phase === 'build') {
+    // The crate cargo works on now, from its last "Compiling …" line.
+    const now = [...(job.log || [])].reverse().map((l) => l.match(/^\s*Compiling (\S+)/)?.[1]).find(Boolean);
+    const count = `${p.done} of about ${p.total || '?'} crates`;
+    // Ares' own crates come last and take most of the time.
+    if (p.total && p.done >= p.total - 4) return `Compiling Ares itself${now ? ` (${now})` : ''}: the last crates take the longest`;
+    return `Compiling${now ? ` ${now}` : ''}: ${count}`;
+  }
+  return 'Storing the build';
+}
+
+function elapsed(job) {
+  const took = Math.max(0, (job.ended_at || Math.floor(Date.now() / 1000)) - job.started_at);
+  return took >= 60 ? `${Math.floor(took / 60)} min ${took % 60} s` : `${took} s`;
+}
+
+function progressBar(percent, label) {
+  return `<div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-label="${esc(label)}">
+    <span style="width:${Math.max(0, Math.min(100, percent))}%"></span></div>`;
+}
+
+function wizardBuildHtml(job) {
+  const percent = buildPercent(job);
+  const log = (job.log || []).slice(-40).join('\n');
+  return `<div class="wizard-progress">
+      <div class="wizard-progress-head"><strong>${esc(buildProgressText(job))}</strong><span class="muted small">${percent} % · ${esc(elapsed(job))}</span></div>
+      ${progressBar(percent, 'Ares build')}
+      <details class="wizard-log"><summary class="muted small">Build output</summary><pre class="preview source-log">${esc(log)}</pre></details>
+    </div>`;
+}
+
+function updateWizardBuild(body) {
+  const job = wizLive.source?.job;
+  const box = $('#wiz-build-box', body);
+  if (!box || !job || job.status !== 'running') return;
+  const open = $('.wizard-log', box)?.open;
+  box.innerHTML = wizardBuildHtml(job);
+  if (open) $('.wizard-log', box).open = true;
+}
+
+function wizardAresStep(body) {
+  const s = wizLive.source;
+  if (!s) { body.innerHTML = '<p class="muted">Looking at Ares…</p>'; return; }
+  body.dataset.key = wizardAresKey();
+  const job = s.job?.kind === 'build' ? s.job : null;
+  const running = job?.status === 'running';
+  const missing = (s.tools || []).filter((t) => t.required && !t.path);
+  const open = $('.wizard-log', body)?.open;
+  const toolsOpen = $('#wiz-tools', body)?.open;
+  let state_;
+  if (wizardBuilt() && !running) {
+    state_ = `<div class="banner ok-banner"><strong>Ares is built and ready.</strong>${s.checked?.built ? ` <span class="small">${commitLine(s.checked.built)}</span>` : ''}</div>`;
+  } else if (running) {
+    state_ = `<div id="wiz-build-box">${wizardBuildHtml(job)}</div>
+      <p class="muted small">You can carry on and choose your model while Ares builds; the tuning starts once the build is done.</p>`;
+  } else if (job?.status === 'failed') {
+    state_ = `<div class="banner warn"><strong>The build failed.</strong> <span class="small">${esc(job.error || '')}</span></div>
+      <div id="wiz-build-box">${wizardBuildHtml(job)}</div>`;
+  } else if (job?.status === 'cancelled') {
+    state_ = '<p class="small">The build was cancelled. Start it again when you are ready.</p>';
+  } else {
+    state_ = '';
+  }
+  body.innerHTML = `
+    <p class="eyebrow">Step 1 of 4</p>
+    <h2>First, Ares</h2>
+    <p>Ares is the inference server that runs your models. Easy-Ares downloads its source from GitHub
+      (<code>${esc(s.settings?.repository || '')}</code>, branch <code>${esc(s.settings?.branch || '')}</code>)
+      and compiles it with this machine's Rust and CUDA tools, so it is built for your GPU.
+      The first build takes several minutes; later updates are much quicker.</p>
+    ${state_}
+    <details id="wiz-tools" ${toolsOpen || missing.length ? 'open' : ''}><summary class="small"><strong>Build tools</strong> ${missing.length ? `<span class="tag bad">${missing.length} missing</span>` : '<span class="tag rec">all found</span>'}</summary>
+      ${toolsHtml(s.tools || [])}
+    </details>
+    ${missing.length ? `<p class="error small">Install ${missing.map((t) => esc(t.name)).join(' and ')}, then press Check again.</p>` : ''}
+    <div class="actions wizard-actions">
+      ${missing.length ? '<button type="button" id="wiz-tools-again">Check again</button>' : ''}
+      ${running ? '<button type="button" class="danger" id="wiz-build-cancel">Cancel the build</button>' : ''}
+      ${!running && !wizardBuilt() ? `<button type="button" class="primary" id="wiz-build" ${missing.length ? 'disabled' : ''}>${job?.status === 'failed' ? 'Try the build again' : 'Download and build Ares'}</button>` : ''}
+      <span class="spacer"></span>
+      ${wizardBuilt() || running ? `<button type="button" class="${running ? '' : 'primary'}" id="wiz-next">${running ? 'Carry on while it builds' : 'Next: your models'} →</button>` : ''}
+    </div>`;
+  if (open && $('.wizard-log', body)) $('.wizard-log', body).open = true;
+  const pre = $('.source-log', body);
+  if (pre) pre.scrollTop = pre.scrollHeight;
+  $('#wiz-build')?.addEventListener('click', async () => {
+    try {
+      await api('/_easy/api/v1/ares/source/build', { method: 'POST', body: { commit: null } });
+    } catch (error) { toast(error.message, 'error'); }
+    await refreshWizardSource();
+    wizardAresStep(body);
+    wizardPoll();
+  });
+  $('#wiz-build-cancel')?.addEventListener('click', async () => {
+    if (!confirm('Cancel the Ares build? What has been compiled is kept, so starting again is quicker.')) return;
+    try { await api('/_easy/api/v1/ares/source/cancel', { method: 'POST' }); } catch (error) { toast(error.message, 'error'); }
+    await refreshWizardSource();
+    wizardAresStep(body);
+  });
+  $('#wiz-tools-again')?.addEventListener('click', async () => {
+    // A check finds the tools again (the report is kept for a minute).
+    try { await api('/_easy/api/v1/ares/source/check', { method: 'POST' }); } catch (error) { toast(error.message, 'error'); }
+    await refreshWizardSource();
+    wizardAresStep(body);
+  });
+  $('#wiz-next')?.addEventListener('click', () => wizardGo('models'));
+}
+
+// A small line on the later steps while Ares builds.
+function renderWizardChip() {
+  const chip = $('#wiz-build-chip');
+  if (!chip) return;
+  const job = wizLive.source?.job;
+  if (wiz.step === 'ares' || !job || job.kind !== 'build' || !['running', 'failed'].includes(job.status)) {
+    chip.innerHTML = '';
+    return;
+  }
+  chip.innerHTML = job.status === 'running'
+    ? `<div class="wizard-chip"><span>Building Ares: ${esc(buildProgressText(job))}</span>${progressBar(buildPercent(job), 'Ares build')}<span class="muted small">${buildPercent(job)} %</span></div>`
+    : '<div class="wizard-chip error-chip"><span>The Ares build failed.</span> <button type="button" class="small" id="wiz-chip-ares">See why</button></div>';
+  $('#wiz-chip-ares')?.addEventListener('click', () => wizardGo('ares'));
+}
+
+// ---- Step 2: model folders and the model ----------------------------------
+
+function wizardFolders() {
+  if (!Array.isArray(wiz.folders) || !wiz.folders.length) {
+    wiz.folders = [...(state.settings?.models?.directories || ['~/models'])];
+  }
+  return wiz.folders;
+}
+
+function readWizardFolders() {
+  const inputs = $$('[data-wiz-folder]');
+  if (inputs.length) wiz.folders = inputs.map((input) => input.value.trim());
+  saveWizard();
+  return wiz.folders.filter(Boolean);
+}
+
+function modelFacts(m) {
+  return [m.architecture, m.quant, humanBytes(m.size_bytes), m.context_length ? `trained for ${tokensLabel(m.context_length)}` : null, m.split_count > 1 ? `${m.split_count} files` : null]
+    .filter(Boolean).map(esc).join(' · ');
+}
+
+function wizardModelsHtml() {
+  const scan = wizLive.scan;
+  if (!scan) return '';
+  if (scan.error) return `<p class="error small">${esc(scan.error)}</p>`;
+  const models = scan.models || [];
+  const runs = models.filter((m) => m.kind === 'model' && m.ares_runs).sort((a, b) => a.name.localeCompare(b.name));
+  const other = models.filter((m) => m.kind === 'model' && !m.ares_runs);
+  const companions = models.filter((m) => m.kind !== 'model');
+  const folders = (scan.folders || []).map((f) => `<li>${f.exists ? '' : '<span class="tag bad">not found</span> '}<code>${esc(f.path)}</code>
+      <span class="muted small">${f.exists ? plural(f.models, 'model') + ' Ares runs' : 'there is no such folder'}</span></li>`).join('');
+  if (!runs.length) {
+    return `<ul class="wizard-folders-found">${folders}</ul>
+      <div class="banner warn"><span><strong>No model Ares runs was found.</strong>
+      ${other.length ? `Found ${plural(other.length, 'GGUF model')}, but Ares does not run ${other.length === 1 ? 'its architecture' : 'their architectures'} (${[...new Set(other.map((m) => m.architecture || 'unknown'))].map(esc).join(', ')}).` : 'Add the folder that holds your <code>.gguf</code> files.'}</span></div>`;
+  }
+  return `<ul class="wizard-folders-found">${folders}</ul>
+    <div class="section-label"><h3>Models Ares runs</h3><span class="muted small">Choose the one to set up first</span></div>
+    <div class="wizard-models" role="radiogroup" aria-label="Model">
+      ${runs.map((m) => `<label class="wizard-model ${wiz.model?.path === m.path ? 'on' : ''}">
+        <input type="radio" name="wiz-model" value="${esc(m.path)}" aria-label="${esc(`${m.name} ${m.quant || ''}`)}" ${wiz.model?.path === m.path ? 'checked' : ''}>
+        <span><strong>${esc(m.name)}</strong><span class="muted small">${modelFacts(m)}</span><span class="muted small mono">${esc(m.path)}</span></span>
+        <span class="tag rec">compatible</span>
+      </label>`).join('')}
+    </div>
+    ${other.length ? `<details class="wizard-other"><summary class="muted small">${plural(other.length, 'model')} Ares does not run</summary>
+      <ul class="revisions">${other.map((m) => `<li><span><strong>${esc(m.name)}</strong> <span class="muted small">${modelFacts(m)}</span></span><span class="tag bad">${esc(m.architecture || 'unknown')} not supported</span></li>`).join('')}</ul></details>` : ''}
+    ${companions.length ? `<p class="muted small">Also found ${companions.length} drafter and image projector file${companions.length === 1 ? '' : 's'}; the setup adds the ones that help your model.</p>` : ''}`;
+}
+
+async function wizardScan() {
+  const folders = readWizardFolders();
+  const box = $('#wiz-models');
+  if (!folders.length) { toast('Add a model folder first.', 'error'); return; }
+  if (box) box.innerHTML = '<p class="muted">Scanning…</p>';
+  try {
+    wizLive.scan = await api('/_easy/api/v1/models/directories', { method: 'PUT', body: { directories: folders } });
+    if (state.settings?.models) state.settings.models.directories = folders;
+    state.models = wizLive.scan.models || [];
+    // The chosen model is kept only while the scan still finds it.
+    if (wiz.model && !state.models.some((m) => m.path === wiz.model.path && m.ares_runs)) {
+      delete wiz.model;
+      saveWizard();
+    }
+  } catch (error) {
+    wizLive.scan = { error: error.message };
+  }
+  if (wiz.step === 'models') wizardModelsStep($('#wiz-body'));
+}
+
+function wizardModelsStep(body) {
+  const folders = wizardFolders();
+  body.innerHTML = `
+    <p class="eyebrow">Step 2 of 4</p>
+    <h2>Where are your models?</h2>
+    <p>Easy-Ares looks for <code>.gguf</code> files in these folders and the folders inside them, and checks which ones Ares can run.</p>
+    <div class="wizard-folder-list">
+      ${folders.map((f, i) => `<div class="input-row wizard-folder">
+        <input data-wiz-folder value="${esc(f)}" placeholder="~/models" aria-label="Model folder ${i + 1}">
+        <button type="button" class="small" data-wiz-browse="${i}">Browse…</button>
+        <button type="button" class="small ghost" data-wiz-remove="${i}" aria-label="Remove this folder" ${folders.length === 1 ? 'disabled' : ''}>Remove</button>
+      </div>`).join('')}
+    </div>
+    <div class="actions">
+      <button type="button" class="small ghost" id="wiz-add-folder">+ Add a folder</button>
+      <button type="button" class="small primary" id="wiz-scan">Scan the folders</button>
+    </div>
+    <div id="wiz-models">${wizardModelsHtml()}</div>
+    <div class="actions wizard-actions">
+      <button type="button" class="ghost" id="wiz-back">← Back</button>
+      <span class="spacer"></span>
+      <button type="button" class="primary" id="wiz-next" ${wiz.model ? '' : 'disabled'}>${wiz.model ? `Next: set up ${esc(wiz.model.name)}` : 'Choose a model'} →</button>
+    </div>`;
+  $$('[data-wiz-folder]', body).forEach((input) => {
+    input.addEventListener('change', readWizardFolders);
+    input.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); wizardScan(); } });
+  });
+  $$('[data-wiz-remove]', body).forEach((b) => b.addEventListener('click', () => {
+    readWizardFolders();
+    wiz.folders.splice(Number(b.dataset.wizRemove), 1);
+    saveWizard();
+    wizardModelsStep(body);
+  }));
+  $$('[data-wiz-browse]', body).forEach((b) => b.addEventListener('click', () => {
+    const index = Number(b.dataset.wizBrowse);
+    readWizardFolders();
+    pickFolder(wiz.folders[index] || '', (path) => {
+      wiz.folders[index] = path;
+      saveWizard();
+      wizardModelsStep(body);
+      wizardScan();
+    });
+  }));
+  $('#wiz-add-folder').addEventListener('click', () => {
+    readWizardFolders();
+    wiz.folders.push('');
+    saveWizard();
+    wizardModelsStep(body);
+    $$('[data-wiz-folder]', body).at(-1)?.focus();
+  });
+  $('#wiz-scan').addEventListener('click', wizardScan);
+  $$('input[name="wiz-model"]', body).forEach((radio) => radio.addEventListener('change', () => {
+    const m = (wizLive.scan?.models || []).find((x) => x.path === radio.value);
+    if (!m) return;
+    wiz.model = { path: m.path, name: m.name, architecture: m.architecture, quant: m.quant, size_bytes: m.size_bytes, context_length: m.context_length, split_count: m.split_count };
+    // A new model starts its settings afresh.
+    delete wiz.form;
+    delete wiz.preset;
+    saveWizard();
+    $$('.wizard-model', body).forEach((label) => label.classList.toggle('on', label.contains(radio)));
+    const next = $('#wiz-next', body);
+    next.disabled = false;
+    next.textContent = `Next: set up ${m.name} →`;
+  }));
+  $('#wiz-back').addEventListener('click', () => wizardGo('ares'));
+  $('#wiz-next').addEventListener('click', () => { if (wiz.model) wizardGo('setup'); });
+  if (!wizLive.scan) wizardScan();
+}
+
+// A read-only folder picker over GET /fs/browse.
+async function pickFolder(start, done) {
+  const root = $('#modal-root');
+  const show = async (path) => {
+    let listing;
+    try {
+      listing = await api(`/_easy/api/v1/fs/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`);
+    } catch (error) {
+      if (path) return show('');
+      toast(error.status === 403 ? 'Folder browsing is turned off in Settings; type the folder instead.' : error.message, 'error');
+      root.innerHTML = '';
+      return;
+    }
+    const folders = (listing.entries || []).filter((e) => e.is_dir);
+    const ggufs = (listing.entries || []).filter((e) => !e.is_dir && e.name.toLowerCase().endsWith('.gguf')).length;
+    root.innerHTML = `<div class="modal-backdrop" id="folder-modal">
+      <div class="modal wide-modal">
+        <h2>Choose a model folder</h2>
+        <div class="input-row"><code class="folder-path">${esc(listing.path)}</code></div>
+        <ul class="folder-list">
+          ${listing.parent ? `<li><button type="button" class="ghost small" data-folder="${esc(listing.parent)}">↑ Up</button></li>` : ''}
+          ${folders.map((f) => `<li><button type="button" class="ghost small" data-folder="${esc(f.path)}">📁 ${esc(f.name)}</button></li>`).join('') || '<li class="muted small">No folders inside.</li>'}
+        </ul>
+        <p class="muted small">${ggufs ? `${plural(ggufs, 'GGUF file')} directly in this folder.` : 'Folders inside are scanned too, four levels deep.'}</p>
+        <div class="actions">
+          <button type="button" class="ghost" id="folder-cancel">Cancel</button>
+          <button type="button" class="primary" id="folder-use">Use this folder</button>
+        </div>
+      </div></div>`;
+    $$('[data-folder]', root).forEach((b) => b.addEventListener('click', () => show(b.dataset.folder)));
+    $('#folder-cancel').addEventListener('click', () => { root.innerHTML = ''; });
+    $('#folder-use').addEventListener('click', () => { root.innerHTML = ''; done(listing.path); });
+  };
+  show(start);
+}
+
+// ---- Step 3: the model's settings -----------------------------------------
+
+function presetById(id) {
+  return WIZARD_PRESETS.find((p) => p.id === id) || WIZARD_PRESETS[0];
+}
+
+function uniqueConfigId(stem) {
+  const taken = new Set((state.configs || []).flatMap((c) => [c.id, ...(c.aliases || [])]));
+  let id = stem || 'model';
+  for (let k = 2; taken.has(id) || taken.has(`${id}-untuned`); k++) id = `${stem}-${k}`;
+  return id;
+}
+
+// The context a preset asks for on this model: no more than it was trained
+// for, and for "up to" presets no more than the estimate says fits.
+function presetContext(preset) {
+  const trained = wiz.model?.context_length || preset.context;
+  let context = Math.min(preset.context, trained);
+  const fit = wizLive.fits[preset.id];
+  if (preset.upTo && fit?.max_fit) context = Math.min(context, fit.max_fit);
+  return Math.max(4096, Math.floor(context / 1024) * 1024);
+}
+
+function applyPreset(id) {
+  const preset = presetById(id);
+  wiz.preset = preset.id;
+  wiz.form = {
+    ...(wiz.form || {}),
+    context: presetContext(preset),
+    parallel: preset.parallel,
+    objective: preset.objective,
+  };
+  saveWizard();
+}
+
+function wizardBaseOptions() {
+  return { ...(wizLive.rec?.options || {}), ...(wizLive.sampling || {}) };
+}
+
+// The configuration the form describes.
+function wizardConfigBody(id, name, favorite) {
+  const f = wiz.form || {};
+  const options = wizardBaseOptions();
+  options.context = Number(f.context);
+  options.parallel = Number(f.parallel);
+  for (const key of ['kv', 'max-tokens', 'reasoning']) {
+    const value = f[key];
+    if (value === undefined || value === '' || value === null) delete options[key];
+    else options[key] = key === 'max-tokens' ? Number(value) : value;
+  }
+  return {
+    id,
+    name,
+    model: wiz.model.path,
+    favorite,
+    aliases: [],
+    load_on_startup: false,
+    options,
+    recommended: wizLive.rec?.keep || null,
+    action: 'recommended',
+  };
+}
+
+async function wizardEstimate(options) {
+  return api('/_easy/api/v1/configs/estimate', { method: 'POST', body: { model: wiz.model.path, options, exclusive_vram: '' } });
+}
+
+// Recommended runtime settings, the model's sampling template and whether
+// each preset fits, read once per model.
+async function loadWizardModel() {
+  const seq = ++wizLive.seq;
+  const model = wiz.model.path;
+  const [rec, templates] = await Promise.all([
+    api('/_easy/api/v1/configs/recommend', { method: 'POST', body: { model } }).catch((error) => ({ error: error.message, options: {} })),
+    templatesFor(model),
+  ]);
+  if (seq !== wizLive.seq) return;
+  // Made before Ares was built, it is made again afterwards: it checks
+  // the options against the build.
+  wizLive.rec = { ...rec, model, built: wizardBuilt() };
+  wizLive.sampling = Object.fromEntries(templates[0]?.options || []);
+  wizLive.fits = {};
+  await Promise.all(WIZARD_PRESETS.map(async (preset) => {
+    const options = { ...wizardBaseOptions(), context: Math.min(preset.context, wiz.model.context_length || preset.context), parallel: preset.parallel };
+    try {
+      const e = await wizardEstimate(options);
+      wizLive.fits[preset.id] = { status: e.status, max_fit: e.context?.max_fit || null, headline: e.headline };
+    } catch {
+      wizLive.fits[preset.id] = { status: 'unknown' };
+    }
+  }));
+  if (seq !== wizLive.seq) return;
+  if (!wiz.form) {
+    const first = WIZARD_PRESETS.find((p) => wizLive.fits[p.id]?.status !== 'over') || WIZARD_PRESETS[0];
+    applyPreset(first.id);
+    const stem = slug(wiz.model.name) || 'model';
+    // Several files of one model (quantizations) share its name.
+    const twins = (state.models || []).filter((m) => m.kind === 'model' && m.name === wiz.model.name).length > 1;
+    const name = twins && wiz.model.quant ? `${wiz.model.name} ${wiz.model.quant}` : wiz.model.name;
+    wiz.form = { ...wiz.form, id: uniqueConfigId(slug(name) || stem), name, kv: wizLive.rec.options?.kv || '' };
+    saveWizard();
+  }
+}
+
+function presetFitHtml(preset) {
+  const fit = wizLive.fits[preset.id];
+  const trained = wiz.model?.context_length;
+  const capped = trained && trained < preset.context;
+  const notes = [];
+  if (!fit) notes.push(['', 'Checking the fit…']);
+  else if (preset.upTo && fit.max_fit) notes.push(['fits', `About ${tokensLabel(presetContext(preset))} fits here`]);
+  else if (fit.status === 'over') notes.push(['over', 'Won’t fit on this machine']);
+  else if (fit.status === 'tight') notes.push(['over-trained', 'Fits, with little to spare']);
+  else if (fit.status === 'fits') notes.push(['fits', 'Fits on this machine']);
+  if (capped && !preset.upTo) notes.push(['over-trained', `Model trained for ${tokensLabel(trained)}`]);
+  return notes.map(([cls, text]) => `<span class="tier-fit ${cls}">${esc(text)}</span>`).join('');
+}
+
+function wizardSelect(id, value, choices, defaultLabel) {
+  return `<select id="${id}">${defaultLabel !== null ? `<option value="" ${!value ? 'selected' : ''}>${esc(defaultLabel)}</option>` : ''}
+    ${choices.map(([v, label]) => `<option value="${esc(v)}" ${String(value) === String(v) ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
+}
+
+function wizardSetupStep(body) {
+  if (!wiz.model) { wizardGo('models'); return; }
+  if (wizLive.rec?.model !== wiz.model.path || (!wizLive.rec.built && wizardBuilt())) {
+    body.innerHTML = `<p class="eyebrow">Step 3 of 4</p><h2>${esc(wiz.model.name)}</h2><p class="muted">Working out what fits on this machine…</p>`;
+    loadWizardModel().then(() => { if (wiz.step === 'setup') wizardSetupStep($('#wiz-body')); });
+    return;
+  }
+  const f = wiz.form || {};
+  const kvSpec = state.options.find((s) => s.key === 'kv');
+  const reasoningSpec = state.options.find((s) => s.key === 'reasoning');
+  const kvChoices = (kvSpec?.choices || ['f16', 'q8', 'q7', 'q6', 'q5', 'q4']).filter(Boolean).map((c) => [c, c === 'q8' ? 'q8 (recommended)' : c === 'f16' ? 'f16 (exact, twice the memory)' : `${c} (more context, less accurate)`]);
+  const reasoningChoices = (reasoningSpec?.choices || ['on', 'off', 'auto']).filter(Boolean).map((c) => [c, c]);
+  const built = wizardBuilt();
+  const building = wizardBuilding();
+  body.innerHTML = `
+    <p class="eyebrow">Step 3 of 4</p>
+    <h2>Set up ${esc(wiz.model.name)}</h2>
+    <p class="muted small">${modelFacts(wiz.model)}</p>
+    ${wizLive.rec?.error ? `<div class="banner warn"><span>${esc(wizLive.rec.error)}</span></div>` : ''}
+    <div class="section-label"><h3>How will you use it?</h3></div>
+    <div class="tier-cards wizard-presets">
+      ${WIZARD_PRESETS.map((p) => `<button type="button" class="tier ${wiz.preset === p.id ? 'on' : ''}" data-preset="${p.id}">
+        <strong>${esc(p.name)}</strong><span class="small">${esc(p.detail)}</span><span class="muted small">${esc(p.blurb)}</span>${presetFitHtml(p)}</button>`).join('')}
+    </div>
+    <div class="section-label wizard-fields-label"><h3>Settings</h3><span class="muted small">The preset fills these in; change anything you like.</span></div>
+    <div class="form-grid" id="wiz-form">
+      ${field('Name', `<input id="wiz-name" value="${esc(f.name || '')}">`, 'Shown in the dashboard.')}
+      ${field('Model ID', `<input id="wiz-id" value="${esc(f.id || '')}" spellcheck="false">`, 'The name clients ask for in /v1/models.', 'Letters, digits, dots, dashes and underscores.')}
+      ${specField('context', `<div class="input-row"><input id="wiz-context" type="number" min="4096" step="1024" value="${esc(f.context ?? '')}"><span class="muted small" id="wiz-context-label">${esc(tokensLabel(Number(f.context)))}</span></div>`)}
+      ${specField('parallel', `<div class="stepper"><button type="button" data-wiz-step="-1" aria-label="Fewer parallel requests">−</button><input id="wiz-parallel" type="number" min="1" max="16" value="${esc(f.parallel ?? 1)}"><button type="button" data-wiz-step="1" aria-label="More parallel requests">+</button></div>`)}
+      ${specField('kv', wizardSelect('wiz-kv', f.kv || '', kvChoices, `Default (${kvSpec?.default || 'q8'})`))}
+      ${specField('max-tokens', `<input id="wiz-max-tokens" type="number" min="1" value="${esc(f['max-tokens'] ?? '')}" placeholder="${esc(state.options.find((s) => s.key === 'max-tokens')?.default || 'none')}">`)}
+      ${specField('reasoning', wizardSelect('wiz-reasoning', f.reasoning || '', reasoningChoices, `Default (${reasoningSpec?.default || 'auto'})`))}
+      ${field('Tuning goal', wizardSelect('wiz-objective', f.objective || 'speed', WIZARD_GOALS, null), 'What auto-tune looks for.', 'Fastest keeps your context and tries what makes replies quicker. Longest context finds the most context that loads, up to what the model was trained for. Balanced weighs writing speed most, then reading speed and context. Several users at once tries 2 and 4 parallel requests.')}
+    </div>
+    <div id="wiz-fit" class="wizard-fit"></div>
+    ${(wizLive.rec?.warnings || []).map((w) => `<p class="warnings">${esc(w)}</p>`).join('')}
+    <p class="muted small">Auto-tune loads the model on Ares up to ${WIZARD_LOADS} times with settings near these, times its replies and keeps the best as your configuration. Each load takes about a minute, so it usually takes a few minutes, up to about 15: mixture-of-experts models such as Flash-Next need 3 or 4 loads, larger dense models up to all ${WIZARD_LOADS}, and a model read from the disk for the first time loads slower. Sampling stays at ${Object.keys(wizLive.sampling || {}).length ? 'the model makers’ recommended settings' : 'the Ares defaults'}, and the context precision stays as you set it.</p>
+    <div class="actions wizard-actions">
+      <button type="button" class="ghost" id="wiz-back">← Back</button>
+      <span class="spacer"></span>
+      ${!built && !building ? '<span class="error small">Build Ares first (step 1).</span>' : ''}
+      <button type="button" id="wiz-plain" ${built || building ? '' : 'disabled'}>Set up without tuning</button>
+      <button type="button" class="primary" id="wiz-tune" ${built || building ? '' : 'disabled'}>Auto-tune and set up${building ? ' (after the build)' : ''}</button>
+    </div>`;
+  const form = $('#wiz-form', body);
+  const read = () => {
+    wiz.form = {
+      ...wiz.form,
+      name: $('#wiz-name').value.trim(),
+      id: $('#wiz-id').value.trim(),
+      context: Number($('#wiz-context').value) || '',
+      parallel: Math.max(1, Number($('#wiz-parallel').value) || 1),
+      kv: $('#wiz-kv').value,
+      'max-tokens': $('#wiz-max-tokens').value.trim(),
+      reasoning: $('#wiz-reasoning').value,
+      objective: $('#wiz-objective').value,
+    };
+    // A context or parallel count of its own is no longer the preset.
+    const preset = presetById(wiz.preset);
+    if (wiz.preset && (wiz.form.context !== presetContext(preset) || wiz.form.parallel !== preset.parallel)) {
+      wiz.preset = null;
+      $$('[data-preset]', body).forEach((b) => b.classList.remove('on'));
+    }
+    $('#wiz-context-label').textContent = tokensLabel(Number(wiz.form.context));
+    saveWizard();
+    wizardFit();
+  };
+  form.addEventListener('input', read);
+  form.addEventListener('change', read);
+  $$('[data-wiz-step]', body).forEach((b) => b.addEventListener('click', () => {
+    const input = $('#wiz-parallel');
+    input.value = Math.max(1, Math.min(16, (Number(input.value) || 1) + Number(b.dataset.wizStep)));
+    read();
+  }));
+  $$('[data-preset]', body).forEach((b) => b.addEventListener('click', () => {
+    applyPreset(b.dataset.preset);
+    wizardSetupStep(body);
+  }));
+  $('#wiz-back').addEventListener('click', () => wizardGo('models'));
+  $('#wiz-tune').addEventListener('click', () => wizardStart(true));
+  $('#wiz-plain').addEventListener('click', () => wizardStart(false));
+  wizardFit();
+}
+
+let wizFitTimer = null;
+function wizardFit() {
+  clearTimeout(wizFitTimer);
+  wizFitTimer = setTimeout(async () => {
+    const box = $('#wiz-fit');
+    if (!box || !wiz.model) return;
+    const options = wizardConfigBody('x', 'x', false).options;
+    if (!options.context) { box.innerHTML = ''; return; }
+    try {
+      const e = await wizardEstimate(options);
+      if (!$('#wiz-fit')) return;
+      const vram = e.vram;
+      box.innerHTML = `<div class="wizard-fit-head"><span class="tier-fit ${e.status === 'over' ? 'over' : e.status === 'tight' ? 'over-trained' : 'fits'}">${esc(e.headline || '')}</span>
+        ${vram?.budget ? `<span class="muted small">VRAM: ${esc(bytes(vram.used))} of ${esc(bytes(vram.budget))}</span>` : ''}</div>
+        ${vram?.segments?.length ? memoryBar(vram) : ''}`;
+    } catch (error) {
+      box.innerHTML = `<p class="muted small">${esc(error.message)}</p>`;
+    }
+  }, 250);
+}
+
+function wizardFormError() {
+  const f = wiz.form || {};
+  if (!f.name) return 'Give the configuration a name.';
+  if (!/^[A-Za-z0-9._-]+$/.test(f.id || '')) return 'The model ID may hold only letters, digits, dots, dashes and underscores.';
+  if (!(Number(f.context) >= 4096)) return 'The context length is at least 4096 tokens.';
+  if (!(Number(f.parallel) >= 1)) return 'Parallel requests is at least 1.';
+  if (f['max-tokens'] && !(Number(f['max-tokens']) >= 1)) return 'The default reply limit is at least 1, or empty.';
+  const taken = (state.configs || []).find((c) => c.id === f.id || (c.aliases || []).includes(f.id));
+  if (taken && !(wiz.created || []).includes(taken.id)) return `A configuration named "${f.id}" exists already; choose another model ID.`;
+  return null;
+}
+
+function wizardStart(tune) {
+  const problem = wizardFormError();
+  if (problem) { toast(problem, 'error'); return; }
+  wiz.run = { tune, phase: 'waiting', id: wiz.form.id, baseId: tune ? `${wiz.form.id}-untuned` : null, started: Date.now() };
+  wizardGo('tune');
+}
+
+// ---- Step 4: tune, save and start -----------------------------------------
+
+const WIZARD_PHASES = {
+  waiting: 'Waiting for the Ares build to finish',
+  creating: 'Saving the configuration',
+  tuning: 'Tuning: loading the model and timing replies',
+  saving: 'Keeping the best settings',
+  applying: 'Starting Ares with your model',
+};
+
+function wizardTuneStep(body) {
+  const run = wiz.run;
+  if (!run) { wizardGo(wiz.model ? 'setup' : 'models'); return; }
+  // Drawn again only when something shown changed.
+  const job_ = wizLive.job;
+  const key = JSON.stringify([run.phase, job_?.stage, (job_?.candidates || []).map((c) => [c.status, c.decode_tps]), wizardBuilding() ? buildPercent(wizLive.source.job) : null]);
+  if (body.dataset.key === key) return;
+  body.dataset.key = key;
+  if (run.phase === 'done') { body.innerHTML = wizardDoneHtml(); bindWizardDone(body); return; }
+  if (run.phase === 'failed') { body.innerHTML = wizardFailedHtml(); bindWizardFailed(body); return; }
+  const job = wizLive.job;
+  const order = ['waiting', 'creating', 'tuning', 'saving', 'applying'];
+  const at = order.indexOf(run.phase);
+  let percent;
+  if (run.phase === 'tuning' && job) {
+    const done = (job.candidates || []).filter((c) => ['done', 'failed', 'cancelled', 'stopped', 'skipped'].includes(c.status)).length;
+    percent = 8 + Math.round(80 * Math.min(1, done / WIZARD_LOADS));
+  } else {
+    percent = [3, 6, 8, 90, 95][at] ?? 0;
+  }
+  if (!run.tune && run.phase === 'applying') percent = 60;
+  const rows = (job?.candidates || []).map((c) => `<li>
+      <span><strong>#${c.n}</strong> ${esc(candidateLabel(c))}${c.purpose ? `<br><span class="muted small">${esc(c.purpose)}</span>` : ''}</span>
+      <span class="small">${c.status === 'done' ? `<span class="status loaded">loaded</span> ${c.decode_tps ? `${c.decode_tps.toFixed(1)} tok/s` : ''}` : c.status === 'failed' ? '<span class="status failed">did not load</span>' : `<span class="status loading">${esc(c.status)}</span>`}</span>
+    </li>`).join('');
+  body.innerHTML = `
+    <p class="eyebrow">Step 4 of 4</p>
+    <h2>${run.tune ? 'Tuning' : 'Setting up'} ${esc(wiz.form?.name || run.id)}</h2>
+    <div class="wizard-progress">
+      <div class="wizard-progress-head"><strong>${esc(WIZARD_PHASES[run.phase] || run.phase)}</strong><span class="muted small">${percent} %</span></div>
+      ${progressBar(percent, 'Setup')}
+      ${run.phase === 'tuning' && job?.stage ? `<p class="muted small">${esc(job.stage)}</p>` : ''}
+      ${run.phase === 'waiting' && wizardBuilding() ? `<p class="muted small">${esc(buildProgressText(wizLive.source.job))}, ${buildPercent(wizLive.source.job)} %</p>` : ''}
+    </div>
+    ${rows ? `<ul class="revisions wizard-candidates">${rows}</ul>` : ''}
+    ${run.tune ? '<p class="muted small">Each load takes a minute or two. Ares serves nothing else while this runs.</p>' : ''}
+    <div class="actions wizard-actions">
+      <span class="spacer"></span>
+      ${run.phase === 'tuning' ? '<button type="button" class="danger" id="wiz-cancel">Stop tuning</button>' : ''}
+      ${run.phase === 'waiting' ? '<button type="button" class="ghost" id="wiz-cancel-wait">Back to the settings</button>' : ''}
+    </div>`;
+  $('#wiz-cancel')?.addEventListener('click', async () => {
+    if (!confirm('Stop tuning? The loads measured so far are kept, and the best of them is used.')) return;
+    try { await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(run.jobId)}/cancel`, { method: 'POST', body: {} }); } catch (error) { toast(error.message, 'error'); }
+  });
+  $('#wiz-cancel-wait')?.addEventListener('click', () => { delete wiz.run; wizardGo('setup'); });
+}
+
+function wizardFail(message, detail = '') {
+  wiz.run.phase = 'failed';
+  wiz.run.error = message;
+  wiz.run.detail = detail;
+  saveWizard();
+}
+
+function wizardFailedHtml() {
+  const run = wiz.run;
+  const job = wizLive.job;
+  const errors = (job?.candidates || []).filter((c) => c.error).slice(-3);
+  return `
+    <p class="eyebrow">Step 4 of 4</p>
+    <h2>The setup did not finish</h2>
+    <div class="banner warn"><span><strong>${esc(run.error || 'Something went wrong.')}</strong>${run.detail ? `<br><span class="small">${esc(run.detail)}</span>` : ''}</span></div>
+    ${errors.length ? `<ul class="revisions">${errors.map((c) => `<li><span><strong>#${c.n}</strong> ${esc(candidateLabel(c))}</span><span class="small error">${esc(c.error)}</span></li>`).join('')}</ul>` : ''}
+    <p class="small">A shorter context, fewer parallel requests or a lower context precision leaves more room. The <a href="/logs" data-link>logs</a> have Ares' own messages.</p>
+    <div class="actions wizard-actions">
+      <button type="button" class="ghost" id="wiz-retry-settings">← Change the settings</button>
+      <span class="spacer"></span>
+      ${run.tune ? '<button type="button" id="wiz-retry-plain">Set up without tuning</button>' : ''}
+      <button type="button" class="primary" id="wiz-retry">Try again</button>
+    </div>`;
+}
+
+function bindWizardFailed() {
+  const again = (tune) => {
+    const { id } = wiz.run;
+    wiz.run = { tune, phase: 'waiting', id, baseId: tune ? `${id}-untuned` : null, started: Date.now() };
+    wizLive.job = null;
+    saveWizard();
+    renderWizardStep();
+    wizardPoll();
+  };
+  $('#wiz-retry-settings')?.addEventListener('click', () => { delete wiz.run; wizardGo('setup'); });
+  $('#wiz-retry-plain')?.addEventListener('click', () => again(false));
+  $('#wiz-retry')?.addEventListener('click', () => again(wiz.run.tune));
+}
+
+function wizardDoneHtml() {
+  const run = wiz.run;
+  const base = `${location.origin}/v1`;
+  const key = state.settings?.server?.api_key_set;
+  const curl = `curl ${base}/chat/completions \\\n  -H "Content-Type: application/json" \\\n${key ? '  -H "Authorization: Bearer YOUR_API_KEY" \\\n' : ''}  -d '{"model": "${run.id}", "messages": [{"role": "user", "content": "Hello!"}]}'`;
+  return `
+    <p class="eyebrow">All set</p>
+    <h2>${esc(wiz.form?.name || run.id)} is ready</h2>
+    <div class="banner ok-banner"><span>${run.tune && run.verdict ? `<strong>Tuned:</strong> ${esc(run.verdict)}` : 'Ares is running your model.'}</span></div>
+    <div class="form-grid">
+      ${field('API address', `<code class="copyable">${esc(base)}</code>`, 'OpenAI- and Anthropic-compatible.')}
+      ${field('Model', `<code class="copyable">${esc(run.id)}</code>`, 'Listed in /v1/models.')}
+    </div>
+    <p class="small">Try it from a terminal:</p>
+    <pre class="preview">${esc(curl)}</pre>
+    ${key ? '<p class="muted small">This Easy-Ares asks for an API key; it is under Settings.</p>' : ''}
+    <div class="actions wizard-actions">
+      <button type="button" class="ghost" id="wiz-another">Set up another model</button>
+      <span class="spacer"></span>
+      <button type="button" class="primary" id="wiz-finish">Open the dashboard</button>
+    </div>`;
+}
+
+function bindWizardDone() {
+  $('#wiz-finish')?.addEventListener('click', () => {
+    writePref(WIZARD_SKIP_KEY, 'true');
+    resetWizard();
+    navigate('/');
+  });
+  $('#wiz-another')?.addEventListener('click', () => {
+    const folders = wiz.folders;
+    resetWizard();
+    wiz.folders = folders;
+    wizLive.rec = null;
+    wizardGo('models');
+  });
+}
+
+// Moves the run one phase on. Each phase can be repeated after a reload:
+// what was made already is found and not made twice.
+async function wizardAdvance() {
+  const run = wiz.run;
+  if (!run || wizLive.busy || ['done', 'failed'].includes(run.phase)) {
+    if (wiz.step === 'tune' && run?.phase === 'tuning') renderWizardStep();
+    return;
+  }
+  wizLive.busy = true;
+  const before = run.phase;
+  try {
+    if (run.phase === 'waiting') {
+      if (wizardBuilt()) run.phase = 'creating';
+      else if (!wizardBuilding()) wizardFail('Ares is not built yet.', 'Build it in step 1, then try again.');
+    } else if (run.phase === 'creating') {
+      await loadConfigs();
+      // After a reload, or made before the build: the recommendation again.
+      if (wizLive.rec?.model !== wiz.model.path || !wizLive.rec.built) await loadWizardModel();
+      const has = (id) => (state.configs || []).some((c) => c.id === id);
+      wiz.created = wiz.created || [];
+      const make = async (id, name, favorite) => {
+        const body = wizardConfigBody(id, name, favorite);
+        if (has(id) && wiz.created.includes(id)) {
+          await api(`/_easy/api/v1/configs/${encodeURIComponent(id)}`, { method: 'PUT', body });
+        } else {
+          await api('/_easy/api/v1/configs', { method: 'POST', body });
+          wiz.created.push(id);
+        }
+        saveWizard();
+      };
+      if (run.tune) {
+        await make(run.baseId, `${wiz.form.name} (before tuning)`, false);
+        const fill = Math.max(0.01, Math.min(0.25, WIZARD_PROMPT_TOKENS / (Number(wiz.form.context) || WIZARD_PROMPT_TOKENS)));
+        const { job_id: jobId } = await api('/_easy/api/v1/tuning/jobs', {
+          method: 'POST',
+          body: {
+            base_config_id: run.baseId,
+            search: true,
+            objective: wiz.form.objective || 'speed',
+            max_loads: WIZARD_LOADS,
+            repeats: 1,
+            benchmark: true,
+            fill,
+            runs: 'cold_warm',
+            allow_downtime: true,
+          },
+        });
+        run.jobId = jobId;
+        run.phase = 'tuning';
+      } else {
+        await make(run.id, wiz.form.name, true);
+        run.phase = 'applying';
+      }
+    } else if (run.phase === 'tuning') {
+      const job = await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(run.jobId)}`);
+      wizLive.job = job;
+      if (job.status !== 'running') {
+        if (job.winner) {
+          run.verdict = job.verdict || '';
+          run.phase = 'saving';
+        } else {
+          wizardFail(job.status === 'cancelled' ? 'Tuning was stopped before anything loaded.' : 'None of the settings tried loaded.', job.error || '');
+        }
+      }
+    } else if (run.phase === 'saving') {
+      await loadConfigs();
+      if (!(state.configs || []).some((c) => c.id === run.id)) {
+        await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(run.jobId)}/configs`, {
+          method: 'POST',
+          body: { id: run.id, name: wiz.form.name, context_margin: wiz.form.objective === 'context' ? 5 : 0 },
+        });
+        wiz.created = [...(wiz.created || []), run.id];
+      }
+      await api(`/_easy/api/v1/configs/${encodeURIComponent(run.id)}/favorite`, { method: 'PUT', body: { favorite: true } });
+      run.phase = 'applying';
+    } else if (run.phase === 'applying') {
+      if (!run.operation) {
+        const { operation_id: operation } = await api('/_easy/api/v1/apply', { method: 'POST', body: { config_id: run.id } });
+        run.operation = operation;
+      } else {
+        const op = await api(`/_easy/api/v1/operations/${encodeURIComponent(run.operation)}`);
+        if (op.status === 'done') {
+          run.phase = 'done';
+          await loadConfigs().catch(() => {});
+          refreshAll();
+        } else if (op.status === 'failed') {
+          wizardFail('Ares did not start with the new configuration; the previous state was put back.', op.error || '');
+        }
+      }
+    }
+  } catch (error) {
+    if (error.status === 404 && run.phase === 'applying') delete run.operation;
+    else wizardFail(error.message);
+  } finally {
+    saveWizard();
+    wizLive.busy = false;
+  }
+  if (wiz.step === 'tune') renderWizardStep();
+  if (run.phase !== before && !['done', 'failed'].includes(run.phase)) setTimeout(wizardAdvance, 0);
+}
+
+// What step 1 shows depends on: the build job and its state, whether a build
+// is stored, and the tools found.
+function wizardAresKey() {
+  const s = wizLive.source;
+  const job = s?.job;
+  const missing = (s?.tools || []).filter((t) => t.required && !t.path).length;
+  return `${job?.id}|${job?.kind}|${job?.status}|${wizardBuilt()}|${missing}`;
+}
+
+// A step is ticked once passed, and the first only once Ares is built.
+function wizardStepDone(i, index) {
+  return i < index && (i > 0 || wizardBuilt());
 }

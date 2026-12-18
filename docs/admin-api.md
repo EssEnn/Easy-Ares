@@ -488,6 +488,27 @@ makers publish it (architecture `qwen4exp`, holding only the block) is a
 `ares_runs` is true for a `model` whose architecture Ares runs (`qwen35`,
 `qwen4exp`); false for other models and for drafters and projectors.
 
+### `PUT /models/directories`
+
+Saves the model folders alone (the setup wizard's step; `PUT /settings`
+saves them with everything else) and scans them. Body
+`{"directories": ["~/models", "/mnt/models"]}`: folders are trimmed and kept
+once each; 400 when none is left. A folder that does not exist is kept (it
+may be a disk not mounted yet) and reported:
+
+```json
+{
+  "folders": [
+    { "path": "~/models", "absolute": "/home/me/models", "exists": true, "models": 3 },
+    { "path": "/mnt/models", "absolute": "/mnt/models", "exists": false, "models": 0 }
+  ],
+  "models": [ ... ]
+}
+```
+
+`folders[].models` counts the models Ares runs under that folder; `models`
+is as `GET /models/scan` returns it.
+
 ### `GET /models/companions?model=/models/model.gguf`
 
 The drafters and image projectors a model can use, for the editor's
@@ -571,7 +592,7 @@ otherwise).
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/ares/source` | `settings` (`channel`, `repository`, `branch`, `cargo_args`, `env`), `checkout`, `cloned`, `checked` (`at`, `repository`, `branch`, `latest`, `new_commits`, `built`, `built_build`, `built_at`; commits are `id`, `hash`, `at`, `subject`), `checked_current` (the check was of these settings), `update_available`, `built_stored`, `builds_stored`, `job` (`id`, `kind` `check`/`build`, `status` running/done/failed/cancelled, `step`, `started_at`, `ended_at`, `error`, `commit`, `build_id`, `activated`, `log`: the last 400 lines), `tools` (`name`, `path`, `version`, `hint`, `required`) |
+| `GET` | `/ares/source` | `settings` (`channel`, `repository`, `branch`, `cargo_args`, `env`), `checkout`, `cloned`, `checked` (`at`, `repository`, `branch`, `latest`, `new_commits`, `built`, `built_build`, `built_at`, `built_units`: the crates the last build compiled; commits are `id`, `hash`, `at`, `subject`), `checked_current` (the check was of these settings), `update_available`, `built_stored`, `builds_stored`, `job` (`id`, `kind` `check`/`build`, `status` running/done/failed/cancelled, `step`, `started_at`, `ended_at`, `error`, `commit`, `build_id`, `activated`, `progress`: null until the job fetches, then `phase` `fetch` (`done` is the per cent downloaded, `total` 100), `build` (`done` crates compiled or up to date, `total` the crates expected: the last build's `built_units`, else the packages in `Cargo.lock`; an estimate, so `done` may pass it) or `store`, `log`: the last 400 lines), `tools` (`name`, `path`, `version`, `hint`, `required`) |
 | `GET` | `/ares/source/branches?repository=` | `repository`, `branches`: the branch names the repository has now (`git ls-remote --heads`, sorted, kept for a minute); the saved repository when `repository` is left out; 502 with git's message when it cannot be listed |
 | `PUT` | `/ares/source/settings` | `{"channel", "repository", "branch", "cargo_args", "env"}`; 400 for a repository or branch name that is not one, and for a channel other than `experimental` (`releases` is refused until Ares publishes releases), 409 while a job runs. `PUT /settings` keeps these |
 | `POST` | `/ares/source/check` | clones or fetches the branch and lists the commits after the last build; returns `job_id` |

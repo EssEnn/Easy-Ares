@@ -70,6 +70,7 @@ pub fn router() -> Router<AppState> {
         .route("/options", get(get_options))
         .route("/options/check", get(check_options))
         .route("/models/scan", get(scan_models))
+        .route("/models/directories", put(put_model_directories))
         .route("/models/companions", get(model_companions))
         .route("/fs/browse", get(browse))
         .route("/ares/start", post(start_ares))
@@ -1666,6 +1667,75 @@ async fn scan_models(State(state): State<AppState>) -> Response {
     let settings = state.store.snapshot().models;
     match tokio::task::spawn_blocking(move || crate::gguf::scan(&settings)).await {
         Ok(models) => Json(json!({ "models": models })).into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelDirectories {
+    directories: Vec<String>,
+}
+
+/// Saves the model folders alone (the setup wizard's step; Settings saves
+/// them with everything else) and scans them. Each folder is reported with
+/// whether it exists and how many models Ares runs from it. A folder that
+/// does not exist is kept: it may be a disk that is not mounted yet.
+async fn put_model_directories(
+    State(state): State<AppState>,
+    Json(input): Json<ModelDirectories>,
+) -> Response {
+    let mut directories: Vec<String> = Vec::new();
+    for dir in input.directories.iter().map(|d| d.trim()) {
+        if !dir.is_empty() && !directories.iter().any(|d| d == dir) {
+            directories.push(dir.to_owned());
+        }
+    }
+    if directories.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "name at least one model folder");
+    }
+    if let Some(dir) = directories.iter().find(|d| d.contains('\0')) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            &format!("model folder '{}' is not a valid path", dir.escape_debug()),
+        );
+    }
+    let saved = directories.clone();
+    if let Err(error) = state.store.update(|data| {
+        data.models.directories = saved;
+        Ok(())
+    }) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}"));
+    }
+    state
+        .events
+        .send("settings", json!({ "changed": "models.directories" }));
+    let settings = state.store.snapshot().models;
+    let scanned = tokio::task::spawn_blocking(move || {
+        let models = crate::gguf::scan(&settings);
+        let folders: Vec<Value> = settings
+            .directories
+            .iter()
+            .map(|dir| {
+                let path = expand_path(dir, None);
+                let runs = models
+                    .iter()
+                    .filter(|m| m.ares_runs && std::path::Path::new(&m.path).starts_with(&path))
+                    .count();
+                json!({
+                    "path": dir,
+                    "absolute": path.to_string_lossy(),
+                    "exists": path.is_dir(),
+                    "models": runs,
+                })
+            })
+            .collect();
+        (models, folders)
+    })
+    .await;
+    match scanned {
+        Ok((models, folders)) => {
+            Json(json!({ "folders": folders, "models": models })).into_response()
+        }
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
 }
