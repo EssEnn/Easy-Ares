@@ -3043,6 +3043,13 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
     // The first build is stored and becomes the build Ares runs.
     let source = source_job(&client, &base, "build").await;
     assert_eq!(source["job"]["status"], "done", "{source:#}");
+    // Its progress counted the crates cargo made; the next build expects as
+    // many.
+    assert_eq!(source["job"]["progress"]["phase"], "store", "{source:#}");
+    assert!(
+        source["checked"]["built_units"].as_u64().unwrap_or(0) >= 1,
+        "{source:#}"
+    );
     assert_eq!(source["job"]["activated"], true);
     assert_eq!(source["checked"]["built"]["hash"], first.as_str());
     assert_eq!(source["update_available"], false);
@@ -3205,4 +3212,112 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
 
     server.abort();
     let _ = std::fs::remove_dir_all(home);
+}
+
+/// A GGUF file with only a metadata header: enough for the model scan.
+fn tiny_gguf(path: &std::path::Path, architecture: &str, name: &str) {
+    fn string(out: &mut Vec<u8>, value: &str) {
+        out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GGUF");
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&3u64.to_le_bytes());
+    string(&mut bytes, "general.architecture");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    string(&mut bytes, architecture);
+    string(&mut bytes, "general.name");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    string(&mut bytes, name);
+    string(&mut bytes, &format!("{architecture}.context_length"));
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&262_144u32.to_le_bytes());
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_setup_saves_the_model_folders_and_finds_the_models_ares_runs() {
+    let (store, home) = fake_store_without_build(false);
+    let models = home.join("my-models");
+    std::fs::create_dir_all(models.join("qwen")).unwrap();
+    tiny_gguf(
+        &models.join("qwen/Qwen-Test-Q4_K_M.gguf"),
+        "qwen35",
+        "Qwen Test",
+    );
+    tiny_gguf(&models.join("other.gguf"), "llama", "Some Llama");
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+    let put = |body: serde_json::Value| {
+        client
+            .put(format!("{base}/_easy/api/v1/models/directories"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&body)
+            .send()
+    };
+
+    // Nothing to look in is refused, and nothing is saved.
+    let before = store.snapshot().models.directories;
+    let refused = put(serde_json::json!({ "directories": ["  ", ""] }))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+    assert_eq!(store.snapshot().models.directories, before);
+
+    // A mutating request needs the dashboard's header.
+    let cross_site = client
+        .put(format!("{base}/_easy/api/v1/models/directories"))
+        .json(&serde_json::json!({ "directories": [models] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_site.status(), 403);
+
+    // Saved trimmed and once each; a missing folder is kept and reported.
+    let missing = home.join("not-mounted");
+    let found: serde_json::Value = put(serde_json::json!({
+        "directories": [format!(" {} ", models.display()), models, missing]
+    }))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        store.snapshot().models.directories,
+        vec![
+            models.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned()
+        ]
+    );
+    let folders = found["folders"].as_array().unwrap();
+    assert_eq!(folders.len(), 2, "{found:#}");
+    assert_eq!(folders[0]["exists"], true);
+    assert_eq!(folders[0]["models"], 1, "{found:#}");
+    assert_eq!(folders[1]["exists"], false);
+    // Both models are listed; only the one Ares runs is marked so.
+    let scanned = found["models"].as_array().unwrap();
+    let runs = |name: &str| {
+        scanned
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap_or_else(|| panic!("{name} not found: {found:#}"))["ares_runs"]
+            .clone()
+    };
+    assert_eq!(runs("Qwen Test"), true);
+    assert_eq!(runs("Some Llama"), false);
+    // The scan the configuration editor uses now looks there too.
+    let scan: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/models/scan"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(scan["models"].as_array().unwrap().len(), scanned.len());
+    server.abort();
 }

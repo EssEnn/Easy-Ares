@@ -147,7 +147,9 @@ checks a commit out, runs `cargo build --release` there and hands
 `target/release/ares` to `Builds::import`. Jobs run one at a time on the
 runtime, their output kept for the dashboard; the processes are the user's
 `git` and `cargo`, started without a shell, in their own process group so a
-cancel stops the compiler too. See [updates.md](updates.md) and
+cancel stops the compiler too. A job reports its progress: git's
+per cent while fetching, then the crates cargo reports compiled against those
+the last build compiled (or the packages in `Cargo.lock`). See [updates.md](updates.md) and
 [desktop.md](desktop.md).
 
 ### Ares adapter (`src/ares.rs`)
@@ -379,6 +381,14 @@ The dashboard has four pages:
 - Settings: Ares updates (check, build) and builds, shared Ares settings, UI
   settings
 - Logs: live Ares and Easy-Ares output
+
+The setup wizard (`/welcome`) is a page without the sidebar that opens by
+itself while there is no configuration: it chains the admin API the other
+pages use (source build, `PUT /models/directories`, recommend, estimate,
+a tuning search, tuned configuration, apply) and keeps only its step and
+form in `localStorage`, so it resumes after a reload. Each phase of its
+last step checks what exists before making it, so repeating one makes
+nothing twice.
 
 ### GGUF scanner (`src/gguf.rs`)
 

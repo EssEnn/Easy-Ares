@@ -59,6 +59,21 @@ pub struct Checked {
     pub built: Option<Commit>,
     pub built_build: Option<String>,
     pub built_at: Option<u64>,
+    /// How many crates cargo compiled (or found up to date) in the last
+    /// build: the next build's progress counts towards it.
+    pub built_units: Option<u64>,
+}
+
+/// How far a check or build has come, for a progress bar.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Progress {
+    /// `fetch` (git), `build` (cargo) or `store`.
+    pub phase: String,
+    /// Fetch: per cent of the download. Build: crates compiled so far.
+    pub done: u64,
+    /// Fetch: 100. Build: the crates expected, from the last build or else
+    /// the packages in `Cargo.lock`; an estimate, so `done` may pass it.
+    pub total: u64,
 }
 
 /// A check or a build under way, or the last one.
@@ -80,6 +95,8 @@ pub struct Job {
     pub build_id: Option<String>,
     /// Whether that build became the one Ares runs (only when none was).
     pub activated: bool,
+    /// None until the job fetches or builds.
+    pub progress: Option<Progress>,
     pub log: VecDeque<String>,
 }
 
@@ -220,6 +237,7 @@ impl Source {
             commit: None,
             build_id: None,
             activated: false,
+            progress: None,
             log: VecDeque::new(),
         });
         drop(inner);
@@ -249,7 +267,34 @@ impl Source {
 
     fn line(&self, line: String) {
         if let Some(job) = self.inner.lock().unwrap().job.as_mut() {
+            if let Some(progress) = job.progress.as_mut()
+                && progress.phase == "fetch"
+                && let Some(percent) = git_percent(&line)
+            {
+                progress.done = progress.done.max(percent);
+            }
             push_line(&mut job.log, line);
+        }
+    }
+
+    /// Starts a phase of the job's progress.
+    fn phase(&self, phase: &str, total: u64) {
+        if let Some(job) = self.inner.lock().unwrap().job.as_mut() {
+            job.progress = Some(Progress {
+                phase: phase.into(),
+                done: 0,
+                total,
+            });
+        }
+    }
+
+    /// One more crate compiled, or found up to date.
+    fn unit_built(&self) {
+        if let Some(job) = self.inner.lock().unwrap().job.as_mut()
+            && let Some(progress) = job.progress.as_mut()
+            && progress.phase == "build"
+        {
+            progress.done += 1;
         }
     }
 
@@ -348,6 +393,7 @@ impl Source {
                 );
             }
             self.step(&format!("cloning {repository}"));
+            self.phase("fetch", 100);
             let mut command = tokio::process::Command::new(git);
             command
                 .args(["clone", "--progress", "--branch", branch, "--", repository])
@@ -363,6 +409,7 @@ impl Source {
             .context("git clone failed")?;
         } else {
             self.step(&format!("fetching {branch} from {repository}"));
+            self.phase("fetch", 100);
             let mut command = tokio::process::Command::new(git);
             command
                 .args(["fetch", "--progress", "--", repository, branch])
@@ -495,6 +542,12 @@ impl Source {
             "building Ares {} (cargo build --release; the first build takes a while)",
             head.id
         ));
+        let expected = self
+            .checked()
+            .built_units
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| lock_packages(&self.checkout()));
+        self.phase("build", expected);
         let mut command = tokio::process::Command::new(&cargo);
         command
             .args(["build", "--release", "--locked", "--bin", "ares"])
@@ -517,7 +570,13 @@ impl Source {
             .next_back()
             .context("cargo built nothing named ares; check the build arguments")?;
 
+        let units = self
+            .job()
+            .and_then(|job| job.progress)
+            .filter(|p| p.phase == "build" && p.done > 0)
+            .map(|p| p.done);
         self.step("storing the build");
+        self.phase("store", 1);
         // Looked at before this build is stored: with nothing to run yet, the
         // new build becomes the one Ares runs.
         let none_active = state.builds.current_binary().is_none();
@@ -558,6 +617,9 @@ impl Source {
             checked.built = Some(head.clone());
             checked.built_build = Some(record.id.clone());
             checked.built_at = Some(now_secs());
+            if units.is_some() {
+                checked.built_units = units;
+            }
             // The build fetched the branch, so it is a check as well.
             checked.at = Some(now_secs());
             checked.repository = source.repository.clone();
@@ -620,7 +682,10 @@ impl Source {
                 match next {
                     (Ok(Some(bytes)), from_stdout) => {
                         if from_stdout && let Some(message) = cargo_message(&bytes) {
-                            made.extend(message);
+                            if message.artifact {
+                                self.unit_built();
+                            }
+                            made.extend(message.made);
                             continue;
                         }
                         // git writes its progress with carriage returns.
@@ -744,18 +809,49 @@ fn parse_heads(text: &str) -> Vec<String> {
     list
 }
 
-/// A JSON message of `cargo --message-format=json`: None for any other line,
-/// else the `ares` program it reports made (if it is that message).
-fn cargo_message(line: &[u8]) -> Option<Option<PathBuf>> {
+/// What one JSON message of `cargo --message-format=json` says.
+#[derive(Debug, PartialEq)]
+struct CargoMessage {
+    /// A crate was compiled or found up to date.
+    artifact: bool,
+    /// The `ares` program it made, when this is that message.
+    made: Option<PathBuf>,
+}
+
+/// A JSON message of `cargo --message-format=json`: None for any other line.
+fn cargo_message(line: &[u8]) -> Option<CargoMessage> {
     if !line.starts_with(b"{") {
         return None;
     }
     let message: serde_json::Value = serde_json::from_slice(line).ok()?;
     message["reason"].as_str()?;
-    let made = (message["reason"] == "compiler-artifact" && message["target"]["name"] == "ares")
+    let artifact = message["reason"] == "compiler-artifact";
+    let made = (artifact && message["target"]["name"] == "ares")
         .then(|| message["executable"].as_str().map(PathBuf::from))
         .flatten();
-    Some(made)
+    Some(CargoMessage { artifact, made })
+}
+
+/// The per cent of a git progress line (`Receiving objects:  45% (…)`),
+/// counted over the whole download: receiving is the first 90 %, resolving
+/// the deltas the rest.
+fn git_percent(line: &str) -> Option<u64> {
+    let (stage, rest) = line.split_once(':')?;
+    let percent: u64 = rest.trim_start().split('%').next()?.trim().parse().ok()?;
+    let percent = percent.min(100);
+    match stage.trim_start_matches("remote: ").trim() {
+        "Receiving objects" => Some(percent * 9 / 10),
+        "Resolving deltas" => Some(90 + percent / 10),
+        _ => None,
+    }
+}
+
+/// How many packages the checkout's `Cargo.lock` names: about the number of
+/// crates a first build compiles. 0 when there is no lock file.
+fn lock_packages(checkout: &Path) -> u64 {
+    std::fs::read_to_string(checkout.join("Cargo.lock"))
+        .map(|text| text.lines().filter(|l| l.trim() == "[[package]]").count() as u64)
+        .unwrap_or(0)
 }
 
 fn push_line(log: &mut VecDeque<String>, line: String) {
@@ -1108,20 +1204,59 @@ mod tests {
         let made = br#"{"reason":"compiler-artifact","target":{"name":"ares","kind":["bin"]},"executable":"/x/target/release/ares","fresh":false}"#;
         assert_eq!(
             cargo_message(made),
-            Some(Some(PathBuf::from("/x/target/release/ares")))
+            Some(CargoMessage {
+                artifact: true,
+                made: Some(PathBuf::from("/x/target/release/ares"))
+            })
         );
-        // Other crates, other messages: JSON, but no program.
+        // Other crates count towards the progress, but make no program.
         let library =
             br#"{"reason":"compiler-artifact","target":{"name":"ares-core"},"executable":null}"#;
-        assert_eq!(cargo_message(library), Some(None));
+        assert_eq!(
+            cargo_message(library),
+            Some(CargoMessage {
+                artifact: true,
+                made: None
+            })
+        );
         assert_eq!(
             cargo_message(br#"{"reason":"build-finished","success":true}"#),
-            Some(None)
+            Some(CargoMessage {
+                artifact: false,
+                made: None
+            })
         );
         // Not cargo's: logged as they are.
         assert_eq!(cargo_message(b"   Compiling ares v0.0.1"), None);
         assert_eq!(cargo_message(b"{ not json"), None);
         assert_eq!(cargo_message(br#"{"other":1}"#), None);
+    }
+
+    #[test]
+    fn git_progress_counts_over_the_whole_download() {
+        assert_eq!(
+            git_percent("Receiving objects:  50% (500/1000), 1.2 MiB | 3 MiB/s"),
+            Some(45)
+        );
+        assert_eq!(
+            git_percent("Receiving objects: 100% (1000/1000), done."),
+            Some(90)
+        );
+        assert_eq!(git_percent("Resolving deltas:  40% (40/100)"), Some(94));
+        assert_eq!(git_percent("remote: Counting objects: 50% (5/10)"), None);
+        assert_eq!(git_percent("Cloning into 'ares'..."), None);
+    }
+
+    #[test]
+    fn the_lock_file_says_how_many_crates_to_expect() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(lock_packages(dir.path()), 0);
+        std::fs::write(
+            dir.path().join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"a\"\n\n[[package]]\nname = \"b\"\n",
+        )
+        .unwrap();
+        assert_eq!(lock_packages(dir.path()), 2);
     }
 
     #[test]
