@@ -37,7 +37,7 @@ These were agreed with the project owner and must be preserved.
 |---|---|
 | Default tuning objective | `balanced` |
 | Downtime during tuning | Allowed |
-| Tuning result | A **new** config; never overwrite the source |
+| Tuning result | A **new** config by default; tuning never overwrites a config by itself. The user may press **Use these settings** to write the result into the tuned config as a saved revision that Undo reverses (owner, 2026-12-18) |
 | Tuning base | Any known config, or hardware defaults |
 | Copy source | Any known config, or hardware defaults |
 | Tuning scope | Runtime, memory, placement, cache, performance |

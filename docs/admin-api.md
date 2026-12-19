@@ -743,6 +743,7 @@ one after another, measures each and puts Ares back. See
 | `GET` | `/tuning/jobs/{id}` | one job |
 | `POST` | `/tuning/jobs/{id}/cancel` | stops after the current step and puts Ares back |
 | `POST` | `/tuning/jobs/{id}/configs` | a new configuration from a candidate that loaded (`{"candidate": n, "id", "name", "context_margin": per cent}`, all optional; the winner by default; `context_margin`, 0 to 50, shortens the context by that share, rounded down to 1,024 tokens and recorded in `tuned.context_margin`): the job's base with only that candidate's settings changed, not a favorite, no aliases, not applied; `tuned` records where it came from. 409 for a candidate that did not load or an id that exists |
+| `POST` | `/tuning/jobs/{id}/use` | "Use these settings": a candidate that loaded (`{"candidate": n, "context_margin": per cent}`, both optional; the winner by default) written into the configuration the job tuned, as it is saved now: only the candidate's settings change, `tuned` records where they came from, the save is a revision with action `tuned` that `POST /configs/{id}/undo` reverses. Not applied. 409 while the job runs or for a candidate that did not load, 404 when the job or the configuration is gone |
 
 Request:
 

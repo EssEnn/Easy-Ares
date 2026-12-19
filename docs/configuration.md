@@ -179,7 +179,8 @@ Ares reads its preset file only at startup. Easy-Ares therefore stages edits:
 - The previous preset is kept at `state/preset.previous.ini`.
 
 A single apply covers all pending configuration edits. Favorite/name changes do
-not require an apply.
+not require an apply. A configuration saved back to exactly what is applied,
+for example by Undo, is no longer pending.
 
 ## Validation
 

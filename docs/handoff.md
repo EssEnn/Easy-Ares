@@ -42,7 +42,8 @@ From [AGENTS.md](../AGENTS.md) and the owner, in short:
 - Never write a preset under a running Ares; use the staged apply.
 - Tuning and recommendations never change sampling, chat or the **K/V
   format** (it is q8 or what the user set; fewer bits are only suggested).
-  Tuning never overwrites a configuration.
+  Tuning never overwrites a configuration by itself; Use these settings
+  writes a result into it on request, as an undoable revision.
 - A failed Ares build switch is not rolled back (the owner's choice).
 - Easy-Ares runs only the Ares it builds itself
   ([updates.md](updates.md)): no program path, nothing on `PATH`, no other

@@ -72,7 +72,10 @@ Writes are atomic (temp file + rename) with mode `0600`; a process lock prevents
 two Easy-Ares instances from writing the same store.
 
 `Config::validate` owns field validation. The global `pending()` check compares
-current configurations with the applied snapshot.
+current configurations with the applied snapshot by save time
+(`updated_at`). A save that puts back exactly the applied version (an undo, an
+edit typed back, a configuration kept on its build) takes the applied copy's
+time (`FileData::saved_at`), so it is not pending.
 
 ### Preset renderer (`src/preset.rs`)
 
