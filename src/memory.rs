@@ -95,6 +95,8 @@ pub struct ModelFacts {
     /// `Shape::ring_layer`).
     pub sliding_layers: u64,
     pub sliding_window: u64,
+    /// A DFlash drafter file: what Ares sizes it by.
+    pub dflash: Option<DflashShape>,
 }
 
 impl ModelFacts {
@@ -119,6 +121,7 @@ impl ModelFacts {
             embedding_length: get("embedding_length"),
             indexer_key_length: get("attention.indexer.key_length"),
             sliding_window: get("attention.sliding_window"),
+            dflash: DflashShape::from_layout(layout),
             ..Default::default()
         };
         if facts.key_length == 0 {
@@ -246,6 +249,322 @@ pub fn drafter_bytes(drafter: &ModelFacts) -> u64 {
     }
 }
 
+/// The form Ares loads a DFlash drafter file in (Ares `load/drafters.rs`):
+/// as it is, or one of the files it writes of it in four and in two bits,
+/// or none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DraftForm {
+    #[default]
+    AsIs,
+    Q4,
+    Q2,
+    /// No form fits: Ares loads the model without the drafter.
+    Without,
+}
+
+impl DraftForm {
+    fn title(self) -> &'static str {
+        match self {
+            DraftForm::AsIs => "as it is",
+            DraftForm::Q4 => "in Q4",
+            DraftForm::Q2 => "in Q2",
+            DraftForm::Without => "left out",
+        }
+    }
+}
+
+/// What a DFlash drafter file is to Ares (Ares `dflash::Config`), and the
+/// bytes of its weights on the device in each form Ares may load it in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct DflashShape {
+    pub layers: u64,
+    pub width: u64,
+    pub ff: u64,
+    pub heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    /// Tokens of a block: the newest and `block - 1` drafts.
+    pub block: u64,
+    pub conv_kernel: u64,
+    pub conv_group: u64,
+    pub rank: u64,
+    pub top_k: u64,
+    /// The model's layers it reads (`target_layers`).
+    pub taps: u64,
+    /// The cells before a row it attends (`attention.sliding_window`).
+    pub window: u64,
+    /// Its weights on the device as the file holds them, and written in four
+    /// and in two bits (Ares' arena: every tensor at a multiple of 256
+    /// bytes); 0 for a form Ares does not write, as it is not a tenth smaller
+    /// than the one before (Ares `worth`).
+    pub as_is: u64,
+    pub q4: u64,
+    pub q2: u64,
+}
+
+/// `(values, bytes)` of a block of a GGML type, by its id in the file.
+fn ggml_block(kind: u32) -> Option<(u64, u64)> {
+    Some(match kind {
+        0 | 26 => (1, 4),
+        1 | 25 | 30 => (1, 2),
+        2 | 20 => (32, 18),
+        3 => (32, 20),
+        6 => (32, 22),
+        7 => (32, 24),
+        8 => (32, 34),
+        9 => (32, 36),
+        10 => (256, 84),
+        11 | 21 => (256, 110),
+        12 => (256, 144),
+        13 => (256, 176),
+        14 => (256, 210),
+        15 => (256, 292),
+        16 | 35 => (256, 66),
+        17 => (256, 74),
+        18 => (256, 98),
+        19 => (256, 50),
+        22 => (256, 82),
+        23 => (256, 136),
+        24 => (1, 1),
+        27 | 28 => (1, 8),
+        29 => (256, 56),
+        34 => (256, 54),
+        39 => (32, 17),
+        40 => (64, 36),
+        41 => (128, 18),
+        42 => (64, 18),
+        _ => return None,
+    })
+}
+
+/// The bytes of `tensor` in a drafter written at `level` (`None`: as it
+/// is), as Ares writes it (Ares `drafters::Full::ty`): of every matrix
+/// (two dimensions, named `.weight`) the first of Q4_K and Q4_0 (Q2_K and
+/// Q2_0) whose blocks the rows hold whole, where that takes fewer bits than
+/// its type; the rest as it is.
+fn drafter_tensor_bytes(tensor: &crate::gguf::TensorInfo, level: Option<DraftForm>) -> u64 {
+    let values: u64 = tensor.dims.iter().product();
+    let bits = |(v, b): (u64, u64)| 1024 / v * b;
+    let (current, current_bits) = match ggml_block(tensor.kind) {
+        Some(block) => (values.div_ceil(block.0) * block.1, bits(block)),
+        None => (tensor.bytes, u64::MAX),
+    };
+    let wanted: &[(u64, u64)] = match level {
+        Some(DraftForm::Q4) => &[(256, 144), (32, 18)],
+        Some(DraftForm::Q2) => &[(256, 84), (64, 18)],
+        _ => return current,
+    };
+    let matrix = tensor.dims.len() == 2 && tensor.name.ends_with(".weight");
+    let columns = tensor.dims.first().copied().unwrap_or(0);
+    match wanted.iter().find(|(v, _)| columns > 0 && columns % v == 0) {
+        Some(&block) if matrix && bits(block) < current_bits => values / block.0 * block.1,
+        _ => current,
+    }
+}
+
+impl DflashShape {
+    /// The shape of a DFlash drafter file (`general.architecture` dflash).
+    pub fn from_layout(layout: &GgufLayout) -> Option<Self> {
+        if layout.architecture() != Some("dflash") {
+            return None;
+        }
+        let get = |key: &str| layout.u64_key(&format!("dflash.{key}")).unwrap_or(0);
+        let taps = layout
+            .int_arrays
+            .get("dflash.target_layers")
+            .map_or(0, |t| t.len() as u64);
+        let round = |bytes: u64| bytes.next_multiple_of(256);
+        // The fusion `fc` is uploaded in one part per tap.
+        let arena = |level: Option<DraftForm>| -> u64 {
+            layout
+                .tensors
+                .iter()
+                .map(|t| {
+                    let bytes = drafter_tensor_bytes(t, level);
+                    match (t.name.as_str(), taps) {
+                        ("fc.weight", 1..) => taps * round(bytes / taps),
+                        _ => round(bytes),
+                    }
+                })
+                .sum()
+        };
+        let file = |level: Option<DraftForm>| -> u64 {
+            layout
+                .tensors
+                .iter()
+                .map(|t| drafter_tensor_bytes(t, level))
+                .sum()
+        };
+        // Each written form must be a tenth smaller than the one before.
+        let full = file(None);
+        let q4_bytes = file(Some(DraftForm::Q4));
+        let q4 = q4_bytes * 10 <= full * 9;
+        let before = if q4 { q4_bytes } else { full };
+        let q2 = file(Some(DraftForm::Q2)) * 10 <= before * 9;
+        Some(DflashShape {
+            layers: get("block_count"),
+            width: get("embedding_length"),
+            ff: get("feed_forward_length"),
+            heads: get("attention.head_count"),
+            kv_heads: get("attention.head_count_kv"),
+            head_dim: get("attention.key_length"),
+            block: get("block_size"),
+            conv_kernel: get("conv_kernel_size"),
+            conv_group: get("conv_group_size").max(1),
+            rank: get("selector_rank"),
+            top_k: get("selector_top_k"),
+            taps,
+            window: get("attention.sliding_window"),
+            as_is: arena(None),
+            q4: if q4 { arena(Some(DraftForm::Q4)) } else { 0 },
+            q2: if q2 { arena(Some(DraftForm::Q2)) } else { 0 },
+        })
+    }
+
+    /// The weights of `form` on the device.
+    pub fn weights(&self, form: DraftForm) -> u64 {
+        match form {
+            DraftForm::AsIs => self.as_is,
+            DraftForm::Q4 => self.q4,
+            DraftForm::Q2 => self.q2,
+            DraftForm::Without => 0,
+        }
+    }
+
+    /// The forms in the order Ares tries them when the drafter as it is does
+    /// not fit: the larger written one first (Ares `decide`).
+    pub fn fallbacks(&self) -> Vec<DraftForm> {
+        [DraftForm::Q4, DraftForm::Q2]
+            .into_iter()
+            .filter(|form| self.weights(*form) > 0)
+            .collect()
+    }
+
+    /// What the drafter in `form` takes on its device with `setup`, part by
+    /// part as Ares' ledger books it (Ares `dflash::bytes_of`).
+    pub fn bytes(&self, form: DraftForm, setup: DflashSetup) -> DflashBytes {
+        if form == DraftForm::Without {
+            return DflashBytes::default();
+        }
+        let (d, hd) = (self.width, self.head_dim);
+        let slots = setup.slots.max(1);
+        let cells = self.window + self.block.max(setup.window_rows);
+        let kv = self.kv_heads * hd;
+        // A ring of K and V in f16 for every layer, per sequence.
+        let ring = slots * self.layers * 2 * cells * kv * 2;
+        let pass = slots * self.block;
+        let drafted = slots * self.block.saturating_sub(1);
+        let inject = setup.max_rows;
+        let (qd, ff, k) = (self.heads * hd, self.ff, self.top_k);
+        let conv_values = d / self.conv_group * self.conv_kernel * 2;
+        let widest = d.max(ff).max(qd).max(self.taps * d);
+        let rows = pass.max(inject);
+        let act = int8_activation_bytes(widest * 8)
+            .max(int8_activation_bytes(widest * rows))
+            .max(f16_activation_bytes(widest, rows));
+        let scratch = [
+            pass * d * 4,
+            pass * d * 4,
+            pass * d * 4,
+            pass * conv_values * 4,
+            pass * qd * 4,
+            pass * kv * 4,
+            pass * kv * 4,
+            pass * qd * 4,
+            pass * d * 4,
+            pass * d * 4,
+            pass * ff * 4,
+            pass * ff * 4,
+            drafted * d * 4,
+            drafted * setup.head_rows * 4,
+            drafted * k * 4,
+            drafted * k * 4,
+            drafted * self.rank * 4,
+            drafted * (k + k * k) * 4,
+            drafted * 4,
+            drafted * 4,
+            inject * d * 4,
+            inject * d * 4,
+            inject * d * 4,
+            inject * kv * 4,
+            inject * kv * 4,
+            act,
+        ]
+        .iter()
+        .fold(0, |len, bytes| (len + bytes.max(&16)).next_multiple_of(256));
+        let records = (setup.max_rows * 8 + pass * 4 + pass * d * 4 + slots * 32 + 1024)
+            .next_multiple_of(256);
+        DflashBytes {
+            weights: self.weights(form),
+            ring,
+            scratch,
+            records,
+        }
+    }
+
+    /// What Ares' plan counts for the drafter beyond what its ledger then
+    /// books, for `setup.slots` sequences: a 64th of its weights in the
+    /// plan's margin, and the scratch of a second sequence for every one
+    /// (Ares `dense::plan::footprint`).
+    pub fn plan_extra(&self, form: DraftForm, setup: DflashSetup) -> u64 {
+        if form == DraftForm::Without {
+            return 0;
+        }
+        let at = |slots: u64| self.bytes(form, DflashSetup { slots, ..setup });
+        let (one, two, all) = (at(1), at(2), at(setup.slots.max(1)));
+        let planned = one.weights
+            + one.scratch
+            + one.records
+            + (two.total() - one.total()) * setup.slots.max(1);
+        (planned + one.weights / 64).saturating_sub(all.total())
+    }
+}
+
+/// How Ares sizes a DFlash drafter on its device (Ares `DrafterSetup`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DflashSetup {
+    /// Sequences at once (`parallel`).
+    pub slots: u64,
+    /// Rows of a step (`ubatch-size`).
+    pub max_rows: u64,
+    /// Rows of the windows of all sequences (`parallel × window`).
+    pub window_rows: u64,
+    /// Rows of the model's draft head: its vocabulary, or `draft-vocab`.
+    pub head_rows: u64,
+}
+
+/// A DFlash drafter's reservations in Ares' ledger.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DflashBytes {
+    pub weights: u64,
+    /// K and V of the last window, per sequence.
+    pub ring: u64,
+    pub scratch: u64,
+    pub records: u64,
+}
+
+impl DflashBytes {
+    pub fn total(&self) -> u64 {
+        self.weights + self.ring + self.scratch + self.records
+    }
+}
+
+/// Activations of `values` values in Ares' int8 form: the codes, a pair of
+/// f32 per group of 32, and an f32 copy (Ares `quant::act::Layout`).
+fn int8_activation_bytes(values: u64) -> u64 {
+    let pairs_end = values.next_multiple_of(16) + values.div_ceil(32) * 8;
+    pairs_end.next_multiple_of(16) + 4 * values
+}
+
+/// Activations of `rows` rows of `width` in f16, each row an odd number of
+/// lines of 128 bytes apart, and an f32 per row (Ares
+/// `Kernels::prefill_activation_bytes`).
+fn f16_activation_bytes(width: u64, rows: u64) -> u64 {
+    let pitch = ((width * 2).div_ceil(128) + 1) | 1;
+    (pitch * 128 * rows).next_multiple_of(16) + 4 * rows
+}
+
 /// Reading a model's header costs tens of megabytes, and the editor asks for
 /// an estimate on every change: keep the facts per file, keyed by size and
 /// modification time.
@@ -265,6 +584,19 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
         .ok()?
         .as_secs();
     Some((meta.len(), modified))
+}
+
+/// Keeps `facts` as those of the file at `path`, as a read would: tests give
+/// a drafter its facts without writing its tensors.
+#[cfg(test)]
+pub(crate) fn remember_facts(path: &Path, facts: ModelFacts) {
+    let (size, modified) = file_stamp(path).expect("the file is there");
+    FACTS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(FactsCache::default)
+        .entries
+        .insert(path.to_path_buf(), (size, modified, Arc::new(facts)));
 }
 
 pub fn model_facts(path: &Path) -> anyhow::Result<Arc<ModelFacts>> {
@@ -305,6 +637,10 @@ pub struct Inputs {
     /// expert slots.
     pub drafter_expert_bytes: u64,
     pub model_drafter: bool,
+    /// A dense model's DFlash drafter file, and the form Ares loads it in
+    /// (`estimate` decides it by what fits, as Ares does).
+    pub dflash: Option<DflashShape>,
+    pub dflash_form: DraftForm,
     pub draft_rows: u64,
     pub ubatch: u64,
     pub window: u64,
@@ -389,6 +725,7 @@ impl Inputs {
         let mut drafter_file_bytes = 0;
         let mut drafter_expert_bytes = 0;
         let mut model_drafter = false;
+        let mut dflash = None;
         match drafters.as_deref() {
             None => {
                 // Ares' default: the 27B drafts with its MTP block when the
@@ -423,6 +760,14 @@ impl Inputs {
                             );
                         }
                         file => match model_facts(&path(file)) {
+                            // A dense model's DFlash drafter is sized as
+                            // Ares sizes it, in the form that fits
+                            // (`estimate_facts`), with no rows of the token
+                            // table: those are the MTP block's.
+                            Ok(drafter) if drafter.dflash.is_some() && !facts.moe() => {
+                                dflash = drafter.dflash.clone();
+                                model_drafter = true;
+                            }
                             Ok(drafter) => {
                                 drafter_file_bytes += drafter_bytes(&drafter);
                                 drafter_expert_bytes +=
@@ -487,6 +832,8 @@ impl Inputs {
             drafter_file_bytes,
             drafter_expert_bytes,
             model_drafter,
+            dflash,
+            dflash_form: DraftForm::AsIs,
             draft_rows,
             ubatch: number_option(options, "ubatch-size").unwrap_or(512).max(8),
             window,
@@ -741,7 +1088,15 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
         } else {
             0.0
         };
-        mtp + inputs.drafter_file_bytes as f64 + rows
+        // The rows of the token table the draft chain picks stay on the
+        // device for an MTP block only (Ares `Placement::kept_rows`); a
+        // DFlash drafter drafts from the model's head.
+        let rows = if inputs.mtp || inputs.drafter_file_bytes > 0 {
+            rows
+        } else {
+            0.0
+        };
+        mtp + inputs.drafter_file_bytes as f64 + rows + inputs.dflash_bytes().total() as f64
     };
     // A mixture's MTP block keeps its K and V apart (`drafter_kv_per_token`).
     let layers = facts.attention_layers
@@ -868,6 +1223,15 @@ pub struct MeasuredLoad {
     /// the room. A load without it is not used to calibrate.
     #[serde(default)]
     pub kv_near_tokens: Option<u64>,
+    /// A dense model drafted with a DFlash drafter ("drafts from the DFlash
+    /// drafter"). Its memory is not in the device's weights but in the
+    /// ledger's reservations, `dflash_ledger`.
+    #[serde(default)]
+    pub dflash: bool,
+    /// The DFlash drafter's reservations in the device's ledger, in the
+    /// form Ares loaded it in.
+    #[serde(default)]
+    pub dflash_ledger: Option<DflashBytes>,
 }
 
 impl MeasuredLoad {
@@ -887,7 +1251,9 @@ impl MeasuredLoad {
             mtp,
             drafter_file_bytes: 0,
             drafter_expert_bytes: 0,
-            model_drafter: self.draft_rows.is_some() || mtp,
+            model_drafter: self.draft_rows.is_some() || mtp || self.dflash,
+            dflash: None,
+            dflash_form: DraftForm::AsIs,
             draft_rows: self.draft_rows.unwrap_or(0),
             ubatch: 512,
             window: self.window.unwrap_or(1),
@@ -906,12 +1272,66 @@ impl MeasuredLoad {
 }
 
 impl Inputs {
+    /// How Ares sizes a DFlash drafter with these settings.
+    pub fn dflash_setup(&self) -> DflashSetup {
+        DflashSetup {
+            slots: self.parallel,
+            max_rows: self.ubatch,
+            window_rows: self.parallel * self.window,
+            head_rows: self.draft_rows,
+        }
+    }
+
+    /// The DFlash drafter's reservations in the form it is loaded in.
+    pub fn dflash_bytes(&self) -> DflashBytes {
+        self.dflash
+            .as_ref()
+            .map(|shape| shape.bytes(self.dflash_form, self.dflash_setup()))
+            .unwrap_or_default()
+    }
+
+    /// What Ares' plan counts for the DFlash drafter beyond its reservations.
+    pub fn dflash_plan_extra(&self) -> u64 {
+        self.dflash.as_ref().map_or(0, |shape| {
+            shape.plan_extra(self.dflash_form, self.dflash_setup())
+        })
+    }
+
+    /// The same settings with the DFlash drafter in `form`; left out, the
+    /// model drafts with what else it has, or not at all.
+    pub fn with_dflash_form(&self, form: DraftForm) -> Self {
+        let mut inputs = self.clone();
+        inputs.dflash_form = form;
+        if form == DraftForm::Without {
+            inputs.dflash = None;
+            inputs.model_drafter = inputs.mtp || inputs.drafter_file_bytes > 0;
+        }
+        inputs
+    }
+
     fn with_facts(mut self, facts: &ModelFacts) -> Self {
         if self.draft_rows > facts.vocab {
             self.draft_rows = facts.vocab;
         }
         self
     }
+}
+
+/// What Ares' plan counts for a dense model's draft windows beyond what the
+/// formula counts of them as taken (3.4 MiB a row, measured on the 27B):
+/// the plan grows only by the logits of the windows' rows, over the width
+/// and the whole head (Ares `dense::plan::footprint`, `logit_rows`). It
+/// moves the plan's margin when a configuration drafts and the measured
+/// load did not, or the other way round.
+fn window_plan_extra(facts: &ModelFacts, inputs: &Inputs) -> f64 {
+    if facts.moe() || !inputs.model_drafter {
+        return 0.0;
+    }
+    let rows = inputs.window * inputs.parallel;
+    let planned = rows.saturating_sub(inputs.parallel) as f64
+        * 4.0
+        * (facts.embedding_length + facts.vocab) as f64;
+    planned - 3.4 * MIB as f64 * rows as f64
 }
 
 /// Corrections from a measured load: the difference between what Ares took
@@ -923,10 +1343,26 @@ struct Calibration {
     recurrent: f64,
     buffers: f64,
     images: f64,
+    /// What the measured DFlash drafter's reservations came to beyond the
+    /// formula's for the same drafter and settings.
+    drafter: f64,
+    /// How far Ares' plan came above what the load took, less what the
+    /// plan counts for a DFlash drafter beyond its reservations and for
+    /// draft windows beyond what the formula counts of them
+    /// ([`window_plan_extra`]).
+    margin: Option<f64>,
 }
 
-fn calibrate(facts: &ModelFacts, measured: &MeasuredLoad) -> Option<Calibration> {
-    if !measured.complete() {
+/// `dflash` is the DFlash drafter of the estimate: when the measured load
+/// drafted with it, its reservations calibrate the drafter.
+fn calibrate(
+    facts: &ModelFacts,
+    measured: &MeasuredLoad,
+    dflash: Option<&DflashShape>,
+) -> Option<Calibration> {
+    // A DFlash drafter is in no part Ares logs but the ledger: without the
+    // ledger its memory would pass for step buffers.
+    if !measured.complete() || (measured.dflash && measured.dflash_ledger.is_none()) {
         return None;
     }
     let inputs = measured.inputs(facts);
@@ -943,8 +1379,39 @@ fn calibrate(facts: &ModelFacts, measured: &MeasuredLoad) -> Option<Calibration>
         - weights
         - kv_per_token * context
         - recurrent * inputs.parallel as f64
-        - images;
+        - images
+        - measured.dflash_ledger.map_or(0.0, |l| l.total() as f64);
+    // The measured drafter in the form whose weights it booked, set against
+    // the formula for the same settings; another drafter calibrates nothing
+    // of it, and its plan is taken to keep a 64th of its weights.
+    let (drafter, plan_extra) = match measured.dflash_ledger {
+        Some(ledger) => {
+            let setup = inputs.dflash_setup();
+            let same = dflash.and_then(|shape| {
+                [DraftForm::AsIs, DraftForm::Q4, DraftForm::Q2]
+                    .into_iter()
+                    .find(|form| {
+                        let w = shape.weights(*form) as f64;
+                        w > 0.0 && (w - ledger.weights as f64).abs() <= 0.01 * w
+                    })
+                    .map(|form| (shape, form))
+            });
+            match same {
+                Some((shape, form)) => (
+                    ledger.total() as f64 - shape.bytes(form, setup).total() as f64,
+                    shape.plan_extra(form, setup),
+                ),
+                None => (0.0, ledger.weights / 64),
+            }
+        }
+        None => (0.0, 0),
+    };
     Some(Calibration {
+        drafter,
+        margin: measured
+            .planned
+            .and_then(|planned| planned.checked_sub(measured.taken?))
+            .map(|margin| margin as f64 - plan_extra as f64 - window_plan_extra(facts, &inputs)),
         // Weights include the drafter as Ares counts them.
         weights: weights - (formula.weights + formula.drafter),
         kv_scale: if formula.kv_per_token > 0.0 {
@@ -1098,6 +1565,9 @@ const MODEL_LOADED: &str = "model_loaded";
 #[derive(Default)]
 pub struct LoadRecorder {
     pending: Option<MeasuredLoad>,
+    /// A load whose device has given its account and that waits for the
+    /// ledger's line after it, for the DFlash drafter's reservations.
+    awaiting_ledger: Option<MeasuredLoad>,
 }
 
 impl LoadRecorder {
@@ -1117,6 +1587,31 @@ impl LoadRecorder {
         }
         let (message, path) = message_of(line);
         let m = message.as_str();
+        if let Some(mut load) = self.awaiting_ledger.take() {
+            // "device 0: the ledger holds 13.43 GiB in 40 reservations: weights
+            // …; dflash drafter: weights 868.7 MiB; dflash drafter: keys and
+            // values of the last window 40.3 MiB; dflash drafter: scratch 145.5
+            // MiB; dflash drafter: step records 421.2 KiB; …", right after the
+            // device's account. Any other line ends the wait without it.
+            if m.starts_with("device ") && m.contains("the ledger holds ") {
+                load.dflash_ledger =
+                    size_after(m, "dflash drafter: weights ").map(|weights| DflashBytes {
+                        weights,
+                        ring: size_after(m, "dflash drafter: keys and values of the last window ")
+                            .unwrap_or(0),
+                        scratch: size_after(m, "dflash drafter: scratch ").unwrap_or(0),
+                        records: size_after(m, "dflash drafter: step records ").unwrap_or(0),
+                    });
+                return Some(load);
+            }
+            if !m.starts_with("opened the model file") {
+                return Some(load);
+            }
+            // A new load begins: the waiting one is done, the new one is noted.
+            let done = Some(load);
+            self.observe(line);
+            return done;
+        }
         if m.starts_with("opened the model file") {
             let path = path?;
             let file_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
@@ -1167,7 +1662,11 @@ impl LoadRecorder {
             // "no speculation: the model drafts with its MTP block (--drafters
             // mtp)" names the block without drafting.
             load.mtp = Some(m.contains("MTP block") && !m.contains("no speculation"));
-            load.draft_rows = number_after(m, "a vocabulary of ");
+            // "a vocabulary of N tokens", or "the N tokens whose head rows are
+            // there" (Ares b1d142c5): the rows of the head it drafts from.
+            load.draft_rows = number_after(m, "a vocabulary of ")
+                .or_else(|| number_before(m, " tokens whose head rows"));
+            load.dflash = m.contains("the DFlash drafter") && !m.contains("no speculation");
             load.window = number_after(m, "windows of up to ");
         } else if m.starts_with("images:") {
             load.images = size_before(m, " of VRAM");
@@ -1200,7 +1699,14 @@ impl LoadRecorder {
             load.taken = size_after(m, "; taken ");
             load.measured_at = now_secs();
             let done = self.pending.take()?;
-            return done.complete().then_some(done);
+            if !done.complete() {
+                return None;
+            }
+            if done.dflash {
+                self.awaiting_ledger = Some(done);
+                return None;
+            }
+            return Some(done);
         }
         None
     }
@@ -1425,6 +1931,15 @@ pub struct Estimate {
     pub context: Option<ContextInfo>,
     pub suggestions: Vec<String>,
     pub notes: Vec<String>,
+    /// A dense model's DFlash drafter file: the form Ares loads it in by
+    /// this estimate (`asis`, `q4`, `q2`, or `without` when no form fits).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dflash_form: Option<DraftForm>,
+    /// The most context each form of that drafter leaves room for, past the
+    /// model's own if the card holds more: the drafter as it is first and
+    /// the smallest form last.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dflash_max_fit: Vec<(DraftForm, u64)>,
 }
 
 /// Where Flash-Next's experts go: VRAM slots first, the RAM tier next, and
@@ -1465,6 +1980,8 @@ impl Estimate {
             context: None,
             suggestions: Vec::new(),
             notes: Vec::new(),
+            dflash_form: None,
+            dflash_max_fit: Vec::new(),
         }
     }
 }
@@ -1650,7 +2167,7 @@ pub fn estimate_facts(
 
     let mut notes = Vec::new();
     let inputs = Inputs::from_options(options, facts, base, &mut notes);
-    let mut parts = formula(facts, &inputs);
+    let parts = formula(facts, &inputs);
     let measured = env.measured.as_ref().filter(|m| {
         m.model_path == model.to_string_lossy()
             && file_stamp(model).map(|s| s.0) == Some(m.file_bytes)
@@ -1658,40 +2175,119 @@ pub fn estimate_facts(
     if facts.moe() {
         return estimate_moe(model_info, facts, &inputs, &parts, env, measured, notes);
     }
-    let calibration = measured.and_then(|m| calibrate(facts, m));
+    let calibration = measured.and_then(|m| calibrate(facts, m, inputs.dflash.as_ref()));
     let (source, basis) = match (&calibration, measured) {
-        (Some(c), Some(m)) => {
-            parts = apply(parts, c);
-            (
-                "measured",
-                format!(
-                    "Calibrated by what Ares measured when it loaded this file{}.",
-                    if m.measured_at > 0 {
-                        format!(" ({})", ago(m.measured_at))
-                    } else {
-                        String::new()
-                    }
-                ),
-            )
-        }
+        (Some(_), Some(m)) => (
+            "measured",
+            format!(
+                "Calibrated by what Ares measured when it loaded this file{}.",
+                if m.measured_at > 0 {
+                    format!(" ({})", ago(m.measured_at))
+                } else {
+                    String::new()
+                }
+            ),
+        ),
         _ => (
             "estimated",
             "Estimated from the model file. It becomes exact once Ares has loaded this file with Easy-Ares.".to_owned(),
         ),
     };
-
-    let fixed = parts.weights
-        + parts.drafter
-        + parts.buffers
-        + parts.images
-        + parts.recurrent * inputs.parallel as f64;
+    // The parts with `inputs`, calibrated by the measured load.
+    let parts_of = |inputs: &Inputs| {
+        let parts = formula(facts, inputs);
+        match &calibration {
+            Some(c) => {
+                let mut parts = apply(parts, c);
+                if inputs.dflash.is_some() {
+                    parts.drafter = (parts.drafter + c.drafter).max(0.0);
+                }
+                parts
+            }
+            None => parts,
+        }
+    };
+    let fixed_of = |parts: &Parts, inputs: &Inputs| {
+        parts.weights
+            + parts.drafter
+            + parts.buffers
+            + parts.images
+            + parts.recurrent * inputs.parallel as f64
+    };
     // Ares judges the fit by its own plan, a little above what it then
     // takes: by as much as it did when it loaded this file, else by what it
-    // usually does.
-    let margin = measured
-        .and_then(|m| m.planned?.checked_sub(m.taken?))
-        .unwrap_or(PLAN_MARGIN);
-    let budget = vram_budget(env).map(|(u, detail)| {
+    // usually does; and by what the plan counts for a DFlash drafter beyond
+    // its reservations.
+    let plan_margin = |inputs: &Inputs| match calibration.as_ref().and_then(|c| c.margin) {
+        Some(margin) => (margin + window_plan_extra(facts, inputs)).max(0.0) as u64,
+        None => PLAN_MARGIN,
+    } + inputs.dflash_plan_extra();
+    let plan = vram_budget(env);
+
+    // A DFlash drafter that does not fit as it is, Ares loads in the larger
+    // of the forms it writes of it in four and two bits that fits, else the
+    // model without it (Ares `load/drafters.rs`, `decide`): a form fits when
+    // the plan leaves the context named, or without one a page more than a
+    // page a sequence.
+    let mut dflash_form = inputs.dflash.as_ref().map(|_| inputs.dflash_form);
+    let mut dflash_max_fit = Vec::new();
+    let mut inputs = inputs;
+    if let (Some(shape), Ok((plan, _))) = (inputs.dflash.clone(), &plan) {
+        // The VRAM the plan leaves for the context with the drafter in a form,
+        // and the tokens it holds.
+        let room = |inputs: &Inputs| {
+            let parts = parts_of(inputs);
+            let usable = plan.saturating_sub(plan_margin(inputs)) as f64;
+            (usable - fixed_of(&parts, inputs), parts.kv_per_token)
+        };
+        let fits = |inputs: &Inputs| {
+            let (room, per_token) = room(inputs);
+            let tokens = inputs
+                .context
+                .unwrap_or(CELLS_PER_PAGE * (inputs.parallel + 1));
+            room >= per_token * tokens as f64
+        };
+        dflash_max_fit = std::iter::once(DraftForm::AsIs)
+            .chain(shape.fallbacks())
+            .map(|form| {
+                let (room, per_token) = room(&inputs.with_dflash_form(form));
+                let tokens = if per_token > 0.0 {
+                    (room.max(0.0) / per_token) as u64
+                } else {
+                    facts.trained_context
+                };
+                (form, tokens / 1024 * 1024)
+            })
+            .collect();
+        let form = std::iter::once(DraftForm::AsIs)
+            .chain(shape.fallbacks())
+            .find(|form| fits(&inputs.with_dflash_form(*form)))
+            .unwrap_or(DraftForm::Without);
+        let room_for = if inputs.context.is_some() {
+            "beside the model and its context"
+        } else {
+            "beside the model"
+        };
+        match form {
+            DraftForm::AsIs => {}
+            DraftForm::Without => notes.push(format!(
+                "The DFlash drafter does not fit {room_for}, as it is ({}) nor in the smaller forms Ares writes of it: Ares loads the model without it.",
+                gib(shape.as_is)
+            )),
+            smaller => notes.push(format!(
+                "The DFlash drafter as it is ({}) does not fit {room_for}: Ares loads it {} ({}), a form it writes of the file and quantizes to fit. The first load with these settings writes the smaller forms and tries the larger ones first, which takes a minute or so longer.",
+                gib(shape.as_is),
+                smaller.title(),
+                gib(shape.weights(smaller))
+            )),
+        }
+        inputs = inputs.with_dflash_form(form);
+        dflash_form = Some(form);
+    }
+    let parts = parts_of(&inputs);
+    let fixed = fixed_of(&parts, &inputs);
+    let margin = plan_margin(&inputs);
+    let budget = plan.map(|(u, detail)| {
         (
             u.saturating_sub(margin),
             format!(
@@ -1759,7 +2355,23 @@ pub fn estimate_facts(
             key: "drafter",
             label: "Drafter",
             bytes: parts.drafter as u64,
-            detail: if inputs.model_drafter {
+            detail: if inputs.dflash.is_some() {
+                let b = inputs.dflash_bytes();
+                format!(
+                    "{}the DFlash drafter {}: weights {}, K and V of its last window {}, scratch {}",
+                    if inputs.mtp { "the MTP block and " } else { "" },
+                    match inputs.dflash_form {
+                        DraftForm::AsIs => "as it is".to_owned(),
+                        form => format!(
+                            "{}, which Ares quantizes it to so that it fits",
+                            form.title()
+                        ),
+                    },
+                    gib(b.weights),
+                    gib(b.ring),
+                    gib(b.scratch + b.records)
+                )
+            } else if inputs.model_drafter {
                 format!(
                     "{}{} vocabulary rows on the GPU",
                     if inputs.mtp {
@@ -1923,6 +2535,8 @@ pub fn estimate_facts(
         }),
         suggestions,
         notes,
+        dflash_form,
+        dflash_max_fit,
     }
 }
 
@@ -2539,6 +3153,8 @@ fn estimate_moe(
         }),
         suggestions,
         notes,
+        dflash_form: None,
+        dflash_max_fit: Vec::new(),
     }
 }
 
@@ -2568,7 +3184,7 @@ mod tests {
         r#"{"fields":{"message":"device 0 (NVIDIA GeForce RTX 4080): weights 9.88 GiB in 3.7 s (of which the MTP block 334.7 MiB), token embedding 397.9 MiB in page-locked RAM (398.7 MiB locked, with the rows of a step; 57903 rows on the device (92.8 MiB)), recurrent state 149.6 MiB (149.6 MiB per sequence), K and V 3.03 GiB (34.3 MiB per 1000 tokens), exact K/V entries 5.0 MiB, step scratch 244.5 MiB, everything else 218.7 MiB; taken 13.53 GiB, free 780.3 MiB"}}"#,
     ];
 
-    fn approx(actual: u64, expected_mib: f64) {
+    pub(super) fn approx(actual: u64, expected_mib: f64) {
         let actual_mib = actual as f64 / MIB as f64;
         assert!(
             (actual_mib - expected_mib).abs() <= expected_mib * 0.002 + 0.2,
@@ -2640,7 +3256,7 @@ mod tests {
 
     /// Facts of the Muse Glimmer 1.5 30B UD-IQ3_M file, as read by
     /// `easy-ares model-info`: 52 attention layers, 39 of them sliding.
-    fn muse_glimmer() -> ModelFacts {
+    pub(super) fn muse_glimmer() -> ModelFacts {
         ModelFacts {
             architecture: "muse-glimmer".into(),
             name: Some("Muse-Glimmer-1.5-30B".into()),
@@ -2805,6 +3421,8 @@ mod tests {
             drafter_file_bytes: 889_017_216,
             drafter_expert_bytes: 675 * MIB,
             model_drafter: true,
+            dflash: None,
+            dflash_form: DraftForm::AsIs,
             draft_rows: 248_320,
             ubatch: 512,
             window: 4,
@@ -3196,6 +3814,8 @@ mod tests {
             drafter_file_bytes: 0,
             drafter_expert_bytes: 0,
             model_drafter: true,
+            dflash: None,
+            dflash_form: DraftForm::AsIs,
             draft_rows: 57903,
             ubatch: 512,
             window: 8,
@@ -3234,7 +3854,7 @@ mod tests {
         let facts = qwen27b();
         let mut recorder = LoadRecorder::default();
         let load = LOAD.iter().find_map(|l| recorder.observe(l)).unwrap();
-        let c = calibrate(&facts, &load).unwrap();
+        let c = calibrate(&facts, &load, None).unwrap();
         let inputs = measured_inputs();
         let parts = apply(formula(&facts, &inputs), &c);
         let total = parts.weights
@@ -3259,7 +3879,7 @@ mod tests {
         assert!(q4.kv_per_token < parts.kv_per_token * 0.6);
     }
 
-    fn env(gpus: Vec<GpuReading>, cap: Option<&str>) -> Environment<'_> {
+    pub(super) fn env(gpus: Vec<GpuReading>, cap: Option<&str>) -> Environment<'_> {
         Environment {
             gpus: Ok(gpus),
             host: Host {
@@ -3276,7 +3896,7 @@ mod tests {
         }
     }
 
-    fn rtx4080(others: u64, ares: u64) -> GpuReading {
+    pub(super) fn rtx4080(others: u64, ares: u64) -> GpuReading {
         GpuReading {
             index: 0,
             name: "NVIDIA GeForce RTX 4080".into(),
@@ -3356,6 +3976,7 @@ mod tests {
             embedding_length: 2048,
             sliding_layers: 0,
             sliding_window: 0,
+            dflash: None,
         }
     }
 
@@ -3406,6 +4027,8 @@ mod tests {
             drafter_file_bytes: if mtp { facts.mtp_bytes } else { 0 },
             drafter_expert_bytes: if mtp { facts.mtp_expert_bytes } else { 0 },
             model_drafter: mtp,
+            dflash: None,
+            dflash_form: DraftForm::AsIs,
             draft_rows: if mtp { 248_320 } else { 0 },
             ubatch: 512,
             window: if mtp { 4 } else { 0 },
@@ -3519,6 +4142,8 @@ mod tests {
                 drafter_file_bytes: 0,
                 drafter_expert_bytes: 0,
                 model_drafter: false,
+                dflash: None,
+                dflash_form: DraftForm::AsIs,
                 draft_rows: 0,
                 ubatch: 512,
                 window: 0,
@@ -3682,5 +4307,424 @@ mod drafter_size_tests {
         // Without drafters named, a mixture does not draft.
         let inputs = Inputs::from_options(&BTreeMap::new(), &facts, None, &mut notes);
         assert!(!inputs.model_drafter);
+    }
+}
+
+/// A DFlash drafter that does not fit as it is: Ares loads it written in
+/// fewer bits. Built from a real load of Muse Glimmer 1.5 30B UD-IQ3_M with
+/// `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` on an RTX 4080 (Ares b1d142c5,
+/// 2026-12-19).
+#[cfg(test)]
+pub(crate) mod dflash_tests {
+    use super::tests::{approx, env, muse_glimmer, rtx4080};
+    use super::*;
+    use crate::gguf::TensorInfo;
+    use serde_json::json;
+
+    /// The drafter file's header as `easy-ares model-info` reads it: five
+    /// layers of Q4_K matrices, its convolutions and selector in BF16.
+    pub(crate) fn muse_dflash_layout() -> GgufLayout {
+        let mut layout = GgufLayout::default();
+        for (key, value) in [
+            ("block_count", 5),
+            ("embedding_length", 6656),
+            ("feed_forward_length", 19968),
+            ("attention.head_count", 32),
+            ("attention.head_count_kv", 8),
+            ("attention.key_length", 128),
+            ("attention.value_length", 128),
+            ("attention.sliding_window", 2048),
+            ("block_size", 16),
+            ("conv_kernel_size", 2),
+            ("conv_group_size", 16),
+            ("selector_rank", 256),
+            ("selector_top_k", 16),
+        ] {
+            layout
+                .metadata
+                .insert(format!("dflash.{key}"), json!(value));
+        }
+        layout
+            .metadata
+            .insert("general.architecture".into(), json!("dflash"));
+        layout
+            .int_arrays
+            .insert("dflash.target_layers".into(), vec![1, 12, 23, 34, 45]);
+        let tensor = |name: String, dims: &[u64], kind: u32| {
+            let (values, bytes) = ggml_block(kind).unwrap();
+            TensorInfo {
+                bytes: dims.iter().product::<u64>() / values * bytes,
+                name,
+                dims: dims.to_vec(),
+                kind,
+            }
+        };
+        let (f32, q4_k, bf16) = (0, 12, 30);
+        for layer in 0..5 {
+            for (name, dims, kind) in [
+                ("attn_conv_base", &[6656, 2, 2][..], f32),
+                ("attn_conv_proj.weight", &[6656, 1664], bf16),
+                ("attn_k.weight", &[6656, 1024], q4_k),
+                ("attn_k_norm.weight", &[128], f32),
+                ("attn_norm.weight", &[6656], f32),
+                ("attn_output.weight", &[4096, 6656], q4_k),
+                ("attn_q.weight", &[6656, 4096], q4_k),
+                ("attn_q_norm.weight", &[128], f32),
+                ("attn_v.weight", &[6656, 1024], q4_k),
+                ("ffn_conv_base", &[6656, 2, 2], f32),
+                ("ffn_conv_proj.weight", &[6656, 1664], bf16),
+                ("ffn_down.weight", &[19968, 6656], q4_k),
+                ("ffn_gate.weight", &[6656, 19968], q4_k),
+                ("ffn_norm.weight", &[6656], f32),
+                ("ffn_up.weight", &[6656, 19968], q4_k),
+            ] {
+                layout
+                    .tensors
+                    .push(tensor(format!("blk.{layer}.{name}"), dims, kind));
+            }
+        }
+        for (name, dims, kind) in [
+            ("enc.output_norm.weight", &[6656][..], f32),
+            ("fc.weight", &[33280, 6656], q4_k),
+            ("output_norm.weight", &[6656], f32),
+            ("selector_hidden.weight", &[6656, 256], bf16),
+            ("selector_predecessor.weight", &[256, 202_048], bf16),
+            ("selector_successor.weight", &[256, 202_048], bf16),
+        ] {
+            layout.tensors.push(tensor(name.into(), dims, kind));
+        }
+        layout
+    }
+
+    fn muse_dflash() -> DflashShape {
+        DflashShape::from_layout(&muse_dflash_layout()).unwrap()
+    }
+
+    /// One request, Ares' default step and windows, the model's vocabulary.
+    const SETUP: DflashSetup = DflashSetup {
+        slots: 1,
+        max_rows: 512,
+        window_rows: 8,
+        head_rows: 202_048,
+    };
+
+    #[test]
+    fn the_forms_ares_writes_of_a_dflash_drafter_have_their_real_sizes() {
+        let shape = muse_dflash();
+        assert_eq!((shape.layers, shape.width, shape.taps), (5, 6656, 5));
+        // 1.74 GiB as the file holds it.
+        approx(shape.as_is, 1784.2);
+        // The tensors of the files Ares wrote in its models folder
+        // (`…-q4.gguf`, `…-q2.gguf`), to the byte.
+        assert_eq!(shape.q4, 1_560_534_016);
+        assert_eq!(shape.q2, 910_890_496);
+        assert_eq!(shape.fallbacks(), [DraftForm::Q4, DraftForm::Q2]);
+        // Ares' ledger: "dflash drafter: weights 868.7 MiB; dflash drafter:
+        // keys and values of the last window 40.3 MiB; dflash drafter:
+        // scratch 145.5 MiB; dflash drafter: step records 421.2 KiB".
+        let q2 = shape.bytes(DraftForm::Q2, SETUP);
+        approx(q2.weights, 868.7);
+        approx(q2.ring, 40.3);
+        approx(q2.scratch, 145.5);
+        assert!((q2.records as f64 / 1024.0 - 421.2).abs() < 0.1);
+        // Ares said the model takes 14.21 GiB with the drafter as it is: the
+        // plan without it and with the drafter's plan apart.
+        let plan = |form| {
+            (shape.bytes(form, SETUP).total() + shape.plan_extra(form, SETUP)) as f64 / GIB as f64
+        };
+        assert!((14.21 - plan(DraftForm::AsIs) - 12.24).abs() < 0.01);
+        // A second request adds its ring and its share of the scratch.
+        let two = DflashSetup {
+            slots: 2,
+            window_rows: 16,
+            ..SETUP
+        };
+        assert!(shape.bytes(DraftForm::Q2, two).ring == 2 * q2.ring);
+        assert!(shape.bytes(DraftForm::Q2, two).scratch > q2.scratch);
+        // A form not a tenth smaller than the one before is not written.
+        let mut q4_already = muse_dflash_layout();
+        for tensor in &mut q4_already.tensors {
+            if tensor.kind == 30 {
+                tensor.kind = 12;
+            }
+        }
+        let shape = DflashShape::from_layout(&q4_already).unwrap();
+        assert_eq!(shape.q4, 0);
+        assert_eq!(shape.fallbacks(), [DraftForm::Q2]);
+    }
+
+    /// The model file (with no data) and the drafter beside it, whose facts
+    /// are those of the real drafter file.
+    fn model_and_drafter(dir: &Path) -> (PathBuf, BTreeMap<String, Value>) {
+        let model = dir.join("Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf");
+        std::fs::write(&model, b"GGUF").unwrap();
+        let drafter = dir.join("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf");
+        std::fs::write(&drafter, b"GGUF").unwrap();
+        remember_facts(&drafter, ModelFacts::from_layout(&muse_dflash_layout()));
+        let options = BTreeMap::from([
+            ("kv".to_owned(), json!("q8")),
+            ("parallel".to_owned(), json!(1)),
+            ("drafters".to_owned(), json!([drafter.to_string_lossy()])),
+        ]);
+        (model, options)
+    }
+
+    fn opened(model: &Path) -> String {
+        format!(
+            r#"{{"fields":{{"message":"opened the model file","path":"{}"}}}}"#,
+            model.display()
+        )
+    }
+
+    /// Muse Glimmer's load without a drafter (as in
+    /// `a_measured_load_gives_the_context_ares_chooses`).
+    fn load_without_drafter(model: &Path) -> MeasuredLoad {
+        let opened = opened(model);
+        let lines = [
+            opened.as_str(),
+            r#"{"fields":{"message":"device 0: NVIDIA GeForce RTX 4080 on CUDA, Ada (8.9, RTX 40), 13.93 GiB of 15.62 GiB free, memory interface 256 bit at 11201 MHz; a cap of 14.80 GiB (--vram), of which the engine holds 238.0 MiB there already: a plan may take 13.93 GiB"}}"#,
+            r#"{"fields":{"message":"plan: context of 219136 tokens for all sequences together, 1713 pages; a request holds at most 219136 tokens; 1 sequence at once (as asked)"}}"#,
+            r#"{"fields":{"message":"plan: K in q8, V in q8; no model drafter (the file has no MTP block): no speculation"}}"#,
+            r#"{"fields":{"message":"estimate, device 0: weights 11.71 GiB, step scratch and small buffers 474.6 MiB, recurrent state 54.4 MiB per sequence, K and V 6.7 MiB per 1000 tokens; with this plan 13.68 GiB of the 13.93 GiB a plan may take"}}"#,
+            r#"{"fields":{"message":"device 0 (NVIDIA GeForce RTX 4080): weights 11.72 GiB in 1.5 s, recurrent state 54.4 MiB (54.4 MiB per sequence), K and V 1.44 GiB (6.7 MiB per 1000 tokens), step scratch 242.5 MiB, everything else 46.9 MiB; taken 13.50 GiB, free 436.4 MiB"}}"#,
+        ];
+        let mut recorder = LoadRecorder::default();
+        lines
+            .iter()
+            .find_map(|line| recorder.observe(line))
+            .unwrap()
+    }
+
+    /// The load with the drafter in Q2. The figures are Ares' (weights
+    /// 11.72 GiB, taken 13.48 GiB, 13.66 GiB planned of the 13.91 GiB a plan
+    /// may take, 53,248 tokens, the drafter's reservations); the lines are
+    /// laid out as Ares b1d142c5 writes them.
+    fn drafter_lines(model: &Path) -> Vec<String> {
+        vec![
+            opened(model),
+            r#"{"fields":{"message":"device 0: NVIDIA GeForce RTX 4080 on CUDA, Ada (8.9, RTX 40), 13.91 GiB of 15.62 GiB free, memory interface 256 bit at 11201 MHz; a cap of 14.80 GiB (--vram), of which the engine holds 238.0 MiB there already: a plan may take 13.91 GiB"}}"#.into(),
+            r#"{"fields":{"message":"plan: context of 53248 tokens for all sequences together, 417 pages; a request holds at most 53248 tokens; 1 sequence at once (as asked)"}}"#.into(),
+            r#"{"fields":{"message":"plan: K in q8, V in q8; drafts from the DFlash drafter on device 0 (the 202048 tokens whose head rows are there) and from earlier text, windows of up to 8 rows; whose drafts and how many are chosen for every step from the price of a step, measured at load, and the acceptance, measured while running"}}"#.into(),
+            r#"{"fields":{"message":"estimate, device 0: weights 11.71 GiB, step scratch and small buffers 1.53 GiB, recurrent state 54.4 MiB per sequence, K and V 6.7 MiB per 1000 tokens; with this plan 13.66 GiB of the 13.91 GiB a plan may take"}}"#.into(),
+            r#"{"fields":{"message":"device 0 (NVIDIA GeForce RTX 4080): weights 11.72 GiB in 1.6 s, recurrent state 54.4 MiB (54.4 MiB per sequence), K and V 356.6 MiB (6.7 MiB per 1000 tokens), exact K/V entries 0 B, step scratch 249.3 MiB, inputs kept for draft windows 0 B, MTP block buffers 0 B, everything else 1.12 GiB; taken 13.48 GiB, free 444.2 MiB"}}"#.into(),
+            r#"{"fields":{"message":"device 0: the ledger holds 13.39 GiB in 32 reservations: weights 11.72 GiB; recurrent state 54.4 MiB; K and V 356.6 MiB; step scratch 249.3 MiB; dflash drafter: weights 868.7 MiB; dflash drafter: keys and values of the last window 40.3 MiB; dflash drafter: scratch 145.5 MiB; dflash drafter: step records 421.2 KiB; 92.2 MiB of what the device took are in no reservation (the sampler's buffers, allocation granularity)"}}"#.into(),
+            r#"{"fields":{"message":"device 0: the model without K and V took 13.13 GiB (estimated 13.30 GiB); a plan may take 0 B more beyond the 256.0 MiB left unreserved, room for about 0 more tokens of context"}}"#.into(),
+        ]
+    }
+
+    #[test]
+    fn the_recorder_keeps_the_dflash_drafters_reservations() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, _) = model_and_drafter(dir.path());
+        let mut recorder = LoadRecorder::default();
+        let lines = drafter_lines(&model);
+        let mut got = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            if let Some(load) = recorder.observe(line) {
+                got.push((at, load));
+            }
+        }
+        // Once, at the ledger's line after the device's account.
+        assert_eq!(got.len(), 1);
+        let (at, load) = got.pop().unwrap();
+        assert_eq!(at, 6);
+        assert!(load.dflash);
+        assert_eq!(load.mtp, Some(false));
+        assert_eq!((load.draft_rows, load.window), (Some(202_048), Some(8)));
+        assert_eq!(load.weights, Some(12_584_254_177));
+        assert_eq!(load.taken, Some(14_474_039_787));
+        assert_eq!(load.planned, Some(14_667_313_315));
+        let ledger = load.dflash_ledger.unwrap();
+        approx(ledger.weights, 868.7);
+        approx(ledger.ring, 40.3);
+        approx(ledger.scratch, 145.5);
+        assert_eq!(ledger.records, (421.2 * 1024.0) as u64);
+
+        // Without the ledger's line the load is still kept, at the next line.
+        let mut recorder = LoadRecorder::default();
+        let mut skipped = lines.clone();
+        skipped.remove(6);
+        let load = skipped
+            .iter()
+            .find_map(|line| recorder.observe(line))
+            .unwrap();
+        assert!(load.dflash && load.dflash_ledger.is_none());
+        // It calibrates nothing: the drafter would pass for step buffers.
+        assert!(calibrate(&muse_glimmer(), &load, None).is_none());
+    }
+
+    /// The card as Ares found it at the load with the drafter: a plan may
+    /// take 13.91 GiB (60 MiB less than the load without one).
+    fn card() -> GpuReading {
+        GpuReading {
+            used: 1514 * MIB,
+            ..rtx4080(0, 0)
+        }
+    }
+
+    fn drafter_segment(e: &Estimate) -> &Segment {
+        let vram = e.vram.as_ref().unwrap();
+        vram.segments.iter().find(|s| s.key == "drafter").unwrap()
+    }
+
+    #[test]
+    fn a_drafter_that_fits_only_in_q2_is_counted_in_q2() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, options) = model_and_drafter(dir.path());
+        let mut machine = env(vec![card()], Some("14.8G"));
+        machine.measured = Some(load_without_drafter(&model));
+        let (plan, _) = vram_budget(&machine).unwrap();
+        approx(plan, 13.91 * 1024.0 - 256.0);
+        let e = estimate_facts(&model, &muse_glimmer(), &options, None, &machine);
+        assert_eq!(e.source, "measured");
+        // It loads, with the drafter in Q2 and a note on why.
+        assert_ne!(e.status, "over", "{}", e.headline);
+        let drafter = drafter_segment(&e);
+        assert!(drafter.detail.contains("in Q2"), "{}", drafter.detail);
+        // Its ledger: 868.7 + 40.3 + 145.5 MiB + 421.2 KiB.
+        approx(drafter.bytes, 1054.9);
+        assert!(
+            e.notes
+                .iter()
+                .any(|n| n.contains("does not fit") && n.contains("in Q2")),
+            "{:?}",
+            e.notes
+        );
+        // Ares chose 53,248 tokens, its plan filling the room to the byte
+        // (13.66 of 13.91 GiB): the log's two decimals leave the estimate a
+        // step of 1,024 tokens below (52,224).
+        let context = e.context.unwrap();
+        assert!(context.chosen_by_ares);
+        let off = context.used as f64 / 53_248.0 - 1.0;
+        assert!(off.abs() < 0.02, "{} tokens", context.used);
+    }
+
+    #[test]
+    fn a_load_with_the_drafter_calibrates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, options) = model_and_drafter(dir.path());
+        let mut recorder = LoadRecorder::default();
+        let load = drafter_lines(&model)
+            .iter()
+            .find_map(|line| recorder.observe(line))
+            .unwrap();
+        let facts = muse_glimmer();
+        let shape = muse_dflash();
+        let c = calibrate(&facts, &load, Some(&shape)).unwrap();
+        // The ledger is the formula's, to the rounding of the log.
+        assert!(c.drafter.abs() < 0.2 * MIB as f64, "{}", c.drafter);
+        // The model's step buffers keep none of the drafter.
+        let without = calibrate(&facts, &load_without_drafter(&model), None).unwrap();
+        assert!(
+            (c.buffers - without.buffers).abs() < 64.0 * MIB as f64,
+            "{} against {}",
+            c.buffers / MIB as f64,
+            without.buffers / MIB as f64
+        );
+        // The plan's margin is the model's: Ares' plan for the drafter apart.
+        let margin = c.margin.unwrap() / MIB as f64;
+        assert!((margin - 184.0).abs() < 32.0, "{margin} MiB");
+
+        let mut machine = env(vec![card()], Some("14.8G"));
+        machine.measured = Some(load);
+        let e = estimate_facts(&model, &facts, &options, None, &machine);
+        assert_eq!(e.source, "measured");
+        assert!(drafter_segment(&e).detail.contains("in Q2"));
+        let used = e.context.unwrap().used;
+        assert!((used as f64 / 53_248.0 - 1.0).abs() < 0.02, "{used} tokens");
+        // Without the drafter, the same calibration gives the context of
+        // the load without one.
+        let mut plain = options.clone();
+        plain.remove("drafters");
+        let reading = GpuReading {
+            used: 1453 * MIB,
+            ..rtx4080(0, 0)
+        };
+        let mut machine = env(vec![reading], Some("14.8G"));
+        machine.measured = Some(recorder_load(&model));
+        let e = estimate_facts(&model, &facts, &plain, None, &machine);
+        assert!(
+            e.vram
+                .as_ref()
+                .unwrap()
+                .segments
+                .iter()
+                .all(|s| s.key != "drafter")
+        );
+        let used = e.context.unwrap().used;
+        assert!(
+            (used as f64 / 225_280.0 - 1.0).abs() < 0.02,
+            "{used} tokens"
+        );
+    }
+
+    fn recorder_load(model: &Path) -> MeasuredLoad {
+        let mut recorder = LoadRecorder::default();
+        drafter_lines(model)
+            .iter()
+            .find_map(|line| recorder.observe(line))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_drafter_ares_has_room_for_is_counted_as_it_is_and_one_it_has_none_for_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, options) = model_and_drafter(dir.path());
+        // A 24 GB card: room for the drafter as it is, and no note.
+        let big = GpuReading {
+            total: 24_564 * MIB,
+            ..rtx4080(0, 0)
+        };
+        let mut machine = env(vec![big], None);
+        machine.measured = Some(load_without_drafter(&model));
+        let e = estimate_facts(&model, &muse_glimmer(), &options, None, &machine);
+        assert!(drafter_segment(&e).detail.contains("as it is"));
+        approx(drafter_segment(&e).bytes, 1784.2 + 40.3 + 145.5 + 0.4);
+        assert!(
+            !e.notes.iter().any(|n| n.contains("DFlash")),
+            "{:?}",
+            e.notes
+        );
+
+        // A cap that leaves no room for any form: the model alone.
+        let mut machine = env(vec![card()], Some("12.9G"));
+        machine.measured = Some(load_without_drafter(&model));
+        let e = estimate_facts(&model, &muse_glimmer(), &options, None, &machine);
+        assert!(
+            e.vram
+                .as_ref()
+                .unwrap()
+                .segments
+                .iter()
+                .all(|s| s.key != "drafter")
+        );
+        assert!(
+            e.notes.iter().any(|n| n.contains("without it")),
+            "{:?}",
+            e.notes
+        );
+
+        // A named context the drafter in Q2 leaves no room for: Q4 does not
+        // fit either, and nothing of it is loaded.
+        let mut long = options.clone();
+        long.insert("context".into(), json!(131_072));
+        let mut machine = env(vec![card()], Some("14.8G"));
+        machine.measured = Some(load_without_drafter(&model));
+        let e = estimate_facts(&model, &muse_glimmer(), &long, None, &machine);
+        assert!(
+            e.vram
+                .as_ref()
+                .unwrap()
+                .segments
+                .iter()
+                .all(|s| s.key != "drafter")
+        );
+        assert!(
+            e.notes
+                .iter()
+                .any(|n| n.contains("beside the model and its context")),
+            "{:?}",
+            e.notes
+        );
     }
 }
