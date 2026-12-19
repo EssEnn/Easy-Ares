@@ -128,7 +128,7 @@ impl History {
             .filter(|r| r.config_id == config.id)
             .max_by_key(|r| r.revision);
         if let Some(latest) = latest
-            && same_config(&latest.config, config)
+            && latest.config.same_as(config)
         {
             return Ok(None);
         }
@@ -259,17 +259,6 @@ impl History {
     pub fn apply_snapshot(&self, id: u64) -> Option<AppliedSnapshot> {
         self.applies().into_iter().find(|a| a.id == id)
     }
-}
-
-/// The same configuration, timestamps aside.
-fn same_config(a: &Config, b: &Config) -> bool {
-    let strip = |c: &Config| {
-        let mut c = c.clone();
-        c.created_at = 0;
-        c.updated_at = 0;
-        serde_json::to_value(c).unwrap_or_default()
-    };
-    strip(a) == strip(b)
 }
 
 #[cfg(test)]

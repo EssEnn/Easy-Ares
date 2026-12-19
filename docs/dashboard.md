@@ -410,6 +410,32 @@ estimate. How the numbers are worked out is in [memory.md](memory.md).
   it when that build is still kept; your saved configurations
   stay as they are.
 
+### Auto-tune again
+
+**Auto-tune again** (beside Activate, for a saved configuration) tunes it
+anew, for when something changed: a new Ares build, a driver update, other
+programs taking more VRAM. Save your changes first; it measures the saved
+version. A dialog asks for the goal (the one it was last tuned for, else
+Balanced) and says that Ares stops serving while it runs. It runs the same
+search as **Find the best settings** below, with up to 8 loads and one timed
+reply each, and shows each load under the configuration's name, with
+**Stop**.
+
+When it ends:
+
+- If your saved settings are still the best, it says so and nothing changes.
+- Otherwise it shows the best result against yours as saved, and offers:
+  - **Use these settings**: the tuned settings are written into this
+    configuration as a saved draft (History lists it as *auto-tuned
+    settings*). **Undo** puts the previous version back; **Apply &
+    restart** makes Ares use it. Clients keep the same model name.
+  - **Keep as a new configuration**: this configuration stays as it is and
+    a new one, `<id>-tuned`, gets the tuned settings (not a favorite, not
+    applied).
+
+For the Longest context goal, 5 % of a context the search chose is left
+free, so it still loads on a day the desktop takes more VRAM.
+
 ### Test loads and auto-tune
 
 ![A balanced search on the 27B: the saved context did not fit that day, Ares' figure did, and the drafter pays](assets/autotune.jpg)

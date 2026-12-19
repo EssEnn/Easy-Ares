@@ -263,7 +263,9 @@ done (`src/recommend.rs`, `src/history.rs`, `src/tuning.rs`,
 
 - default objective `balanced`
 - tuning may stop Ares; downtime is accepted
-- tuning creates a new config, never overwrites the source
+- tuning never overwrites a config by itself: its result is a new config, or
+  written into the tuned one only when the user presses Use these settings
+  (`POST /tuning/jobs/{id}/use`, a revision Undo reverses)
 - any known config can be a tuning base or a copy source
 - tune only runtime/memory/performance, never sampling/chat behavior
 - never tune or pick the K/V format: q8 or what the user set; fewer bits are

@@ -1054,6 +1054,46 @@ async fn saves_deletes_and_applies_can_be_undone() {
     let (error, applied) = mcp_tool(&mcp, "apply", serde_json::json!({})).await;
     assert!(!error, "{applied}");
     assert_ne!(read(&store.paths.preset), first);
+    assert!(!store.snapshot().pending(), "all applied");
+
+    // An edit is pending; undoing it back to what is applied is not.
+    assert!(
+        put_context(2048)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(store.snapshot().pending(), "the edit is not applied");
+    let undone: serde_json::Value = send(client.post(api("/configs/test-model/undo")))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(undone["options"]["context"], 4096, "{undone}");
+    assert_eq!(undone["pending"], false, "{undone}");
+    assert!(!store.snapshot().pending(), "back to what is applied");
+
+    // A rename needs no apply: Ares never sees the name.
+    let renamed: serde_json::Value = send(client.put(api("/configs/test-model")))
+        .json(&serde_json::json!({
+            "id": "test-model", "name": "Renamed", "model": model, "favorite": true,
+            "options": { "context": 4096 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(renamed["name"], "Renamed", "{renamed}");
+    assert_eq!(renamed["pending"], false, "{renamed}");
+    assert!(!store.snapshot().pending(), "a rename is not pending");
+
     let applies: serde_json::Value = client
         .get(api("/applied/history"))
         .send()
@@ -2098,6 +2138,62 @@ async fn a_search_ranks_and_a_result_becomes_a_new_configuration() {
     let roomy = data.config("test-model-tuned-2").expect("a second one");
     assert_eq!(roomy.options["context"], 14336);
     assert_eq!(roomy.tuned.as_ref().unwrap().context_margin, Some(10.0));
+
+    // "Use these settings": the result written into the configuration the
+    // job tuned, as saved now, as a revision that can be undone. Only the
+    // tuned setting changes; an edit made since the job is kept.
+    let mut renamed = serde_json::to_value(store.snapshot().config("test-model").unwrap()).unwrap();
+    renamed["name"] = "Renamed since".into();
+    let saved = client
+        .put(format!("{base}/_easy/api/v1/configs/test-model"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&renamed)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        saved.status().is_success(),
+        "{}",
+        saved.text().await.unwrap()
+    );
+    let used = post(format!("tuning/jobs/{id}/use"), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(used.status().is_success(), "{}", used.text().await.unwrap());
+    let data = store.snapshot();
+    let in_place = data.config("test-model").unwrap();
+    assert_eq!(in_place.options["context"], 16384);
+    assert_eq!(in_place.options["temperature"], 0.7);
+    assert_eq!(in_place.name, "Renamed since");
+    assert_eq!(
+        in_place.tuned.as_ref().unwrap().base_config_id,
+        "test-model"
+    );
+    assert!(data.config("test-model-tuned-3").is_none(), "no new one");
+    let undone = post("configs/test-model/undo".into(), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(
+        undone.status().is_success(),
+        "{}",
+        undone.text().await.unwrap()
+    );
+    assert_eq!(
+        store.snapshot().config("test-model").unwrap().options["context"],
+        8192
+    );
+    // Only a result that loaded, and only while its configuration exists.
+    let refused = post(
+        format!("tuning/jobs/{id}/use"),
+        serde_json::json!({ "candidate": 2 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.status(), 409);
+    let refused = post("tuning/jobs/nope/use".into(), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 404);
 
     state.supervisor.stop().await.unwrap();
     server.abort();

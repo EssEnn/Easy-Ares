@@ -226,7 +226,7 @@ function shell() {
     <div id="toasts"></div>
   `;
   $('#theme-toggle').addEventListener('click', cycleTheme);
-  $('#refresh').addEventListener('click', () => refreshAll());
+  $('#refresh').addEventListener('click', () => refreshAll({ rescan: true }));
   document.addEventListener('click', (event) => {
     const link = event.target.closest('[data-link]');
     if (link) {
@@ -269,7 +269,9 @@ function clearPageActionsFor(page) {
   }
 }
 
-async function refreshAll() {
+// Reload status. Only the Refresh button rescans the model folders (on the
+// Configurations page): events call this too, and should not scan or toast.
+async function refreshAll({ rescan = false } = {}) {
   try {
     state.bootstrap = await fetch('/_easy/api/v1/bootstrap').then((r) => r.json());
     state.status = await api('/_easy/api/v1/status');
@@ -286,7 +288,7 @@ async function refreshAll() {
     updateSideStatus();
     if (state.page === '/') await loadConfigs().catch(() => {});
     if (state.page === '/' && state.stats) render();
-    if (state.page === '/configs') await rescanModels();
+    if (rescan && state.page === '/configs') await rescanModels();
   } catch (error) {
     toast(error.message, 'error');
   }
@@ -419,6 +421,7 @@ function connectEvents() {
       }
       updateSideStatus();
       renderTuning();
+      renderRetune();
     } else if (event.kind === 'tests') {
       onTestEvent(event.data);
     } else if (event.kind === 'source') {
@@ -1318,12 +1321,14 @@ function configEditorHtml(config) {
           ${state.configIsNew ? '' : `<button id="duplicate-config" class="ghost" title="Copy this configuration under a new id.">Duplicate</button>
           <button id="delete-config" class="ghost danger" title="Delete this configuration. Ares keeps serving it until the next Apply.">Delete</button>
           <button id="favorite-config" class="ghost" title="Favorites are the models clients see in /v1/models. Takes effect at once, without a restart.">${config.favorite ? '★ Unfavorite' : '☆ Favorite'}</button>
-          <button id="activate-config" class="ghost" title="Make this the active model and load it now.">Activate</button>`}
+          <button id="activate-config" class="ghost" title="Make this the active model and load it now.">Activate</button>
+          <button id="retune-config" class="ghost" title="Load the saved configuration on Ares with settings near it, time the replies and offer the best: useful after an Ares update, a driver update or new hardware. Ares stops serving while it runs.">Auto-tune again</button>`}
           <button id="save-config" title="Save your changes. Ares keeps using the applied version until you apply.">Save draft</button>
           <button id="apply-config" class="primary" title="Save, then restart Ares with the saved configurations. Ares is unavailable for a moment.">Apply &amp; restart</button>
         </div>
       </div>
       <div id="config-message"></div>
+      <div id="retune-box"></div>
     </section>
     <div class="editor-layout">
     <div class="editor-main">
@@ -2536,6 +2541,8 @@ function bindConfigsPage() {
   $('#favorite-config')?.addEventListener('click', favoriteConfig);
   $('#activate-config')?.addEventListener('click', activateConfig);
   $('#apply-config')?.addEventListener('click', () => saveConfig(true));
+  $('#retune-config')?.addEventListener('click', retuneConfig);
+  renderRetune();
   $('#preview-config')?.addEventListener('click', previewConfig);
   $$('.reset-option').forEach((button) => {
     button.addEventListener('click', () => {
@@ -2896,7 +2903,7 @@ document.addEventListener('keydown', (event) => {
 
 const ACTION_LABEL = {
   create: 'created', edit: 'saved', saved: 'saved before history began', favorite: 'favorite changed',
-  copy: 'copied', restore: 'restored', 'files moved': 'paths updated after files moved', migrated: 'migrated for a new Ares build', 'kept on build': 'kept on its Ares build', undo: 'undo', recommended: 'recommended settings', reset: 'reset',
+  copy: 'copied', restore: 'restored', 'files moved': 'paths updated after files moved', migrated: 'migrated for a new Ares build', 'kept on build': 'kept on its Ares build', undo: 'undo', recommended: 'recommended settings', reset: 'reset', tuned: 'auto-tuned settings',
 };
 
 function when(at) {
@@ -6167,4 +6174,160 @@ function wizardAresKey() {
 // A step is ticked once passed, and the first only once Ares is built.
 function wizardStepDone(i, index) {
   return i < index && (i > 0 || wizardBuilt());
+}
+
+// ---------------------------------------------------------------------------
+// Auto-tune again: the editor's button. A tuning search of the saved
+// configuration; its result can go into the same configuration ("Use these
+// settings", a saved revision Undo reverses) or become a new one.
+
+// The goal a configuration was last tuned for, from the label it keeps.
+const GOAL_BY_LABEL = { balanced: 'balanced', 'longest context': 'context', fastest: 'speed', 'several users at once': 'throughput' };
+
+// Jobs started from this button in this tab: their results are offered
+// here; older jobs stay in the Test loads card.
+const retune = { jobs: new Set(), dismissed: new Set(), used: new Map() };
+
+function retuneFill(config) {
+  const context = Number(config.options?.context) || 0;
+  return context ? Math.max(0.01, Math.min(0.25, WIZARD_PROMPT_TOKENS / context)) : 0.1;
+}
+
+function retuneConfig() {
+  const config = state.configDraft;
+  if (!config?.id || state.configIsNew) return;
+  if ($('#dirty-note')?.textContent === 'You have unsaved changes.') {
+    toast('Save your changes first: auto-tune measures the saved configuration.', 'error');
+    return;
+  }
+  if (state.tuningJob?.status === 'running') {
+    toast(`A tuning job of "${state.tuningJob.base_config_id}" is running; wait for it or cancel it.`, 'error');
+    return;
+  }
+  const last = GOAL_BY_LABEL[config.tuned?.objective] || 'balanced';
+  const root = $('#modal-root');
+  root.innerHTML = `<div class="modal-backdrop" id="retune-modal">
+    <div class="modal">
+      <h2>Auto-tune "${esc(config.name || config.id)}" again</h2>
+      <p class="small">Easy-Ares loads the saved configuration on Ares up to ${WIZARD_LOADS} times with settings near it and times its replies. Each load takes about a minute. <strong>Ares stops serving while this runs</strong> (clients get "503, try again") and is put back afterwards.</p>
+      ${field('Goal', wizardSelect('retune-goal', last, WIZARD_GOALS, null), config.tuned ? `Last tuned for: ${config.tuned.objective}.` : 'What the best settings are best at.', 'Fastest keeps the context and tries what makes replies quicker. Longest context finds the most context that loads. Balanced weighs writing speed most, then reading speed and context. Several users at once tries 2 and 4 parallel requests.')}
+      <p class="muted small">Nothing changes until you choose what to do with the result. Sampling and the context precision stay as they are.</p>
+      <div class="actions">
+        <button type="button" class="ghost" id="retune-cancel">Cancel</button>
+        <button type="button" class="primary" id="retune-start">Start</button>
+      </div>
+    </div></div>`;
+  $('#retune-cancel').addEventListener('click', () => { root.innerHTML = ''; });
+  $('#retune-start').addEventListener('click', async () => {
+    const objective = $('#retune-goal').value;
+    root.innerHTML = '';
+    try {
+      const { job_id: job } = await api('/_easy/api/v1/tuning/jobs', {
+        method: 'POST',
+        body: {
+          base_config_id: config.id,
+          search: true,
+          objective,
+          max_loads: WIZARD_LOADS,
+          repeats: 1,
+          benchmark: true,
+          fill: retuneFill(config),
+          runs: 'cold_warm',
+          allow_downtime: true,
+        },
+      });
+      retune.jobs.add(job);
+      state.tuningJob = { id: job, status: 'running', stage: 'starting', base_config_id: config.id, objective, search: true, candidates: [] };
+      renderRetune();
+      renderTuning();
+      updateSideStatus();
+    } catch (error) { toast(error.message, 'error'); }
+  });
+}
+
+function retuneMargin(job, winner) {
+  return job.objective === 'context' && winner?.options && 'context' in winner.options ? 5 : 0;
+}
+
+function renderRetune() {
+  const box = $('#retune-box');
+  if (!box) return;
+  const job = state.tuningJob;
+  const id = state.configDraft?.id;
+  const ours = job && job.base_config_id === id && (job.status === 'running' || retune.jobs.has(job.id)) && !retune.dismissed.has(job.id);
+  if (!ours) { box.innerHTML = ''; return; }
+  const candidates = job.candidates || [];
+  const ended = candidates.filter((c) => ['done', 'failed', 'cancelled', 'stopped', 'skipped'].includes(c.status)).length;
+  const goal = Object.fromEntries(WIZARD_GOALS)[job.objective] || job.objective;
+  if (job.status === 'running') {
+    const percent = Math.round(100 * Math.min(1, ended / WIZARD_LOADS));
+    box.innerHTML = `<div class="retune-panel">
+      <div class="wizard-progress-head"><strong>Auto-tuning: ${esc(goal)}</strong><span class="muted small">${esc(job.stage || 'starting')}</span></div>
+      ${progressBar(percent, 'Auto-tune')}
+      <ul class="revisions wizard-candidates">${candidates.map((c) => `<li><span><strong>#${c.n}</strong> ${esc(candidateLabel(c))}</span>
+        <span class="small">${c.status === 'done' ? `<span class="status loaded">loaded</span> ${c.decode_tps ? `${c.decode_tps.toFixed(1)} tok/s` : ''}` : c.status === 'failed' ? '<span class="status failed">did not load</span>' : `<span class="status loading">${esc(c.status)}</span>`}</span></li>`).join('')}</ul>
+      <div class="actions"><span class="muted small">Ares is not serving until this ends.</span><span class="spacer"></span><button type="button" class="small ghost danger" id="retune-stop">Stop</button></div>
+    </div>`;
+    $('#retune-stop').addEventListener('click', cancelTuning);
+    return;
+  }
+  const winner = candidates.find((c) => c.n === job.winner);
+  const baseline = candidates.find((c) => c.n === 1);
+  const used = retune.used.get(job.id);
+  let body;
+  if (!winner) {
+    body = `<p class="error small">${esc(job.error || (job.status === 'cancelled' ? 'Stopped before anything loaded.' : 'None of the settings tried loaded.'))}</p>`;
+  } else if (used) {
+    body = `<p class="small"><strong>Saved.</strong> ${esc(used)} uses the tuned settings as a draft; Ares keeps the applied version until you apply.</p>
+      <div class="actions"><span class="spacer"></span><button type="button" class="small ghost" id="retune-undo">Undo</button><button type="button" class="small primary" id="retune-apply">Apply &amp; restart</button></div>`;
+  } else if (!Object.keys(winner.options || {}).length) {
+    body = `<p class="small"><strong>Your saved settings are still the best</strong> of ${plural(ended, 'load')}${winner.decode_tps ? `: ${winner.decode_tps.toFixed(1)} tok/s` : ''}. Nothing to change.</p>`;
+  } else {
+    const gain = baseline?.decode_tps && winner.decode_tps ? ` (yours as saved: ${baseline.decode_tps.toFixed(1)} tok/s${baseline.status !== 'done' ? ', did not load' : ''})` : baseline && baseline.status !== 'done' ? ' (yours as saved did not load)' : '';
+    body = `<p class="small"><strong>Best:</strong> #${winner.n}, ${esc(candidateLabel(winner))}${winner.decode_tps ? `, ${winner.decode_tps.toFixed(1)} tok/s` : ''}${esc(gain)}.</p>
+      ${job.verdict ? `<p class="muted small">${esc(job.verdict)}</p>` : ''}
+      ${retuneMargin(job, winner) ? '<p class="muted small">5 % of the context is left free, so it still loads on a day the desktop takes more VRAM.</p>' : ''}
+      <div class="actions"><span class="spacer"></span>
+        <button type="button" class="small" id="retune-new" title="Keep this configuration as it is and make a new one with the tuned settings.">Keep as a new configuration</button>
+        <button type="button" class="small primary" id="retune-use" title="Write the tuned settings into this configuration as a saved draft; Undo puts the previous one back.">Use these settings</button>
+      </div>`;
+  }
+  box.innerHTML = `<div class="retune-panel">
+    <div class="wizard-progress-head"><strong>Auto-tune ${esc(job.status === 'done' ? 'finished' : job.status)}: ${esc(goal)}</strong>
+      <button type="button" class="small ghost" id="retune-dismiss" aria-label="Close">Close</button></div>
+    ${body}
+  </div>`;
+  $('#retune-dismiss').addEventListener('click', () => { retune.dismissed.add(job.id); renderRetune(); });
+  $('#retune-use')?.addEventListener('click', () => useRetune(job, winner));
+  $('#retune-new')?.addEventListener('click', () => keepRetune(job, winner));
+  $('#retune-undo')?.addEventListener('click', async () => {
+    await undoLastSave(job.base_config_id);
+    retune.used.delete(job.id);
+    renderRetune();
+  });
+  $('#retune-apply')?.addEventListener('click', () => { retune.dismissed.add(job.id); renderRetune(); applyConfig(job.base_config_id); });
+}
+
+async function useRetune(job, winner) {
+  try {
+    const updated = await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(job.id)}/use`, {
+      method: 'POST',
+      body: { candidate: winner.n, context_margin: retuneMargin(job, winner) },
+    });
+    retune.used.set(job.id, updated.name || updated.id);
+    await afterConfigChange(updated, 'Tuned settings saved. Apply & restart makes Ares use them.');
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+async function keepRetune(job, winner) {
+  try {
+    const config = await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(job.id)}/configs`, {
+      method: 'POST',
+      body: { candidate: winner.n, context_margin: retuneMargin(job, winner) },
+    });
+    retune.dismissed.add(job.id);
+    toast(`Made "${config.id}" with the tuned settings. It is not a favorite or applied yet.`, 'success');
+    await loadConfigs();
+    renderConfigs();
+  } catch (error) { toast(error.message, 'error'); }
 }

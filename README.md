@@ -190,6 +190,11 @@ settings** (or run `easy-ares tune <configuration> --goal speed` in a terminal).
 speed, and offers the best as a new configuration. Your configuration is not
 changed. Ares is put back afterwards.
 
+To tune a configuration again later (after an Ares or driver update, say),
+press **Auto-tune again** at the top of it. When the run finds better
+settings you choose: **Use these settings** updates the configuration (Undo
+puts it back), or **Keep as a new configuration**.
+
 ### 9. Optional: measure and compare
 
 Open **Tests**, tick the configurations to compare and the tests you need

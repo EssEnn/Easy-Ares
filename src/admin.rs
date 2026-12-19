@@ -87,6 +87,7 @@ pub fn router() -> Router<AppState> {
         .route("/tuning/jobs/{id}", get(get_tuning_job))
         .route("/tuning/jobs/{id}/cancel", post(cancel_tuning_job))
         .route("/tuning/jobs/{id}/configs", post(create_tuned_config))
+        .route("/tuning/jobs/{id}/use", post(use_tuned_settings))
         .route("/tests", get(list_test_runs).post(start_test_run))
         .route("/tests/compare", get(compare_test_runs))
         .route(
@@ -531,6 +532,7 @@ async fn update_config(
     {
         return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));
     }
+    config.updated_at = data.saved_at(&config);
     match state.store.update(|data| {
         if let Some(slot) = data.configs.iter_mut().find(|c| c.id == id) {
             *slot = config.clone();
@@ -668,7 +670,7 @@ async fn migrate_config(
     if state.history.revisions(&id).is_empty() {
         remember(&state, "saved", &existing);
     }
-    config.updated_at = now_secs();
+    config.updated_at = data.saved_at(&config);
     let saved = state.store.update(|data| {
         if let Some(slot) = data.configs.iter_mut().find(|c| c.id == id) {
             *slot = config.clone();
@@ -2049,7 +2051,7 @@ fn put_config(state: &AppState, mut config: Config, action: &str) -> Response {
     if let Err(error) = config.validate(&data, false) {
         return json_error(StatusCode::BAD_REQUEST, &error.to_string());
     }
-    config.updated_at = now_secs();
+    config.updated_at = data.saved_at(&config);
     let saved = config.clone();
     match state.store.update(|data| {
         match data.configs.iter_mut().find(|c| c.id == saved.id) {
@@ -2587,16 +2589,21 @@ fn keep_on_build(state: &AppState, ids: &[String], build: &str) -> anyhow::Resul
     }
     state.store.update(|data| {
         for config in &kept {
-            if let Some(slot) = data.configs.iter_mut().find(|c| c.id == config.id) {
-                slot.ares_build = config.ares_build.clone();
-                slot.updated_at = config.updated_at;
-            }
             // The applied copy runs on the same build, or the preset would
             // differ from what was applied.
             if let Some(applied) = data.applied.as_mut()
                 && let Some(slot) = applied.configs.iter_mut().find(|c| c.id == config.id)
             {
                 slot.ares_build = config.ares_build.clone();
+            }
+            let Some(mut saved) = data.config(&config.id).cloned() else {
+                continue;
+            };
+            saved.ares_build = config.ares_build.clone();
+            let at = data.saved_at(&saved);
+            if let Some(slot) = data.configs.iter_mut().find(|c| c.id == config.id) {
+                slot.ares_build = config.ares_build.clone();
+                slot.updated_at = at;
             }
         }
         Ok(())
@@ -3086,6 +3093,143 @@ struct TunedConfigRequest {
     context_margin: Option<f64>,
 }
 
+/// A finished job's candidate that loaded: the one asked for, else the
+/// job's winner.
+#[allow(clippy::result_large_err)]
+fn tuning_result(
+    state: &AppState,
+    job_id: &str,
+    candidate: Option<usize>,
+) -> Result<(crate::tuning::Job, usize, crate::tuning::Candidate), Response> {
+    let Some(job) = state.tuning.job(job_id) else {
+        return Err(json_error(StatusCode::NOT_FOUND, "tuning job not found"));
+    };
+    if job.status == "running" {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            "the tuning job is still running; wait for its result",
+        ));
+    }
+    let Some(n) = candidate.or(job.winner) else {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            "nothing in this job loaded, so there is no result to use",
+        ));
+    };
+    let Some(candidate) = job.candidates.iter().find(|c| c.n == n).cloned() else {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            &format!("candidate {n} is not in this job"),
+        ));
+    };
+    if candidate.status != "done" {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            &format!("candidate {n} did not load; only a result that loaded can be used"),
+        ));
+    }
+    Ok((job, n, candidate))
+}
+
+/// A configuration with a tuning result, what changed and the margin kept.
+type Tuned = (
+    Config,
+    std::collections::BTreeMap<String, Value>,
+    Option<f64>,
+);
+
+/// `config` with a candidate's runtime settings, and `margin` per cent of
+/// its context left free; with what changed against `config` and the margin
+/// kept. Nothing else of `config` changes.
+#[allow(clippy::result_large_err)]
+fn with_tuned_settings(
+    mut config: Config,
+    candidate: &crate::tuning::Candidate,
+    margin: Option<f64>,
+) -> Result<Tuned, Response> {
+    for (key, value) in &candidate.options {
+        if value.is_null() {
+            config.options.remove(key);
+        } else {
+            config.options.insert(key.clone(), value.clone());
+        }
+    }
+    let mut changed = candidate.options.clone();
+    let margin = margin.filter(|m| *m > 0.0);
+    if let Some(margin) = margin {
+        if margin > 50.0 {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "context_margin is 0 to 50 per cent",
+            ));
+        }
+        let context = config
+            .options
+            .get("context")
+            .and_then(Value::as_u64)
+            .or_else(|| candidate.measured.as_ref().and_then(|m| m.context));
+        let Some(context) = context else {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "this result has no known context to leave a margin from",
+            ));
+        };
+        let kept = crate::store::context_with_margin(context, margin);
+        config.options.insert("context".into(), json!(kept));
+        changed.insert("context".into(), json!(kept));
+    }
+    Ok((config, changed, margin))
+}
+
+#[derive(Deserialize, Default)]
+struct UseTunedRequest {
+    /// The candidate to use; the job's winner when left out.
+    #[serde(default)]
+    candidate: Option<usize>,
+    /// Per cent of the context to leave free (0 to 50).
+    #[serde(default)]
+    context_margin: Option<f64>,
+}
+
+/// "Use these settings": a tuning result written into the configuration the
+/// job tuned, as it is saved now, as a revision the history can undo. Only
+/// the candidate's runtime settings change; the user asks for this, tuning
+/// never does it by itself. Not applied: Apply & restart does that.
+async fn use_tuned_settings(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+    Json(request): Json<UseTunedRequest>,
+) -> Response {
+    let (job, n, candidate) = match tuning_result(&state, &job_id, request.candidate) {
+        Ok(result) => result,
+        Err(response) => return response,
+    };
+    let Some(current) = state.store.snapshot().config(&job.base_config_id).cloned() else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            &format!(
+                "configuration '{}' was deleted; keep the result as a new configuration instead",
+                job.base_config_id
+            ),
+        );
+    };
+    let (mut config, changed, margin) =
+        match with_tuned_settings(current, &candidate, request.context_margin) {
+            Ok(result) => result,
+            Err(response) => return response,
+        };
+    config.tuned = Some(crate::store::TunedFrom {
+        job: job.id.clone(),
+        candidate: n,
+        base_config_id: job.base_config_id.clone(),
+        objective: job.objective.label().into(),
+        at: now_secs(),
+        changed,
+        context_margin: margin,
+    });
+    put_config(&state, config, "tuned")
+}
+
 /// A new configuration from a tuning result: the job's base as it was, with
 /// only the candidate's runtime settings changed. Sampling, chat and every
 /// other setting stay the base's. Never a favorite, never applied; the base
@@ -3095,29 +3239,10 @@ async fn create_tuned_config(
     Path(job_id): Path<String>,
     Json(request): Json<TunedConfigRequest>,
 ) -> Response {
-    let Some(job) = state.tuning.job(&job_id) else {
-        return json_error(StatusCode::NOT_FOUND, "tuning job not found");
+    let (job, n, candidate) = match tuning_result(&state, &job_id, request.candidate) {
+        Ok(result) => result,
+        Err(response) => return response,
     };
-    let Some(n) = request.candidate.or(job.winner) else {
-        return json_error(
-            StatusCode::CONFLICT,
-            "nothing in this job loaded, so there is no result to make a configuration from",
-        );
-    };
-    let Some(candidate) = job.candidates.iter().find(|c| c.n == n) else {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            &format!("candidate {n} is not in this job"),
-        );
-    };
-    if candidate.status != "done" {
-        return json_error(
-            StatusCode::CONFLICT,
-            &format!(
-                "candidate {n} did not load; only a result that loaded can become a configuration"
-            ),
-        );
-    }
     let data = state.store.snapshot();
     let Some(base) = job
         .base
@@ -3153,38 +3278,11 @@ async fn create_tuned_config(
             &format!("a configuration '{id}' exists already"),
         );
     }
-    let mut config = base.clone();
-    for (key, value) in &candidate.options {
-        if value.is_null() {
-            config.options.remove(key);
-        } else {
-            config.options.insert(key.clone(), value.clone());
-        }
-    }
-    let mut changed = candidate.options.clone();
-    let margin = request.context_margin.filter(|m| *m > 0.0);
-    if let Some(margin) = margin {
-        if margin > 50.0 {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "context_margin is 0 to 50 per cent",
-            );
-        }
-        let context = config
-            .options
-            .get("context")
-            .and_then(Value::as_u64)
-            .or_else(|| candidate.measured.as_ref().and_then(|m| m.context));
-        let Some(context) = context else {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "this result has no known context to leave a margin from",
-            );
+    let (mut config, changed, margin) =
+        match with_tuned_settings(base.clone(), &candidate, request.context_margin) {
+            Ok(result) => result,
+            Err(response) => return response,
         };
-        let kept = crate::store::context_with_margin(context, margin);
-        config.options.insert("context".into(), json!(kept));
-        changed.insert("context".into(), json!(kept));
-    }
     config.id = id.clone();
     config.name = request
         .name

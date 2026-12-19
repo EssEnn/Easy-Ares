@@ -543,6 +543,34 @@ pub fn parse_listen(value: &str) -> Result<std::net::SocketAddr> {
 }
 
 impl Config {
+    /// The same configuration as `other`, timestamps aside.
+    pub fn same_as(&self, other: &Config) -> bool {
+        let strip = |c: &Config| {
+            let mut c = c.clone();
+            c.created_at = 0;
+            c.updated_at = 0;
+            serde_json::to_value(c).unwrap_or_default()
+        };
+        strip(self) == strip(other)
+    }
+
+    /// The same for Ares as `other`: only what the dashboard alone shows may
+    /// differ (name, favorite, the recommendation and tuning records,
+    /// timestamps). Ares never sees these, so they need no apply.
+    pub fn same_for_ares(&self, other: &Config) -> bool {
+        let strip = |c: &Config| {
+            let mut c = c.clone();
+            c.name.clear();
+            c.favorite = false;
+            c.recommended = None;
+            c.tuned = None;
+            c.created_at = 0;
+            c.updated_at = 0;
+            serde_json::to_value(c).unwrap_or_default()
+        };
+        strip(self) == strip(other)
+    }
+
     /// The build this configuration runs on, where `follow` is the build
     /// chosen in Settings (none before the first build is stored).
     pub fn build_on(&self, follow: Option<&str>) -> Option<String> {
@@ -778,6 +806,18 @@ impl FileData {
             .is_some_and(|a| a.configs.iter().any(|c| c.id == id))
     }
 
+    /// The time to save `config` with. Pending compares save times, so a save
+    /// that is the same for Ares as what was applied (a rename, an undo, an
+    /// edit typed back) takes the applied copy's time; any other save takes
+    /// the time now.
+    pub fn saved_at(&self, config: &Config) -> u64 {
+        self.applied
+            .as_ref()
+            .and_then(|a| a.configs.iter().find(|c| c.id == config.id))
+            .filter(|applied| applied.same_for_ares(config))
+            .map_or_else(now_secs, |applied| applied.updated_at)
+    }
+
     pub fn pending(&self) -> bool {
         match &self.applied {
             None => !self.configs.is_empty(),
@@ -1001,6 +1041,54 @@ mod tests {
         let reopened = Store::open(paths).unwrap();
         assert_eq!(reopened.snapshot().configs.len(), 1);
         assert!(reopened.snapshot().configs[0].favorite);
+    }
+
+    #[test]
+    fn a_save_back_to_the_applied_version_is_not_pending() {
+        let applied = Config {
+            id: "test".into(),
+            options: BTreeMap::from([("context".into(), 8192.into())]),
+            created_at: 1,
+            updated_at: 5,
+            ..Config::default()
+        };
+        let mut data = FileData {
+            configs: vec![applied.clone()],
+            applied: Some(Applied {
+                at: 5,
+                preset_hash: String::new(),
+                configs: vec![applied.clone()],
+            }),
+            ..FileData::default()
+        };
+        assert!(!data.pending());
+
+        // The same settings saved again keep the applied time.
+        let mut same = applied.clone();
+        same.updated_at = 99;
+        assert_eq!(data.saved_at(&same), 5);
+
+        // So does a change Ares never sees: name, favorite, tuning record.
+        let mut renamed = applied.clone();
+        renamed.name = "Renamed".into();
+        renamed.favorite = true;
+        renamed.tuned = Some(TunedFrom::default());
+        assert_eq!(data.saved_at(&renamed), 5);
+        assert!(!renamed.same_as(&applied), "history still keeps the rename");
+
+        // Any change Ares sees takes the time now and is pending.
+        let mut edited = applied.clone();
+        edited.options.insert("context".into(), 4096.into());
+        let at = data.saved_at(&edited);
+        assert!(at > 5);
+        edited.updated_at = at;
+        data.configs = vec![edited];
+        assert!(data.pending());
+
+        // A configuration that was never applied takes the time now.
+        let mut other = applied;
+        other.id = "other".into();
+        assert!(data.saved_at(&other) > 5);
     }
 }
 
