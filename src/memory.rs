@@ -89,6 +89,12 @@ pub struct ModelFacts {
     pub value_length: u64,
     pub recurrent_layers: u64,
     pub recurrent_bytes_per_layer: u64,
+    /// Muse Glimmer's sliding-window attention layers and their window in
+    /// cells. Under K/V formats without a tile mean (f16, q8) they keep a
+    /// per-sequence ring of the window instead of full-context pages (Ares
+    /// `Shape::ring_layer`).
+    pub sliding_layers: u64,
+    pub sliding_window: u64,
 }
 
 impl ModelFacts {
@@ -112,12 +118,22 @@ impl ModelFacts {
             experts_used: get("expert_used_count"),
             embedding_length: get("embedding_length"),
             indexer_key_length: get("attention.indexer.key_length"),
+            sliding_window: get("attention.sliding_window"),
             ..Default::default()
         };
         if facts.key_length == 0 {
             let heads = get("attention.head_count").max(1);
             facts.key_length = get("embedding_length") / heads;
             facts.value_length = facts.key_length;
+        }
+        if facts.sliding_window > 0 {
+            let pattern = layout.architecture().and_then(|arch| {
+                layout
+                    .int_arrays
+                    .get(&format!("{arch}.attention.sliding_window_pattern"))
+            });
+            facts.sliding_layers =
+                pattern.map_or(0, |p| p.iter().filter(|v| **v != 0).count()) as u64;
         }
         let mut conv_channels = 0;
         for tensor in &layout.tensors {
@@ -184,7 +200,7 @@ impl ModelFacts {
     }
 
     pub fn supported(&self) -> bool {
-        matches!(self.architecture.as_str(), "qwen35" | "qwen4exp")
+        crate::companions::ares_runs(&self.architecture)
     }
 
     pub fn is_moe(&self) -> bool {
@@ -624,6 +640,50 @@ fn moe_default_context(above_floor: f64, keys_per_token: f64, parallel: u64, tra
     }
 }
 
+/// What each request keeps on the GPU (recurrent state, or a sliding
+/// model's ring) at Ares' defaults with the K/V format `kv`.
+pub fn state_per_request(facts: &ModelFacts, kv: &str) -> u64 {
+    let options = BTreeMap::from([("kv".to_owned(), Value::from(kv))]);
+    let inputs = Inputs::from_options(&options, facts, None, &mut Vec::new());
+    formula(facts, &inputs).recurrent as u64
+}
+
+/// What a model keeps per request, for the estimate's labels.
+pub fn state_name(facts: &ModelFacts) -> &'static str {
+    if facts.recurrent_layers == 0 && facts.sliding_layers > 0 {
+        "sliding-window K/V"
+    } else {
+        "recurrent state"
+    }
+}
+
+/// Whether a K/V format keeps a mean per tile (q7 to q4), and so exact
+/// entries (Ares `KvFormat::has_mean`).
+fn tiled(format: &str) -> bool {
+    matches!(format, "q7" | "q6" | "q5" | "q4")
+}
+
+/// The cells of one sequence's ring for the sliding-window layers, or 0
+/// when they keep their K and V in the full-context pages (Ares
+/// `Shape::ring_pages`): the window's pages, the pages a step of `ubatch`
+/// rows spans and one guard page. A tiled format keeps exact entries, which
+/// a ring does not hold, and a context no larger than the ring keeps the
+/// pages.
+fn ring_cells(facts: &ModelFacts, inputs: &Inputs) -> u64 {
+    if facts.sliding_layers == 0 || tiled(&inputs.kv.0) || tiled(&inputs.kv.1) {
+        return 0;
+    }
+    let pages = facts.sliding_window.div_ceil(CELLS_PER_PAGE)
+        + inputs.ubatch.max(1).div_ceil(CELLS_PER_PAGE)
+        + 1;
+    let context = inputs.context.unwrap_or(facts.trained_context);
+    if pages < context.div_ceil(CELLS_PER_PAGE) {
+        pages * CELLS_PER_PAGE
+    } else {
+        0
+    }
+}
+
 /// Memory of one configuration by purpose, before the context is chosen.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct Parts {
@@ -690,13 +750,17 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
         } else {
             0
         };
-    let kv_per_token = layers as f64
-        * facts.kv_heads as f64
+    let kv_per_cell = facts.kv_heads as f64
         * (facts.key_length as f64 * kv_element_bytes(&inputs.kv.0)
             + facts.value_length as f64 * kv_element_bytes(&inputs.kv.1));
+    // Sliding layers with a ring keep it per sequence, not in the pages.
+    let ring = ring_cells(facts, inputs);
+    let ringed = if ring > 0 { facts.sliding_layers } else { 0 };
+    let kv_per_token = layers.saturating_sub(ringed) as f64 * kv_per_cell;
     let indexer_per_token =
         (facts.indexer_layers * facts.indexer_key_length) as f64 * indexer_key_bytes(&inputs.keys);
-    let recurrent = (facts.recurrent_layers * facts.recurrent_bytes_per_layer) as f64;
+    let recurrent = (facts.recurrent_layers * facts.recurrent_bytes_per_layer) as f64
+        + (ring * ringed) as f64 * kv_per_cell;
     // Measured on the 27B: 244.5 MiB of step scratch at 512 rows, 3.4 MiB per
     // draft-window row and sequence, and small buffers. Flash-Next: 495.7 MiB
     // of step buffers at 512 rows.
@@ -716,7 +780,7 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
             + 19.5 * mib * inputs.parallel.saturating_sub(1) as f64
             // The tiled formats (q7 to q4) take 36.5 MiB more step scratch
             // and keep 72 to 80 MiB more exact K/V entries (measured q4, q6).
-            + if matches!(inputs.kv.0.as_str(), "q7" | "q6" | "q5" | "q4") {
+            + if tiled(&inputs.kv.0) {
                 112.5 * mib
             } else {
                 0.0
@@ -784,6 +848,10 @@ pub struct MeasuredLoad {
     pub recurrent_per_sequence: Option<u64>,
     pub images: Option<u64>,
     pub taken: Option<u64>,
+    /// A dense model: what Ares' plan counted, a little above what it then
+    /// took.
+    #[serde(default)]
+    pub planned: Option<u64>,
     pub ram_step_buffers: Option<u64>,
     pub ram_embedding: Option<u64>,
     pub ram_transit: Option<u64>,
@@ -1110,7 +1178,10 @@ impl LoadRecorder {
             load.ram_step_buffers = size_before(m, " for its step buffers");
             load.ram_embedding = size_before(m, " for the token embedding table");
             load.ram_transit = size_before(m, " for checkpoints in transit");
-        } else if m.starts_with("estimate, device ") && m.contains("room for expert slots ") {
+        } else if m.starts_with("estimate, device ") && !m.contains("room for expert slots ") {
+            // A dense model's plan: "with this plan 13.68 GiB of the 13.93 GiB".
+            load.planned = size_after(m, "with this plan ");
+        } else if m.starts_with("estimate, device ") {
             // Flash-Next logs its plan, not what it took.
             load.weights = size_after(m, "dense weights ");
             load.kv_per_1000 = size_before(m, " per 1000 tokens");
@@ -1143,7 +1214,10 @@ pub struct GpuReading {
     pub index: u32,
     pub name: String,
     pub total: u64,
+    /// Memory the driver keeps for itself; CUDA sees the total without it.
     pub reserved: u64,
+    /// Memory in use, the reserved part not included (total = reserved +
+    /// used + free).
     pub used: u64,
     pub display_active: bool,
     /// What the running Ares process holds on this GPU.
@@ -1471,10 +1545,8 @@ fn vram_budget(env: &Environment) -> Result<(u64, String), String> {
     let mut parts = Vec::new();
     for gpu in &chosen {
         let usable_total = gpu.total.saturating_sub(gpu.reserved);
-        let others = gpu
-            .used
-            .saturating_sub(gpu.reserved)
-            .saturating_sub(gpu.ares_used);
+        // nvidia-smi's `used` leaves the reserved part out already.
+        let others = gpu.used.saturating_sub(gpu.ares_used);
         let free = usable_total.saturating_sub(others).saturating_sub(held);
         let device_plan = match cap_for(env.vram_cap, gpu.index) {
             Some(cap) => {
@@ -1562,12 +1634,13 @@ pub fn estimate_facts(
     });
     if !facts.supported() {
         let mut e = Estimate::unavailable(format!(
-            "Ares does not run the {} architecture (it runs qwen35 and qwen4exp), so it would refuse this model.",
+            "Ares does not run the {} architecture (it runs {}), so it would refuse this model.",
             if facts.architecture.is_empty() {
                 "unknown"
             } else {
                 &facts.architecture
-            }
+            },
+            crate::companions::architectures_text()
         ));
         e.source = "unsupported";
         e.status = "over";
@@ -1612,13 +1685,18 @@ pub fn estimate_facts(
         + parts.buffers
         + parts.images
         + parts.recurrent * inputs.parallel as f64;
-    // Ares judges the fit by its own plan, a little above what it then takes.
+    // Ares judges the fit by its own plan, a little above what it then
+    // takes: by as much as it did when it loaded this file, else by what it
+    // usually does.
+    let margin = measured
+        .and_then(|m| m.planned?.checked_sub(m.taken?))
+        .unwrap_or(PLAN_MARGIN);
     let budget = vram_budget(env).map(|(u, detail)| {
         (
-            u.saturating_sub(PLAN_MARGIN),
+            u.saturating_sub(margin),
             format!(
                 "{detail}, less {} by which Ares' own plan exceeds what it then takes",
-                gib(PLAN_MARGIN)
+                gib(margin)
             ),
         )
     });
@@ -1670,9 +1748,10 @@ pub fn estimate_facts(
             label: "Per-request state",
             bytes: (parts.recurrent * inputs.parallel as f64) as u64,
             detail: format!(
-                "{} parallel × {} of recurrent state",
+                "{} parallel × {} of {}",
                 inputs.parallel,
-                gib(parts.recurrent as u64)
+                gib(parts.recurrent as u64),
+                state_name(facts)
             ),
             elastic: false,
         },
@@ -1756,7 +1835,9 @@ pub fn estimate_facts(
                         "The model does not fit even without context: choose a smaller quantization or another GPU.".into(),
                     );
                 }
-                if inputs.kv.0 != "q4" {
+                // A sliding model's ring goes with a tiled format: fewer bits
+                // would cost more.
+                if inputs.kv.0 != "q4" && facts.sliding_layers == 0 {
                     suggestions
                         .push("Store the context in fewer bits (a lower K/V format).".into());
                 }
@@ -2557,6 +2638,134 @@ mod tests {
         }
     }
 
+    /// Facts of the Muse Glimmer 1.5 30B UD-IQ3_M file, as read by
+    /// `easy-ares model-info`: 52 attention layers, 39 of them sliding.
+    fn muse_glimmer() -> ModelFacts {
+        ModelFacts {
+            architecture: "muse-glimmer".into(),
+            name: Some("Muse-Glimmer-1.5-30B".into()),
+            trained_context: 1_048_576,
+            tensor_bytes: (12.42 * GIB as f64) as u64,
+            token_embd_bytes: (721.4 * MIB as f64) as u64,
+            vocab: 202_048,
+            attention_layers: 52,
+            kv_heads: 2,
+            key_length: 128,
+            value_length: 128,
+            sliding_layers: 39,
+            sliding_window: 2048,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_facts_come_from_its_sliding_window_pattern() {
+        // A GGUF header: the architecture, the window and a pattern of four
+        // layers, three sliding (a boolean array).
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&3u64.to_le_bytes());
+        let string = |out: &mut Vec<u8>, s: &str| {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        };
+        string(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        string(&mut bytes, "muse-glimmer");
+        string(&mut bytes, "muse-glimmer.attention.sliding_window");
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&2048u32.to_le_bytes());
+        string(&mut bytes, "muse-glimmer.attention.sliding_window_pattern");
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+        bytes.extend_from_slice(&7u32.to_le_bytes());
+        bytes.extend_from_slice(&4u64.to_le_bytes());
+        bytes.extend_from_slice(&[1, 1, 1, 0]);
+        let layout = crate::gguf::parse_layout(&bytes, bytes.len() as u64).unwrap();
+        let facts = ModelFacts::from_layout(&layout);
+        assert_eq!((facts.sliding_layers, facts.sliding_window), (3, 2048));
+        assert!(facts.supported());
+    }
+
+    #[test]
+    fn muse_glimmer_keeps_its_sliding_layers_in_a_ring_per_request() {
+        let facts = muse_glimmer();
+        let mut notes = Vec::new();
+        let q8 = Inputs::from_options(&BTreeMap::new(), &facts, None, &mut notes);
+        let parts = formula(&facts, &q8);
+        // q8 is 1 byte a value plus a scale per 32 values.
+        let cell = 2.0 * 256.0 * kv_element_bytes("q8");
+        // Only the 13 global layers keep the full context.
+        assert_eq!(parts.kv_per_token, 13.0 * cell);
+        // A ring of 16 window pages, 4 pages of a 512-row step and a guard
+        // page of 128 cells (Ares: 21 pages), for each of the 39 layers.
+        assert_eq!(parts.recurrent, (21 * 128 * 39) as f64 * cell);
+        assert_eq!(state_name(&facts), "sliding-window K/V");
+        // q4 has a tile mean: no ring, every layer in the pages, which costs
+        // more than q8 at any long context.
+        let options = BTreeMap::from([("kv".to_owned(), Value::from("q4"))]);
+        let q4 = Inputs::from_options(&options, &facts, None, &mut notes);
+        let tiled = formula(&facts, &q4);
+        assert_eq!(tiled.recurrent, 0.0);
+        assert_eq!(
+            tiled.kv_per_token,
+            52.0 * 2.0 * 256.0 * kv_element_bytes("q4")
+        );
+        assert!(tiled.kv_per_token > parts.kv_per_token);
+        // A context no larger than the ring keeps the pages.
+        let short = BTreeMap::from([("context".to_owned(), Value::from(2048))]);
+        let short = Inputs::from_options(&short, &facts, None, &mut notes);
+        assert_eq!(formula(&facts, &short).kv_per_token, 52.0 * cell);
+        assert_eq!(state_per_request(&facts, "q8"), parts.recurrent as u64);
+    }
+
+    #[test]
+    fn a_measured_load_gives_the_context_ares_chooses() {
+        // Muse Glimmer on Ares b1d142c5, loaded twice: Ares planned 184 MiB
+        // above what it took (not the usual 112), and chose 219,136 tokens
+        // with 13.93 GiB to plan on, then 225,280 with 13.97 GiB.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muse.gguf");
+        std::fs::write(&path, b"GGUF").unwrap();
+        let opened = format!(
+            r#"{{"fields":{{"message":"opened the model file","path":"{}"}}}}"#,
+            path.display()
+        );
+        let lines = [
+            opened.as_str(),
+            r#"{"fields":{"message":"device 0: NVIDIA GeForce RTX 4080 on CUDA, Ada (8.9, RTX 40), 13.93 GiB of 15.62 GiB free, memory interface 256 bit at 11201 MHz; a cap of 14.80 GiB (--vram), of which the engine holds 238.0 MiB there already: a plan may take 13.93 GiB"}}"#,
+            r#"{"fields":{"message":"plan: context of 219136 tokens for all sequences together, 1713 pages; a request holds at most 219136 tokens; 1 sequence at once (as asked)"}}"#,
+            r#"{"fields":{"message":"plan: K in q8, V in q8; no model drafter (the file has no MTP block): no speculation"}}"#,
+            r#"{"fields":{"message":"estimate, device 0: weights 11.71 GiB, step scratch and small buffers 474.6 MiB, recurrent state 54.4 MiB per sequence, K and V 6.7 MiB per 1000 tokens; with this plan 13.68 GiB of the 13.93 GiB a plan may take"}}"#,
+            r#"{"fields":{"message":"device 0 (NVIDIA GeForce RTX 4080): weights 11.72 GiB in 1.5 s, recurrent state 54.4 MiB (54.4 MiB per sequence), K and V 1.44 GiB (6.7 MiB per 1000 tokens), step scratch 242.5 MiB, everything else 46.9 MiB; taken 13.50 GiB, free 436.4 MiB"}}"#,
+        ];
+        let mut recorder = LoadRecorder::default();
+        let load = lines
+            .iter()
+            .find_map(|line| recorder.observe(line))
+            .expect("a complete measurement");
+        approx(load.planned.unwrap(), 13.68 * 1024.0);
+
+        // The second load's reading: 1453 MiB used, Ares unloaded.
+        let reading = GpuReading {
+            used: 1453 * MIB,
+            ..rtx4080(0, 0)
+        };
+        let mut machine = env(vec![reading], Some("14.8G"));
+        machine.measured = Some(load);
+        let options = BTreeMap::from([
+            ("kv".to_owned(), Value::from("q8")),
+            ("parallel".to_owned(), Value::from(1)),
+        ]);
+        let e = estimate_facts(&path, &muse_glimmer(), &options, None, &machine);
+        assert_eq!(e.source, "measured");
+        let context = e.context.unwrap();
+        assert!(context.chosen_by_ares);
+        let off = context.used as f64 / 225_280.0 - 1.0;
+        assert!(off.abs() < 0.01, "{} tokens", context.used);
+    }
+
     /// Facts of the Qwen3.8 Flash-Next UD-IQ4_XS files (four parts), as read
     /// by `easy-ares model-info`.
     fn flash_next() -> ModelFacts {
@@ -3073,7 +3282,7 @@ mod tests {
             name: "NVIDIA GeForce RTX 4080".into(),
             total: 16376 * MIB,
             reserved: 381 * MIB,
-            used: 381 * MIB + others + ares,
+            used: others + ares,
             display_active: true,
             ares_used: ares,
         }
@@ -3086,6 +3295,16 @@ mod tests {
         let gpus = vec![rtx4080(1116 * MIB, 0)];
         let (usable, _) = vram_budget(&env(gpus, Some("14.8G"))).unwrap();
         approx(usable, 14.30 * 1024.0 - 256.0 + 1.0);
+
+        // nvidia-smi's `used` leaves out the 381 MiB reserved: 1453 MiB used
+        // with no model loaded, and Ares (b1d142c5) said a plan may take
+        // 13.97 GiB.
+        let reading = GpuReading {
+            used: 1453 * MIB,
+            ..rtx4080(0, 0)
+        };
+        let (plan, _) = vram_budget(&env(vec![reading], Some("14.8G"))).unwrap();
+        approx(plan, 13.97 * 1024.0 - 256.0);
 
         // Ares' own memory does not count against it: it would be replaced.
         let gpus = vec![rtx4080(1116 * MIB, 14_000 * MIB)];
@@ -3135,6 +3354,8 @@ mod tests {
             recurrent_layers: 30,
             recurrent_bytes_per_layer: 2_195_456,
             embedding_length: 2048,
+            sliding_layers: 0,
+            sliding_window: 0,
         }
     }
 

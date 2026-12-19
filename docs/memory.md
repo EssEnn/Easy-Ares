@@ -92,8 +92,8 @@ VRAM, against the budget:
 |---|---|
 | Model weights | tensor bytes − token table (kept in RAM) − MTP block − experts |
 | Drafter | MTP block + drafter files + the vocabulary rows the drafters use (`draft-vocab`) |
-| Context (K/V cache) | attention layers × K/V heads × (key + value length) × bytes per element of the K/V format × tokens |
-| Per-request state | recurrent layers × (value heads × state × head size × 4 + conv state) × parallel |
+| Context (K/V cache) | attention layers × K/V heads × (key + value length) × bytes per element of the K/V format × tokens; a sliding model's ringed layers are left out (below) |
+| Per-request state | recurrent layers × (value heads × state × head size × 4 + conv state) × parallel; for a sliding model, its ring (below) × parallel |
 | Images | tower scratch for `image-max-tokens`, plus the projector when it stays in VRAM |
 | Working buffers | step scratch for `ubatch-size` rows, draft-window rows, small buffers |
 
@@ -101,22 +101,46 @@ RAM: the token table, the image projector (when kept in RAM), checkpoints in
 transit to the prompt cache, step buffers; the prompt cache takes what is
 left of the RAM budget.
 
+### Sliding-window models (Muse Glimmer)
+
+Muse Glimmer 1.5 30B (`muse-glimmer`, Ares PR 431) has 52 attention layers:
+13 global ones and 39 that attend only to the newest 2048 cells
+(`attention.sliding_window`, `attention.sliding_window_pattern`). Under a K/V
+format without a tile mean (`f16`, `q8`) Ares keeps a sliding layer's K and
+V in a per-request ring instead of the full-context pages (Ares
+`Shape::ring_layer`): the window's pages, the pages a step of `ubatch-size`
+rows spans, and one guard page, of 128 cells each (21 pages at Ares'
+defaults). So only the global layers grow with the context, about 6.9 MB
+per 1000 tokens at q8, and each request keeps its ring (about 53 MiB at q8)
+as per-request state, which Ares logs and Easy-Ares calibrates like
+recurrent state. Under `q7` to `q4` there is no ring and every layer keeps
+the full context, which costs more than `q8`: the estimate does not suggest
+fewer bits for such a model.
+
+Measured on an RTX 4080 with the UD-IQ3_M file (Ares PR 431 at
+`b1d142c5`, q8, one request, no context set): weights 11.72 GiB, a ring of
+54.4 MiB and 6.7 MiB per 1000 tokens, as estimated; Ares chose 225,280
+tokens with 13.97 GiB to plan on, and the calibrated estimate comes within
+1% of that.
+
 ## The budget
 
 The budget follows Ares' own rules (Ares `docs/user/hardware.md#vram`), from
 `nvidia-smi`:
 
 - what CUDA can use: total − the driver's reserve;
-- less what other programs hold (the running Ares does not count: a new
-  plan replaces it) and what the engine's context holds (~240 MiB, measured
+- less what other programs hold: `nvidia-smi`'s used memory, which leaves
+  the reserve out already (total = reserve + used + free), less what the
+  running Ares holds (a new plan replaces it), and what the engine's context holds (~240 MiB, measured
   when available);
 - with a cap (`vram` in Settings or the configuration's exclusive VRAM
   limit): the lower of that and the cap; without one, less a sixteenth of
   the card for a display and up to a sixteenth for other programs;
 - less the 256 MiB Ares leaves unreserved.
-- for a dense model, less about 100 MiB more: Ares decides whether a
-  context fits by its own plan, which comes out a little above what the
-  load then takes (Flash-Next's plan keeps no 256 MiB and no margin).
+- for a dense model, less what Ares' plan came above what the load then
+  took when it last loaded the file ("with this plan" against "taken"; 184
+  MiB for Muse Glimmer), else 112 MiB: Ares decides whether a context fits
+  by its own plan (Flash-Next's plan keeps no 256 MiB and no margin).
 
 The panel names the limit and where it is set (Settings, or the
 configuration's exclusive VRAM limit), and says when other programs leave

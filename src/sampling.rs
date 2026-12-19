@@ -76,6 +76,26 @@ fn qwen38_thinking_and_instruct(source: &'static str) -> Vec<Template> {
     ]
 }
 
+const MUSE_GLIMMER_SOURCE: &str =
+    "Muse Glimmer 1.5 GGUF metadata (general.sampling): the makers' generation settings";
+
+/// Muse Glimmer 1.5 30B: one setting for everything. It thinks by its chat
+/// template's reasoning effort, not by Ares' reasoning switch, so the
+/// template leaves thinking alone.
+fn muse_glimmer() -> Vec<Template> {
+    vec![Template {
+        id: "recommended",
+        name: "Recommended",
+        summary: "The makers' settings for every use: chat, reasoning and code.",
+        source: MUSE_GLIMMER_SOURCE,
+        options: vec![
+            ("temperature", json!(1.0)),
+            ("top-p", json!(0.95)),
+            ("top-k", json!(64)),
+        ],
+    }]
+}
+
 const FAMILIES: &[Family] = &[
     Family {
         names: &["qwen3827b"],
@@ -84,6 +104,10 @@ const FAMILIES: &[Family] = &[
     Family {
         names: &["qwen38flashnext"],
         templates: qwen38_flash_next,
+    },
+    Family {
+        names: &["museglimmer1530b"],
+        templates: muse_glimmer,
     },
 ];
 
@@ -199,6 +223,25 @@ mod tests {
         assert_eq!(
             templates_for(None, "Qwen3.8-Flash-Next-Q4_K_M.gguf").len(),
             2
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_has_its_makers_settings_and_leaves_thinking_alone() {
+        let list = templates_for(
+            Some("Muse-Glimmer-1.5-30B"),
+            "Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf",
+        );
+        let ids: Vec<&str> = list.iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["recommended"]);
+        let options = &list[0].options;
+        assert!(options.contains(&("temperature", json!(1.0))));
+        assert!(options.contains(&("top-p", json!(0.95))));
+        assert!(options.contains(&("top-k", json!(64))));
+        assert!(!options.iter().any(|(key, _)| *key == "reasoning"));
+        assert_eq!(
+            templates_for(None, "muse-glimmer-1.5-30b-Q4_K_M.gguf").len(),
+            1
         );
     }
 

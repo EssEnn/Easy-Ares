@@ -193,8 +193,11 @@ text; they are validated generically and passed through to Ares.
   instead.
 - Ares' experimental API may add or rename fields. Easy-Ares reads unknown
   model fields tolerantly, but a renamed core field needs an adapter update.
-- Ares currently runs only `qwen35` and `qwen4exp` architectures. The scanner
-  shows other GGUFs but Ares will refuse them at load.
+- Easy-Ares knows the architectures Ares runs: `qwen35`, `qwen4exp` and
+  `muse-glimmer` (`companions::ARCHITECTURES`). The scanner shows other GGUFs
+  but Ares will refuse them at load. The list is not per build: `muse-glimmer`
+  runs only on a build with Ares PR 431 (branch `model/muse-glimmer`), text
+  only; an older build refuses it at load and the apply rolls back.
 - Ares is not a stable dependency; pin a commit in your deployment notes.
 
 ## Version checks
