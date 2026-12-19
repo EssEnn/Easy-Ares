@@ -117,22 +117,30 @@ recurrent state. Under `q7` to `q4` there is no ring and every layer keeps
 the full context, which costs more than `q8`: the estimate does not suggest
 fewer bits for such a model.
 
+Measured on an RTX 4080 with the UD-IQ3_M file (Ares PR 431 at
+`b1d142c5`, q8, one request, no context set): weights 11.72 GiB, a ring of
+54.4 MiB and 6.7 MiB per 1000 tokens, as estimated; Ares chose 225,280
+tokens with 13.97 GiB to plan on, and the calibrated estimate comes within
+1% of that.
+
 ## The budget
 
 The budget follows Ares' own rules (Ares `docs/user/hardware.md#vram`), from
 `nvidia-smi`:
 
 - what CUDA can use: total − the driver's reserve;
-- less what other programs hold (the running Ares does not count: a new
-  plan replaces it) and what the engine's context holds (~240 MiB, measured
+- less what other programs hold: `nvidia-smi`'s used memory, which leaves
+  the reserve out already (total = reserve + used + free), less what the
+  running Ares holds (a new plan replaces it), and what the engine's context holds (~240 MiB, measured
   when available);
 - with a cap (`vram` in Settings or the configuration's exclusive VRAM
   limit): the lower of that and the cap; without one, less a sixteenth of
   the card for a display and up to a sixteenth for other programs;
 - less the 256 MiB Ares leaves unreserved.
-- for a dense model, less about 100 MiB more: Ares decides whether a
-  context fits by its own plan, which comes out a little above what the
-  load then takes (Flash-Next's plan keeps no 256 MiB and no margin).
+- for a dense model, less what Ares' plan came above what the load then
+  took when it last loaded the file ("with this plan" against "taken"; 184
+  MiB for Muse Glimmer), else 112 MiB: Ares decides whether a context fits
+  by its own plan (Flash-Next's plan keeps no 256 MiB and no margin).
 
 The panel names the limit and where it is set (Settings, or the
 configuration's exclusive VRAM limit), and says when other programs leave

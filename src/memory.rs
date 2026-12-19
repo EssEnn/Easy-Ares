@@ -848,6 +848,10 @@ pub struct MeasuredLoad {
     pub recurrent_per_sequence: Option<u64>,
     pub images: Option<u64>,
     pub taken: Option<u64>,
+    /// A dense model: what Ares' plan counted, a little above what it then
+    /// took.
+    #[serde(default)]
+    pub planned: Option<u64>,
     pub ram_step_buffers: Option<u64>,
     pub ram_embedding: Option<u64>,
     pub ram_transit: Option<u64>,
@@ -1174,7 +1178,10 @@ impl LoadRecorder {
             load.ram_step_buffers = size_before(m, " for its step buffers");
             load.ram_embedding = size_before(m, " for the token embedding table");
             load.ram_transit = size_before(m, " for checkpoints in transit");
-        } else if m.starts_with("estimate, device ") && m.contains("room for expert slots ") {
+        } else if m.starts_with("estimate, device ") && !m.contains("room for expert slots ") {
+            // A dense model's plan: "with this plan 13.68 GiB of the 13.93 GiB".
+            load.planned = size_after(m, "with this plan ");
+        } else if m.starts_with("estimate, device ") {
             // Flash-Next logs its plan, not what it took.
             load.weights = size_after(m, "dense weights ");
             load.kv_per_1000 = size_before(m, " per 1000 tokens");
@@ -1207,7 +1214,10 @@ pub struct GpuReading {
     pub index: u32,
     pub name: String,
     pub total: u64,
+    /// Memory the driver keeps for itself; CUDA sees the total without it.
     pub reserved: u64,
+    /// Memory in use, the reserved part not included (total = reserved +
+    /// used + free).
     pub used: u64,
     pub display_active: bool,
     /// What the running Ares process holds on this GPU.
@@ -1535,10 +1545,8 @@ fn vram_budget(env: &Environment) -> Result<(u64, String), String> {
     let mut parts = Vec::new();
     for gpu in &chosen {
         let usable_total = gpu.total.saturating_sub(gpu.reserved);
-        let others = gpu
-            .used
-            .saturating_sub(gpu.reserved)
-            .saturating_sub(gpu.ares_used);
+        // nvidia-smi's `used` leaves the reserved part out already.
+        let others = gpu.used.saturating_sub(gpu.ares_used);
         let free = usable_total.saturating_sub(others).saturating_sub(held);
         let device_plan = match cap_for(env.vram_cap, gpu.index) {
             Some(cap) => {
@@ -1677,13 +1685,18 @@ pub fn estimate_facts(
         + parts.buffers
         + parts.images
         + parts.recurrent * inputs.parallel as f64;
-    // Ares judges the fit by its own plan, a little above what it then takes.
+    // Ares judges the fit by its own plan, a little above what it then
+    // takes: by as much as it did when it loaded this file, else by what it
+    // usually does.
+    let margin = measured
+        .and_then(|m| m.planned?.checked_sub(m.taken?))
+        .unwrap_or(PLAN_MARGIN);
     let budget = vram_budget(env).map(|(u, detail)| {
         (
-            u.saturating_sub(PLAN_MARGIN),
+            u.saturating_sub(margin),
             format!(
                 "{detail}, less {} by which Ares' own plan exceeds what it then takes",
-                gib(PLAN_MARGIN)
+                gib(margin)
             ),
         )
     });
@@ -2707,6 +2720,52 @@ mod tests {
         assert_eq!(state_per_request(&facts, "q8"), parts.recurrent as u64);
     }
 
+    #[test]
+    fn a_measured_load_gives_the_context_ares_chooses() {
+        // Muse Glimmer on Ares b1d142c5, loaded twice: Ares planned 184 MiB
+        // above what it took (not the usual 112), and chose 219,136 tokens
+        // with 13.93 GiB to plan on, then 225,280 with 13.97 GiB.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muse.gguf");
+        std::fs::write(&path, b"GGUF").unwrap();
+        let opened = format!(
+            r#"{{"fields":{{"message":"opened the model file","path":"{}"}}}}"#,
+            path.display()
+        );
+        let lines = [
+            opened.as_str(),
+            r#"{"fields":{"message":"device 0: NVIDIA GeForce RTX 4080 on CUDA, Ada (8.9, RTX 40), 13.93 GiB of 15.62 GiB free, memory interface 256 bit at 11201 MHz; a cap of 14.80 GiB (--vram), of which the engine holds 238.0 MiB there already: a plan may take 13.93 GiB"}}"#,
+            r#"{"fields":{"message":"plan: context of 219136 tokens for all sequences together, 1713 pages; a request holds at most 219136 tokens; 1 sequence at once (as asked)"}}"#,
+            r#"{"fields":{"message":"plan: K in q8, V in q8; no model drafter (the file has no MTP block): no speculation"}}"#,
+            r#"{"fields":{"message":"estimate, device 0: weights 11.71 GiB, step scratch and small buffers 474.6 MiB, recurrent state 54.4 MiB per sequence, K and V 6.7 MiB per 1000 tokens; with this plan 13.68 GiB of the 13.93 GiB a plan may take"}}"#,
+            r#"{"fields":{"message":"device 0 (NVIDIA GeForce RTX 4080): weights 11.72 GiB in 1.5 s, recurrent state 54.4 MiB (54.4 MiB per sequence), K and V 1.44 GiB (6.7 MiB per 1000 tokens), step scratch 242.5 MiB, everything else 46.9 MiB; taken 13.50 GiB, free 436.4 MiB"}}"#,
+        ];
+        let mut recorder = LoadRecorder::default();
+        let load = lines
+            .iter()
+            .find_map(|line| recorder.observe(line))
+            .expect("a complete measurement");
+        approx(load.planned.unwrap(), 13.68 * 1024.0);
+
+        // The second load's reading: 1453 MiB used, Ares unloaded.
+        let reading = GpuReading {
+            used: 1453 * MIB,
+            ..rtx4080(0, 0)
+        };
+        let mut machine = env(vec![reading], Some("14.8G"));
+        machine.measured = Some(load);
+        let options = BTreeMap::from([
+            ("kv".to_owned(), Value::from("q8")),
+            ("parallel".to_owned(), Value::from(1)),
+        ]);
+        let e = estimate_facts(&path, &muse_glimmer(), &options, None, &machine);
+        assert_eq!(e.source, "measured");
+        let context = e.context.unwrap();
+        assert!(context.chosen_by_ares);
+        let off = context.used as f64 / 225_280.0 - 1.0;
+        assert!(off.abs() < 0.01, "{} tokens", context.used);
+    }
+
     /// Facts of the Qwen3.8 Flash-Next UD-IQ4_XS files (four parts), as read
     /// by `easy-ares model-info`.
     fn flash_next() -> ModelFacts {
@@ -3223,7 +3282,7 @@ mod tests {
             name: "NVIDIA GeForce RTX 4080".into(),
             total: 16376 * MIB,
             reserved: 381 * MIB,
-            used: 381 * MIB + others + ares,
+            used: others + ares,
             display_active: true,
             ares_used: ares,
         }
@@ -3236,6 +3295,16 @@ mod tests {
         let gpus = vec![rtx4080(1116 * MIB, 0)];
         let (usable, _) = vram_budget(&env(gpus, Some("14.8G"))).unwrap();
         approx(usable, 14.30 * 1024.0 - 256.0 + 1.0);
+
+        // nvidia-smi's `used` leaves out the 381 MiB reserved: 1453 MiB used
+        // with no model loaded, and Ares (b1d142c5) said a plan may take
+        // 13.97 GiB.
+        let reading = GpuReading {
+            used: 1453 * MIB,
+            ..rtx4080(0, 0)
+        };
+        let (plan, _) = vram_budget(&env(vec![reading], Some("14.8G"))).unwrap();
+        approx(plan, 13.97 * 1024.0 - 256.0);
 
         // Ares' own memory does not count against it: it would be replaced.
         let gpus = vec![rtx4080(1116 * MIB, 14_000 * MIB)];
