@@ -191,6 +191,12 @@ text; they are validated generically and passed through to Ares.
   figure is lost without an error: check both after an Ares upgrade.
   [ares-builds.md](ares-builds.md) §15 lists what Ares could report as data
   instead.
+- A dense model's DFlash drafter is sized from its file as Ares sizes it
+  (`dflash::bytes_of`), in the forms Ares writes of it in four and two bits
+  (`drafters::Full`) and tried in Ares' order (`load/drafters.rs`,
+  `decide`), all as of Ares b1d142c5. When Ares changes these, the estimate
+  drifts; the ledger Easy-Ares records with each load shows how far
+  ([memory.md](memory.md#dflash-drafters-muse-glimmer)).
 - Ares' experimental API may add or rename fields. Easy-Ares reads unknown
   model fields tolerantly, but a renamed core field needs an adapter update.
 - Easy-Ares knows the architectures Ares runs: `qwen35`, `qwen4exp` and

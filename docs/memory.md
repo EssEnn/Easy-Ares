@@ -15,7 +15,9 @@ Best first:
    the weights it placed, K and V per 1000 tokens, recurrent state per
    sequence, the image tower, what it took in total, and its RAM plan.
    `LoadRecorder` follows Ares' log (json or text format) and keeps each
-   complete load per model file in `state/memory-profiles.json`.
+   complete load per model file in `state/memory-profiles.json`; with a
+   DFlash drafter also the drafter's reservations from the ledger line
+   after the device's account (below).
 2. **Estimated.** Without a measurement the estimate works from the GGUF
    file: exact tensor sizes (from the distances between tensor offsets, so
    no table of quantization types is needed), layer and head counts, and the
@@ -91,7 +93,7 @@ VRAM, against the budget:
 | Part | Formula |
 |---|---|
 | Model weights | tensor bytes − token table (kept in RAM) − MTP block − experts |
-| Drafter | MTP block + drafter files + the vocabulary rows the drafters use (`draft-vocab`) |
+| Drafter | MTP block + MTP drafter files + the rows of the token table the block drafts from (`draft-vocab`); a DFlash drafter file as Ares sizes it, in the form it loads it in (below) |
 | Context (K/V cache) | attention layers × K/V heads × (key + value length) × bytes per element of the K/V format × tokens; a sliding model's ringed layers are left out (below) |
 | Per-request state | recurrent layers × (value heads × state × head size × 4 + conv state) × parallel; for a sliding model, its ring (below) × parallel |
 | Images | tower scratch for `image-max-tokens`, plus the projector when it stays in VRAM |
@@ -122,6 +124,71 @@ Measured on an RTX 4080 with the UD-IQ3_M file (Ares PR 431 at
 54.4 MiB and 6.7 MiB per 1000 tokens, as estimated; Ares chose 225,280
 tokens with 13.97 GiB to plan on, and the calibrated estimate comes within
 1% of that.
+
+### DFlash drafters (Muse Glimmer)
+
+A dense model drafts with a DFlash drafter file named in `drafters`. Ares
+does not refuse one that does not fit (Ares `load/drafters.rs`, `decide`;
+`crates/model/src/drafters.rs`): of every drafter it writes two smaller
+files into its models folder, one with every matrix in 4 bits (Q4_K, or
+Q4_0 where the rows are no whole blocks of it) and one in 2 bits (Q2_K or
+Q2_0), each only where it is a tenth smaller than the one before and only
+for matrices of more bits. It loads the drafter as it is when that fits;
+else the larger of the written forms that fits; else the model without the
+drafter. A form fits when Ares' plan leaves room for the context named, or
+without one for a page more than a page a sequence. The estimate decides the
+same way: the drafter segment says which form, and a note says when the
+drafter as it is does not fit. When it does fit, Ares measures it at the
+first load against the smaller forms and keeps the smallest that drafts as
+well; the estimate counts it as it is, the most it can take.
+
+The drafter is sized as Ares sizes it (Ares `dflash::bytes_of`), from the
+file's header: the weights of the form (each tensor at a multiple of 256
+bytes), the K and V of its last window in f16 for each request (the
+window and a block's rows, or the draft window when longer, for every
+layer), its scratch (a block of rows a request, the logits of the drafts
+over the model's head, a step's rows and their activations) and its step
+records. It takes no rows of the token table: it drafts from the model's
+own head. Ares' plan adds a 64th of its weights and, for every request, a
+second request's share of the scratch; the estimate adds the same to the
+plan's margin. Ares' plan counts a dense model's draft windows by their
+logits alone, so the margin also moves when a configuration drafts and the
+measured load did not, or the other way round.
+
+Ares logs the drafter in the device's ledger, not in its weights ("device
+0: the ledger holds … dflash drafter: weights 868.7 MiB; dflash drafter:
+keys and values of the last window 40.3 MiB; dflash drafter: scratch 145.5
+MiB; dflash drafter: step records 421.2 KiB; …", right after the device's
+account). The recorder keeps those reservations with the load; they
+calibrate the drafter (against the formula for the same form and settings)
+and are kept out of the model's step buffers. A load with a DFlash
+drafter recorded without them calibrates nothing.
+
+Measured on an RTX 4080 with the UD-IQ3_M file and
+`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1.74 GiB of tensors; Ares
+`b1d142c5`, q8, one request, no context set): as it is, Ares' plan came to
+14.21 GiB against the 13.91 GiB it may take; it wrote Q4 (1.45 GiB) and Q2
+(869 MiB), and loaded Q2 with 53,248 tokens (the first load took 78 s,
+later ones 6 s). The formula gives Ares' ledger to the byte, and the sizes
+of the files Ares wrote; the estimate, calibrated by the load without the
+drafter or by the load with it, gives 52,224 tokens: Ares' plan filled the
+room exactly, and the log's two decimals put the estimate a step of 1,024
+tokens below.
+
+New configurations take the DFlash drafter made for a dense model without
+an MTP block, with the context sized for the smallest form Ares writes of
+it, 512 MiB to spare: named, that context leaves the larger forms no room,
+and Ares loads the smallest. Where that leaves less than 8,192 tokens the
+drafter is left out, and the reason says so; on a 16 GB card with Muse
+Glimmer and other programs holding 1.4 GiB it is.
+
+When the drafter as it is did not fit, Ares keeps the form that loaded for
+the devices and options of that load, and later loads with them take it
+without trying again (the first load after the server starts tries again):
+a later load may run the smaller form where the drafter as it is would now
+fit. The DFlash drafter Ares downloads (`drafters =
+dflash`) is not counted, as its size is known only once it is there, and a
+mixture's DFlash drafter file is counted as the file.
 
 ## The budget
 

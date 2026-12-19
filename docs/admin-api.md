@@ -286,8 +286,13 @@ file, or it cannot be read). `status`: `fits`, `tight`, `over` or
 `unknown` (no GPU reading). For a mixture of experts, `experts` gives
 `total`, `in_vram`, `in_ram`, `on_ssd`, `expert_bytes`, `count`,
 `used_per_token`, `layers`, `ngram_table`, `context_in_vram` and
-`context_in_ram` (bytes); it is `null` for dense models. `GET
-/memory/measured` lists the recorded loads. How it is worked out: [memory.md](memory.md).
+`context_in_ram` (bytes); it is `null` for dense models. A dense model with
+a DFlash drafter file also gives `dflash_form`, the form Ares loads it in
+(`asis`, `q4`, `q2`, or `without` when no form fits), and `dflash_max_fit`,
+the most context each form leaves room for (`[["asis", 0], ["q4", 0],
+["q2", 52224]]`). `GET /memory/measured` lists the recorded loads; a load
+with a DFlash drafter has `dflash: true` and `dflash_ledger` (`weights`,
+`ring`, `scratch`, `records`: its reservations in Ares' ledger, in bytes). How it is worked out: [memory.md](memory.md).
 
 ## Apply
 

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::capabilities::Build;
 use crate::companions::{self, Candidate, Companions};
 use crate::hardware::Hardware;
-use crate::memory::{self, Environment, ModelFacts};
+use crate::memory::{self, DraftForm, Environment, ModelFacts};
 use crate::search::MIN_USEFUL_CONTEXT;
 
 const GIB: u64 = 1 << 30;
@@ -395,6 +395,18 @@ pub fn recommend_facts(
             format!("{} is an MTP block made for this model: Ares drafts tokens with it and checks them, so replies come faster with the same text.", file.name),
         );
         true
+    } else if let Some(file) =
+        matching(model, &inputs.companions.drafters, "dflash").filter(|_| !moe)
+    {
+        // A dense model without an MTP block: a DFlash drafter made for it.
+        // Whether it fits as it is, or only in a form Ares writes of it in
+        // fewer bits, the context sizing below says.
+        plan.set(
+            "drafters",
+            json!([file.path]),
+            format!("{} is a DFlash drafter made for this model: Ares drafts tokens with it and checks them, so replies come faster with the same text.", file.name),
+        );
+        true
     } else {
         if moe {
             omitted.insert(
@@ -594,7 +606,68 @@ pub fn recommend_facts(
     } else {
         let mut trial = plan.options.clone();
         trial.insert("kv".into(), json!(kv));
-        let e = estimate_with(&trial);
+        let mut e = estimate_with(&trial);
+        // A DFlash drafter: Ares loads it as it is where that fits, else the
+        // larger of the forms it writes of it in fewer bits that does, and it
+        // keeps the smallest form that drafts as well as the drafter as it
+        // is. So the context is sized for the smallest form, with 512 MiB to
+        // spare; named, it leaves the larger forms no room, and Ares loads
+        // the smallest. A drafter that leaves less than a useful context is
+        // left out.
+        let mut drafter_context = None;
+        if let Some(&(smallest, fit)) = e.dflash_max_fit.last() {
+            let per_1000 = e.context.as_ref().map_or(1, |c| c.per_1000_tokens.max(1));
+            let context = fit
+                .saturating_sub(512 * MIB * 1000 / per_1000)
+                .min(facts.trained_context)
+                / 1024
+                * 1024;
+            let form_text = |form: DraftForm| match form {
+                DraftForm::Q4 => "in Q4, which Ares quantizes it to so that it fits",
+                DraftForm::Q2 => "in Q2, which Ares quantizes it to so that it fits",
+                _ => "as it is",
+            };
+            if context >= MIN_USEFUL_CONTEXT {
+                trial.insert("context".into(), json!(context));
+                e = estimate_with(&trial);
+                trial.remove("context");
+                drafter_context = Some(context);
+                let size = e
+                    .vram
+                    .as_ref()
+                    .and_then(|v| v.segments.iter().find(|s| s.key == "drafter"))
+                    .map_or(0, |s| s.bytes);
+                if let (Some(reason), Some(form)) =
+                    (plan.reasons.get_mut("drafters"), e.dflash_form)
+                    && form != DraftForm::AsIs
+                {
+                    reason.push_str(&format!(
+                        " Beside the model and its context it does not fit as it is: Ares loads it {}, a form it writes of the file, which takes {} of VRAM.",
+                        form_text(form).split(',').next().unwrap_or_default(),
+                        gib(size)
+                    ));
+                }
+            } else {
+                for key in ["drafters", "draft-vocab"] {
+                    trial.remove(key);
+                    plan.options.remove(key);
+                    plan.reasons.remove(key);
+                }
+                omitted.insert(
+                    "drafters".into(),
+                    if fit == 0 {
+                        "The DFlash drafter made for this model does not fit beside it on this card, even in the smaller forms Ares writes of it.".into()
+                    } else {
+                        format!(
+                            "With the DFlash drafter made for this model ({}), less than {} tokens of context fit on this card with 512 MiB to spare.",
+                            form_text(smallest),
+                            tokens(MIN_USEFUL_CONTEXT)
+                        )
+                    },
+                );
+                e = estimate_with(&trial);
+            }
+        }
         let per_1000 = e.context.as_ref().map_or(0, |c| c.per_1000_tokens);
         let fixed = e
             .vram
@@ -602,7 +675,7 @@ pub fn recommend_facts(
             .map_or(0, |v| v.used)
             .saturating_sub(per_1000 * e.context.as_ref().map_or(0, |c| c.used) / 1000);
         fixed_and_budget = e.vram.as_ref().and_then(|v| v.budget).map(|b| (fixed, b));
-        let mut context = safe_context(&e).unwrap_or(0);
+        let mut context = drafter_context.or_else(|| safe_context(&e)).unwrap_or(0);
         let mut reason = format!(
             "The most context that fits with 512 MiB to spare: {} of model and buffers plus {} per 1000 tokens in {kv}{}.",
             gib(fixed),
@@ -1110,6 +1183,131 @@ mod tests {
             json!(["/m/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf"])
         );
         assert_eq!(plan.options["mmproj"], "/s/mmproj-flash.gguf");
+    }
+
+    /// Muse Glimmer 1.5 30B UD-IQ3_M (no MTP block) with the DFlash drafter
+    /// made for it, on an RTX 4080 under a VRAM limit of `cap` with
+    /// `others_mib` used by other programs; `trained` is its own context.
+    fn muse_plan(cap: &str, others_mib: u64, trained: u64) -> Recommendation {
+        let dir = tempfile::tempdir().unwrap();
+        let drafter = dir.path().join("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf");
+        std::fs::write(&drafter, b"GGUF").unwrap();
+        memory::remember_facts(
+            &drafter,
+            ModelFacts::from_layout(&memory::dflash_tests::muse_dflash_layout()),
+        );
+        let facts = ModelFacts {
+            architecture: "muse-glimmer".into(),
+            trained_context: trained,
+            tensor_bytes: 13_340_887_040,
+            token_embd_bytes: 756_467_712,
+            vocab: 202_048,
+            attention_layers: 52,
+            kv_heads: 2,
+            key_length: 128,
+            value_length: 128,
+            sliding_layers: 39,
+            sliding_window: 2048,
+            ..Default::default()
+        };
+        let reading = memory::GpuReading {
+            index: 0,
+            name: "NVIDIA GeForce RTX 4080".into(),
+            total: 16376 * MIB,
+            reserved: 381 * MIB,
+            used: others_mib * MIB,
+            display_active: true,
+            ares_used: 0,
+        };
+        let env = Environment {
+            gpus: Ok(vec![reading]),
+            host: memory::Host {
+                ram_total: 64 * GIB,
+                ram_available: 48 * GIB,
+                ares_ram: 0,
+                kernel_reserve: 194 * MIB,
+            },
+            measured: None,
+            devices: Vec::new(),
+            vram_cap: Some(cap),
+            cap_source: "Settings",
+            server_ram_limit: None,
+        };
+        let hardware = Hardware {
+            gpus: vec![crate::hardware::Gpu {
+                vram_total: 16376 * MIB,
+                compute_capability: "8.9".into(),
+                ares_supported: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let companions = Companions {
+            architecture: Some("muse-glimmer".into()),
+            drafters: vec![candidate("dflash", &drafter.to_string_lossy(), true)],
+            ..Default::default()
+        };
+        let inputs = Inputs {
+            hardware: &hardware,
+            build: None,
+            companions: &companions,
+            env: &env,
+            base: None,
+            cache_dir: "~/.cache/ares-prompts".into(),
+            draft_vocab_dir: None,
+            kv: None,
+            measured_room: None,
+            backend: "",
+        };
+        let model = dir.path().join("Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf");
+        recommend_facts(&model, &facts, &inputs, Recommendation::default())
+    }
+
+    #[test]
+    fn a_dense_model_drafts_with_its_dflash_drafter_in_the_form_that_fits() {
+        let drafter = |plan: &Recommendation| {
+            plan.options
+                .get("drafters")
+                .and_then(|d| d[0].as_str())
+                .is_some_and(|d| d.ends_with("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"))
+        };
+        let context = |plan: &Recommendation| plan.options["context"].as_u64().unwrap();
+        // A model whose own context leaves room for the drafter as it is.
+        let plan = muse_plan("16G", 600, 32_768);
+        assert!(drafter(&plan));
+        assert!(plan.reasons["drafters"].contains("DFlash drafter made for this model"));
+        assert!(
+            !plan.reasons["drafters"].contains("Q2"),
+            "{}",
+            plan.reasons["drafters"]
+        );
+        assert_eq!(context(&plan), 32_768);
+
+        // Muse Glimmer's own million tokens do not fit: the context is sized
+        // for the drafter in Q2 with 512 MiB to spare, which leaves the
+        // larger forms no room, so Ares loads Q2.
+        for (cap, tokens) in [("16G", 126_976), ("14.4G", 27_648)] {
+            let plan = muse_plan(cap, 600, 1_048_576);
+            assert!(drafter(&plan));
+            let reason = &plan.reasons["drafters"];
+            assert!(
+                reason.contains("in Q2") && reason.contains("1.03 GiB"),
+                "{reason}"
+            );
+            assert_eq!(context(&plan), tokens);
+        }
+
+        // The owner's card (other programs hold 1.42 GiB): in Q2 the drafter
+        // leaves less than a useful context with 512 MiB to spare. It is left
+        // out, and the context is the model's alone.
+        let plan = muse_plan("14.8G", 1453, 1_048_576);
+        assert!(!drafter(&plan));
+        assert!(
+            plan.omitted["drafters"].contains("in Q2"),
+            "{:?}",
+            plan.omitted
+        );
+        assert!(context(&plan) > 131_072);
     }
 
     #[test]
