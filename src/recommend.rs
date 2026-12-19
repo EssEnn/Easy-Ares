@@ -337,8 +337,9 @@ pub fn recommend_facts(
     let hw = inputs.hardware;
     if !facts.supported() {
         rec.warnings.push(format!(
-            "Ares does not run the {} architecture (it runs qwen35 and qwen4exp): it would refuse this model.",
-            facts.architecture
+            "Ares does not run the {} architecture (it runs {}): it would refuse this model.",
+            facts.architecture,
+            crate::companions::architectures_text()
         ));
     }
     let moe = facts.is_moe();
@@ -359,8 +360,9 @@ pub fn recommend_facts(
             )
         } else {
             format!(
-                "One request at a time suits a single user: each more needs about {} of recurrent state and step scratch, which comes out of the context.",
-                gib(facts.recurrent_layers * facts.recurrent_bytes_per_layer + 20 * MIB)
+                "One request at a time suits a single user: each more needs about {} of {} and step scratch, which comes out of the context.",
+                gib(memory::state_per_request(facts, inputs.kv.as_deref().unwrap_or("q8")) + 20 * MIB),
+                memory::state_name(facts)
             )
         },
     );

@@ -103,8 +103,10 @@ pub struct GgufLayout {
     /// Numeric and boolean metadata as numbers, strings as strings. Arrays are
     /// recorded by length, under `<key>.len`.
     pub metadata: std::collections::BTreeMap<String, serde_json::Value>,
-    /// The values of short integer arrays (at most [`MAX_INT_ARRAY`] long),
-    /// such as a DFlash drafter's `dflash.target_layers`.
+    /// The values of short integer and boolean arrays (at most
+    /// [`MAX_INT_ARRAY`] long), such as a DFlash drafter's
+    /// `dflash.target_layers` or Muse Glimmer's
+    /// `attention.sliding_window_pattern` (booleans as 0 and 1).
     #[serde(skip)]
     pub int_arrays: std::collections::BTreeMap<String, Vec<u64>>,
     pub tensors: Vec<TensorInfo>,
@@ -382,7 +384,7 @@ impl<'a> Reader<'a> {
                 let elem = u32::from_le_bytes(self.bytes.get(start..start + 4)?.try_into().ok()?);
                 let count =
                     u64::from_le_bytes(self.bytes.get(start + 4..start + 12)?.try_into().ok()?);
-                if matches!(elem, 0..=5 | 10 | 11) && count <= MAX_INT_ARRAY {
+                if matches!(elem, 0..=5 | 7 | 10 | 11) && count <= MAX_INT_ARRAY {
                     self.take(12)?;
                     let values = (0..count)
                         .map(|_| self.value_u64(elem))

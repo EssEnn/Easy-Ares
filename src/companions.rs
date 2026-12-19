@@ -38,6 +38,11 @@ use crate::gguf::{GgufLayout, ScannedModel};
 /// The architectures of models Ares runs.
 const QWEN35: &str = "qwen35";
 const QWEN4EXP: &str = "qwen4exp";
+/// Muse Glimmer 1.5 30B, from Ares PR 431 (text only: Ares reads no images
+/// for it yet).
+const MUSE_GLIMMER: &str = "muse-glimmer";
+/// The architectures of models Ares runs, in the order messages name them.
+const ARCHITECTURES: &[&str] = &[QWEN35, QWEN4EXP, MUSE_GLIMMER];
 const QWEN35_MTP: &str = "qwen35-mtp";
 const QWEN4EXP_MTP: &str = "qwen4exp-mtp";
 const DFLASH: &str = "dflash";
@@ -46,7 +51,17 @@ const PROJECTOR_TYPE: &str = "qwen3vl_merger";
 
 /// Whether Ares runs models of `architecture` (a GGUF `general.architecture`).
 pub fn ares_runs(architecture: &str) -> bool {
-    matches!(architecture, QWEN35 | QWEN4EXP)
+    ARCHITECTURES.contains(&architecture)
+}
+
+/// The architectures Ares runs, for messages: "qwen35, qwen4exp and
+/// muse-glimmer".
+pub fn architectures_text() -> String {
+    match ARCHITECTURES.split_last() {
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -366,6 +381,9 @@ fn dflash_fit(model: &ModelShape, file: &GgufLayout) -> Result<(), String> {
 pub fn projector_fit(model: &ModelShape, file: &GgufLayout) -> Result<(), String> {
     if !model.runs() {
         return Err(format!("Ares does not run {} models", model.architecture));
+    }
+    if model.architecture == MUSE_GLIMMER {
+        return Err("Ares reads no images for muse-glimmer models yet (text only)".into());
     }
     let arch = file.architecture().unwrap_or("none");
     if arch != CLIP {
@@ -870,6 +888,42 @@ mod tests {
                 .contains("no projector type")
         );
         assert!(projector_fit(&qwen, &qwen35_mtp(65, 5120)).is_err());
+    }
+
+    /// Muse Glimmer 1.5 30B's shape: 52 layers, 6656 wide, no MTP block.
+    fn muse_glimmer() -> GgufLayout {
+        layout(
+            &[
+                ("general.architecture", json!("muse-glimmer")),
+                ("muse-glimmer.block_count", json!(52)),
+                ("muse-glimmer.embedding_length", json!(6656)),
+                ("muse-glimmer.attention.head_count", json!(32)),
+                ("muse-glimmer.attention.head_count_kv", json!(2)),
+                ("muse-glimmer.attention.key_length", json!(128)),
+            ],
+            &[],
+            &[
+                ("token_embd.weight", &[6656, 202048]),
+                ("blk.51.attn_k.weight", &[6656, 256]),
+            ],
+        )
+    }
+
+    #[test]
+    fn muse_glimmer_runs_with_a_dflash_drafter_and_no_images() {
+        assert!(ares_runs("muse-glimmer"));
+        assert_eq!(architectures_text(), "qwen35, qwen4exp and muse-glimmer");
+        let m = ModelShape::from_layout(&muse_glimmer());
+        assert!(m.mtp_block.is_none());
+        // Its DFlash file fits as any DFlash drafter does.
+        assert_eq!(
+            drafter_fit(&m, &dflash(6656, &[1, 25, 50], 202048, &[])),
+            Ok(())
+        );
+        assert!(drafter_fit(&m, &qwen35_mtp(65, 5120)).is_err());
+        // Ares reads no images for it yet.
+        let err = projector_fit(&m, &projector("qwen3vl_merger", 6656)).unwrap_err();
+        assert!(err.contains("no images"), "{err}");
     }
 
     #[test]
