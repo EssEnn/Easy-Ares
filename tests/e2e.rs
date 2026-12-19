@@ -1078,6 +1078,22 @@ async fn saves_deletes_and_applies_can_be_undone() {
     assert_eq!(undone["pending"], false, "{undone}");
     assert!(!store.snapshot().pending(), "back to what is applied");
 
+    // A rename needs no apply: Ares never sees the name.
+    let renamed: serde_json::Value = send(client.put(api("/configs/test-model")))
+        .json(&serde_json::json!({
+            "id": "test-model", "name": "Renamed", "model": model, "favorite": true,
+            "options": { "context": 4096 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(renamed["name"], "Renamed", "{renamed}");
+    assert_eq!(renamed["pending"], false, "{renamed}");
+    assert!(!store.snapshot().pending(), "a rename is not pending");
+
     let applies: serde_json::Value = client
         .get(api("/applied/history"))
         .send()

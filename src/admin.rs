@@ -532,6 +532,7 @@ async fn update_config(
     {
         return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));
     }
+    config.updated_at = data.saved_at(&config);
     match state.store.update(|data| {
         if let Some(slot) = data.configs.iter_mut().find(|c| c.id == id) {
             *slot = config.clone();

@@ -554,6 +554,23 @@ impl Config {
         strip(self) == strip(other)
     }
 
+    /// The same for Ares as `other`: only what the dashboard alone shows may
+    /// differ (name, favorite, the recommendation and tuning records,
+    /// timestamps). Ares never sees these, so they need no apply.
+    pub fn same_for_ares(&self, other: &Config) -> bool {
+        let strip = |c: &Config| {
+            let mut c = c.clone();
+            c.name.clear();
+            c.favorite = false;
+            c.recommended = None;
+            c.tuned = None;
+            c.created_at = 0;
+            c.updated_at = 0;
+            serde_json::to_value(c).unwrap_or_default()
+        };
+        strip(self) == strip(other)
+    }
+
     /// The build this configuration runs on, where `follow` is the build
     /// chosen in Settings (none before the first build is stored).
     pub fn build_on(&self, follow: Option<&str>) -> Option<String> {
@@ -790,13 +807,14 @@ impl FileData {
     }
 
     /// The time to save `config` with. Pending compares save times, so a save
-    /// that puts back exactly what was applied (an undo, an edit typed back)
-    /// takes the applied copy's time; any other save takes the time now.
+    /// that is the same for Ares as what was applied (a rename, an undo, an
+    /// edit typed back) takes the applied copy's time; any other save takes
+    /// the time now.
     pub fn saved_at(&self, config: &Config) -> u64 {
         self.applied
             .as_ref()
             .and_then(|a| a.configs.iter().find(|c| c.id == config.id))
-            .filter(|applied| applied.same_as(config))
+            .filter(|applied| applied.same_for_ares(config))
             .map_or_else(now_secs, |applied| applied.updated_at)
     }
 
@@ -1050,7 +1068,15 @@ mod tests {
         same.updated_at = 99;
         assert_eq!(data.saved_at(&same), 5);
 
-        // Any change takes the time now and is pending.
+        // So does a change Ares never sees: name, favorite, tuning record.
+        let mut renamed = applied.clone();
+        renamed.name = "Renamed".into();
+        renamed.favorite = true;
+        renamed.tuned = Some(TunedFrom::default());
+        assert_eq!(data.saved_at(&renamed), 5);
+        assert!(!renamed.same_as(&applied), "history still keeps the rename");
+
+        // Any change Ares sees takes the time now and is pending.
         let mut edited = applied.clone();
         edited.options.insert("context".into(), 4096.into());
         let at = data.saved_at(&edited);
