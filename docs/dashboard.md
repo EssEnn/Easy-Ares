@@ -205,10 +205,12 @@ them is activated. A build a configuration runs on cannot be deleted.
 machine: the most context that fits with 512 MiB to spare (with K and V in
 q8, or in the format you set),
 its MTP drafter (the block in the model file, else the MTP file made for
-it nearest the model) and draft vocabulary, or for a dense model without
+it nearest the model), or for a dense model without
 an MTP block the DFlash drafter made for it (with the context sized for the
 smallest form Ares writes of it, often Q2, and left out when that leaves
-less than 8,192 tokens with 512 MiB to spare), an image projector made for it,
+less than 8,192 tokens with 512 MiB to spare), with Ares' ready general
+draft vocabulary for the model's tokenizer (Qwen3.5 and Qwen3.8 models, and
+Muse Glimmer since Ares `b85c4346`), an image projector made for it,
 the shared prompt cache, a mixture's RAM budget and micro-batch (1,024
 rows for Flash-Next and 2,048 for the 35B on CUDA, which reads prompts 15–25 % faster than Ares' default), the
 request queue and the reply length (a quarter of the context). Sampling comes from the model's

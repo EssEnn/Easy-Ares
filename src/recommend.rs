@@ -319,6 +319,37 @@ pub fn recommend(model: &Path, inputs: &Inputs) -> Recommendation {
 
 /// The file of `kind` to take among those Ares would take for this model:
 /// the one beside the model when there are several.
+/// Ares' ready general draft vocabulary for a model's tokenizer, with the
+/// number of tokens it lists: `qwen35-general.txt` for the Qwen3.5 family,
+/// `inkling2-general.txt` for Muse Glimmer (Ares b85c4346 on).
+fn ready_draft_vocab(dir: Option<&Path>, architecture: &str) -> Option<(PathBuf, usize)> {
+    let file = match architecture {
+        "qwen35" => "qwen35-general.txt",
+        "muse-glimmer" => "inkling2-general.txt",
+        _ => return None,
+    };
+    let path = dir?.join(file);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let tokens = text
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .count();
+    (tokens > 0).then_some((path, tokens))
+}
+
+/// 61643 → "61,643".
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn matching<'a>(model: &Path, list: &'a [Candidate], kind: &str) -> Option<&'a Candidate> {
     let found: Vec<&Candidate> = list
         .iter()
@@ -416,19 +447,15 @@ pub fn recommend_facts(
         }
         false
     };
-    if drafting {
-        let vocab = inputs
-            .draft_vocab_dir
-            .as_ref()
-            .map(|d| d.join("qwen35-general.txt"))
-            .filter(|p| p.is_file() && facts.architecture == "qwen35");
-        if let Some(path) = vocab {
-            plan.set(
+    if drafting
+        && let Some((path, tokens)) =
+            ready_draft_vocab(inputs.draft_vocab_dir.as_deref(), &facts.architecture)
+    {
+        plan.set(
                 "draft-vocab",
                 json!(path.to_string_lossy()),
-                "Ares' general draft vocabulary: the drafter scores only these 57,903 tokens, which saves VRAM and time.".into(),
+                format!("Ares' general draft vocabulary: the drafter scores only these {} tokens, which saves VRAM and time.", thousands(tokens)),
             );
-        }
     }
 
     // Images: a projector made for this model, sized for the card.
@@ -1286,28 +1313,28 @@ mod tests {
         // Muse Glimmer's own million tokens do not fit: the context is sized
         // for the drafter in Q2 with 512 MiB to spare, which leaves the
         // larger forms no room, so Ares loads Q2.
-        for (cap, tokens) in [("16G", 126_976), ("14.4G", 27_648)] {
-            let plan = muse_plan(cap, 600, 1_048_576);
-            assert!(drafter(&plan));
-            let reason = &plan.reasons["drafters"];
-            assert!(
-                reason.contains("in Q2") && reason.contains("1.03 GiB"),
-                "{reason}"
-            );
-            assert_eq!(context(&plan), tokens);
-        }
-
-        // The owner's card (other programs hold 1.42 GiB): in Q2 the drafter
-        // leaves less than a useful context with 512 MiB to spare. It is left
-        // out, and the context is the model's alone.
-        let plan = muse_plan("14.8G", 1453, 1_048_576);
-        assert!(!drafter(&plan));
+        let plan = muse_plan("16G", 600, 1_048_576);
+        assert!(drafter(&plan));
+        let reason = &plan.reasons["drafters"];
         assert!(
-            plan.omitted["drafters"].contains("in Q2"),
-            "{:?}",
-            plan.omitted
+            reason.contains("in Q2") && reason.contains("1.18 GiB"),
+            "{reason}"
         );
-        assert!(context(&plan) > 131_072);
+        assert_eq!(context(&plan), 103_424);
+
+        // A cap of 14.4G, and the owner's card (other programs hold 1.42
+        // GiB): in Q2 the drafter leaves less than a useful context with 512
+        // MiB to spare. It is left out, and the context is the model's alone.
+        for (cap, others) in [("14.4G", 600), ("14.8G", 1453)] {
+            let plan = muse_plan(cap, others, 1_048_576);
+            assert!(!drafter(&plan), "{cap}");
+            assert!(
+                plan.omitted["drafters"].contains("in Q2"),
+                "{:?}",
+                plan.omitted
+            );
+            assert!(context(&plan) > 131_072, "{cap}");
+        }
     }
 
     #[test]
@@ -1446,5 +1473,24 @@ mod tests {
             );
         }
         assert_eq!(flash_plan(15, 64).options["context"], json!(131_072));
+    }
+
+    #[test]
+    fn a_ready_draft_vocabulary_follows_the_models_tokenizer() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = "# tokenizer: gpt2/inkling2\n# ids: 3\n1\n2\n\n3\n";
+        std::fs::write(dir.path().join("inkling2-general.txt"), list).unwrap();
+        std::fs::write(dir.path().join("qwen35-general.txt"), "# x\n7\n").unwrap();
+        let (path, tokens) = ready_draft_vocab(Some(dir.path()), "muse-glimmer").unwrap();
+        assert_eq!(
+            (path.file_name().unwrap().to_str(), tokens),
+            (Some("inkling2-general.txt"), 3)
+        );
+        assert_eq!(ready_draft_vocab(Some(dir.path()), "qwen35").unwrap().1, 1);
+        assert!(ready_draft_vocab(Some(dir.path()), "qwen4exp").is_none());
+        assert!(ready_draft_vocab(None, "qwen35").is_none());
+        assert_eq!(thousands(61_643), "61,643");
+        assert_eq!(thousands(902), "902");
+        assert_eq!(thousands(1_234_567), "1,234,567");
     }
 }

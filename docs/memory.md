@@ -133,7 +133,10 @@ does not refuse one that does not fit (Ares `load/drafters.rs`, `decide`;
 files into its models folder, one with every matrix in 4 bits (Q4_K, or
 Q4_0 where the rows are no whole blocks of it) and one in 2 bits (Q2_K or
 Q2_0), each only where it is a tenth smaller than the one before and only
-for matrices of more bits. It loads the drafter as it is when that fits;
+for matrices of more bits. Since Ares `b85c4346` the selector's tables and
+gate and the convolutions' projections, which steer the draft picks, are
+written in Q8_0 at most in both (their own type where narrower, or where a
+row is no whole number of Q8_0 blocks). It loads the drafter as it is when that fits;
 else the larger of the written forms that fits; else the model without the
 drafter. A form fits when Ares' plan leaves room for the context named, or
 without one for a page more than a page a sequence. The estimate decides the
@@ -156,7 +159,7 @@ logits alone, so the margin also moves when a configuration drafts and the
 measured load did not, or the other way round.
 
 Ares logs the drafter in the device's ledger, not in its weights ("device
-0: the ledger holds … dflash drafter: weights 868.7 MiB; dflash drafter:
+0: the ledger holds … dflash drafter: weights 1.55 GiB; dflash drafter:
 keys and values of the last window 40.3 MiB; dflash drafter: scratch 145.5
 MiB; dflash drafter: step records 421.2 KiB; …", right after the device's
 account). The recorder keeps those reservations with the load; they
@@ -174,6 +177,15 @@ of the files Ares wrote; the estimate, calibrated by the load without the
 drafter or by the load with it, gives 52,224 tokens: Ares' plan filled the
 room exactly, and the log's two decimals put the estimate a step of 1,024
 tokens below.
+
+Ares `b85c4346` writes larger copies of the same drafter: Q4 1.55 GiB and Q2
+1020 MiB of tensors (1,668,488,192 and 1,069,448,192 bytes, the estimate's
+figures to the byte). Its own measurement on Muse Glimmer IQ3_XXS gave
+1.94, 1.92 and 1.82 right drafts of three for the drafter as it is, Q4 and
+Q2 (Ares `b1d142c5`'s copies: 0.97 to 1.00 and 0.16 to 0.19). With the
+IQ3_M file and 14.37 GiB to plan on, it loaded the Q4 copy with 14,336
+tokens; the estimate, calibrated by that load, gives 13,312, a step below.
+
 
 New configurations take the DFlash drafter made for a dense model without
 an MTP block, with the context sized for the smallest form Ares writes of
