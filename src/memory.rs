@@ -342,7 +342,9 @@ fn ggml_block(kind: u32) -> Option<(u64, u64)> {
 /// is), as Ares writes it (Ares `drafters::Full::ty`): of every matrix
 /// (two dimensions, named `.weight`) the first of Q4_K and Q4_0 (Q2_K and
 /// Q2_0) whose blocks the rows hold whole, where that takes fewer bits than
-/// its type; the rest as it is.
+/// its type; the rest as it is. The selector's tables and gate and the
+/// convolutions' projections steer the draft picks, so Ares writes them in
+/// Q8_0 at most (Ares `drafters::dflash_special_ty`, since 38e4f026).
 fn drafter_tensor_bytes(tensor: &crate::gguf::TensorInfo, level: Option<DraftForm>) -> u64 {
     let values: u64 = tensor.dims.iter().product();
     let bits = |(v, b): (u64, u64)| 1024 / v * b;
@@ -355,8 +357,15 @@ fn drafter_tensor_bytes(tensor: &crate::gguf::TensorInfo, level: Option<DraftFor
         Some(DraftForm::Q2) => &[(256, 84), (64, 18)],
         _ => return current,
     };
-    let matrix = tensor.dims.len() == 2 && tensor.name.ends_with(".weight");
     let columns = tensor.dims.first().copied().unwrap_or(0);
+    if tensor.name.starts_with("selector") || tensor.name.contains("_conv_proj.") {
+        const Q8_0: (u64, u64) = (32, 34);
+        return match columns > 0 && columns % Q8_0.0 == 0 && bits(Q8_0) < current_bits {
+            true => values / Q8_0.0 * Q8_0.1,
+            false => current,
+        };
+    }
+    let matrix = tensor.dims.len() == 2 && tensor.name.ends_with(".weight");
     match wanted.iter().find(|(v, _)| columns > 0 && columns % v == 0) {
         Some(&block) if matrix && bits(block) < current_bits => values / block.0 * block.1,
         _ => current,
@@ -1694,7 +1703,9 @@ impl LoadRecorder {
             return self.pending.take();
         } else if m.starts_with("device ") && m.contains("; taken ") {
             load.weights = size_after(m, "): weights ");
-            load.recurrent_per_sequence = size_before(m, " per sequence)");
+            // "recurrent state 149.6 MiB (149.6 MiB per sequence)", or since Ares
+            // b85c4346 "state 54.4 MiB (54.4 MiB per sequence, of which …)".
+            load.recurrent_per_sequence = size_before(m, " per sequence");
             load.kv_per_1000 = size_before(m, " per 1000 tokens)");
             load.taken = size_after(m, "; taken ");
             load.measured_at = now_secs();
@@ -4416,14 +4427,21 @@ pub(crate) mod dflash_tests {
         approx(shape.as_is, 1784.2);
         // The tensors of the files Ares wrote in its models folder
         // (`…-q4.gguf`, `…-q2.gguf`), to the byte.
-        assert_eq!(shape.q4, 1_560_534_016);
-        assert_eq!(shape.q2, 910_890_496);
+        assert_eq!(shape.q4, 1_668_488_192);
+        assert_eq!(shape.q2, 1_069_448_192);
         assert_eq!(shape.fallbacks(), [DraftForm::Q4, DraftForm::Q2]);
-        // Ares' ledger: "dflash drafter: weights 868.7 MiB; dflash drafter:
-        // keys and values of the last window 40.3 MiB; dflash drafter:
-        // scratch 145.5 MiB; dflash drafter: step records 421.2 KiB".
+        // Ares b85c4346's ledger with the Q4 copy: "dflash drafter: weights
+        // 1.55 GiB; dflash drafter: keys and values of the last window 40.3
+        // MiB; dflash drafter: scratch 145.5 MiB; dflash drafter: step
+        // records 421.2 KiB".
+        let q4 = shape.bytes(DraftForm::Q4, SETUP);
+        assert!((q4.weights as f64 / GIB as f64 - 1.55).abs() < 0.005);
         let q2 = shape.bytes(DraftForm::Q2, SETUP);
-        approx(q2.weights, 868.7);
+        approx(q2.weights, 1019.9);
+        assert_eq!(
+            (q2.ring, q2.scratch, q2.records),
+            (q4.ring, q4.scratch, q4.records)
+        );
         approx(q2.ring, 40.3);
         approx(q2.scratch, 145.5);
         assert!((q2.records as f64 / 1024.0 - 421.2).abs() < 0.1);
@@ -4495,20 +4513,20 @@ pub(crate) mod dflash_tests {
             .unwrap()
     }
 
-    /// The load with the drafter in Q2. The figures are Ares' (weights
-    /// 11.72 GiB, taken 13.48 GiB, 13.66 GiB planned of the 13.91 GiB a plan
-    /// may take, 53,248 tokens, the drafter's reservations); the lines are
-    /// laid out as Ares b1d142c5 writes them.
+    /// The load with the drafter in Q4, as Ares b85c4346 wrote it for
+    /// Muse-Glimmer IQ3_M with the drafter as it is on an RTX 4080
+    /// (2026-12-19): 14,336 tokens, 14.12 GiB planned of the 14.37 GiB a plan
+    /// may take, taken 13.91 GiB.
     fn drafter_lines(model: &Path) -> Vec<String> {
         vec![
             opened(model),
-            r#"{"fields":{"message":"device 0: NVIDIA GeForce RTX 4080 on CUDA, Ada (8.9, RTX 40), 13.91 GiB of 15.62 GiB free, memory interface 256 bit at 11201 MHz; a cap of 14.80 GiB (--vram), of which the engine holds 238.0 MiB there already: a plan may take 13.91 GiB"}}"#.into(),
-            r#"{"fields":{"message":"plan: context of 53248 tokens for all sequences together, 417 pages; a request holds at most 53248 tokens; 1 sequence at once (as asked)"}}"#.into(),
+            r#"{"fields":{"message":"device 0: NVIDIA GeForce RTX 4080 on CUDA, Ada (8.9, RTX 40), 14.37 GiB of 15.62 GiB free, memory interface 256 bit at 11201 MHz; a cap of 14.80 GiB (--vram), of which the engine holds 238.0 MiB there already: a plan may take 14.37 GiB"}}"#.into(),
+            r#"{"fields":{"message":"plan: context of 14336 tokens for all sequences together, 112 pages; a request holds at most 14336 tokens; 1 sequence at once (as asked)"}}"#.into(),
             r#"{"fields":{"message":"plan: K in q8, V in q8; drafts from the DFlash drafter on device 0 (the 202048 tokens whose head rows are there) and from earlier text, windows of up to 8 rows; whose drafts and how many are chosen for every step from the price of a step, measured at load, and the acceptance, measured while running"}}"#.into(),
-            r#"{"fields":{"message":"estimate, device 0: weights 11.71 GiB, step scratch and small buffers 1.53 GiB, recurrent state 54.4 MiB per sequence, K and V 6.7 MiB per 1000 tokens; with this plan 13.66 GiB of the 13.91 GiB a plan may take"}}"#.into(),
-            r#"{"fields":{"message":"device 0 (NVIDIA GeForce RTX 4080): weights 11.72 GiB in 1.6 s, recurrent state 54.4 MiB (54.4 MiB per sequence), K and V 356.6 MiB (6.7 MiB per 1000 tokens), exact K/V entries 0 B, step scratch 249.3 MiB, inputs kept for draft windows 0 B, MTP block buffers 0 B, everything else 1.12 GiB; taken 13.48 GiB, free 444.2 MiB"}}"#.into(),
-            r#"{"fields":{"message":"device 0: the ledger holds 13.39 GiB in 32 reservations: weights 11.72 GiB; recurrent state 54.4 MiB; K and V 356.6 MiB; step scratch 249.3 MiB; dflash drafter: weights 868.7 MiB; dflash drafter: keys and values of the last window 40.3 MiB; dflash drafter: scratch 145.5 MiB; dflash drafter: step records 421.2 KiB; 92.2 MiB of what the device took are in no reservation (the sampler's buffers, allocation granularity)"}}"#.into(),
-            r#"{"fields":{"message":"device 0: the model without K and V took 13.13 GiB (estimated 13.30 GiB); a plan may take 0 B more beyond the 256.0 MiB left unreserved, room for about 0 more tokens of context"}}"#.into(),
+            r#"{"fields":{"message":"estimate, device 0: weights 11.71 GiB, step scratch and small buffers 2.20 GiB, recurrent state 54.4 MiB per sequence, K and V 6.7 MiB per 1000 tokens; with this plan 14.12 GiB of the 14.37 GiB a plan may take"}}"#.into(),
+            r#"{"fields":{"message":"device 0 (NVIDIA GeForce RTX 4080): weights 11.72 GiB in 1.5 s, token embedding 721.4 MiB in page-locked RAM (723.3 MiB locked, with the rows of a step; no rows on the device; 1.8 MiB of the step scratch for the rows the host stages), state 54.4 MiB (54.4 MiB per sequence, of which sliding-window rings 54.4 MiB), K and V 97.6 MiB (6.7 MiB per 1000 tokens), exact K/V entries 0 B, step scratch 255.1 MiB, inputs kept for draft windows 0 B, MTP block buffers 0 B, everything else 1.80 GiB; taken 13.91 GiB, free 466.3 MiB"}}"#.into(),
+            r#"{"fields":{"message":"device 0: the ledger holds 13.85 GiB in 14 reservations: step record (device copy) 759.5 KiB; page tables 448 B; state pages 97.6 MiB; muse-glimmer weights 11.72 GiB; muse-glimmer sliding-window layers: page table 448 B; muse-glimmer sliding-window rings 54.4 MiB; muse-glimmer step scratch 255.1 MiB; muse-glimmer recurrent state 64 B; muse-glimmer group records 64 B; muse-glimmer attention plans 384.4 KiB; dflash drafter: weights 1.55 GiB; dflash drafter: keys and values of the last window 40.3 MiB; dflash drafter: scratch 145.5 MiB; dflash drafter: step records 421.2 KiB; 61.0 MiB of what the device took are in no reservation (the sampler's buffers, allocation granularity)"}}"#.into(),
+            r#"{"fields":{"message":"device 0: the model without K and V took 13.82 GiB (estimated 14.02 GiB); a plan may take 210.3 MiB more beyond the 256.0 MiB left unreserved, room for about 31104 more tokens of context"}}"#.into(),
         ]
     }
 
@@ -4532,10 +4550,12 @@ pub(crate) mod dflash_tests {
         assert_eq!(load.mtp, Some(false));
         assert_eq!((load.draft_rows, load.window), (Some(202_048), Some(8)));
         assert_eq!(load.weights, Some(12_584_254_177));
-        assert_eq!(load.taken, Some(14_474_039_787));
-        assert_eq!(load.planned, Some(14_667_313_315));
+        assert_eq!(load.taken, Some(14_935_748_771));
+        assert_eq!(load.planned, Some(15_161_234_554));
+        // The new wording of the state ("state … (… per sequence, of which …)").
+        approx(load.recurrent_per_sequence.unwrap(), 54.4);
         let ledger = load.dflash_ledger.unwrap();
-        approx(ledger.weights, 868.7);
+        assert_eq!(ledger.weights, 1_664_299_827);
         approx(ledger.ring, 40.3);
         approx(ledger.scratch, 145.5);
         assert_eq!(ledger.records, (421.2 * 1024.0) as u64);
@@ -4581,8 +4601,9 @@ pub(crate) mod dflash_tests {
         assert_ne!(e.status, "over", "{}", e.headline);
         let drafter = drafter_segment(&e);
         assert!(drafter.detail.contains("in Q2"), "{}", drafter.detail);
-        // Its ledger: 868.7 + 40.3 + 145.5 MiB + 421.2 KiB.
-        approx(drafter.bytes, 1054.9);
+        // Its ledger: 1019.9 (the Q2 copy of Ares b85c4346, its selector and
+        // convolutions in Q8_0) + 40.3 + 145.5 MiB + 421.2 KiB.
+        approx(drafter.bytes, 1206.1);
         assert!(
             e.notes
                 .iter()
@@ -4590,13 +4611,17 @@ pub(crate) mod dflash_tests {
             "{:?}",
             e.notes
         );
-        // Ares chose 53,248 tokens, its plan filling the room to the byte
-        // (13.66 of 13.91 GiB): the log's two decimals leave the estimate a
-        // step of 1,024 tokens below (52,224).
+        // Ares b1d142c5 chose 53,248 tokens with its older Q2 copy (868.7
+        // MiB), its plan filling the room to the byte (13.66 of 13.91 GiB).
+        // The Q2 copy of b85c4346 takes 151.2 MiB more: 22,567 tokens of K
+        // and V at 6.7 MiB per 1000, so about 30,680, in steps of 1,024.
         let context = e.context.unwrap();
         assert!(context.chosen_by_ares);
-        let off = context.used as f64 / 53_248.0 - 1.0;
-        assert!(off.abs() < 0.02, "{} tokens", context.used);
+        assert!(
+            (29_656..=30_720).contains(&context.used),
+            "{} tokens",
+            context.used
+        );
     }
 
     #[test]
@@ -4611,8 +4636,9 @@ pub(crate) mod dflash_tests {
         let facts = muse_glimmer();
         let shape = muse_dflash();
         let c = calibrate(&facts, &load, Some(&shape)).unwrap();
-        // The ledger is the formula's, to the rounding of the log.
-        assert!(c.drafter.abs() < 0.2 * MIB as f64, "{}", c.drafter);
+        // The ledger is the formula's, to the rounding of the log (the
+        // weights in GiB with two decimals: 5 MiB).
+        assert!(c.drafter.abs() < 0.005 * GIB as f64, "{}", c.drafter);
         // The model's step buffers keep none of the drafter.
         let without = calibrate(&facts, &load_without_drafter(&model), None).unwrap();
         assert!(
@@ -4625,13 +4651,22 @@ pub(crate) mod dflash_tests {
         let margin = c.margin.unwrap() / MIB as f64;
         assert!((margin - 184.0).abs() < 32.0, "{margin} MiB");
 
-        let mut machine = env(vec![card()], Some("14.8G"));
+        // The card as that load found it: a plan may take 14.37 GiB.
+        let reading = GpuReading {
+            used: 1043 * MIB,
+            ..rtx4080(0, 0)
+        };
+        let (plan, _) = vram_budget(&env(vec![reading.clone()], Some("14.8G"))).unwrap();
+        approx(plan, 14.37 * 1024.0 - 256.0);
+        let mut machine = env(vec![reading], Some("14.8G"));
         machine.measured = Some(load);
         let e = estimate_facts(&model, &facts, &options, None, &machine);
         assert_eq!(e.source, "measured");
-        assert!(drafter_segment(&e).detail.contains("in Q2"));
+        assert!(drafter_segment(&e).detail.contains("in Q4"));
         let used = e.context.unwrap().used;
-        assert!((used as f64 / 53_248.0 - 1.0).abs() < 0.02, "{used} tokens");
+        // Ares chose 14,336 tokens; the log's two decimals leave the
+        // estimate at most a step of 1,024 tokens below.
+        assert!((13_312..=14_336).contains(&used), "{used} tokens");
         // Without the drafter, the same calibration gives the context of
         // the load without one.
         let mut plain = options.clone();
