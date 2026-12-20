@@ -51,7 +51,8 @@ struct App {
 const HELP: &str = include_str!("../../tests/fixtures/ares-help/0a8ffef.txt");
 
 /// A copy of this binary with `FAKE-ARES-VARIANT:<name>` appended (an ELF file
-/// tolerates trailing bytes) is another build, with its own hash. `no-vram`
+/// tolerates trailing bytes) is another build, with its own hash. `checks`
+/// answers --help-json and --check-preset, like Ares 9ff45848 and later. `no-vram`
 /// answers --help without `--vram`, like Ares before it had the option;
 /// `no-vram,kv` drops both.
 fn variant() -> Option<String> {
@@ -89,6 +90,97 @@ fn help() -> String {
     out
 }
 
+/// `--help-json` in the shape of Ares 9ff45848, made from the help: each
+/// option's scope from the Easy-Ares catalog (a model's key is `model`, the
+/// meta options `command`, the rest `server`).
+fn help_json() -> String {
+    use easy_ares::options::Scope;
+    let caps = easy_ares::capabilities::parse_help(&help());
+    let mut options: Vec<Value> = caps
+        .flags
+        .values()
+        .map(|f| {
+            let scope = match easy_ares::options::find(&f.name).map(|o| o.scope) {
+                Some(Scope::Model) => "model",
+                _ if ["help", "version", "config"].contains(&f.name.as_str()) => "command",
+                _ => "server",
+            };
+            json!({
+                "flag": format!("--{}", f.name),
+                "short": f.short.as_ref().map(|s| format!("-{s}")),
+                "off": f.negation.as_ref().map(|s| format!("--{s}")),
+                "key": (scope != "command").then(|| f.name.clone()),
+                "kind": f.value,
+                "value": f.placeholder.as_ref().map(|p| format!("<{p}>")),
+                "choices": f.choices,
+                "default": f.default,
+                "scope": scope,
+                "repeats": false,
+                "group": f.group,
+                "help": f.description,
+            })
+        })
+        .collect();
+    for (flag, kind, help) in [
+        (
+            "--help-json",
+            "switch",
+            "Print every option as JSON and exit",
+        ),
+        ("--check-preset", "path", "Check a preset file and exit"),
+    ] {
+        options.push(json!({ "flag": flag, "kind": kind, "scope": "command", "help": help }));
+    }
+    let keys = ["aliases", "load-on-startup", "idle-unload"].map(|k| json!({ "key": k }));
+    serde_json::to_string_pretty(&json!({
+        "ares": "ares 0.0.1-fake (easy-ares test fixture, 2026-01-01)",
+        "options": options,
+        "preset_keys": keys,
+    }))
+    .unwrap()
+}
+
+/// `--check-preset <FILE>` as Ares 9ff45848 answers it: a line per problem
+/// on standard error and 1, or `<file>: ok, N model(s)` and 0. It finds a
+/// model file that does not exist (`<file>:<line>: …`) and
+/// `fake-check-refuses = <why>` in a section (`<file>: [<id>]: <why>`, as
+/// Ares says what a model's own file is wrong in).
+fn check_preset(file: &str) -> i32 {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        eprintln!("{file}: cannot read the preset file");
+        return 1;
+    };
+    let mut problems = Vec::new();
+    let mut section = String::new();
+    let mut models = 0;
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if let Some(id) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = id.to_owned();
+            models += 1;
+        } else if let Some((key, value)) = line.split_once('=') {
+            let value = value.trim();
+            match key.trim() {
+                "model" if !std::path::Path::new(value).exists() => problems.push(format!(
+                    "{file}:{}: the model file '{value}' does not exist",
+                    index + 1
+                )),
+                "fake-check-refuses" => problems.push(format!("{file}: [{section}]: {value}")),
+                _ => {}
+            }
+        }
+    }
+    if problems.is_empty() {
+        let s = if models == 1 { "" } else { "s" };
+        println!("{file}: ok, {models} model{s}");
+        return 0;
+    }
+    for problem in problems {
+        eprintln!("{problem}");
+    }
+    1
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -101,6 +193,26 @@ async fn main() {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{}", help());
         return;
+    }
+    // --help-json and --check-preset came with Ares 9ff45848; the fake plays
+    // 0a8ffef, which refuses them as an unknown option, unless it is the
+    // variant `checks`.
+    for flag in ["--help-json", "--check-preset"] {
+        if args.iter().any(|a| a == flag) && variant().as_deref() != Some("checks") {
+            eprintln!("error: unknown option '{flag}'\nrun 'ares --help' for the options");
+            std::process::exit(2);
+        }
+    }
+    if args.iter().any(|a| a == "--help-json") {
+        println!("{}", help_json());
+        return;
+    }
+    if let Some(at) = args.iter().position(|a| a == "--check-preset") {
+        let Some(file) = args.get(at + 1) else {
+            eprintln!("error: option '--check-preset' needs a value");
+            std::process::exit(2);
+        };
+        std::process::exit(check_preset(file));
     }
     // The variant `broken` answers --version and --help but cannot serve,
     // like a build that fails at startup.

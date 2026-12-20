@@ -139,9 +139,19 @@ includes, for every option:
 - restart impact
 
 Easy-Ares identifies the installed build by the SHA-256 of its binary and
-parses its `ares --help` once per build (`src/capabilities.rs`; killed after
-8 s, like `ares --version`). The parsed record is kept in
-`state/capabilities/<id>.json` with the raw help. The dashboard hides options
+reads its options once per build (`src/capabilities.rs`; each probe killed
+after 8 s, like `ares --version`): from `ares --help-json` (Ares `9ff45848`,
+2026-12-14, and later), else by parsing `ares --help`, which older builds
+answer. The record is kept in `state/capabilities/<id>.json` with the raw
+`<id>.help.txt` and `<id>.help.json`.
+
+Before an apply stops Ares, a build with `ares --check-preset` checks the new
+preset (written to `state/preset.check.ini`, with the start's model options
+and environment; 60 s at most). Exit 1 refuses the apply with Ares' lines,
+each named by its configuration (`<file>:<line>:` belongs to the section
+above the line, `<file>: [<section>]:` names it); Ares keeps running. Exit 0
+is logged; anything else (exit 2, a timeout), or a build without the flag,
+skips the check, and the start's rollback catches what it would have. The dashboard hides options
 the build does not take; saving or applying one is refused before Ares is
 stopped, and Easy-Ares never starts Ares with a server flag the build lacks.
 `GET /_easy/api/v1/options/check` reports:
@@ -160,9 +170,10 @@ text; they are validated generically and passed through to Ares.
 ## When Ares changes
 
 1. Read the Ares `docs/user/options.md` and `crates/server/src/options.rs`.
-2. Capture `ares --help` as a fixture in `tests/fixtures/ares-help/<commit>.txt`
-   and run the parser test on it; fix the parser in `src/capabilities.rs` (and
-   bump `PARSER_VERSION`) if the format changed.
+2. Capture `ares --help-json` and `ares --help` as fixtures in
+   `tests/fixtures/ares-help/<commit>.json` and `.txt` and run the parser
+   tests on them; fix the parsers in `src/capabilities.rs` (and bump
+   `PARSER_VERSION`) if the format changed.
 3. Update `src/options.rs` scopes, defaults, controls and help. When Ares
    renamed, removed or changed the meaning of an option, add it to
    `OPTION_CHANGES` with the first commit that has the change: that is

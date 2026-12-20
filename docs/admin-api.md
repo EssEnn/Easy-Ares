@@ -404,7 +404,8 @@ Returns every catalogued Ares option with:
 The response also has `groups`, the display order, and `group_notes`, a one-line
 explanation per group that the dashboard shows under its heading.
 
-Each option is checked against the installed Ares build (its `--help`, see
+Each option is checked against the installed Ares build (its `--help-json`,
+or `--help` for an older build, see
 [ares-builds.md](ares-builds.md)): `available` is false when the build does
 not take it, `build_default` is the default its help names, and `source` is
 `both` (catalog and build), `catalog` (Ares does not receive it, or the build
@@ -424,7 +425,7 @@ The dashboard renders this catalog without a second copy in JavaScript.
 
 Compares the catalog with the installed build's options, from its stored
 capability record (`state/capabilities/<id>.json`, made once per build from
-`ares --help`):
+`ares --help-json`, or `ares --help` for an older build):
 
 ```json
 {
