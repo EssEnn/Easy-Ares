@@ -39,7 +39,8 @@ That fails in three ways:
 
 1. **Build identity.** Every Ares binary is identified by the SHA-256 of its
    bytes, plus the version, commit and date it reports.
-2. **Capabilities per build.** Easy-Ares parses `ares --help` for each build
+2. **Capabilities per build.** Easy-Ares reads `ares --help-json` (older
+   builds: parses `ares --help`) for each build
    and stores what options it accepts. The dashboard shows only those; save
    and apply refuse options the build lacks.
 3. **Config provenance.** Each config records which builds it has actually
@@ -107,7 +108,8 @@ For a binary at a path:
    `ares <version> (<commit>, <date>)`, e.g. `ares 0.0.1 (0a8ffef, 2026-11-28)`.
    Parse it tolerantly: keep the raw string; version, commit and date are
    optional.
-3. Run `<binary> --help` and keep the raw text.
+3. Run `<binary> --help-json` and `<binary> --help` and keep the raw texts
+   (an older build refuses `--help-json`; section 7.1).
 
 Both probes go through the existing `ares::probe` helper (current behavior):
 stdin closed, an 8-second deadline (`ares::PROBE_TIMEOUT`), and the child
@@ -147,9 +149,25 @@ it.
 
 ## 7. Capabilities
 
-### 7.1 Parsing `ares --help`
+### 7.1 `ares --help-json`, and `ares --help` for older builds
 
-The current help format (Ares `0a8ffef`) is regular:
+Ares `9ff45848` (prometheion/ares#325, 2026-12-14) and later answer
+`ares --help-json`: one JSON object with `ares` (the `--version` line),
+`options` and `preset_keys`. Each option has `flag`, `short`, `off` (the off
+form of a switch), `key`, `env`, `kind` (`switch`, `number`, `size`, `list`,
+`choice`, `path`, `text`), `value` (the placeholder), `choices`, `default` (as
+the help states it, often a sentence), `scope` (`command`, `server`,
+`model`), `repeats`, `group` (set on the option that opens a group) and
+`help`. The probe asks for it first (`parse_help_json`): each entry becomes a
+flag of the record, an option without `group` takes the group opened before
+it, fields Easy-Ares does not know are ignored, and an entry without a
+`--flag` is a parse warning. `--help` is still read beside it, for the
+closing notes (environment variables that are not options) and as the raw
+record. A build that refuses `--help-json` ("unknown option", exit 2), or
+answers something that is not that document, is read from `--help` as
+below; the stored builds from before `9ff45848` are read so.
+
+The help format (Ares `0a8ffef`) is regular:
 
 ```text
     Who may use the server.
@@ -183,8 +201,8 @@ Parser rules:
 - **Option line:** indented 4 or more spaces and matching
   `(-short, )?--name( <PLACEHOLDER>)?`, where `-short` may have several
   letters (`-ub`, `-rea`). The description starts after two or more spaces on
-  the same line, or on the next line when the flag and placeholder fill the
-  column.
+  the same line, after one space following a placeholder that fills the
+  column (`--allowed-hosts <LIST> Names`), or on the next line.
 - **Group heading:** a run of consecutive lines indented exactly 4 spaces that
   do not start with `-`, between options. The lines are joined; the first
   sentence is the group label and the rest is the group description.
@@ -204,8 +222,9 @@ Parser rules:
   They are hints only; validation does not reject a value outside them.
 
 The parser must be tolerant. An unparseable line is kept in a
-`parse_warnings` list, never fatal. The raw help is stored with the build so a
-better parser can re-run over old builds.
+`parse_warnings` list, never fatal. The raw help (and `--help-json`) is
+stored with the build so a better parser can re-run over old builds: a
+record of an older `parser_version` is read again from the build.
 
 ### 7.2 Capability record
 
@@ -214,22 +233,29 @@ Illustrative shape (values abbreviated):
 ```json
 {
   "build_id": "b3f1c2d4e5f6",
-  "parser_version": 1,
+  "parser_version": 2,
+  "source": "help-json",
   "flags": {
     "vram":    { "value": "size", "placeholder": "SIZE", "group": "...",
-                 "default": "...", "switch": false },
+                 "default": "...", "switch": false, "scope": "server" },
     "split":   { "value": "kind", "placeholder": "KIND", "group": "Where the model goes",
                  "default": "single on one device...", "choices_hint": ["single", "tensor", "layer"] },
     "log-text":{ "switch": true, "group": "...", "default": null }
   },
+  "env_vars": ["RUST_LOG", "ARES_LIBCUDA"],
+  "preset_keys": ["aliases", "load-on-startup", "idle-unload"],
   "parse_warnings": []
 }
 ```
 
+`source` is `help-json` or `help`; `scope` and `repeats` come only from
+`--help-json` (`null` and `false` from `--help`).
+
 A switch such as `--log-text` has no `[default: ...]` in the help; its default
 is off.
 
-Stored as `capabilities.json` next to the build (section 9.1).
+Stored as `state/capabilities/<id>.json`, with the raw `<id>.help.txt` and,
+for a build that has it, `<id>.help.json`.
 
 ### 7.3 Merging with the catalog
 
@@ -520,7 +546,7 @@ Modules (all built):
 
 ```text
 src/builds.rs        fingerprint, store layout, import/copy, retention
-src/capabilities.rs  --help parser, capability record, catalog merge
+src/capabilities.rs  --help-json and --help parsers, capability record, catalog merge
 src/compat.rs        compatibility status per configuration and build, migrations
 ```
 
@@ -538,27 +564,39 @@ Existing modules to extend:
 - `src/stats.rs` — mark configs good when they reach `loaded`
 - `src/admin.rs` — routes and the `activate_build` operation
 - `src/bin/fake-ares.rs` — a `--help` that mirrors the Ares format, with
-  variants (section 16)
+  variants (section 16); the variant `checks` also answers `--help-json`
+  and `--check-preset`
 
 ## 15. Upstream asks for Ares
 
-Parsing human help text is the weakest part of this design. Since Ares and
-Easy-Ares are developed together, two small Ares additions would make it
-robust (1 and 2). Easy-Ares would use them when the capability probe finds
-them, and fall back to `--help` parsing otherwise. Items 3 to 5 and 17 are
+Parsing human help text was the weakest part of this design. Since Ares and
+Easy-Ares are developed together, two small Ares additions made it robust
+(1 and 2, done). Easy-Ares uses them when the capability probe finds them,
+and falls back to `--help` parsing otherwise. Items 3 to 5 and 17 are
 behaviour Easy-Ares works around; items 6 to 16 are figures Easy-Ares reads
 from Ares' log text, estimates, or cannot get at all; item 18 is releases.
 Each names its issue in prometheion/ares; those from 2026-12-14 were checked
 against Ares main `4557d218`.
 
-1. **`ares --help-json`** (prometheion/ares#309) — every option with name,
-   value kind, default, scope (server/model/both), choices and, ideally,
-   the commit that introduced it.
-2. **`ares --check-preset <FILE>`** (prometheion/ares#308) — parse and
-   validate a preset (including model files) and exit, without loading
-   anything. Easy-Ares could then validate a preset against the target
-   build **before** stopping the running Ares, which removes most rollback
-   restarts.
+1. **`ares --help-json`** (prometheion/ares#309, done in #325, Ares
+   `9ff45848`, 2026-12-14) — every option with flag, short and off forms,
+   key, variable, value kind, choices, default, scope, repeats, group and
+   help, plus the preset-only keys. Not given: the commit that introduced an
+   option. Easy-Ares reads a build's options from it (section 7.1) and falls
+   back to `--help` for older builds.
+2. **`ares --check-preset <FILE>`** (prometheion/ares#308, done in #325) —
+   reads a preset as a start would (keys, values, options against each
+   other, model files, drafters, projector, architecture, vocabulary, chat
+   template; not devices or memory) and exits 0 with `<file>: ok, N
+   model(s)` or 1 with a line per problem (`<file>:<line>: …`, or
+   `<file>: [<section>]: …` for a model's own file). `Supervisor::apply`
+   writes the new preset to `state/preset.check.ini` and runs the target
+   build's check on it, with the model options of the start's command line
+   and its environment, **before** stopping the running Ares (60 s at most).
+   A problem refuses the apply, each named by its configuration, and Ares
+   keeps serving. A build without the flag, or a check that cannot run
+   (exit 2, a timeout), is skipped: the start and rollback find the
+   problem as before.
 
 Found while running Easy-Ares on Ares `192928b` (2026-12-03):
 
@@ -692,6 +730,11 @@ Unit:
 - help parser against captured real help texts, stored as fixtures
   (`tests/fixtures/ares-help/0a8ffef.txt`, and the older `29c277e` without
   `--vram`)
+- `--help-json` parser against the real `b85c4346.json`, checked to agree
+  with the `--help` of the same build; the probe falls back to `--help` for
+  a build that refuses `--help-json`
+- `--check-preset` lines named by their configuration; the model options of
+  a start's command line passed to the check
 - version-string parsing, including missing commit/date
 - catalog merge table (section 7.3), every row
 - compatibility status for each case in section 8.2
@@ -705,6 +748,9 @@ Integration (fake Ares):
   tolerates trailing bytes); the fake reads the marker from its own executable
   to choose its version and help text. Each copy therefore has its own hash,
   like a real new build.
+- the variant `checks` refuses a bad preset before Ares is stopped; the
+  plain fake (like `0a8ffef`) refuses `--help-json` and `--check-preset`,
+  so every other apply test runs the older path
 - new build detected at the source path → SSE event, no switch
 - first proven load stores the build; Ares then runs from the stored copy
 - activating a build whose help lacks an option a config uses is refused

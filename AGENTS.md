@@ -45,7 +45,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/preset.rs` | Deterministic preset renderer and Ares CLI arguments |
 | `src/options.rs` | The complete Ares option catalog: group, scope, control, tooltip, default, restart behavior |
 | `src/ares.rs` | Small, tolerant HTTP client for Ares + `--version` and `--help` of a build |
-| `src/capabilities.rs` | Ares build identity (SHA-256, version) and the options it accepts, parsed from `ares --help` |
+| `src/capabilities.rs` | Ares build identity (SHA-256, version) and the options it accepts, from `ares --help-json` (`ares --help` for older builds) |
 | `src/compat.rs` | A configuration's status on a build (verified … failed) and migrations for renamed or removed options |
 | `src/builds.rs` | Stored Ares builds: the copy Ares runs, proven builds, retention, switching |
 | `src/tuning.rs` | Tuning jobs: load candidates on a real Ares, measure, put Ares back |
@@ -205,6 +205,8 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - tokenless local admin access and cross-site header enforcement
 - config creation
 - apply rollback (rejected preset, startup timeout, failed first apply)
+- a preset a build with `--check-preset` refuses (the fake's variant
+  `checks`), refused before Ares is stopped, naming the configurations
 - an unchanged apply with the preset file missing
 - Ares from its source: a local git repository with a tiny crate whose
   `ares` hands its arguments to the fake is checked, built, stored and

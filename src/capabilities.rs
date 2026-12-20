@@ -1,9 +1,11 @@
 //! Which Ares build is installed, and which options it accepts.
 //!
 //! A build is identified by the SHA-256 of its binary; `--version` gives the
-//! version, commit and date for display. Its options come from parsing
-//! `ares --help` (the format of Ares `0a8ffef`). The parse is tolerant: a line
-//! it does not understand is a warning, never an error. See
+//! version, commit and date for display. Its options come from
+//! `ares --help-json` (Ares `9ff45848` and later, #325): the options as data.
+//! An older build has no `--help-json`; its options come from parsing
+//! `ares --help` (the format of Ares `0a8ffef`). Both parses are tolerant: an
+//! entry or line they do not understand is a warning, never an error. See
 //! `docs/ares-builds.md`, sections 6 and 7.
 
 use std::collections::{BTreeMap, HashMap};
@@ -16,9 +18,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Bump when the parser changes, so stored records are parsed again.
-pub const PARSER_VERSION: u32 = 1;
+/// 2: `--help-json` first, with each option's scope; `--help` reads a
+/// placeholder followed by one space.
+pub const PARSER_VERSION: u32 = 2;
 
-/// One option of a build, as its `--help` describes it.
+/// Where a build's options were read from.
+pub const SOURCE_JSON: &str = "help-json";
+pub const SOURCE_TEXT: &str = "help";
+
+/// One option of a build, as its `--help-json` (or `--help`) describes it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Flag {
     /// Without dashes: `context`, `ubatch-size`.
@@ -39,20 +47,57 @@ pub struct Flag {
     pub choices: Vec<String>,
     /// `word: explanation` lines of the description; hints, not enforced.
     pub choices_hint: Vec<String>,
+    /// `command`, `server` or `model`, as `--help-json` says it; `None` from
+    /// `--help`, which does not say it.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// May be given several times (`--help-json` only).
+    #[serde(default)]
+    pub repeats: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Capabilities {
     pub build_id: String,
     pub parser_version: u32,
+    /// `help-json` or `help`: what the options were read from.
+    #[serde(default)]
+    pub source: String,
     pub flags: BTreeMap<String, Flag>,
-    /// Environment variables the closing notes name (`RUST_LOG`,
+    /// Environment variables the closing notes of `--help` name (`RUST_LOG`,
     /// `ARES_LIBCUDA`): read by Ares but not options.
     pub env_vars: Vec<String>,
+    /// The keys only a preset file has (`aliases`, `load-on-startup`,
+    /// `idle-unload`), from `--help-json`.
+    #[serde(default)]
+    pub preset_keys: Vec<String>,
     pub parse_warnings: Vec<String>,
 }
 
 impl Capabilities {
+    /// Whether the build checks a preset file without starting
+    /// (`ares --check-preset`, with `--help-json` since `9ff45848`).
+    pub fn checks_presets(&self) -> bool {
+        self.flags.contains_key("check-preset")
+    }
+
+    /// Whether `--name` holds for a model: `scope = "model"` in
+    /// `--help-json`. Unknown (`--help`) counts as no.
+    pub fn is_model_option(&self, name: &str) -> bool {
+        self.find(name)
+            .is_some_and(|f| f.scope.as_deref() == Some("model"))
+    }
+
+    /// The option spelled `--name`, `--no-name` (its off form) or `-n`.
+    pub fn find(&self, name: &str) -> Option<&Flag> {
+        let name = name.trim_start_matches('-');
+        self.flags.get(name).or_else(|| {
+            self.flags
+                .values()
+                .find(|f| f.negation.as_deref() == Some(name) || f.short.as_deref() == Some(name))
+        })
+    }
+
     /// Whether the build takes `--name` (or `--no-name` as the off form).
     pub fn accepts(&self, name: &str) -> bool {
         let name = name.trim_start_matches('-');
@@ -191,6 +236,36 @@ pub fn check_args(args: &[String], build: &Build) -> Result<()> {
     )))
 }
 
+/// The arguments of a start that hold for every model (`scope = "model"` in
+/// `--help-json`), each with its value: what `ares --check-preset` is given,
+/// since a model's options on the command line count for the check as for a
+/// start. Server and command options are left out: the check does not use
+/// them, and some read a file at once (`--api-key-file`) that an apply
+/// writes only later.
+pub fn model_args(args: &[String], caps: &Capabilities) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let Some(spelled) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+            continue;
+        };
+        let (name, inline) = match spelled.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (spelled, false),
+        };
+        let Some(flag) = caps.find(name) else {
+            continue;
+        };
+        let takes_value = !inline && !flag.switch && flag.negation.as_deref() != Some(name);
+        let value = if takes_value { rest.next() } else { None };
+        if flag.scope.as_deref() == Some("model") {
+            out.push(arg.clone());
+            out.extend(value.cloned());
+        }
+    }
+    out
+}
+
 /// `ARES_*` variables in the settings that name no option of the build.
 pub fn unknown_env(env: &BTreeMap<String, String>, build: &Build) -> Vec<String> {
     env.keys()
@@ -246,11 +321,18 @@ fn value_kind(placeholder: &str) -> &'static str {
 }
 
 /// Splits an option line into its flags part and the start of its
-/// description: they are separated by two or more spaces.
+/// description: they are separated by two or more spaces, or by one after a
+/// placeholder whose flags fill the column (`--allowed-hosts <LIST> Names`).
 fn split_spec(trimmed: &str) -> (&str, &str) {
-    match trimmed.find("  ") {
-        Some(i) => (&trimmed[..i], trimmed[i..].trim_start()),
-        None => (trimmed, ""),
+    let wide = trimmed.find("  ");
+    let after_placeholder = trimmed.find("> ").map(|i| i + 1);
+    match (wide, after_placeholder) {
+        (Some(a), Some(b)) => {
+            let i = a.min(b);
+            (&trimmed[..i], trimmed[i..].trim_start())
+        }
+        (Some(i), None) | (None, Some(i)) => (&trimmed[..i], trimmed[i..].trim_start()),
+        (None, None) => (trimmed, ""),
     }
 }
 
@@ -303,20 +385,35 @@ fn finish(caps: &mut Capabilities, current: Option<(Flag, Vec<String>)>) {
     let Some((mut flag, lines)) = current else {
         return;
     };
+    let default = describe(&mut flag, &lines);
+    flag.default = default;
+    caps.flags.insert(flag.name.clone(), flag);
+}
+
+/// Sets the description and choice hints of `flag` from the lines of its
+/// help, and returns the default the text states at its end, if any.
+fn describe(flag: &mut Flag, lines: &[String]) -> Option<String> {
     flag.choices_hint = lines
         .iter()
         .filter_map(|l| choice_hint(l))
         .map(str::to_owned)
         .collect();
     let mut text = lines.join(" ");
+    let mut default = None;
     if text.ends_with(']')
         && let Some(i) = text.rfind("[default: ")
     {
-        flag.default = Some(text[i + 10..text.len() - 1].trim().to_owned());
+        default = Some(text[i + 10..text.len() - 1].trim().to_owned());
         text.truncate(i);
     }
     flag.description = text.trim().to_owned();
-    caps.flags.insert(flag.name.clone(), flag);
+    default
+}
+
+/// A group heading as a label: its first sentence, without the full stop.
+fn group_label(heading: &str) -> String {
+    let label = heading.split(". ").next().unwrap_or(heading);
+    label.trim().trim_end_matches('.').to_owned()
 }
 
 /// Parses `ares --help`. Only what follows `OPTIONS:` is read: option lines
@@ -326,6 +423,7 @@ fn finish(caps: &mut Capabilities, current: Option<(Flag, Vec<String>)>) {
 pub fn parse_help(text: &str) -> Capabilities {
     let mut caps = Capabilities {
         parser_version: PARSER_VERSION,
+        source: SOURCE_TEXT.into(),
         ..Default::default()
     };
     let mut in_options = false;
@@ -361,9 +459,7 @@ pub fn parse_help(text: &str) -> Capabilities {
         if trimmed.starts_with('-') && indent <= 8 {
             finish(&mut caps, current.take());
             if !heading.is_empty() {
-                let joined = heading.join(" ");
-                let label = joined.split(". ").next().unwrap_or(&joined);
-                group = Some(label.trim_end_matches('.').to_owned());
+                group = Some(group_label(&heading.join(" ")));
                 heading.clear();
             }
             let (spec, first) = split_spec(trimmed);
@@ -399,6 +495,103 @@ pub fn parse_help(text: &str) -> Capabilities {
             .push("no OPTIONS: section; is this the help of Ares?".into());
     }
     caps
+}
+
+// ---------------------------------------------------------------------------
+// --help-json
+
+/// A string field of a `--help-json` entry; null, missing or not a string
+/// is `None`.
+fn text_field(entry: &serde_json::Value, field: &str) -> Option<String> {
+    entry
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// One entry of `options` as a [`Flag`]; `None` when it has no `--flag`.
+fn json_flag(entry: &serde_json::Value) -> Option<Flag> {
+    let name = text_field(entry, "flag")?
+        .strip_prefix("--")
+        .filter(|n| !n.is_empty())?
+        .to_owned();
+    let kind = text_field(entry, "kind").unwrap_or_else(|| "text".into());
+    let mut flag = Flag {
+        name,
+        short: text_field(entry, "short").map(|s| s.trim_start_matches('-').to_owned()),
+        negation: text_field(entry, "off").map(|s| s.trim_start_matches('-').to_owned()),
+        placeholder: text_field(entry, "value")
+            .map(|v| v.trim_start_matches('<').trim_end_matches('>').to_owned()),
+        switch: kind == "switch",
+        value: kind,
+        group: text_field(entry, "group").map(|g| group_label(&g)),
+        choices: entry
+            .get("choices")
+            .and_then(serde_json::Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|c| c.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        scope: text_field(entry, "scope"),
+        repeats: entry
+            .get("repeats")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        ..Flag::default()
+    };
+    let help = text_field(entry, "help").unwrap_or_default();
+    let lines: Vec<String> = help.lines().map(|l| l.trim().to_owned()).collect();
+    let stated = describe(&mut flag, &lines);
+    flag.default = text_field(entry, "default").or(stated);
+    Some(flag)
+}
+
+/// Parses `ares --help-json`: `options` (one object per option) and
+/// `preset_keys`. Fields it does not know are ignored and an entry it cannot
+/// read is a warning, so a newer Ares never breaks the parse. An error only
+/// when the text is not that document at all; the caller then reads
+/// `--help`.
+pub fn parse_help_json(text: &str) -> Result<Capabilities> {
+    let document: serde_json::Value =
+        serde_json::from_str(text).context("--help-json is not JSON")?;
+    let options = document
+        .get("options")
+        .and_then(serde_json::Value::as_array)
+        .context("--help-json has no list of options")?;
+    let mut caps = Capabilities {
+        parser_version: PARSER_VERSION,
+        source: SOURCE_JSON.into(),
+        ..Default::default()
+    };
+    // `group` is set on the option that opens a group; the options after it,
+    // in the order of the help, belong to it too.
+    let mut group: Option<String> = None;
+    for (index, entry) in options.iter().enumerate() {
+        match json_flag(entry) {
+            Some(mut flag) => {
+                match &flag.group {
+                    Some(opened) => group = Some(opened.clone()),
+                    None => flag.group = group.clone(),
+                }
+                caps.flags.insert(flag.name.clone(), flag);
+            }
+            None => caps
+                .parse_warnings
+                .push(format!("options[{index}]: no --flag in {entry}")),
+        }
+    }
+    caps.preset_keys = document
+        .get("preset_keys")
+        .and_then(serde_json::Value::as_array)
+        .map(|keys| keys.iter().filter_map(|k| text_field(k, "key")).collect())
+        .unwrap_or_default();
+    if caps.flags.is_empty() {
+        anyhow::bail!("--help-json lists no options");
+    }
+    Ok(caps)
 }
 
 // ---------------------------------------------------------------------------
@@ -441,9 +634,20 @@ fn stored_record(dir: &Path, id: &str) -> Option<Capabilities> {
     (caps.parser_version == PARSER_VERSION).then_some(caps)
 }
 
-fn store_record(dir: &Path, id: &str, help: &str, caps: &Capabilities) -> Result<()> {
+fn store_record(
+    dir: &Path,
+    id: &str,
+    help: Option<&str>,
+    json: Option<&str>,
+    caps: &Capabilities,
+) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    crate::util::atomic_write(&dir.join(format!("{id}.help.txt")), help.as_bytes())?;
+    if let Some(help) = help {
+        crate::util::atomic_write(&dir.join(format!("{id}.help.txt")), help.as_bytes())?;
+    }
+    if let Some(json) = json {
+        crate::util::atomic_write(&dir.join(format!("{id}.help.json")), json.as_bytes())?;
+    }
     crate::util::atomic_write(
         &dir.join(format!("{id}.json")),
         serde_json::to_string_pretty(caps)?.as_bytes(),
@@ -451,9 +655,51 @@ fn store_record(dir: &Path, id: &str, help: &str, caps: &Capabilities) -> Result
     Ok(())
 }
 
-/// The build at `binary` and what it accepts. The hash and the parsed help
-/// are cached in memory and in `<state>/capabilities/`, so a binary is run
-/// for `--help` once per build.
+/// What a build accepts, read from the build: `--help-json` when it has it,
+/// else `--help`. With `--help-json`, `--help` is still read for its closing
+/// notes (the environment variables that are not options) and kept as the
+/// record of the build; it failing then costs only those notes. Returns the
+/// capabilities and the raw `--help` and `--help-json` texts.
+async fn read_capabilities(
+    binary: &str,
+    working_dir: &str,
+) -> Result<(Capabilities, Option<String>, Option<String>)> {
+    let timeout = crate::ares::PROBE_TIMEOUT;
+    let from_json = match crate::ares::help_json(binary, working_dir, timeout).await {
+        Ok(json) => match parse_help_json(&json) {
+            Ok(caps) => Some((caps, json)),
+            Err(error) => {
+                tracing::warn!("{binary}: {error:#}; reading --help instead");
+                None
+            }
+        },
+        // An older build: "unknown option '--help-json'".
+        Err(error) => {
+            tracing::debug!("{binary} has no --help-json: {error:#}");
+            None
+        }
+    };
+    match from_json {
+        Some((mut caps, json)) => {
+            let help = crate::ares::help_text(binary, working_dir, timeout).await;
+            match &help {
+                Ok(help) => caps.env_vars = parse_help(help).env_vars,
+                Err(error) => caps.parse_warnings.push(format!(
+                    "--help failed, so its notes are missing: {error:#}"
+                )),
+            }
+            Ok((caps, help.ok(), Some(json)))
+        }
+        None => {
+            let help = crate::ares::help_text(binary, working_dir, timeout).await?;
+            Ok((parse_help(&help), Some(help), None))
+        }
+    }
+}
+
+/// The build at `binary` and what it accepts. The hash and the parsed
+/// options are cached in memory and in `<state>/capabilities/`, so a binary
+/// is run for `--help-json` and `--help` once per build.
 pub async fn probe(binary: &str, working_dir: &str, state_dir: &Path) -> Result<Arc<Build>> {
     let path = crate::util::which(binary)
         .ok_or_else(|| anyhow::anyhow!("Ares binary not found or not executable: {binary}"))?;
@@ -485,11 +731,9 @@ pub async fn probe(binary: &str, working_dir: &str, state_dir: &Path) -> Result<
     let capabilities = match stored_record(&dir, &id) {
         Some(caps) => caps,
         None => {
-            let help =
-                crate::ares::help_text(binary, working_dir, crate::ares::PROBE_TIMEOUT).await?;
-            let mut caps = parse_help(&help);
+            let (mut caps, help, json) = read_capabilities(binary, working_dir).await?;
             caps.build_id = id.clone();
-            if let Err(error) = store_record(&dir, &id, &help, &caps) {
+            if let Err(error) = store_record(&dir, &id, help.as_deref(), json.as_deref(), &caps) {
                 tracing::warn!("could not keep the capabilities of {id}: {error:#}");
             }
             caps
@@ -645,6 +889,206 @@ mod tests {
         );
         assert_eq!(caps.flags["vram"].value, "size");
         assert!(!caps.accepts("--kv-swap"));
+    }
+
+    const HELP_JSON: &str = include_str!("../tests/fixtures/ares-help/b85c4346.json");
+
+    #[test]
+    fn the_help_json_of_b85c4346_parses() {
+        let caps = parse_help_json(HELP_JSON).unwrap();
+        assert!(caps.parse_warnings.is_empty(), "{:?}", caps.parse_warnings);
+        assert_eq!(caps.source, SOURCE_JSON);
+        assert_eq!(caps.flags.len(), 91);
+        assert_eq!(
+            caps.preset_keys,
+            ["aliases", "load-on-startup", "idle-unload"]
+        );
+        assert!(caps.checks_presets());
+
+        let context = &caps.flags["context"];
+        assert_eq!(context.value, "number");
+        assert_eq!(context.placeholder.as_deref(), Some("TOKENS"));
+        assert_eq!(context.scope.as_deref(), Some("model"));
+        assert_eq!(context.group.as_deref(), Some("Sequence state"));
+        assert!(
+            context
+                .default
+                .as_deref()
+                .unwrap()
+                .starts_with("the model's own context")
+        );
+        // The default is a field of its own, not part of the description.
+        assert!(!context.description.contains("[default:"));
+
+        let reasoning = &caps.flags["reasoning"];
+        assert_eq!(reasoning.short.as_deref(), Some("rea"));
+        assert_eq!(reasoning.choices, ["on", "off", "auto"]);
+        assert_eq!(caps.flags["ubatch-size"].short.as_deref(), Some("ub"));
+        // Choices the placeholder does not list come from `choices`.
+        assert_eq!(caps.flags["split"].choices, ["single", "tensor", "layer"]);
+
+        let preserve = &caps.flags["reasoning-preserve"];
+        assert!(preserve.switch);
+        assert_eq!(preserve.negation.as_deref(), Some("no-reasoning-preserve"));
+        assert!(caps.accepts("--no-reasoning-preserve"));
+        assert!(caps.flags["chat-var"].repeats);
+
+        // What a start's command line gives --check-preset: the model's
+        // options with their values, a value that looks like a flag too.
+        let args: Vec<String> = [
+            "--models-preset",
+            "/p.ini",
+            "--host",
+            "127.0.0.1",
+            "--ram",
+            "40G",
+            "--vram",
+            "14.8G",
+            "--api-key-file",
+            "/keys",
+            "--seed",
+            "-1",
+            "-ub=512",
+            "--no-reasoning-preserve",
+            "--log-text",
+            "--unknown",
+            "x",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            model_args(&args, &caps),
+            [
+                "--ram",
+                "40G",
+                "--seed",
+                "-1",
+                "-ub=512",
+                "--no-reasoning-preserve"
+            ]
+        );
+
+        // Scope: what `--check-preset` is given from a start's command line.
+        assert!(caps.is_model_option("--ram"));
+        assert!(caps.is_model_option("-ub"));
+        assert!(!caps.is_model_option("--vram"));
+        assert!(!caps.is_model_option("--api-key-file"));
+        assert_eq!(caps.flags["port"].scope.as_deref(), Some("server"));
+        assert_eq!(caps.flags["port"].default.as_deref(), Some("8000"));
+        assert_eq!(caps.flags["config"].scope.as_deref(), Some("command"));
+
+        // An option inherits the group the one before it opened.
+        assert_eq!(
+            caps.flags["reasoning-preserve"].group,
+            caps.flags["reasoning"].group
+        );
+    }
+
+    /// The same build read both ways: `--help-json` gives every option
+    /// `--help` gives, with the same spellings.
+    #[test]
+    fn the_help_json_agrees_with_the_help_of_the_same_build() {
+        let json = parse_help_json(HELP_JSON).unwrap();
+        let text = parse_help(include_str!("../tests/fixtures/ares-help/b85c4346.txt"));
+        assert!(text.parse_warnings.is_empty(), "{:?}", text.parse_warnings);
+        assert_eq!(
+            json.flags.keys().collect::<Vec<_>>(),
+            text.flags.keys().collect::<Vec<_>>()
+        );
+        for (name, from_text) in &text.flags {
+            let from_json = &json.flags[name];
+            assert_eq!(from_json.short, from_text.short, "{name}");
+            assert_eq!(from_json.negation, from_text.negation, "{name}");
+            assert_eq!(from_json.switch, from_text.switch, "{name}");
+            assert_eq!(from_json.placeholder, from_text.placeholder, "{name}");
+            for choice in &from_text.choices {
+                assert!(from_json.choices.contains(choice), "{name}: {choice}");
+            }
+        }
+        assert!(text.checks_presets(), "the text names --check-preset too");
+        // The text has no scopes: nothing is passed to --check-preset from it.
+        assert!(!text.is_model_option("--ram"));
+    }
+
+    #[test]
+    fn help_json_that_is_not_the_document_is_an_error_and_odd_entries_are_warnings() {
+        // An older build answers --help-json with an error, not JSON.
+        assert!(parse_help_json("error: unknown option '--help-json'").is_err());
+        assert!(parse_help_json("{}").is_err());
+        assert!(parse_help_json(r#"{"options": []}"#).is_err());
+        // Unknown fields are ignored; an entry without a flag is a warning.
+        let caps = parse_help_json(
+            r#"{"options": [
+                {"flag": "--context", "kind": "number", "scope": "model", "new": 1},
+                {"key": "orphan"},
+                {"flag": "--quiet", "kind": "switch", "choices": null}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(caps.flags.len(), 2);
+        assert_eq!(caps.parse_warnings.len(), 1);
+        assert!(caps.flags["quiet"].switch);
+        assert!(!caps.checks_presets());
+    }
+
+    /// A build without --help-json is read from --help; one with it from
+    /// --help-json, and both texts are kept beside the record.
+    #[tokio::test]
+    async fn probe_reads_help_json_and_falls_back_to_help() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("easy-ares-caps-{}", crate::util::random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let script = |name: &str, with_json: bool| {
+            let path = dir.join(name);
+            let json = if with_json {
+                format!(
+                    "--help-json) cat '{}' ;;",
+                    fixtures.join("ares-help/b85c4346.json").display()
+                )
+            } else {
+                "--help-json) echo \"error: unknown option '--help-json'\" >&2; exit 2 ;;"
+                    .to_owned()
+            };
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\n# {name}\ncase \"$1\" in\n\
+                     --version) echo 'ares 0.0.1 (abcdef1, 2026-12-19)' ;;\n\
+                     --help) cat '{}' ;;\n{json}\n*) exit 3 ;;\nesac\n",
+                    fixtures.join("ares-help/b85c4346.txt").display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let state = dir.join("state");
+
+        let new = probe(&script("new", true), "", &state).await.unwrap();
+        assert_eq!(new.capabilities.source, SOURCE_JSON);
+        assert!(new.capabilities.checks_presets());
+        assert_eq!(new.capabilities.env_vars, ["RUST_LOG", "ARES_LIBCUDA"]);
+        let records = state.join("capabilities");
+        let id = &new.identity.id;
+        assert!(records.join(format!("{id}.help.json")).is_file());
+        assert!(records.join(format!("{id}.help.txt")).is_file());
+        assert_eq!(
+            stored_record(&records, id).unwrap(),
+            new.capabilities,
+            "kept for the next start"
+        );
+
+        let old = probe(&script("old", false), "", &state).await.unwrap();
+        assert_eq!(old.capabilities.source, SOURCE_TEXT);
+        assert_eq!(old.capabilities.flags.len(), new.capabilities.flags.len());
+        assert!(old.capabilities.flags["context"].scope.is_none());
+        let id = &old.identity.id;
+        assert!(!records.join(format!("{id}.help.json")).exists());
+        assert!(records.join(format!("{id}.help.txt")).is_file());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn build_without(dropped: &[&str]) -> Build {

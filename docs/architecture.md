@@ -123,9 +123,10 @@ with it, and a saved configuration keeps the recommendation as metadata.
 ### Ares builds (`src/capabilities.rs`, `src/builds.rs`)
 
 Identifies an Ares binary by its SHA-256 (cached by size, mtime
-and inode) and the version, commit and date it reports, and parses its
-`--help` into a capability record: every option with its short form, value
-kind, default, choices and group. The record is kept per build in
+and inode) and the version, commit and date it reports, and reads its
+`--help-json` (Ares `9ff45848` and later; `--help` text for older builds)
+into a capability record: every option with its short form, value kind,
+default, choices, group and, from `--help-json`, scope. The record is kept per build in
 `state/capabilities/`. `GET /options` marks catalog options the build does not
 take; saving a configuration, applying, and starting Ares refuse an option or
 flag the build lacks, before anything is stopped.
@@ -200,15 +201,22 @@ Details:
 
 `Supervisor::apply` receives the rendered preset:
 
-1. read the current preset
-2. stop Ares; a failed stop returns before anything is written
-3. save the current preset as `preset.previous.ini`, then write the new one
-4. start Ares and wait for health; a startup timeout waits for the unhealthy
+1. read the current preset; refuse what no preset can fix (API keys, the
+   start's arguments)
+2. when the target build has `--check-preset`, write the new preset to
+   `state/preset.check.ini` and check it with the build, the model options
+   of the start's command line and its environment (60 s at most); a
+   problem refuses the apply, each line named by its configuration, and the
+   running Ares is not touched. A build without it, or a check that cannot
+   run, skips this step
+3. stop Ares; a failed stop returns before anything is written
+4. save the current preset as `preset.previous.ini`, then write the new one
+5. start Ares and wait for health; a startup timeout waits for the unhealthy
    child to exit before returning
-5. on start failure, restore the previous preset and start it again; on a
+6. on start failure, restore the previous preset and start it again; on a
    first apply with no previous preset, remove the rejected preset and leave
    Ares stopped
-6. return a useful error with the captured log tail
+7. return a useful error with the captured log tail
 
 The admin `apply` operation validates configurations first, renders and hashes
 the preset, then calls the supervisor. A successful apply records an applied
