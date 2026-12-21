@@ -19,7 +19,8 @@ const state = {
   theme: localStorage.getItem('easy-ares-theme') || 'system',
   configDraft: null,
   configIsNew: false,
-  showAdvanced: readPref('easy-ares-show-advanced') === 'true',
+  // The dashboard mode from Settings: auto, basic or advanced.
+  mode: 'auto',
   memoryPinned: readPref('easy-ares-memory-pinned') !== 'false',
   selectedModel: '',
   selectedConfig: '',
@@ -192,7 +193,7 @@ function shell() {
         <nav aria-label="Main">
           <a href="/" data-link data-nav="/">${NAV_ICONS.overview}Overview</a>
           <a href="/configs" data-link data-nav="/configs">${NAV_ICONS.configs}Configurations</a>
-          <a href="/tests" data-link data-nav="/tests">${NAV_ICONS.tests}Tests</a>
+          <a href="/tests" class="adv-only" data-link data-nav="/tests">${NAV_ICONS.tests}Tests</a>
           <a href="/settings" data-link data-nav="/settings">${NAV_ICONS.settings}Settings</a>
           <a href="/logs" data-link data-nav="/logs">${NAV_ICONS.logs}Logs</a>
         </nav>
@@ -245,16 +246,23 @@ function setActiveNav() {
     '/settings': ['Settings', 'Shared by every configuration, and Easy-Ares itself'],
     '/logs': ['Logs', 'Ares and Easy-Ares process output'],
     '/setup': ['Setup', 'Get Ares running'],
-    '/welcome': ['Setup', 'Build Ares and set up your first model'],
+    '/welcome': ['Setup', 'Install Ares and set up your first model'],
   };
-  const [title, subtitle] = titles[state.page] || titles['/'];
+  const [title, subtitle] = titles[state.page] || (isWizardPage() ? titles['/welcome'] : titles['/']);
   $('#page-title').textContent = title;
   $('#page-subtitle').textContent = subtitle;
   document.title = `Easy-Ares · ${title}`;
 }
 
+const PAGES = ['/', '/configs', '/tests', '/settings', '/logs', '/setup', '/welcome'];
+
+function knownPage(path) {
+  return PAGES.includes(path) || isWizardPage(path);
+}
+
 function navigate(path, push = true) {
-  if (!['/', '/configs', '/tests', '/settings', '/logs', '/setup', '/welcome'].includes(path)) path = '/';
+  if (!knownPage(path)) path = '/';
+  path = pageForMode(path);
   if (push && location.pathname !== path) history.pushState({}, '', path);
   state.page = path;
   setActiveNav();
@@ -324,9 +332,9 @@ function updateSideStatus() {
     } else if (state.bootstrap?.setup_required) {
       banner.innerHTML = `<div class="banner">
         <strong>Setup needed.</strong>
-        ${!state.bootstrap.build_stored ? 'No Ares build yet: <a href="/setup" data-link>build Ares</a>.' : ''}
-        ${!state.bootstrap.has_configs ? ' Create your first <a href="/configs" data-link>configuration</a>.' : ''}
-        ${!state.bootstrap.has_applied ? ' Then press <em>Apply &amp; restart</em>.' : ''}
+        ${!state.bootstrap.build_stored ? 'Ares is not installed yet: <a href="/setup" data-link>install Ares</a>.' : ''}
+        ${!state.bootstrap.has_configs ? ' Create your first configuration with the setup wizard.'
+          : !state.bootstrap.has_applied ? ` Start Ares with a <a href="/configs" data-link>configuration</a>: ${modeAtLeast('advanced') ? 'press <em>Apply &amp; restart</em>' : modeAtLeast('basic') ? 'press <em>Save &amp; apply</em>' : 'press <em>Change settings</em>'}.` : ''}
         <a class="button-link" href="/welcome" data-link>Open the setup wizard</a>
       </div>`;
     } else if (state.newBuild && state.newBuild.id !== state.dismissedBuild) {
@@ -424,8 +432,8 @@ function connectEvents() {
       renderRetune();
     } else if (event.kind === 'tests') {
       onTestEvent(event.data);
-    } else if (event.kind === 'source') {
-      if (['/settings', '/setup'].includes(state.page) && !sourceTimer) loadSource();
+    } else if (event.kind === 'releases') {
+      if (['/settings', '/setup'].includes(state.page) && !releaseTimer) loadReleases();
     } else if (event.kind === 'builds') {
       checkNewBuild();
       if (state.page === '/settings') loadBuilds();
@@ -513,9 +521,20 @@ function connectLogs() {
 // ---------------------------------------------------------------------------
 // Router render
 
+// Pages a mode hides lead to the Overview.
+function pageForMode(path) {
+  if (path === '/tests' && !modeAtLeast('advanced')) return '/';
+  return path;
+}
+
 function render() {
+  if (pageForMode(state.page) !== state.page) {
+    state.page = '/';
+    history.replaceState({}, '', '/');
+    setActiveNav();
+  }
   clearPageActionsFor(state.page);
-  $('.shell')?.classList.toggle('wizard-mode', state.page === '/welcome');
+  $('.shell')?.classList.toggle('wizard-mode', isWizardPage());
   if (state.page !== '/logs') stopStream('logs');
   updateSideStatus();
   if (state.page === '/') renderOverview();
@@ -524,7 +543,7 @@ function render() {
   else if (state.page === '/settings') renderSettingsPage();
   else if (state.page === '/logs') renderLogsPage();
   else if (state.page === '/setup') renderSetupPage();
-  else if (state.page === '/welcome') renderWizardPage();
+  else if (isWizardPage()) renderWizardPage();
 }
 
 // ---------------------------------------------------------------------------
@@ -932,7 +951,7 @@ function overviewParts() {
         ${computerHtml(stats)}
       </div>
 
-      <div class="grid two">
+      <div class="grid two adv-only">
         <div class="card chart-card">
           <div class="card-head"><h2>GPU busy and VRAM</h2>${chartLegend([['line-amber', 'busy (left)'], ['line-green', 'VRAM in use (right)']])}</div>
           <canvas id="chart-gpu" height="170"></canvas>
@@ -945,8 +964,10 @@ function overviewParts() {
         </div>
       </div>
 
-      ${lastRequestsHtml(stats.requests, stats.testing)}
-      ${recentRequestsHtml(stats.requests, stats.testing)}
+      <div class="basic-up page-stack">
+        ${lastRequestsHtml(stats.requests, stats.testing)}
+        ${recentRequestsHtml(stats.requests, stats.testing)}
+      </div>
       ${(stats.warnings || []).length ? `<div class="card warnings">${stats.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}`,
   };
 }
@@ -1210,9 +1231,93 @@ async function updateMoved() {
   }
 }
 
+// ---- Auto mode: a card per configuration ---------------------------------
+// No settings on screen: a configuration is made and changed with the
+// wizard. The card says what it is, whether it fits, and offers the few
+// actions that need no settings.
+
+function configSummary(c) {
+  const o = c.options || {};
+  return [
+    o.context ? `${tokensLabel(Number(o.context))} context` : null,
+    o.parallel ? `${o.parallel} at a time` : null,
+    c.tuned?.objective ? `tuned for ${c.tuned.objective}` : null,
+  ].filter(Boolean).join(' · ');
+}
+
+function configCardHtml(c) {
+  const model = (state.models || []).find((m) => samePath(m.path, c.model));
+  const badges = [
+    c.active ? '<span class="badge active">active</span>' : '',
+    c.favorite ? '<span class="badge favorite">favorite</span>' : '',
+    !c.applied ? '<span class="badge pending">not applied</span>' : '',
+    c.model_exists === false ? '<span class="badge pending">model file missing</span>' : '',
+  ].join('');
+  return `<article class="card config-card" data-config="${esc(c.id)}">
+    <div class="badges"><h2>${esc(c.name || c.id)}</h2>${badges}</div>
+    <p class="muted small">${esc([model?.name || c.model.split('/').pop(), modelSize(c.model)].filter(Boolean).join(' · '))}</p>
+    <p class="small">${esc(configSummary(c)) || '&nbsp;'}</p>
+    <p class="small config-fit" data-fit="${esc(c.id)}"><span class="muted">Checking the fit…</span></p>
+    <p class="muted small mono">Model name for clients: ${esc(c.id)}</p>
+    <div class="actions">
+      ${c.active ? '' : `<button type="button" class="small" data-card-action="activate" ${c.applied ? '' : 'disabled title="Not applied yet: Change settings applies it."'}>Use now</button>`}
+      <button type="button" class="small ghost" data-card-action="favorite" title="Favorites are the models clients see in /v1/models.">${c.favorite ? '★ Favorite' : '☆ Favorite'}</button>
+      <button type="button" class="small" data-card-action="change" title="Choose how you use it, tune it again, and restart Ares with it.">Change settings</button>
+      <button type="button" class="small ghost danger" data-card-action="delete">Delete</button>
+    </div>
+  </article>`;
+}
+
+function renderConfigCards() {
+  const view = $('#view');
+  setPageActions('<button id="new-config" class="primary">New configuration</button>');
+  const configs = state.configs || [];
+  view.innerHTML = `
+    ${movedBanner()}
+    ${configs.length ? `<div class="config-cards">${configs.map(configCardHtml).join('')}</div>`
+    : '<div class="card"><p>No configuration yet.</p><p class="muted small">New configuration finds your models, picks settings that suit this machine and starts Ares with one.</p></div>'}`;
+  $('#new-config')?.addEventListener('click', () => startWizard('new'));
+  $('#update-moved')?.addEventListener('click', updateMoved);
+  $$('[data-card-action]', view).forEach((button) => button.addEventListener('click', () => {
+    const id = button.closest('[data-config]').dataset.config;
+    cardAction(button.dataset.cardAction, id);
+  }));
+  configs.forEach(fillCardFit);
+}
+
+async function fillCardFit(c) {
+  const box = $(`[data-fit="${CSS.escape(c.id)}"]`);
+  if (!box) return;
+  try {
+    const e = await api('/_easy/api/v1/configs/estimate', { method: 'POST', body: { model: c.model, options: c.options || {}, exclusive_vram: c.exclusive_vram || '' } });
+    const cls = e.status === 'over' ? 'over' : e.status === 'tight' ? 'over-trained' : 'fits';
+    box.innerHTML = `<span class="tier-fit ${cls}">${esc(e.headline || e.status || '')}</span>`;
+  } catch {
+    box.innerHTML = '';
+  }
+}
+
+async function cardAction(action, id) {
+  const c = (state.configs || []).find((x) => x.id === id);
+  if (!c) return;
+  state.configDraft = clone(c);
+  state.selectedConfig = id;
+  if (action === 'change') { startWizard('change', id); return; }
+  if (action === 'favorite') { await favoriteConfig(); return; }
+  if (action === 'activate') { await activateConfig(); return; }
+  if (action === 'delete') {
+    // No drafts in Auto: Ares stops offering an applied configuration at once.
+    if (!confirm(`Delete "${c.name}"?${c.applied ? ' Ares restarts without it.' : ''} It stays in the trash for 30 days.`)) return;
+    await deleteConfig();
+    if (c.applied && (state.configs || []).length) await applyConfig(null);
+  }
+}
+
 function renderConfigs() {
   const view = $('#view');
-  if (!view) return;
+  // Late redraws (a refresh after an event) must not cover another page.
+  if (!view || state.page !== '/configs') return;
+  if (!modeAtLeast('basic')) { renderConfigCards(); return; }
   const models = state.models.filter((m) => m.kind === 'model');
   const selectedModel = state.selectedModel || '';
   const configs = state.configs;
@@ -1224,7 +1329,7 @@ function renderConfigs() {
   }
   const config = state.configDraft;
   setPageActions(`
-    ${config ? `<label class="filter-box">${svg('<circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path>')}<span class="visually-hidden">Filter settings</span>
+    ${config ? `<label class="filter-box adv-only">${svg('<circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path>')}<span class="visually-hidden">Filter settings</span>
       <input id="option-filter" type="search" placeholder="Filter settings" autocomplete="off"></label>` : ''}
     <button id="new-config">New configuration</button>`);
   view.innerHTML = `
@@ -1323,8 +1428,8 @@ function configEditorHtml(config) {
           <button id="favorite-config" class="ghost" title="Favorites are the models clients see in /v1/models. Takes effect at once, without a restart.">${config.favorite ? '★ Unfavorite' : '☆ Favorite'}</button>
           <button id="activate-config" class="ghost" title="Make this the active model and load it now.">Activate</button>
           <button id="retune-config" class="ghost" title="Load the saved configuration on Ares with settings near it, time the replies and offer the best: useful after an Ares update, a driver update or new hardware. Ares stops serving while it runs.">Auto-tune again</button>`}
-          <button id="save-config" title="Save your changes. Ares keeps using the applied version until you apply.">Save draft</button>
-          <button id="apply-config" class="primary" title="Save, then restart Ares with the saved configurations. Ares is unavailable for a moment.">Apply &amp; restart</button>
+          <button id="save-config" class="adv-only" title="Save your changes. Ares keeps using the applied version until you apply.">Save draft</button>
+          <button id="apply-config" class="primary" title="Save, then restart Ares with the saved configurations. Ares is unavailable for a moment.">${modeAtLeast('advanced') ? 'Apply &amp; restart' : 'Save &amp; apply'}</button>
         </div>
       </div>
       <div id="config-message"></div>
@@ -1332,17 +1437,13 @@ function configEditorHtml(config) {
     </section>
     <div class="editor-layout">
     <div class="editor-main">
-    ${hardwareCardHtml()}
+    <div class="adv-only">${hardwareCardHtml()}</div>
     <section class="starting-points" aria-label="Starting points">
       <div class="section-label"><h3>Starting points</h3>${helpIcon('Sets the context length; fine-tune below. The fit is for this GPU.')}</div>
       <div id="tier-cards" class="tier-cards">${tierCardsHtml(config)}</div>
     </section>
-    <div id="config-fields" class="${state.showAdvanced ? 'show-advanced' : ''}">
-    <div class="card advanced-bar">
-      <div class="segmented" role="group" aria-label="Which settings to show">
-        <button type="button" id="show-everyday" class="${state.showAdvanced ? '' : 'on'}" aria-pressed="${!state.showAdvanced}">Everyday</button>
-        <button type="button" id="show-all" class="${state.showAdvanced ? 'on' : ''}" aria-pressed="${state.showAdvanced}">Everyday + advanced</button>
-      </div>
+    <div id="config-fields">
+    <div class="card advanced-bar adv-only">
       <span class="recommend-actions">
         <button type="button" id="use-recommended" class="small" title="Work out the runtime settings that suit this machine and show what would change. Sampling and chat settings are left alone.">Recommended settings</button>
         ${config.recommended ? '<button type="button" id="reset-runtime" class="small ghost" title="Put every recommended setting back to its recommended value.">Reset runtime to recommended</button>' : ''}
@@ -1402,8 +1503,8 @@ function configEditorHtml(config) {
         <button type="button" id="draft-undo" class="small ghost" title="Undo the last change to this draft (Ctrl+Z)" disabled>Undo</button>
         <button type="button" id="draft-redo" class="small ghost" title="Redo (Ctrl+Shift+Z)" disabled>Redo</button>
       </span>
-      <span id="dirty-note" class="muted small">Save keeps your changes as a draft. Apply &amp; restart makes Ares use them.</span>
-      <button id="save-config-bottom" class="primary">Save draft</button>
+      <span id="dirty-note" class="muted small">${modeAtLeast('advanced') ? 'Save keeps your changes as a draft. Apply &amp; restart makes Ares use them.' : 'Save &amp; apply restarts Ares with your changes.'}</span>
+      <button id="save-config-bottom" class="primary">${modeAtLeast('advanced') ? 'Save draft' : 'Save &amp; apply'}</button>
     </div>`;
 }
 
@@ -1426,7 +1527,26 @@ function withEffect(text, tag) {
 }
 
 // Appearance settings saved on the server apply to every page.
+// The dashboard modes, from the simplest. Auto hides everything Easy-Ares
+// sets by itself, Basic shows the few settings people change, Advanced
+// shows everything. Only what the dashboard shows changes.
+const MODES = ['auto', 'basic', 'advanced'];
+
+function modeAtLeast(mode) {
+  return MODES.indexOf(state.mode) >= MODES.indexOf(mode);
+}
+
+// Elements marked `basic-up` show from Basic on, `adv-only` in Advanced.
+function setMode(mode) {
+  const next = MODES.includes(mode) ? mode : 'auto';
+  const changed = next !== state.mode;
+  state.mode = next;
+  for (const m of MODES) document.body.classList.toggle(`mode-${m}`, m === next);
+  return changed;
+}
+
 function applyUiSettings(ui = {}) {
+  setMode(ui.mode);
   const root = document.documentElement;
   root.dataset.density = ui.density === 'compact' ? 'compact' : 'comfortable';
   root.dataset.reduceMotion = ui.reduce_motion ? 'true' : 'false';
@@ -2469,7 +2589,6 @@ function serverOptionsHtml() {
 }
 
 function bindConfigsPage() {
-  document.body.classList.toggle('show-advanced', state.showAdvanced);
   bindMemoryStrip();
   $('#model-select')?.addEventListener('change', (e) => {
     state.selectedModel = e.target.value;
@@ -2484,51 +2603,11 @@ function bindConfigsPage() {
     renderConfigs();
   });
   $('#update-moved')?.addEventListener('click', updateMoved);
-  $('#new-config')?.addEventListener('click', () => {
-    const model = state.models.find((m) => samePath(m.path, state.selectedModel))
-      || state.models.find((m) => m.kind === 'model')
-      || state.models[0];
-    if (!model) {
-      toast('No GGUF models found. Add a model directory in Settings.', 'error');
-      return;
-    }
-    const base = slug(model.name || model.path);
-    let id = base;
-    let n = 2;
-    while (state.configs.some((c) => c.id === id)) id = `${base}-${n++}`;
-    state.configDraft = {
-      id,
-      name: model.name || id,
-      model: model.path,
-      favorite: false,
-      aliases: [],
-      load_on_startup: false,
-      idle_unload: '10m',
-      exclusive_vram: '',
-      options: {},
-    };
-    state.configIsNew = true;
-    state.recommendInfo = null;
-    renderConfigs();
-    // A new configuration starts from what suits this machine.
-    applyRecommendation({ ask: false });
-  });
+  // Every new configuration is made with the wizard (docs/simple-mode.md §5).
+  $('#new-config')?.addEventListener('click', () => startWizard('new'));
   $('#use-recommended')?.addEventListener('click', () => applyRecommendation({ ask: true }));
   $('#reset-runtime')?.addEventListener('click', resetRuntimeToRecommended);
   $('#hardware-refresh')?.addEventListener('click', () => loadHardware(true));
-  // Toggle visibility in place: re-rendering would drop unsaved edits.
-  const setAdvanced = (on) => {
-    state.showAdvanced = on;
-    writePref('easy-ares-show-advanced', String(on));
-    $('#config-fields')?.classList.toggle('show-advanced', on);
-    document.body.classList.toggle('show-advanced', on);
-    $('#show-everyday')?.classList.toggle('on', !on);
-    $('#show-all')?.classList.toggle('on', on);
-    $('#show-everyday')?.setAttribute('aria-pressed', String(!on));
-    $('#show-all')?.setAttribute('aria-pressed', String(on));
-  };
-  $('#show-everyday')?.addEventListener('click', () => setAdvanced(false));
-  $('#show-all')?.addEventListener('click', () => setAdvanced(true));
   $('#option-filter')?.addEventListener('input', (e) => applyOptionFilter(e.target.value));
   $('#tier-cards')?.addEventListener('click', (e) => {
     const card = e.target.closest('[data-context]');
@@ -2537,7 +2616,8 @@ function bindConfigsPage() {
   $('#duplicate-config')?.addEventListener('click', duplicateConfig);
   $('#delete-config')?.addEventListener('click', deleteConfig);
   $('#save-config')?.addEventListener('click', () => saveConfig());
-  $('#save-config-bottom')?.addEventListener('click', () => saveConfig());
+  // Below Advanced there are no drafts: saving applies.
+  $('#save-config-bottom')?.addEventListener('click', () => saveConfig(!modeAtLeast('advanced')));
   $('#favorite-config')?.addEventListener('click', favoriteConfig);
   $('#activate-config')?.addEventListener('click', activateConfig);
   $('#apply-config')?.addEventListener('click', () => saveConfig(true));
@@ -2742,7 +2822,7 @@ async function saveConfig(apply = false) {
     state.configDraft = clone(saved);
     await loadConfigs();
     renderConfigs();
-    toast('Draft saved', 'info', { label: 'Undo', run: () => undoLastSave(saved.id) });
+    toast(apply ? 'Saved' : 'Draft saved', 'info', { label: 'Undo', run: () => undoLastSave(saved.id) });
     if (apply) await applyConfig(saved.id);
   } catch (error) {
     const message = $('#config-message');
@@ -3108,9 +3188,10 @@ async function renderSettingsPage() {
   const yesNo = (id, on) => `<select id="${id}"><option value="true" ${on ? 'selected' : ''}>Yes</option><option value="false" ${on ? '' : 'selected'}>No</option></select>`;
   view.innerHTML = `
     <form id="settings-form">
-      <div class="card">
+      ${modeCardHtml()}
+      <div class="card adv-only">
         <h2>Running Ares</h2>
-        <p class="group-note muted small">How Easy-Ares starts Ares. Ares itself comes from Ares updates below: Easy-Ares runs only the Ares it builds itself, never one installed elsewhere.</p>
+        <p class="group-note muted small">How Easy-Ares starts Ares. Ares itself comes from its releases, in the Ares card above: Easy-Ares runs only the Ares it installed itself, never one installed elsewhere.</p>
         <div class="form-grid">
           ${field('Working folder', `<input id="set-working-dir" value="${esc(ares.working_dir || '')}" placeholder="the folder Easy-Ares started in">`, 'The folder Ares runs in.', withEffect('Relative paths to models, caches and the log file are read from this folder.', 'Ares restart'))}
           ${field('Extra arguments', `<textarea id="set-extra-args" rows="3" placeholder="--option value">${esc((ares.extra_args || []).join('\n'))}</textarea>`, 'More Ares command-line options, one per line.', withEffect('For options that have no field here. Options Easy-Ares sets itself, such as --models-preset and --port, are refused, and per-model options belong in a configuration.', 'Ares restart'))}
@@ -3119,29 +3200,29 @@ async function renderSettingsPage() {
         <div id="binary-result" class="muted small">${state.build ? `Ares runs build: <code>${esc(buildLabel(state.build))}</code>${state.build.date ? `, built ${esc(state.build.date)}` : ''}. Its options decide what the Configurations page offers.` : ''}</div>
       </div>
 
-      <div class="card" id="source-card">
-        <h2>Ares updates</h2>
-        <p class="group-note muted small">Easy-Ares fetches Ares and builds it with this machine's Rust and CUDA tools, only when you ask, and keeps the program under Ares builds. Your first build becomes the one Ares runs; later builds wait until you switch to them.</p>
-        <div id="source-box"><p class="muted small">Loading…</p></div>
+      <div class="card" id="release-card">
+        <h2>Ares</h2>
+        <p class="group-note muted small">Easy-Ares installs the official Ares release made for this machine, only when you ask. The first one becomes the one Ares runs; Ares restarts on a newer one only when you switch.</p>
+        <div id="release-box"><p class="muted small">Loading…</p></div>
       </div>
 
-      <div class="card" id="builds-card">
+      <div class="card adv-only" id="builds-card">
         <h2>Ares builds</h2>
         <p class="group-note muted small">Ares runs from a copy kept here, so a new build does not change what runs until you switch. The newest 5 builds, the one Ares runs, the builds configurations are set to run on and the last build each configuration worked on are kept.</p>
         <div id="builds-list"><p class="muted small">Loading…</p></div>
       </div>
 
-      <div class="card">
+      <div class="card basic-up">
         <h2>Memory limits</h2>
         <p class="group-note muted small">Limits for Ares as a whole. Each configuration takes its share within them.</p>
         <div class="form-grid">
           ${field('RAM limit', `<input id="set-ram-limit" value="${esc(aresServer.ram_limit || '')}" placeholder="all the machine has">`, 'The most RAM Ares may use, for all models together.', withEffect('A size such as 48G. A configuration\'s RAM budget is its share of this. Without a limit Ares uses what the machine has free and gives memory back when other programs need it.', 'Ares restart'))}
           ${specField('vram', `<input id="set-vram" value="${esc(aresServer.vram || '')}" placeholder="no limit">`)}
-          ${specField('backend', `<select id="set-backend">${[['', 'Ares chooses'], ['cuda', 'CUDA'], ['vulkan', 'Vulkan']].map(([value, label]) => `<option value="${value}"${(aresServer.backend || '') === value ? ' selected' : ''}>${label}</option>`).join('')}</select>`)}
+          ${specField('backend', `<select id="set-backend">${[['', 'Ares chooses'], ['cuda', 'CUDA'], ['vulkan', 'Vulkan']].map(([value, label]) => `<option value="${value}"${(aresServer.backend || '') === value ? ' selected' : ''}>${label}</option>`).join('')}</select>`, 'adv-only')}
         </div>
       </div>
 
-      <div class="card">
+      <div class="card adv-only">
         <h2>Ares network</h2>
         <p class="group-note muted small">How Easy-Ares talks to Ares. Clients never connect to Ares directly; they use the public address below.</p>
         <div class="form-grid">
@@ -3152,7 +3233,7 @@ async function renderSettingsPage() {
         </div>
       </div>
 
-      <div class="card">
+      <div class="card adv-only">
         <h2>Logging</h2>
         <p class="group-note muted small">What Ares writes to its log. The Logs page shows it either way.</p>
         <div class="form-grid">
@@ -3163,16 +3244,16 @@ async function renderSettingsPage() {
         </div>
       </div>
 
-      <div class="card">
+      <div class="card basic-up">
         <h2>Ares process</h2>
         <p class="group-note muted small">How Easy-Ares starts, stops and restarts Ares.</p>
         <div class="form-grid">
           ${field('Start with Easy-Ares', yesNo('set-start-on-launch', ares.start_on_launch !== false), 'Start Ares when Easy-Ares starts.', withEffect('Only once a configuration has been applied.', 'Easy-Ares'))}
           ${field('Load the active model', yesNo('set-preload', ares.preload_active !== false), 'Load the active configuration\'s model whenever Ares starts.', withEffect('Saves the first request from waiting for the model to load. Without it the model loads at its first request, unless its configuration loads it on startup.', 'Easy-Ares'))}
-          ${field('Startup timeout', `<input id="set-startup-timeout" type="number" min="1" value="${esc(ares.startup_timeout_seconds ?? 30)}">`, 'Seconds to wait for Ares to report healthy after it starts.', withEffect('If it takes longer, Easy-Ares stops it; during an apply it then restores the previous configuration. Raise it if starts time out.', 'Easy-Ares'))}
-          ${field('Stop timeout', `<input id="set-graceful-stop" type="number" min="1" value="${esc(ares.graceful_stop_seconds ?? 60)}">`, 'Seconds Ares gets to finish running requests when it is stopped.', withEffect('After that Easy-Ares asks once more, waits another 10 seconds, and then forces it to stop.', 'Easy-Ares'))}
-          ${field('Restart after a crash', yesNo('set-auto-restart', ares.auto_restart !== false), 'Start Ares again if it exits unexpectedly.', withEffect('Each attempt waits longer than the last, from 1 up to 32 seconds.', 'Easy-Ares'))}
-          ${field('Restart limit', `<input id="set-max-restarts" type="number" min="0" value="${esc(ares.max_restarts ?? 10)}">`, 'Stop restarting after this many unexpected exits in a row.', withEffect('The count starts again when Ares has run healthy for five minutes, and when you start, restart or apply by hand. Each automatic restart waits longer than the last, from 1 up to 32 seconds.', 'Easy-Ares'))}
+          ${field('Startup timeout', `<input id="set-startup-timeout" type="number" min="1" value="${esc(ares.startup_timeout_seconds ?? 30)}">`, 'Seconds to wait for Ares to report healthy after it starts.', withEffect('If it takes longer, Easy-Ares stops it; during an apply it then restores the previous configuration. Raise it if starts time out.', 'Easy-Ares'), 'adv-only')}
+          ${field('Stop timeout', `<input id="set-graceful-stop" type="number" min="1" value="${esc(ares.graceful_stop_seconds ?? 60)}">`, 'Seconds Ares gets to finish running requests when it is stopped.', withEffect('After that Easy-Ares asks once more, waits another 10 seconds, and then forces it to stop.', 'Easy-Ares'), 'adv-only')}
+          ${field('Restart after a crash', yesNo('set-auto-restart', ares.auto_restart !== false), 'Start Ares again if it exits unexpectedly.', withEffect('Each attempt waits longer than the last, from 1 up to 32 seconds.', 'Easy-Ares'), 'adv-only')}
+          ${field('Restart limit', `<input id="set-max-restarts" type="number" min="0" value="${esc(ares.max_restarts ?? 10)}">`, 'Stop restarting after this many unexpected exits in a row.', withEffect('The count starts again when Ares has run healthy for five minutes, and when you start, restart or apply by hand. Each automatic restart waits longer than the last, from 1 up to 32 seconds.', 'Easy-Ares'), 'adv-only')}
         </div>
       </div>
 
@@ -3180,11 +3261,12 @@ async function renderSettingsPage() {
         <h2>Easy-Ares address and access</h2>
         <p class="group-note muted small">Where clients and this dashboard reach Easy-Ares, and who may use it.</p>
         <div class="form-grid">
-          ${field('Public address', `<input id="set-listen" value="${esc(server.listen || '')}">`, 'Where clients and this dashboard reach Easy-Ares.', withEffect('127.0.0.1:8080 keeps it on this machine. 0.0.0.0:8080 opens it to your network, where the admin token is always required.', 'Easy-Ares restart'))}
-          ${field('Admin access', `<select id="set-admin-auth"><option value="localhost" ${server.admin_auth === 'localhost' ? 'selected' : ''}>No token needed on this machine</option><option value="token" ${server.admin_auth === 'token' ? 'selected' : ''}>Always require the token</option></select>`, 'Whether the dashboard and admin API need the admin token.', withEffect('From another machine the token is always required. On this machine it can be skipped, which is the default.', 'Easy-Ares'))}
-          ${field('Admin token', `<div class="input-row"><input id="set-admin-token" type="password" autocomplete="off" placeholder="${server.admin_token_set ? 'saved; leave blank to keep it' : 'not set'}"><button type="button" id="rotate-token" class="ghost">Rotate</button></div>`, 'The password for admin access from other machines, scripts and agents.', withEffect('Leave blank to keep the current token. Rotate makes a new random one; anything using the old one stops working until it is given the new one.', 'Easy-Ares'))}
+          ${field(`Who can connect`, reachSelectHtml(server.listen), `Who can reach the API and this dashboard.`, `This computer keeps Easy-Ares on 127.0.0.1. My network opens it on every address of this machine (0.0.0.0); from the network the admin token is always required. Takes effect when Easy-Ares restarts.`)}
+          ${field('Public address', `<input id="set-listen" value="${esc(server.listen || '')}">`, 'Where clients and this dashboard reach Easy-Ares.', withEffect('127.0.0.1:8080 keeps it on this machine. 0.0.0.0:8080 opens it to your network, where the admin token is always required.', 'Easy-Ares restart'), 'adv-only')}
+          ${field('Admin access', `<select id="set-admin-auth"><option value="localhost" ${server.admin_auth === 'localhost' ? 'selected' : ''}>No token needed on this machine</option><option value="token" ${server.admin_auth === 'token' ? 'selected' : ''}>Always require the token</option></select>`, 'Whether the dashboard and admin API need the admin token.', withEffect('From another machine the token is always required. On this machine it can be skipped, which is the default.', 'Easy-Ares'), 'basic-up')}
+          ${field('Admin token', `<div class="input-row"><input id="set-admin-token" type="password" autocomplete="off" placeholder="${server.admin_token_set ? 'saved; leave blank to keep it' : 'not set'}"><button type="button" id="rotate-token" class="ghost">Rotate</button></div>`, 'The password for admin access from other machines, scripts and agents.', withEffect('Leave blank to keep the current token. Rotate makes a new random one; anything using the old one stops working until it is given the new one.', 'Easy-Ares'), 'basic-up')}
           ${field('API key', `<input id="set-api-key" type="password" autocomplete="off" placeholder="${server.api_key_set ? 'saved; leave blank to keep it' : 'not set'}">`, 'A key clients must send to use the public API (/v1).', 'Sent as Authorization: Bearer <key> or x-api-key: <key>. Leave blank to keep the current key, or to stay without one. Easy-Ares checks it as soon as you save; Ares receives it at its next restart.')}
-          ${field('Folder browser', `<label class="check"><input id="set-fs-browse" type="checkbox" ${server.allow_fs_browse !== false ? 'checked' : ''}> Allow listing folders</label>`, 'Let the dashboard list folders when you pick a model or a path.', withEffect('Read-only. Turn it off if people you do not trust can reach the admin API.', 'Easy-Ares'))}
+          ${field('Folder browser', `<label class="check"><input id="set-fs-browse" type="checkbox" ${server.allow_fs_browse !== false ? 'checked' : ''}> Allow listing folders</label>`, 'Let the dashboard list folders when you pick a model or a path.', withEffect('Read-only. Turn it off if people you do not trust can reach the admin API.', 'Easy-Ares'), 'basic-up')}
         </div>
       </div>
 
@@ -3192,14 +3274,14 @@ async function renderSettingsPage() {
         <h2>Model discovery</h2>
         <p class="group-note muted small">Where the model lists on the Configurations page come from.</p>
         <div class="form-grid">
-          ${field('Model folders', `<textarea id="set-model-dirs" rows="4" placeholder="/path/to/models">${esc((models.directories || []).join('\n'))}</textarea>`, 'Folders searched for GGUF files, one per line.', 'Easy-Ares')}
-          ${field('Search depth', `<input id="set-scan-depth" type="number" min="1" value="${esc(models.scan_depth ?? 4)}">`, 'How many levels of subfolders to search.', 'Easy-Ares')}
-          ${field('Symbolic links', `<label class="check"><input id="set-follow-links" type="checkbox" ${models.follow_symlinks ? 'checked' : ''}> Follow symbolic links</label>`, 'Also search the folders that links point to.', withEffect('This can reach outside the folders listed above.', 'Easy-Ares'))}
-          ${field('Split models', `<label class="check"><input id="set-group-splits" type="checkbox" ${models.group_split_files !== false ? 'checked' : ''}> Show as one entry</label>`, 'List a model split into several files as a single model.', 'Easy-Ares')}
+          ${field('Model folders', `<textarea id="set-model-dirs" rows="4" placeholder="/path/to/models">${esc((models.directories || []).join('\n'))}</textarea><button type="button" class="small" id="set-browse-dir">Browse…</button>`, 'Folders searched for GGUF files, one per line.', 'Easy-Ares')}
+          ${field('Search depth', `<input id="set-scan-depth" type="number" min="1" value="${esc(models.scan_depth ?? 4)}">`, 'How many levels of subfolders to search.', 'Easy-Ares', 'adv-only')}
+          ${field('Symbolic links', `<label class="check"><input id="set-follow-links" type="checkbox" ${models.follow_symlinks ? 'checked' : ''}> Follow symbolic links</label>`, 'Also search the folders that links point to.', withEffect('This can reach outside the folders listed above.', 'Easy-Ares'), 'adv-only')}
+          ${field('Split models', `<label class="check"><input id="set-group-splits" type="checkbox" ${models.group_split_files !== false ? 'checked' : ''}> Show as one entry</label>`, 'List a model split into several files as a single model.', 'Easy-Ares', 'adv-only')}
         </div>
       </div>
 
-      <div class="card" id="tuning-settings">
+      <div class="card adv-only" id="tuning-settings">
         <h2>Tuning</h2>
         <p class="group-note muted small">Limits for test loads, which load models on Ares one after another.</p>
         <div class="form-grid">
@@ -3214,10 +3296,10 @@ async function renderSettingsPage() {
         <h2>Appearance</h2>
         <div class="form-grid">
           ${field('Theme', `<select id="set-theme"><option value="system" ${state.theme === 'system' ? 'selected' : ''}>System</option><option value="light" ${state.theme === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${state.theme === 'dark' ? 'selected' : ''}>Dark</option></select>`, 'Light, dark, or follow your system. Saved in this browser only.', 'immediate')}
-          ${field('Default theme', `<select id="set-default-theme"><option value="system" ${server.default_theme === 'system' ? 'selected' : ''}>System</option><option value="light" ${server.default_theme === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${server.default_theme === 'dark' ? 'selected' : ''}>Dark</option></select>`, 'The theme for browsers that have not chosen one.', 'Easy-Ares')}
-          ${field('Density', `<select id="set-density"><option value="comfortable" ${ui.density !== 'compact' ? 'selected' : ''}>Comfortable</option><option value="compact" ${ui.density === 'compact' ? 'selected' : ''}>Compact</option></select>`, 'Spacing on every page. Compact fits more on screen.', 'Easy-Ares')}
-          ${field('Chart history', `<input id="set-chart-window" type="number" min="30" max="3600" value="${esc(ui.chart_window_seconds ?? 300)}">`, 'Seconds of history the Overview charts show.', withEffect('From 30 to 3600. The charts start with the last 15 minutes Easy-Ares kept; a longer window fills up while the page stays open.', 'Easy-Ares'))}
-          ${field('Motion', `<label class="check"><input id="set-reduce-motion" type="checkbox" ${ui.reduce_motion ? 'checked' : ''}> Turn off animations</label>`, 'Turn off transitions and animations in the dashboard.', withEffect('Your system\'s reduce-motion setting turns them off too.', 'Easy-Ares'))}
+          ${field('Default theme', `<select id="set-default-theme"><option value="system" ${server.default_theme === 'system' ? 'selected' : ''}>System</option><option value="light" ${server.default_theme === 'light' ? 'selected' : ''}>Light</option><option value="dark" ${server.default_theme === 'dark' ? 'selected' : ''}>Dark</option></select>`, 'The theme for browsers that have not chosen one.', 'Easy-Ares', 'adv-only')}
+          ${field('Density', `<select id="set-density"><option value="comfortable" ${ui.density !== 'compact' ? 'selected' : ''}>Comfortable</option><option value="compact" ${ui.density === 'compact' ? 'selected' : ''}>Compact</option></select>`, 'Spacing on every page. Compact fits more on screen.', 'Easy-Ares', 'adv-only')}
+          ${field('Chart history', `<input id="set-chart-window" type="number" min="30" max="3600" value="${esc(ui.chart_window_seconds ?? 300)}">`, 'Seconds of history the Overview charts show.', withEffect('From 30 to 3600. The charts start with the last 15 minutes Easy-Ares kept; a longer window fills up while the page stays open.', 'Easy-Ares'), 'adv-only')}
+          ${field('Motion', `<label class="check"><input id="set-reduce-motion" type="checkbox" ${ui.reduce_motion ? 'checked' : ''}> Turn off animations</label>`, 'Turn off transitions and animations in the dashboard.', withEffect('Your system\'s reduce-motion setting turns them off too.', 'Easy-Ares'), 'adv-only')}
         </div>
       </div>
 
@@ -3228,11 +3310,96 @@ async function renderSettingsPage() {
     </form>`;
 
   $('#set-theme')?.addEventListener('change', (e) => { state.theme = e.target.value; applyTheme(); });
+  bindModeCard();
+  $('#set-reach')?.addEventListener('change', (e) => {
+    const listen = $('#set-listen');
+    listen.value = reachListen(e.target.value, listen.value);
+  });
+  $('#set-browse-dir')?.addEventListener('click', () => {
+    const box = $('#set-model-dirs');
+    const lines = box.value.split('\n').map((s) => s.trim()).filter(Boolean);
+    pickFolder(lines.at(-1) || '', (path) => {
+      if (!lines.includes(path)) lines.push(path);
+      box.value = lines.join('\n');
+    });
+  });
   $('#rotate-token')?.addEventListener('click', rotateToken);
   $('#settings-form')?.addEventListener('submit', saveSettings);
   loadBuilds();
-  loadSource();
+  loadReleases();
   loadProfiles();
+}
+
+// "Who can connect" stands for the public address's host: this computer
+// (loopback) or the network (every address). Another host is Custom, changed
+// in Advanced. The port stays.
+const LOCAL_HOSTS = ['127.0.0.1', 'localhost', '[::1]'];
+const NETWORK_HOSTS = ['0.0.0.0', '[::]'];
+
+function splitListen(listen = '') {
+  const at = listen.lastIndexOf(':');
+  return at < 0 ? [listen, '8080'] : [listen.slice(0, at), listen.slice(at + 1) || '8080'];
+}
+
+function reachOf(listen) {
+  const [host] = splitListen(listen);
+  if (LOCAL_HOSTS.includes(host)) return 'local';
+  if (NETWORK_HOSTS.includes(host)) return 'network';
+  return 'custom';
+}
+
+function reachListen(reach, listen) {
+  const [, port] = splitListen(listen);
+  if (reach === 'local') return `127.0.0.1:${port}`;
+  if (reach === 'network') return `0.0.0.0:${port}`;
+  return listen;
+}
+
+function reachSelectHtml(listen) {
+  const reach = reachOf(listen);
+  const choices = [['local', 'This computer only'], ['network', 'My network']];
+  if (reach === 'custom') choices.push(['custom', `Custom (${listen})`]);
+  return `<select id="set-reach">${choices.map(([v, label]) => `<option value="${v}" ${reach === v ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
+}
+
+const MODE_TEXT = {
+  auto: ['Auto', 'Easy-Ares sets everything for this machine. Configurations are made and changed with the setup wizard.'],
+  basic: ['Basic', 'Also lets you set the context, parallel requests, thinking, sampling, images, drafting, context precision and reply limit, and the memory limits.'],
+  advanced: ['Advanced', 'Every Ares option, Ares builds, test loads, auto-tune results and the Tests page.'],
+};
+
+function modeCardHtml() {
+  return `<div class="card" id="mode-card">
+    <h2>Dashboard mode</h2>
+    <p class="group-note muted small">How much the dashboard shows. It changes nothing in Ares, and the command line and MCP can always change everything.</p>
+    <div class="segmented" role="group" aria-label="Dashboard mode">
+      ${MODES.map((m) => `<button type="button" data-mode="${m}" class="${state.mode === m ? 'on' : ''}" aria-pressed="${state.mode === m}">${MODE_TEXT[m][0]}</button>`).join('')}
+    </div>
+    <p id="mode-note" class="muted small">${esc(MODE_TEXT[state.mode][1])}</p>
+  </div>`;
+}
+
+function bindModeCard() {
+  $$('#mode-card [data-mode]').forEach((button) => button.addEventListener('click', () => saveMode(button.dataset.mode)));
+}
+
+// The mode saves at once and alone: the rest of the Settings form keeps its
+// unsaved edits, and the page is not drawn again.
+async function saveMode(mode) {
+  if (mode === state.mode) return;
+  try {
+    await api('/_easy/api/v1/settings/mode', { method: 'PUT', body: { mode } });
+  } catch (error) {
+    toast(error.message, 'error');
+    return;
+  }
+  setMode(mode);
+  if (state.settings?.ui) state.settings.ui.mode = mode;
+  $$('#mode-card [data-mode]').forEach((b) => {
+    b.classList.toggle('on', b.dataset.mode === mode);
+    b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
+  });
+  $('#mode-note').textContent = MODE_TEXT[mode][1];
 }
 
 async function rotateToken() {
@@ -3258,6 +3425,7 @@ async function saveSettings(event) {
       default_theme: $('#set-default-theme').value,
     },
     ui: {
+      mode: state.mode,
       density: $('#set-density').value,
       chart_window_seconds: Number($('#set-chart-window').value) || 300,
       reduce_motion: $('#set-reduce-motion').checked,
@@ -3414,23 +3582,22 @@ function renderSetupPage() {
   const view = $('#view');
   view.innerHTML = `
     <div class="banner">
-      <span><strong>Setup wizard.</strong> Builds Ares, finds your models, sets up and tunes one, and starts it.</span>
+      <span><strong>Setup wizard.</strong> Installs Ares, finds your models, sets up and tunes one, and starts it.</span>
       <a class="button-link" href="/welcome" data-link id="open-wizard">Open the setup wizard</a>
     </div>
     <div class="card">
       <h2>Getting started</h2>
       <ol class="steps">
-        <li>Build Ares below: Easy-Ares fetches it from GitHub and builds it with this machine's Rust and CUDA tools. Easy-Ares runs only the Ares it builds itself, never one installed elsewhere. Ares needs Linux and an NVIDIA card with CUDA 13, or a Vulkan card.</li>
-        <li>Add model directories, then create a configuration under <a href="/configs" data-link>Configurations</a>.</li>
-        <li>Press <strong>Apply &amp; restart</strong>. Favorite configurations appear in <code>/v1/models</code>.</li>
+        <li>Install Ares below: Easy-Ares downloads the official release for this machine. It runs only the Ares it installed itself, never one installed elsewhere. Ares needs Linux and an NVIDIA card with CUDA 13, or a Vulkan card.</li>
+        <li>Add your model folders, then press <strong>New configuration</strong> under <a href="/configs" data-link>Configurations</a>: the wizard picks settings for this machine and starts Ares.</li>
+        <li>Favorite configurations appear in <code>/v1/models</code>.</li>
       </ol>
-      <p class="muted">Ares is experimental. Easy-Ares keeps the upstream integration in one small adapter and the option catalog in <code>src/options.rs</code>, so new Ares flags can be added without touching the gateway.</p>
     </div>
-    <div class="card" id="source-card">
-      <h2>Build Ares</h2>
-      <div id="source-box"><p class="muted small">Loading…</p></div>
+    <div class="card" id="release-card">
+      <h2>Ares</h2>
+      <div id="release-box"><p class="muted small">Loading…</p></div>
     </div>`;
-  loadSource();
+  loadReleases();
 }
 
 // ---------------------------------------------------------------------------
@@ -3468,6 +3635,7 @@ async function boot() {
   shell();
   try {
     state.bootstrap = await fetch('/_easy/api/v1/bootstrap').then((r) => r.json());
+    setMode(state.bootstrap?.mode);
     if (!localStorage.getItem('easy-ares-theme') && state.bootstrap?.default_theme) {
       state.theme = state.bootstrap.default_theme;
       applyTheme();
@@ -3475,7 +3643,7 @@ async function boot() {
   } catch {
     state.bootstrap = null;
   }
-  state.page = ['/', '/configs', '/tests', '/settings', '/logs', '/setup', '/welcome'].includes(location.pathname) ? location.pathname : '/';
+  state.page = knownPage(location.pathname) ? location.pathname : '/';
   setActiveNav();
   try {
     state.status = await api('/_easy/api/v1/status');
@@ -3491,8 +3659,8 @@ async function boot() {
   }
   // The first run opens the setup wizard instead of an empty overview.
   if (state.page === '/' && wizardShouldOpen()) {
-    history.replaceState({}, '', '/welcome');
-    state.page = '/welcome';
+    history.replaceState({}, '', wizardRoute());
+    state.page = wizardRoute();
     setActiveNav();
   }
   window.addEventListener('resize', () => drawAllCharts());
@@ -3519,8 +3687,8 @@ boot();
 
 function newBuildBannerHtml(build) {
   return `<div class="banner">
-    <span><strong>A newer Ares build is ready:</strong> <code>${esc(build.name || build.id)}</code>. Ares keeps running its current build until you switch.</span>
-    <a href="/settings" data-link>Review in Settings → Ares builds</a>
+    <span><strong>A newer Ares is installed:</strong> <code>${esc(build.label || build.name || build.id)}</code>. Ares keeps running the one it has until you switch.</span>
+    <a href="/settings" data-link>Switch in Settings → Ares</a>
     <button type="button" class="small ghost" id="dismiss-build">Dismiss</button>
   </div>`;
 }
@@ -3615,7 +3783,7 @@ async function loadBuilds() {
         </span></li>`).join('');
     box.innerHTML = `${notice}${result.builds.length
       ? `<ul class="revisions">${rows}</ul>`
-      : '<p class="muted small">No build stored yet. Build Ares under Ares updates above; the first build becomes the one Ares runs.</p>'}
+      : '<p class="muted small">No build stored yet. Install Ares in the Ares card above; the first release installed becomes the one Ares runs.</p>'}
       <div id="compat-matrix"></div>
       <p class="muted small">Stored in <code>${esc(result.dir)}</code>.</p>`;
     const columns = result.builds.filter((b) => b.enabled).map((b) => ({ id: b.id, name: b.commit || b.id, newer: b.id === newer?.id }));
@@ -4738,7 +4906,7 @@ function detailsHtml(results, label) {
 function testBannerHtml(run) {
   return `<div class="banner warn">
     <span><strong>Test run "${esc(run.name || run.id)}":</strong> ${esc(run.stage || 'running')}. Clients get "503, try again" until it finishes; Ares is then put back.</span>
-    <a href="/tests" data-link class="button-link small">Open</a>
+    <a href="/tests" data-link class="button-link small adv-only">Open</a>
     <button type="button" class="small ghost" id="banner-cancel-test">Cancel</button>
   </div>`;
 }
@@ -5054,166 +5222,145 @@ new MutationObserver(() => {
 }).observe(document.body, { childList: true, subtree: true });
 
 // ---------------------------------------------------------------------------
-// Ares updates: check the branch for new commits, build, store
+// Ares from its releases (docs/simple-mode.md §7): check, download, switch.
+// Every mode shows the release Ares runs and one Update button; Advanced
+// also shows every release and where they come from.
 
-function commitLine(c) {
-  if (!c) return '';
-  return `<code>${esc(c.id)}</code> ${esc(c.subject)} <span class="muted">(${esc(when(c.at))})</span>`;
+let releaseTimer = null;
+// Set by Update: once the download is stored, offer to switch to it.
+let releaseSwitchAfter = false;
+
+function releaseDate(iso) {
+  return iso ? iso.slice(0, 10) : '';
 }
 
-function toolsHtml(tools) {
-  return `<ul class="revisions source-tools">${tools.map((t) => `<li>
-      <span><strong>${esc(t.name)}</strong> ${t.path
-        ? `<span class="tag rec">found</span> <span class="muted small">${esc(t.version || t.path)}</span>`
-        : `<span class="tag ${t.required ? 'changed-tag' : ''}">${t.required ? 'missing, needed' : 'not found'}</span>`}</span>
-      ${t.path ? '' : `<span class="muted small">${esc(t.hint)}</span>`}
-    </li>`).join('')}</ul>`;
+function releasePercent(job) {
+  if (!job) return 0;
+  if (job.status === 'done') return 100;
+  const p = job.progress;
+  if (!p) return 1;
+  if (p.phase === 'download') return Math.round(2 + 90 * Math.min(1, p.total ? p.done / p.total : 0));
+  return p.phase === 'unpack' ? 94 : 97;
 }
 
-function sourceJobHtml(job) {
+function releaseProgressText(job) {
+  const p = job?.progress;
+  if (!p) return job?.step || 'Starting';
+  if (p.phase === 'download') return `Downloading Ares ${job.release || ''}: ${humanBytes(p.done)}${p.total ? ` of ${humanBytes(p.total)}` : ''}`;
+  if (p.phase === 'unpack') return 'Unpacking';
+  return 'Storing it';
+}
+
+function releaseJobHtml(job) {
   if (!job) return '';
   const running = job.status === 'running';
-  const took = Math.max(0, (job.ended_at || Math.floor(Date.now() / 1000)) - job.started_at);
-  const minutes = took >= 60 ? `${Math.floor(took / 60)} min ${took % 60} s` : `${took} s`;
   let head;
-  if (running) head = `<strong>${job.kind === 'build' ? 'Building' : 'Checking'}:</strong> ${esc(job.step)} <span class="muted">(${minutes})</span>`;
-  else if (job.status === 'done' && job.kind === 'build') head = `<strong>Built and stored</strong> in ${minutes}. ${job.activated ? 'Ares runs this build from its next start.' : 'Switch to it under Ares builds when you are ready.'}`;
-  else if (job.status === 'done') head = `Checked in ${minutes}.`;
-  else if (job.status === 'cancelled') head = `The ${esc(job.kind)} was cancelled.`;
-  else head = `<span class="error">The ${esc(job.kind)} failed: ${esc(job.error || 'unknown error')}</span>`;
-  const log = (job.log || []).slice(-60).join('\n');
-  return `<div class="source-job">
-    <p class="small">${head}</p>
-    ${log ? `<details ${running || job.status === 'failed' ? 'open' : ''}><summary class="muted small">Output</summary><pre class="preview source-log">${esc(log)}</pre></details>` : ''}
+  if (running && job.kind === 'download') {
+    head = `<div class="wizard-progress-head"><strong>${esc(releaseProgressText(job))}</strong><span class="muted small">${releasePercent(job)} %</span></div>${progressBar(releasePercent(job), 'Ares download')}`;
+  } else if (running) head = '<p class="small">Looking for Ares releases…</p>';
+  else if (job.status === 'done' && job.kind === 'download') head = `<p class="small"><strong>Ares ${esc(job.release || '')} is installed.</strong> ${job.activated ? 'Ares runs it from its next start.' : 'Ares keeps running the release it has until you switch.'}</p>`;
+  else if (job.status === 'cancelled') head = '<p class="small">Stopped.</p>';
+  else if (job.status === 'failed') head = `<p class="error small">${job.kind === 'download' ? 'The download' : 'The check'} failed: ${esc(job.error || 'unknown error')}</p>`;
+  else head = '';
+  const log = (job.log || []).slice(-40).join('\n');
+  return `<div class="source-job">${head}
+    ${log ? `<details class="adv-only" ${job.status === 'failed' ? 'open' : ''}><summary class="muted small">Details</summary><pre class="preview source-log">${esc(log)}</pre></details>` : ''}
   </div>`;
 }
 
-let sourceTimer = null;
-
-// The repository's branches for the Branch menu, kept per repository; the
-// card re-renders often while a job runs.
-const sourceBranches = { repository: null, list: null, error: null, loading: false };
-
-function branchControlHtml(repository, current, lock) {
-  const b = sourceBranches;
-  if (b.repository === repository && b.error) {
-    return `<input id="source-branch" value="${esc(current)}" ${lock}><span class="error small">${esc(b.error)}</span>`;
-  }
-  const list = b.repository === repository && b.list ? b.list : [];
-  const names = list.includes(current) || !current ? list : [current, ...list];
-  const options = names.map((name) => `<option value="${esc(name)}" ${name === current ? 'selected' : ''}>${esc(name)}${b.list && !list.includes(name) ? ' (not on the repository now)' : ''}</option>`).join('');
-  const loading = b.loading || b.repository !== repository;
-  return `<select id="source-branch" ${lock}>${options}</select>${loading ? '<span class="muted small">Loading branches…</span>' : ''}`;
-}
-
-async function loadBranches(repository, current, lock) {
-  if (sourceBranches.loading && sourceBranches.repository === repository) return;
-  Object.assign(sourceBranches, { repository, list: null, error: null, loading: true });
+async function startRelease(kind, body = {}) {
   try {
-    const result = await api(`/_easy/api/v1/ares/source/branches?repository=${encodeURIComponent(repository)}`);
-    if (sourceBranches.repository !== repository) return;
-    sourceBranches.list = result.branches || [];
+    await api(`/_easy/api/v1/ares/releases/${kind}`, { method: 'POST', body });
   } catch (error) {
-    if (sourceBranches.repository !== repository) return;
-    sourceBranches.error = `Could not list the branches: ${error.message}`;
+    toast(error.message, 'error');
   }
-  sourceBranches.loading = false;
-  const box = $('#source-branch-box');
-  if (box) box.innerHTML = branchControlHtml(repository, $('#source-branch')?.value || current, lock);
+  loadReleases();
 }
 
-async function loadSource() {
-  const box = $('#source-box');
-  clearTimeout(sourceTimer);
-  sourceTimer = null;
+async function loadReleases() {
+  const box = $('#release-box');
+  clearTimeout(releaseTimer);
+  releaseTimer = null;
   if (!box) return;
-  let s;
-  try { s = await api('/_easy/api/v1/ares/source'); } catch (error) {
+  let r;
+  try { r = await api('/_easy/api/v1/ares/releases'); } catch (error) {
     box.innerHTML = `<p class="error small">${esc(error.message)}</p>`;
     return;
   }
-  // Kept open across the refreshes while a job runs.
-  const open = new Set($$('details[data-keep]', box).filter((d) => d.open).map((d) => d.dataset.keep));
-  const job = s.job;
+  const job = r.job;
   const running = job?.status === 'running';
-  // The source cannot change while a job runs; the refreshes would also
-  // overwrite what was typed.
-  const lock = running ? 'disabled' : '';
-  const checked = s.checked_current ? s.checked : null;
-  const missing = s.tools.filter((t) => t.required && !t.path);
-  const fresh = (checked?.new_commits || []);
-  let status;
-  if (!s.cloned) status = '<p class="small">Ares has not been fetched yet. <strong>Build Ares</strong> fetches it and builds it; the first build takes several minutes.</p>';
-  else {
-    status = `<p class="small">${s.checked.built ? `Last built: ${commitLine(s.checked.built)}${s.built_stored ? '' : ' <span class="tag">no longer stored</span>'}` : 'Not built here yet.'}</p>
-      ${checked?.latest ? `<p class="small">Newest on <code>${esc(s.settings.branch)}</code>: ${commitLine(checked.latest)}, checked ${esc(when(checked.at))}.</p>` : ''}
-      ${s.update_available && fresh.length ? `<details data-keep="commits" ${open.has('commits') ? 'open' : ''}><summary class="small"><strong>${fresh.length}${fresh.length >= 50 ? '+' : ''} new commit${fresh.length === 1 ? '' : 's'}</strong> since the last build</summary><ul class="small source-commits">${fresh.map((c) => `<li>${commitLine(c)}</li>`).join('')}</ul></details>` : ''}
-      ${checked && !s.update_available ? '<p class="small muted">The newest commit is built.</p>' : ''}`;
+  const newest = (r.releases || [])[0];
+  const installedTags = new Set((r.installed || []).map((i) => i.tag));
+  const now = r.running
+    ? `<p class="small">Ares <strong>${esc(r.running.tag)}</strong>${r.running.published_at ? ` <span class="muted">(released ${esc(releaseDate(r.running.published_at))})</span>` : ''}.</p>`
+    : r.builds_stored
+      ? `<p class="small">Ares runs ${state.build ? `<code>${esc(buildLabel(state.build))}</code>` : 'a build'} that did not come from a release.</p>`
+      : '<p class="small">Ares is not installed yet. <strong>Install Ares</strong> downloads the newest release for this machine.</p>';
+  let offer = '';
+  if (!r.builds_stored && !running) {
+    offer = '<button type="button" class="primary" id="release-install">Install Ares</button>';
+  } else if (r.update_available && newest && !running) {
+    offer = `<span class="small">Ares <strong>${esc(newest.tag)}</strong> is out${newest.published_at ? ` (${esc(releaseDate(newest.published_at))})` : ''}.</span>
+      <button type="button" class="primary" id="release-update">Update to ${esc(newest.tag)}</button>`;
+  } else if (r.checked_at && !running && !(r.releases || []).length) {
+    offer = '<span class="muted small">Ares has published no release yet.</span>';
+  } else if (r.checked_at && !running) {
+    offer = `<span class="muted small">Up to date, checked ${esc(when(r.checked_at))}.</span>`;
   }
-  const buildLabel = checked?.latest && s.update_available ? `Build ${esc(checked.latest.id)}` : (s.checked.built ? 'Build again' : 'Build Ares');
+  const stored = job?.status === 'done' && job.kind === 'download' && !job.activated && job.build_id && state.build?.id !== job.build_id;
+  // A release installed but not run yet: this download, or one before.
+  const waiting = stored ? { id: job.build_id, name: `Ares ${job.release}` }
+    : state.newBuild ? { id: state.newBuild.id, name: state.newBuild.label || state.newBuild.name || state.newBuild.id } : null;
   box.innerHTML = `
-    ${status}
+    ${now}
     <div class="actions">
-      ${running
-        ? '<button type="button" class="small danger" id="source-cancel">Cancel</button>'
-        : `<button type="button" class="small" id="source-check" ${missing.some((t) => t.name === 'git') ? 'disabled' : ''}>Check for updates</button>
-           <button type="button" class="small primary" id="source-build" ${missing.length ? 'disabled' : ''}>${buildLabel}</button>`}
+      ${offer}
+      <span class="spacer"></span>
+      ${running ? '<button type="button" class="ghost danger" id="release-cancel">Stop</button>' : '<button type="button" class="ghost" id="release-check">Check for updates</button>'}
     </div>
-    ${missing.length ? `<p class="error small">Install ${missing.map((t) => esc(t.name)).join(' and ')} to build Ares.</p>` : ''}
-    ${sourceJobHtml(job)}
-    <details class="source-settings" data-keep="settings" ${open.has('settings') ? 'open' : ''}><summary class="muted small">Channel, source and tools</summary>
+    ${releaseJobHtml(job)}
+    ${waiting ? `<div class="actions"><span class="small">Installed, not in use yet: Ares restarts on it when you switch.</span><button type="button" id="release-switch">Switch to ${esc(waiting.name)}</button></div>` : ''}
+    <details class="adv-only release-advanced">
+      <summary class="muted small">Releases and where they come from</summary>
       <div class="form-grid">
-        ${field('Channel', `<select id="source-channel" ${lock}><option value="experimental" ${s.settings.channel !== 'releases' ? 'selected' : ''}>Experimental: a branch of the repository</option><option value="releases" disabled>Releases: once Ares publishes them</option></select>`, 'Where Ares updates come from.', 'Experimental builds the newest commit of the branch below. Releases will download a published Ares build once Ares has releases.')}
-        ${field('Repository', `<input id="source-repo" value="${esc(s.settings.repository)}" ${lock}>`, 'The Ares git repository.', 'An https or ssh URL, or a local path. Changing it fetches from the new place at the next check.')}
-        ${field('Branch', `<span id="source-branch-box">${branchControlHtml(s.settings.repository, s.settings.branch, lock)}</span>`, 'The branch to build.', 'The branches the repository has now. Check for updates compares the newest commit of the chosen one with the last one built here.')}
-        ${field('Build arguments', `<input id="source-args" value="${esc((s.settings.cargo_args || []).join(' '))}" placeholder="--features …" ${lock}>`, 'More cargo build arguments, separated by spaces.', 'Easy-Ares runs cargo build --release --locked --bin ares in the checkout.')}
+        ${field('Repository', `<input id="release-repo" value="${esc(r.settings.repository)}" ${running ? 'disabled' : ''}>`, 'The GitHub repository whose releases Easy-Ares installs.', 'owner/name, such as prometheion/ares.')}
+        ${field('Pre-releases', `<label class="check"><input id="release-pre" type="checkbox" ${r.settings.prereleases ? 'checked' : ''} ${running ? 'disabled' : ''}> Offer pre-releases too</label>`, 'Test versions Ares publishes before a release.')}
       </div>
-      <div class="actions"><button type="button" class="small" id="source-save" ${running ? 'disabled' : ''}>Save source</button></div>
-      ${toolsHtml(s.tools)}
-      <p class="muted small">Checkout: <code>${esc(s.checkout)}</code>. Its <code>target</code> folder keeps the compiler's work, so later builds are quicker.</p>
+      <div class="actions"><button type="button" class="small" id="release-save" ${running ? 'disabled' : ''}>Save</button></div>
+      ${(r.releases || []).length ? `<ul class="revisions">${r.releases.map((rel) => `<li>
+          <span><strong>${esc(rel.tag)}</strong> <span class="muted small">${esc(releaseDate(rel.published_at))}${rel.prerelease ? ' · pre-release' : ''}</span></span>
+          <span>${installedTags.has(rel.tag) ? '<span class="tag rec">installed</span>' : `<button type="button" class="small" data-release-tag="${esc(rel.tag)}" ${running ? 'disabled' : ''}>Install</button>`}</span>
+        </li>`).join('')}</ul>` : '<p class="muted small">Check for updates to list the releases.</p>'}
     </details>`;
-  if (sourceBranches.repository !== s.settings.repository) loadBranches(s.settings.repository, s.settings.branch, lock);
-  $('#source-repo')?.addEventListener('change', (event) => {
-    const repository = event.target.value.trim();
-    if (repository) loadBranches(repository, $('#source-branch')?.value || s.settings.branch, lock);
+  $('#release-install')?.addEventListener('click', () => startRelease('download'));
+  $('#release-update')?.addEventListener('click', () => { releaseSwitchAfter = true; startRelease('download', { tag: newest.tag }); });
+  $('#release-check')?.addEventListener('click', () => startRelease('check'));
+  $('#release-cancel')?.addEventListener('click', async () => {
+    try { await api('/_easy/api/v1/ares/releases/cancel', { method: 'POST' }); } catch (error) { toast(error.message, 'error'); }
+    loadReleases();
   });
-  $('#source-cancel')?.addEventListener('click', async () => {
-    try { await api('/_easy/api/v1/ares/source/cancel', { method: 'POST' }); } catch (error) { toast(error.message, 'error'); }
-    loadSource();
-  });
-  $('#source-check')?.addEventListener('click', async () => {
-    try { await api('/_easy/api/v1/ares/source/check', { method: 'POST' }); } catch (error) { toast(error.message, 'error'); }
-    loadSource();
-  });
-  $('#source-build')?.addEventListener('click', async () => {
-    const commit = checked?.latest?.hash || null;
-    try { await api('/_easy/api/v1/ares/source/build', { method: 'POST', body: { commit } }); } catch (error) { toast(error.message, 'error'); }
-    loadSource();
-  });
-  // The card sits inside the Settings form: Enter saves the source, not the
-  // whole form.
-  $$('#source-repo, #source-branch, #source-args', box).forEach((input) => input.addEventListener('keydown', (event) => {
+  $('#release-switch')?.addEventListener('click', () => switchBuild(waiting.id, waiting.name));
+  $$('[data-release-tag]', box).forEach((b) => b.addEventListener('click', () => startRelease('download', { tag: b.dataset.releaseTag })));
+  // The card sits inside the Settings form: Enter saves the repository, not
+  // the whole form.
+  $('#release-repo')?.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter') return;
     event.preventDefault();
-    $('#source-save')?.click();
-  }));
-  $('#source-save')?.addEventListener('click', async () => {
-    const body = {
-      channel: $('#source-channel').value,
-      repository: $('#source-repo').value.trim(),
-      branch: $('#source-branch').value.trim(),
-      cargo_args: $('#source-args').value.split(/\s+/).filter(Boolean),
-      env: s.settings.env || {},
-    };
-    try {
-      await api('/_easy/api/v1/ares/source/settings', { method: 'PUT', body });
-      toast('Source saved', 'success');
-    } catch (error) { toast(error.message, 'error'); }
-    loadSource();
+    $('#release-save')?.click();
   });
-  const pre = $('.source-log', box);
-  if (pre) pre.scrollTop = pre.scrollHeight;
-  if (running) sourceTimer = setTimeout(loadSource, 1500);
+  $('#release-save')?.addEventListener('click', async () => {
+    try {
+      await api('/_easy/api/v1/ares/releases/settings', { method: 'PUT', body: { repository: $('#release-repo').value.trim(), prereleases: $('#release-pre').checked } });
+      toast('Saved', 'success');
+    } catch (error) { toast(error.message, 'error'); }
+    loadReleases();
+  });
+  if (running) {
+    releaseTimer = setTimeout(loadReleases, 1000);
+  } else if (releaseSwitchAfter && job?.kind === 'download') {
+    releaseSwitchAfter = false;
+    if (job.status === 'done' && stored) switchBuild(job.build_id, `Ares ${job.release}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -5224,7 +5371,13 @@ async function loadSource() {
 
 const WIZARD_KEY = 'easy-ares-wizard';
 const WIZARD_SKIP_KEY = 'easy-ares-wizard-skipped';
-const WIZARD_STEPS = [['ares', 'Ares'], ['models', 'Models'], ['setup', 'Set up'], ['tune', 'Tune and start']];
+// The wizard's flows: the first run, a new configuration and new settings
+// for one that exists. Each is a list of steps.
+const WIZARD_FLOWS = {
+  first: { title: 'Setup', steps: [['ares', 'Ares'], ['models', 'Models'], ['setup', 'Set up'], ['tune', 'Tune and start']] },
+  new: { title: 'New configuration', steps: [['models', 'Model'], ['setup', 'Set up'], ['tune', 'Tune and start']] },
+  change: { title: 'Change settings', steps: [['setup', 'Settings'], ['tune', 'Tune and start']] },
+};
 const WIZARD_LOADS = 8;
 // The benchmark prompt: about this many tokens, whatever the context.
 const WIZARD_PROMPT_TOKENS = 32768;
@@ -5262,6 +5415,75 @@ function resetWizard() {
   saveWizard();
 }
 
+function wizardFlow() {
+  return WIZARD_FLOWS[wiz.flow] ? wiz.flow : 'first';
+}
+
+function wizardSteps() {
+  return WIZARD_FLOWS[wizardFlow()].steps;
+}
+
+// The page a flow lives on.
+function wizardRoute() {
+  const flow = wizardFlow();
+  if (flow === 'new') return '/configs/new';
+  if (flow === 'change' && wiz.target) return `/configs/${encodeURIComponent(wiz.target)}/setup`;
+  return '/welcome';
+}
+
+function isWizardPage(page = state.page) {
+  return page === '/welcome' || page === '/configs/new' || /^\/configs\/[^/]+\/setup$/.test(page);
+}
+
+function wizardRunning() {
+  return !!(wiz.run && !['done', 'failed'].includes(wiz.run.phase));
+}
+
+function wizardEyebrow(step) {
+  const steps = wizardSteps();
+  const i = steps.findIndex(([id]) => id === step);
+  return `Step ${i + 1} of ${steps.length}`;
+}
+
+// Starts a flow afresh, unless a run (tuning, an apply) is still going: that
+// one is shown instead. The model folders are kept.
+function startWizard(flow, configId = null) {
+  if (wizardRunning()) {
+    toast('A setup is still running; it is shown here.', 'info');
+    navigate(wizardRoute());
+    return;
+  }
+  const folders = wiz.folders;
+  resetWizard();
+  wizLive.rec = null;
+  wizLive.job = null;
+  wiz.folders = folders;
+  wiz.flow = flow;
+  if (flow === 'change') {
+    const config = (state.configs || []).find((c) => c.id === configId);
+    if (!config) { toast(`No configuration "${configId}".`, 'error'); return; }
+    const model = (state.models || []).find((m) => samePath(m.path, config.model));
+    const o = config.options || {};
+    wiz.target = config.id;
+    wiz.model = { path: config.model, name: model?.name || config.name, architecture: model?.architecture, quant: model?.quant, size_bytes: model?.size_bytes, context_length: model?.context_length, split_count: model?.split_count };
+    // The settings the configuration has: everything else stays as it is.
+    wiz.baseOptions = clone(o);
+    wiz.form = {
+      id: config.id,
+      name: config.name,
+      context: Number(o.context) || '',
+      parallel: Number(o.parallel) || 1,
+      kv: o.kv || '',
+      'max-tokens': o['max-tokens'] ?? '',
+      reasoning: o.reasoning || '',
+      objective: GOAL_BY_LABEL[config.tuned?.objective] || 'balanced',
+    };
+  }
+  wiz.step = wizardSteps()[0][0];
+  saveWizard();
+  navigate(wizardRoute());
+}
+
 // Opens by itself on the first run: no configuration yet and not skipped,
 // or a setup it started that has not finished.
 function wizardShouldOpen() {
@@ -5272,16 +5494,16 @@ function wizardShouldOpen() {
 
 function wizardBuilt() {
   const job = wizLive.source?.job;
-  return !!(state.bootstrap?.build_stored || (job?.kind === 'build' && job.status === 'done' && job.build_id));
+  return !!(state.bootstrap?.build_stored || (job?.kind === 'download' && job.status === 'done' && job.build_id));
 }
 
 function wizardBuilding() {
   const job = wizLive.source?.job;
-  return job?.status === 'running' && job.kind === 'build';
+  return job?.status === 'running' && job.kind === 'download';
 }
 
 function wizardStepIndex() {
-  return Math.max(0, WIZARD_STEPS.findIndex(([id]) => id === wiz.step));
+  return Math.max(0, wizardSteps().findIndex(([id]) => id === wiz.step));
 }
 
 function wizardGo(step) {
@@ -5290,27 +5512,55 @@ function wizardGo(step) {
   renderWizardPage();
 }
 
+// The page asked for a flow other than the one remembered: start it, unless
+// a run is still going (then that run's page is shown).
+function wizardMatchPage() {
+  const page = state.page;
+  const change = page.match(/^\/configs\/([^/]+)\/setup$/);
+  const want = page === '/configs/new' ? 'new' : change ? 'change' : 'first';
+  const target = change ? decodeURIComponent(change[1]) : null;
+  if (want === wizardFlow() && (want !== 'change' || wiz.target === target)) return true;
+  if (wizardRunning()) {
+    history.replaceState({}, '', wizardRoute());
+    state.page = wizardRoute();
+    return true;
+  }
+  if (want === 'first') { wiz.flow = 'first'; wiz.step = null; saveWizard(); return true; }
+  startWizard(want, target);
+  return false;
+}
+
 function renderWizardPage() {
   setPageActions();
-  if (!wiz.step) wiz.step = wizardBuilt() ? 'models' : 'ares';
+  if (!wizardMatchPage()) return;
+  const flow = wizardFlow();
+  if (!wiz.step || !wizardSteps().some(([id]) => id === wiz.step)) {
+    wiz.step = flow === 'first' ? (wizardBuilt() ? 'models' : 'ares') : wizardSteps()[0][0];
+  }
   const index = wizardStepIndex();
   const view = $('#view');
+  const leave = flow === 'first' ? (state.configs?.length ? 'Close' : 'Skip setup') : 'Cancel';
   view.innerHTML = `
     <div class="wizard">
       <header class="wizard-head">
-        <div class="wizard-brand"><img src="/_easy/static/logo.png" alt=""><span><strong>Easy-Ares</strong><small>Setup</small></span></div>
-        <ol class="wizard-steps">${WIZARD_STEPS.map(([id, label], i) => `
+        <div class="wizard-brand"><img src="/_easy/static/logo.png" alt=""><span><strong>Easy-Ares</strong><small>${esc(WIZARD_FLOWS[flow].title)}</small></span></div>
+        <ol class="wizard-steps">${wizardSteps().map(([id, label], i) => `
           <li class="${wizardStepDone(i, index) ? 'done' : i === index ? 'on' : ''}"><span class="wizard-dot">${wizardStepDone(i, index) ? '✓' : i + 1}</span>${esc(label)}</li>`).join('')}
         </ol>
-        <button type="button" class="ghost small" id="wiz-skip">${state.configs?.length ? 'Close' : 'Skip setup'}</button>
+        <button type="button" class="ghost small" id="wiz-skip">${leave}</button>
       </header>
       <div id="wiz-build-chip"></div>
       <section class="card wizard-body" id="wiz-body"></section>
     </div>`;
   $('#wiz-skip').addEventListener('click', () => {
-    if (wiz.run && !['done', 'failed'].includes(wiz.run.phase) && !confirm('Leave the setup? What runs now carries on; open the setup again from the Setup page.')) return;
-    writePref(WIZARD_SKIP_KEY, 'true');
-    navigate('/');
+    if (wizardRunning() && !confirm('Leave the setup? What runs now carries on; it is shown again when you come back.')) return;
+    if (flow === 'first') {
+      writePref(WIZARD_SKIP_KEY, 'true');
+      navigate('/');
+    } else {
+      if (!wizardRunning()) resetWizard();
+      navigate('/configs');
+    }
   });
   renderWizardStep();
   wizardPoll();
@@ -5331,9 +5581,9 @@ function renderWizardStep() {
 function wizardPoll() {
   clearTimeout(wizLive.timer);
   wizLive.timer = null;
-  if (state.page !== '/welcome') return;
+  if (!isWizardPage()) return;
   const tick = async () => {
-    if (state.page !== '/welcome') return;
+    if (!isWizardPage()) return;
     await refreshWizardSource();
     if (wiz.step === 'ares') {
       const body = $('#wiz-body');
@@ -5350,14 +5600,14 @@ function wizardPoll() {
     renderWizardChip();
     if (wiz.step === 'tune') await wizardAdvance();
     const watching = wizardBuilding() || (wiz.run && !['done', 'failed'].includes(wiz.run.phase));
-    if (state.page === '/welcome') wizLive.timer = setTimeout(tick, watching ? 1500 : 5000);
+    if (isWizardPage()) wizLive.timer = setTimeout(tick, watching ? 1500 : 5000);
   };
   tick();
 }
 
 async function refreshWizardSource() {
   const was = wizardBuilding();
-  try { wizLive.source = await api('/_easy/api/v1/ares/source'); } catch { return; }
+  try { wizLive.source = await api('/_easy/api/v1/ares/releases'); } catch { return; }
   if (was && !wizardBuilding()) {
     try { state.bootstrap = await fetch('/_easy/api/v1/bootstrap').then((r) => r.json()); } catch { /* next tick */ }
     updateSideStatus();
@@ -5366,29 +5616,13 @@ async function refreshWizardSource() {
 
 // ---- Step 1: Ares ---------------------------------------------------------
 
+// The download's progress, as the Settings card shows it.
 function buildPercent(job) {
-  if (!job) return 0;
-  if (job.status === 'done') return 100;
-  const p = job.progress;
-  if (!p) return 1;
-  if (p.phase === 'fetch') return Math.round(1 + (9 * Math.min(100, p.done)) / 100);
-  if (p.phase === 'build') return Math.round(10 + 88 * Math.min(0.99, p.total ? p.done / p.total : 0));
-  return 99;
+  return releasePercent(job);
 }
 
 function buildProgressText(job) {
-  const p = job?.progress;
-  if (!p) return job?.step || 'Starting';
-  if (p.phase === 'fetch') return `Downloading the Ares source${p.done ? `, ${p.done} %` : ''}`;
-  if (p.phase === 'build') {
-    // The crate cargo works on now, from its last "Compiling …" line.
-    const now = [...(job.log || [])].reverse().map((l) => l.match(/^\s*Compiling (\S+)/)?.[1]).find(Boolean);
-    const count = `${p.done} of about ${p.total || '?'} crates`;
-    // Ares' own crates come last and take most of the time.
-    if (p.total && p.done >= p.total - 4) return `Compiling Ares itself${now ? ` (${now})` : ''}: the last crates take the longest`;
-    return `Compiling${now ? ` ${now}` : ''}: ${count}`;
-  }
-  return 'Storing the build';
+  return releaseProgressText(job);
 }
 
 function elapsed(job) {
@@ -5403,11 +5637,9 @@ function progressBar(percent, label) {
 
 function wizardBuildHtml(job) {
   const percent = buildPercent(job);
-  const log = (job.log || []).slice(-40).join('\n');
   return `<div class="wizard-progress">
       <div class="wizard-progress-head"><strong>${esc(buildProgressText(job))}</strong><span class="muted small">${percent} % · ${esc(elapsed(job))}</span></div>
-      ${progressBar(percent, 'Ares build')}
-      <details class="wizard-log"><summary class="muted small">Build output</summary><pre class="preview source-log">${esc(log)}</pre></details>
+      ${progressBar(percent, 'Ares download')}
     </div>`;
 }
 
@@ -5415,91 +5647,68 @@ function updateWizardBuild(body) {
   const job = wizLive.source?.job;
   const box = $('#wiz-build-box', body);
   if (!box || !job || job.status !== 'running') return;
-  const open = $('.wizard-log', box)?.open;
   box.innerHTML = wizardBuildHtml(job);
-  if (open) $('.wizard-log', box).open = true;
 }
 
 function wizardAresStep(body) {
   const s = wizLive.source;
   if (!s) { body.innerHTML = '<p class="muted">Looking at Ares…</p>'; return; }
   body.dataset.key = wizardAresKey();
-  const job = s.job?.kind === 'build' ? s.job : null;
+  const job = s.job?.kind === 'download' ? s.job : null;
   const running = job?.status === 'running';
-  const missing = (s.tools || []).filter((t) => t.required && !t.path);
-  const open = $('.wizard-log', body)?.open;
-  const toolsOpen = $('#wiz-tools', body)?.open;
   let state_;
   if (wizardBuilt() && !running) {
-    state_ = `<div class="banner ok-banner"><strong>Ares is built and ready.</strong>${s.checked?.built ? ` <span class="small">${commitLine(s.checked.built)}</span>` : ''}</div>`;
+    state_ = `<div class="banner ok-banner"><strong>Ares is installed and ready.</strong>${s.running ? ` <span class="small">Release ${esc(s.running.tag)}</span>` : ''}</div>`;
   } else if (running) {
     state_ = `<div id="wiz-build-box">${wizardBuildHtml(job)}</div>
-      <p class="muted small">You can carry on and choose your model while Ares builds; the tuning starts once the build is done.</p>`;
+      <p class="muted small">You can carry on and choose your model while Ares downloads; the tuning starts once it is installed.</p>`;
   } else if (job?.status === 'failed') {
-    state_ = `<div class="banner warn"><strong>The build failed.</strong> <span class="small">${esc(job.error || '')}</span></div>
-      <div id="wiz-build-box">${wizardBuildHtml(job)}</div>`;
+    state_ = `<div class="banner warn"><strong>The download failed.</strong> <span class="small">${esc(job.error || '')}</span></div>`;
   } else if (job?.status === 'cancelled') {
-    state_ = '<p class="small">The build was cancelled. Start it again when you are ready.</p>';
+    state_ = '<p class="small">The download was stopped. Start it again when you are ready.</p>';
   } else {
     state_ = '';
   }
   body.innerHTML = `
-    <p class="eyebrow">Step 1 of 4</p>
+    <p class="eyebrow">${wizardEyebrow('ares')}</p>
     <h2>First, Ares</h2>
-    <p>Ares is the inference server that runs your models. Easy-Ares downloads its source from GitHub
-      (<code>${esc(s.settings?.repository || '')}</code>, branch <code>${esc(s.settings?.branch || '')}</code>)
-      and compiles it with this machine's Rust and CUDA tools, so it is built for your GPU.
-      The first build takes several minutes; later updates are much quicker.</p>
+    <p>Ares is the inference server that runs your models. Easy-Ares downloads the official release made for this machine
+      (from <code>${esc(s.settings?.repository || '')}</code> on GitHub), checks it and keeps it in its own folder.</p>
     ${state_}
-    <details id="wiz-tools" ${toolsOpen || missing.length ? 'open' : ''}><summary class="small"><strong>Build tools</strong> ${missing.length ? `<span class="tag bad">${missing.length} missing</span>` : '<span class="tag rec">all found</span>'}</summary>
-      ${toolsHtml(s.tools || [])}
-    </details>
-    ${missing.length ? `<p class="error small">Install ${missing.map((t) => esc(t.name)).join(' and ')}, then press Check again.</p>` : ''}
     <div class="actions wizard-actions">
-      ${missing.length ? '<button type="button" id="wiz-tools-again">Check again</button>' : ''}
-      ${running ? '<button type="button" class="danger" id="wiz-build-cancel">Cancel the build</button>' : ''}
-      ${!running && !wizardBuilt() ? `<button type="button" class="primary" id="wiz-build" ${missing.length ? 'disabled' : ''}>${job?.status === 'failed' ? 'Try the build again' : 'Download and build Ares'}</button>` : ''}
+      ${running ? '<button type="button" class="danger" id="wiz-build-cancel">Stop the download</button>' : ''}
+      ${!running && !wizardBuilt() ? `<button type="button" class="primary" id="wiz-build">${job?.status === 'failed' ? 'Try again' : 'Download Ares'}</button>` : ''}
       <span class="spacer"></span>
-      ${wizardBuilt() || running ? `<button type="button" class="${running ? '' : 'primary'}" id="wiz-next">${running ? 'Carry on while it builds' : 'Next: your models'} →</button>` : ''}
+      ${wizardBuilt() || running ? `<button type="button" class="${running ? '' : 'primary'}" id="wiz-next">${running ? 'Carry on while it downloads' : 'Next: your models'} →</button>` : ''}
     </div>`;
-  if (open && $('.wizard-log', body)) $('.wizard-log', body).open = true;
-  const pre = $('.source-log', body);
-  if (pre) pre.scrollTop = pre.scrollHeight;
   $('#wiz-build')?.addEventListener('click', async () => {
     try {
-      await api('/_easy/api/v1/ares/source/build', { method: 'POST', body: { commit: null } });
+      await api('/_easy/api/v1/ares/releases/download', { method: 'POST', body: {} });
     } catch (error) { toast(error.message, 'error'); }
     await refreshWizardSource();
     wizardAresStep(body);
     wizardPoll();
   });
   $('#wiz-build-cancel')?.addEventListener('click', async () => {
-    if (!confirm('Cancel the Ares build? What has been compiled is kept, so starting again is quicker.')) return;
-    try { await api('/_easy/api/v1/ares/source/cancel', { method: 'POST' }); } catch (error) { toast(error.message, 'error'); }
-    await refreshWizardSource();
-    wizardAresStep(body);
-  });
-  $('#wiz-tools-again')?.addEventListener('click', async () => {
-    // A check finds the tools again (the report is kept for a minute).
-    try { await api('/_easy/api/v1/ares/source/check', { method: 'POST' }); } catch (error) { toast(error.message, 'error'); }
+    try { await api('/_easy/api/v1/ares/releases/cancel', { method: 'POST' }); } catch (error) { toast(error.message, 'error'); }
     await refreshWizardSource();
     wizardAresStep(body);
   });
   $('#wiz-next')?.addEventListener('click', () => wizardGo('models'));
 }
 
-// A small line on the later steps while Ares builds.
+// A small line on the later steps while Ares downloads.
 function renderWizardChip() {
   const chip = $('#wiz-build-chip');
   if (!chip) return;
   const job = wizLive.source?.job;
-  if (wiz.step === 'ares' || !job || job.kind !== 'build' || !['running', 'failed'].includes(job.status)) {
+  if (wiz.step === 'ares' || !job || job.kind !== 'download' || !['running', 'failed'].includes(job.status)) {
     chip.innerHTML = '';
     return;
   }
   chip.innerHTML = job.status === 'running'
-    ? `<div class="wizard-chip"><span>Building Ares: ${esc(buildProgressText(job))}</span>${progressBar(buildPercent(job), 'Ares build')}<span class="muted small">${buildPercent(job)} %</span></div>`
-    : '<div class="wizard-chip error-chip"><span>The Ares build failed.</span> <button type="button" class="small" id="wiz-chip-ares">See why</button></div>';
+    ? `<div class="wizard-chip"><span>${esc(buildProgressText(job))}</span>${progressBar(buildPercent(job), 'Ares download')}<span class="muted small">${buildPercent(job)} %</span></div>`
+    : `<div class="wizard-chip error-chip"><span>The Ares download failed.</span> ${wizardFlow() === 'first' ? '<button type="button" class="small" id="wiz-chip-ares">See why</button>' : '<a href="/settings" data-link>See Settings</a>'}</div>`;
   $('#wiz-chip-ares')?.addEventListener('click', () => wizardGo('ares'));
 }
 
@@ -5576,8 +5785,8 @@ async function wizardScan() {
 function wizardModelsStep(body) {
   const folders = wizardFolders();
   body.innerHTML = `
-    <p class="eyebrow">Step 2 of 4</p>
-    <h2>Where are your models?</h2>
+    <p class="eyebrow">${wizardEyebrow('models')}</p>
+    <h2>${wizardFlow() === 'first' ? 'Where are your models?' : 'Which model?'}</h2>
     <p>Easy-Ares looks for <code>.gguf</code> files in these folders and the folders inside them, and checks which ones Ares can run.</p>
     <div class="wizard-folder-list">
       ${folders.map((f, i) => `<div class="input-row wizard-folder">
@@ -5592,7 +5801,7 @@ function wizardModelsStep(body) {
     </div>
     <div id="wiz-models">${wizardModelsHtml()}</div>
     <div class="actions wizard-actions">
-      <button type="button" class="ghost" id="wiz-back">← Back</button>
+      ${wizardFlow() === 'first' ? '<button type="button" class="ghost" id="wiz-back">← Back</button>' : ''}
       <span class="spacer"></span>
       <button type="button" class="primary" id="wiz-next" ${wiz.model ? '' : 'disabled'}>${wiz.model ? `Next: set up ${esc(wiz.model.name)}` : 'Choose a model'} →</button>
     </div>`;
@@ -5637,7 +5846,7 @@ function wizardModelsStep(body) {
     next.disabled = false;
     next.textContent = `Next: set up ${m.name} →`;
   }));
-  $('#wiz-back').addEventListener('click', () => wizardGo('ares'));
+  $('#wiz-back')?.addEventListener('click', () => wizardGo('ares'));
   $('#wiz-next').addEventListener('click', () => { if (wiz.model) wizardGo('setup'); });
   if (!wizLive.scan) wizardScan();
 }
@@ -5714,6 +5923,8 @@ function applyPreset(id) {
 }
 
 function wizardBaseOptions() {
+  // New settings for a configuration keep everything else it has.
+  if (wizardFlow() === 'change' && wiz.baseOptions) return clone(wiz.baseOptions);
   return { ...(wizLive.rec?.options || {}), ...(wizLive.sampling || {}) };
 }
 
@@ -5804,7 +6015,7 @@ function wizardSelect(id, value, choices, defaultLabel) {
 function wizardSetupStep(body) {
   if (!wiz.model) { wizardGo('models'); return; }
   if (wizLive.rec?.model !== wiz.model.path || (!wizLive.rec.built && wizardBuilt())) {
-    body.innerHTML = `<p class="eyebrow">Step 3 of 4</p><h2>${esc(wiz.model.name)}</h2><p class="muted">Working out what fits on this machine…</p>`;
+    body.innerHTML = `<p class="eyebrow">${wizardEyebrow('setup')}</p><h2>${esc(wiz.model.name)}</h2><p class="muted">Working out what fits on this machine…</p>`;
     loadWizardModel().then(() => { if (wiz.step === 'setup') wizardSetupStep($('#wiz-body')); });
     return;
   }
@@ -5814,10 +6025,11 @@ function wizardSetupStep(body) {
   const kvChoices = (kvSpec?.choices || ['f16', 'q8', 'q7', 'q6', 'q5', 'q4']).filter(Boolean).map((c) => [c, c === 'q8' ? 'q8 (recommended)' : c === 'f16' ? 'f16 (exact, twice the memory)' : `${c} (more context, less accurate)`]);
   const reasoningChoices = (reasoningSpec?.choices || ['on', 'off', 'auto']).filter(Boolean).map((c) => [c, c]);
   const built = wizardBuilt();
+  const change = wizardFlow() === 'change';
   const building = wizardBuilding();
   body.innerHTML = `
-    <p class="eyebrow">Step 3 of 4</p>
-    <h2>Set up ${esc(wiz.model.name)}</h2>
+    <p class="eyebrow">${wizardEyebrow('setup')}</p>
+    <h2>${change ? `Change ${esc(f.name || wiz.model.name)}` : `Set up ${esc(wiz.model.name)}`}</h2>
     <p class="muted small">${modelFacts(wiz.model)}</p>
     ${wizLive.rec?.error ? `<div class="banner warn"><span>${esc(wizLive.rec.error)}</span></div>` : ''}
     <div class="section-label"><h3>How will you use it?</h3></div>
@@ -5825,26 +6037,27 @@ function wizardSetupStep(body) {
       ${WIZARD_PRESETS.map((p) => `<button type="button" class="tier ${wiz.preset === p.id ? 'on' : ''}" data-preset="${p.id}">
         <strong>${esc(p.name)}</strong><span class="small">${esc(p.detail)}</span><span class="muted small">${esc(p.blurb)}</span>${presetFitHtml(p)}</button>`).join('')}
     </div>
-    <div class="section-label wizard-fields-label"><h3>Settings</h3><span class="muted small">The preset fills these in; change anything you like.</span></div>
+    <div class="section-label wizard-fields-label basic-up"><h3>Settings</h3><span class="muted small">The preset fills these in; change anything you like.</span></div>
     <div class="form-grid" id="wiz-form">
       ${field('Name', `<input id="wiz-name" value="${esc(f.name || '')}">`, 'Shown in the dashboard.')}
-      ${field('Model ID', `<input id="wiz-id" value="${esc(f.id || '')}" spellcheck="false">`, 'The name clients ask for in /v1/models.', 'Letters, digits, dots, dashes and underscores.')}
-      ${specField('context', `<div class="input-row"><input id="wiz-context" type="number" min="4096" step="1024" value="${esc(f.context ?? '')}"><span class="muted small" id="wiz-context-label">${esc(tokensLabel(Number(f.context)))}</span></div>`)}
-      ${specField('parallel', `<div class="stepper"><button type="button" data-wiz-step="-1" aria-label="Fewer parallel requests">−</button><input id="wiz-parallel" type="number" min="1" max="16" value="${esc(f.parallel ?? 1)}"><button type="button" data-wiz-step="1" aria-label="More parallel requests">+</button></div>`)}
-      ${specField('kv', wizardSelect('wiz-kv', f.kv || '', kvChoices, `Default (${kvSpec?.default || 'q8'})`))}
-      ${specField('max-tokens', `<input id="wiz-max-tokens" type="number" min="1" value="${esc(f['max-tokens'] ?? '')}" placeholder="${esc(state.options.find((s) => s.key === 'max-tokens')?.default || 'none')}">`)}
-      ${specField('reasoning', wizardSelect('wiz-reasoning', f.reasoning || '', reasoningChoices, `Default (${reasoningSpec?.default || 'auto'})`))}
-      ${field('Tuning goal', wizardSelect('wiz-objective', f.objective || 'speed', WIZARD_GOALS, null), 'What auto-tune looks for.', 'Fastest keeps your context and tries what makes replies quicker. Longest context finds the most context that loads, up to what the model was trained for. Balanced weighs writing speed most, then reading speed and context. Several users at once tries 2 and 4 parallel requests.')}
+      ${field('Model ID', `<input id="wiz-id" value="${esc(f.id || '')}" spellcheck="false"${change ? " readonly" : ""}>`, 'The name clients ask for in /v1/models.', 'Letters, digits, dots, dashes and underscores.', "basic-up")}
+      ${specField('context', `<div class="input-row"><input id="wiz-context" type="number" min="4096" step="1024" value="${esc(f.context ?? '')}"><span class="muted small" id="wiz-context-label">${esc(tokensLabel(Number(f.context)))}</span></div>`, 'basic-up')}
+      ${specField('parallel', `<div class="stepper"><button type="button" data-wiz-step="-1" aria-label="Fewer parallel requests">−</button><input id="wiz-parallel" type="number" min="1" max="16" value="${esc(f.parallel ?? 1)}"><button type="button" data-wiz-step="1" aria-label="More parallel requests">+</button></div>`, 'basic-up')}
+      ${specField('kv', wizardSelect('wiz-kv', f.kv || '', kvChoices, `Default (${kvSpec?.default || 'q8'})`), 'basic-up')}
+      ${specField('max-tokens', `<input id="wiz-max-tokens" type="number" min="1" value="${esc(f['max-tokens'] ?? '')}" placeholder="${esc(state.options.find((s) => s.key === 'max-tokens')?.default || 'none')}">`, 'basic-up')}
+      ${specField('reasoning', wizardSelect('wiz-reasoning', f.reasoning || '', reasoningChoices, `Default (${reasoningSpec?.default || 'auto'})`), 'basic-up')}
+      ${field('Tuning goal', wizardSelect('wiz-objective', f.objective || 'speed', WIZARD_GOALS, null), 'What auto-tune looks for.', 'Fastest keeps your context and tries what makes replies quicker. Longest context finds the most context that loads, up to what the model was trained for. Balanced weighs writing speed most, then reading speed and context. Several users at once tries 2 and 4 parallel requests.', 'basic-up')}
     </div>
     <div id="wiz-fit" class="wizard-fit"></div>
     ${(wizLive.rec?.warnings || []).map((w) => `<p class="warnings">${esc(w)}</p>`).join('')}
-    <p class="muted small">Auto-tune loads the model on Ares up to ${WIZARD_LOADS} times with settings near these, times its replies and keeps the best as your configuration. Each load takes about a minute, so it usually takes a few minutes, up to about 15: mixture-of-experts models such as Flash-Next need 3 or 4 loads, larger dense models up to all ${WIZARD_LOADS}, and a model read from the disk for the first time loads slower. Sampling stays at ${Object.keys(wizLive.sampling || {}).length ? 'the model makers’ recommended settings' : 'the Ares defaults'}, and the context precision stays as you set it.</p>
+    <p class="muted small">Auto-tune loads the model on Ares up to ${WIZARD_LOADS} times with settings near these, times its replies and ${change ? 'offers the best if it beats your settings: nothing changes until you choose it' : 'keeps the best as your configuration'}. Each load takes about a minute, so it usually takes a few minutes, up to about 15: mixture-of-experts models such as Flash-Next need 3 or 4 loads, larger dense models up to all ${WIZARD_LOADS}, and a model read from the disk for the first time loads slower. Sampling stays at ${Object.keys(wizLive.sampling || {}).length ? 'the model makers’ recommended settings' : 'the Ares defaults'}, and the context precision stays as you set it.</p>
     <div class="actions wizard-actions">
-      <button type="button" class="ghost" id="wiz-back">← Back</button>
+      ${change ? '' : '<button type="button" class="ghost" id="wiz-back">← Back</button>'}
       <span class="spacer"></span>
-      ${!built && !building ? '<span class="error small">Build Ares first (step 1).</span>' : ''}
-      <button type="button" id="wiz-plain" ${built || building ? '' : 'disabled'}>Set up without tuning</button>
-      <button type="button" class="primary" id="wiz-tune" ${built || building ? '' : 'disabled'}>Auto-tune and set up${building ? ' (after the build)' : ''}</button>
+      ${!built && !building ? `<span class="error small">${wizardFlow() === 'first' ? 'Install Ares first (step 1).' : 'Ares is not installed yet: see Settings.'}</span>` : ''}
+      ${change ? '' : `<button type="button" class="adv-only" id="wiz-editor" title="Save it as a draft, not applied, and open it in the editor with every setting.">Open in the editor</button>`}
+      <button type="button" id="wiz-plain" ${built || building ? '' : 'disabled'}>${change ? 'Save and apply' : 'Set up without tuning'}</button>
+      <button type="button" class="primary" id="wiz-tune" ${built || building ? '' : 'disabled'}>${change ? 'Auto-tune' : 'Auto-tune and set up'}${building ? ' (after the download)' : ''}</button>
     </div>`;
   const form = $('#wiz-form', body);
   const read = () => {
@@ -5880,7 +6093,8 @@ function wizardSetupStep(body) {
     applyPreset(b.dataset.preset);
     wizardSetupStep(body);
   }));
-  $('#wiz-back').addEventListener('click', () => wizardGo('models'));
+  $('#wiz-back')?.addEventListener('click', () => wizardGo('models'));
+  $('#wiz-editor')?.addEventListener('click', wizardOpenInEditor);
   $('#wiz-tune').addEventListener('click', () => wizardStart(true));
   $('#wiz-plain').addEventListener('click', () => wizardStart(false));
   wizardFit();
@@ -5915,24 +6129,49 @@ function wizardFormError() {
   if (!(Number(f.parallel) >= 1)) return 'Parallel requests is at least 1.';
   if (f['max-tokens'] && !(Number(f['max-tokens']) >= 1)) return 'The default reply limit is at least 1, or empty.';
   const taken = (state.configs || []).find((c) => c.id === f.id || (c.aliases || []).includes(f.id));
-  if (taken && !(wiz.created || []).includes(taken.id)) return `A configuration named "${f.id}" exists already; choose another model ID.`;
+  if (taken && taken.id !== wiz.target && !(wiz.created || []).includes(taken.id)) return `A configuration named "${f.id}" exists already; choose another model ID.`;
   return null;
 }
 
 function wizardStart(tune) {
   const problem = wizardFormError();
   if (problem) { toast(problem, 'error'); return; }
-  wiz.run = { tune, phase: 'waiting', id: wiz.form.id, baseId: tune ? `${wiz.form.id}-untuned` : null, started: Date.now() };
+  const change = wizardFlow() === 'change';
+  // New settings for a configuration are tuned on the configuration itself.
+  const baseId = tune && !change ? `${wiz.form.id}-untuned` : tune ? wiz.form.id : null;
+  wiz.run = { tune, change, phase: 'waiting', id: wiz.form.id, baseId, started: Date.now() };
   wizardGo('tune');
+}
+
+// Advanced: the configuration saved as a draft (not applied, not a favorite)
+// and opened in the editor, where every setting is shown.
+async function wizardOpenInEditor() {
+  const problem = wizardFormError();
+  if (problem) { toast(problem, 'error'); return; }
+  try {
+    await api('/_easy/api/v1/configs', { method: 'POST', body: wizardConfigBody(wiz.form.id, wiz.form.name, false) });
+  } catch (error) { toast(error.message, 'error'); return; }
+  const id = wiz.form.id;
+  const folders = wiz.folders;
+  resetWizard();
+  wiz.folders = folders;
+  saveWizard();
+  await loadConfigs().catch(() => {});
+  state.selectedModel = '';
+  state.selectedConfig = id;
+  state.configDraft = null;
+  state.configIsNew = false;
+  navigate('/configs');
 }
 
 // ---- Step 4: tune, save and start -----------------------------------------
 
 const WIZARD_PHASES = {
-  waiting: 'Waiting for the Ares build to finish',
+  waiting: 'Waiting for the Ares download to finish',
   creating: 'Saving the configuration',
   tuning: 'Tuning: loading the model and timing replies',
   saving: 'Keeping the best settings',
+  choosing: 'Tuning finished',
   applying: 'Starting Ares with your model',
 };
 
@@ -5946,6 +6185,7 @@ function wizardTuneStep(body) {
   body.dataset.key = key;
   if (run.phase === 'done') { body.innerHTML = wizardDoneHtml(); bindWizardDone(body); return; }
   if (run.phase === 'failed') { body.innerHTML = wizardFailedHtml(); bindWizardFailed(body); return; }
+  if (run.phase === 'choosing') { body.innerHTML = wizardChoiceHtml(); bindWizardChoice(); return; }
   const job = wizLive.job;
   const order = ['waiting', 'creating', 'tuning', 'saving', 'applying'];
   const at = order.indexOf(run.phase);
@@ -5962,7 +6202,7 @@ function wizardTuneStep(body) {
       <span class="small">${c.status === 'done' ? `<span class="status loaded">loaded</span> ${c.decode_tps ? `${c.decode_tps.toFixed(1)} tok/s` : ''}` : c.status === 'failed' ? '<span class="status failed">did not load</span>' : `<span class="status loading">${esc(c.status)}</span>`}</span>
     </li>`).join('');
   body.innerHTML = `
-    <p class="eyebrow">Step 4 of 4</p>
+    <p class="eyebrow">${wizardEyebrow('tune')}</p>
     <h2>${run.tune ? 'Tuning' : 'Setting up'} ${esc(wiz.form?.name || run.id)}</h2>
     <div class="wizard-progress">
       <div class="wizard-progress-head"><strong>${esc(WIZARD_PHASES[run.phase] || run.phase)}</strong><span class="muted small">${percent} %</span></div>
@@ -5984,6 +6224,44 @@ function wizardTuneStep(body) {
   $('#wiz-cancel-wait')?.addEventListener('click', () => { delete wiz.run; wizardGo('setup'); });
 }
 
+// New settings for a configuration, tuned: the best result against the
+// settings as saved. Tuning never writes a configuration by itself, so the
+// user picks (docs/auto-tune.md §2).
+function wizardChoiceHtml() {
+  const run = wiz.run;
+  const job = wizLive.job || {};
+  const candidates = job.candidates || [];
+  const winner = candidates.find((c) => c.n === job.winner);
+  const baseline = candidates.find((c) => c.n === 1);
+  const yours = baseline?.status === 'done' && baseline.decode_tps ? `${baseline.decode_tps.toFixed(1)} tok/s` : 'did not load';
+  return `
+    <p class="eyebrow">${wizardEyebrow('tune')}</p>
+    <h2>Tuning ${esc(wiz.form?.name || run.id)} finished</h2>
+    <div class="banner ok-banner"><span><strong>Best:</strong> ${esc(winner ? candidateLabel(winner) : '')}${winner?.decode_tps ? `, ${winner.decode_tps.toFixed(1)} tok/s` : ''}. Your settings: ${esc(yours)}.</span></div>
+    ${run.verdict ? `<p class="muted small">${esc(run.verdict)}</p>` : ''}
+    <p class="small">Use these settings writes them into ${esc(wiz.form?.name || run.id)}; Undo in its history puts yours back. Keep mine starts Ares with your settings as saved.</p>
+    <div class="actions wizard-actions">
+      <span class="spacer"></span>
+      <button type="button" id="wiz-keep">Keep mine</button>
+      <button type="button" class="primary" id="wiz-use">Use these settings</button>
+    </div>`;
+}
+
+function bindWizardChoice() {
+  const run = wiz.run;
+  const go = () => { run.phase = 'applying'; saveWizard(); wizardAdvance(); };
+  $('#wiz-keep')?.addEventListener('click', go);
+  $('#wiz-use')?.addEventListener('click', async () => {
+    const job = wizLive.job || {};
+    const margin = retuneMargin(job, (job.candidates || []).find((c) => c.n === job.winner));
+    try {
+      await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(run.jobId)}/use`, { method: 'POST', body: { candidate: job.winner, context_margin: margin } });
+    } catch (error) { toast(error.message, 'error'); return; }
+    run.used = true;
+    go();
+  });
+}
+
 function wizardFail(message, detail = '') {
   wiz.run.phase = 'failed';
   wiz.run.error = message;
@@ -5996,7 +6274,7 @@ function wizardFailedHtml() {
   const job = wizLive.job;
   const errors = (job?.candidates || []).filter((c) => c.error).slice(-3);
   return `
-    <p class="eyebrow">Step 4 of 4</p>
+    <p class="eyebrow">${wizardEyebrow('tune')}</p>
     <h2>The setup did not finish</h2>
     <div class="banner warn"><span><strong>${esc(run.error || 'Something went wrong.')}</strong>${run.detail ? `<br><span class="small">${esc(run.detail)}</span>` : ''}</span></div>
     ${errors.length ? `<ul class="revisions">${errors.map((c) => `<li><span><strong>#${c.n}</strong> ${esc(candidateLabel(c))}</span><span class="small error">${esc(c.error)}</span></li>`).join('')}</ul>` : ''}
@@ -6011,8 +6289,9 @@ function wizardFailedHtml() {
 
 function bindWizardFailed() {
   const again = (tune) => {
-    const { id } = wiz.run;
-    wiz.run = { tune, phase: 'waiting', id, baseId: tune ? `${id}-untuned` : null, started: Date.now() };
+    const { id, change } = wiz.run;
+    const baseId = tune && !change ? `${id}-untuned` : tune ? id : null;
+    wiz.run = { tune, change, phase: 'waiting', id, baseId, started: Date.now() };
     wizLive.job = null;
     saveWizard();
     renderWizardStep();
@@ -6040,17 +6319,21 @@ function wizardDoneHtml() {
     <pre class="preview">${esc(curl)}</pre>
     ${key ? '<p class="muted small">This Easy-Ares asks for an API key; it is under Settings.</p>' : ''}
     <div class="actions wizard-actions">
-      <button type="button" class="ghost" id="wiz-another">Set up another model</button>
+      ${wizardFlow() === 'first' ? '<button type="button" class="ghost" id="wiz-another">Set up another model</button>' : ''}
       <span class="spacer"></span>
-      <button type="button" class="primary" id="wiz-finish">Open the dashboard</button>
+      <button type="button" class="primary" id="wiz-finish">${wizardFlow() === 'first' ? 'Open the dashboard' : 'Done'}</button>
     </div>`;
 }
 
 function bindWizardDone() {
   $('#wiz-finish')?.addEventListener('click', () => {
-    writePref(WIZARD_SKIP_KEY, 'true');
+    const first = wizardFlow() === 'first';
+    if (first) writePref(WIZARD_SKIP_KEY, 'true');
+    const folders = wiz.folders;
     resetWizard();
-    navigate('/');
+    wiz.folders = folders;
+    saveWizard();
+    navigate(first ? '/' : '/configs');
   });
   $('#wiz-another')?.addEventListener('click', () => {
     const folders = wiz.folders;
@@ -6074,7 +6357,7 @@ async function wizardAdvance() {
   try {
     if (run.phase === 'waiting') {
       if (wizardBuilt()) run.phase = 'creating';
-      else if (!wizardBuilding()) wizardFail('Ares is not built yet.', 'Build it in step 1, then try again.');
+      else if (!wizardBuilding()) wizardFail('Ares is not installed yet.', wizardFlow() === 'first' ? 'Download it in step 1, then try again.' : 'Install it in Settings, then try again.');
     } else if (run.phase === 'creating') {
       await loadConfigs();
       // After a reload, or made before the build: the recommendation again.
@@ -6091,8 +6374,19 @@ async function wizardAdvance() {
         }
         saveWizard();
       };
+      if (run.change) {
+        // The user's new settings, saved as a revision of the configuration.
+        const config = (state.configs || []).find((c) => c.id === run.id);
+        if (!config) throw new Error(`The configuration "${run.id}" is gone.`);
+        if (!run.saved) {
+          const options = wizardConfigBody(run.id, wiz.form.name, config.favorite).options;
+          await api(`/_easy/api/v1/configs/${encodeURIComponent(run.id)}`, { method: 'PUT', body: { ...config, name: wiz.form.name, options, action: 'edit' } });
+          run.saved = true;
+          saveWizard();
+        }
+      }
       if (run.tune) {
-        await make(run.baseId, `${wiz.form.name} (before tuning)`, false);
+        if (!run.change) await make(run.baseId, `${wiz.form.name} (before tuning)`, false);
         const fill = Math.max(0.01, Math.min(0.25, WIZARD_PROMPT_TOKENS / (Number(wiz.form.context) || WIZARD_PROMPT_TOKENS)));
         const { job_id: jobId } = await api('/_easy/api/v1/tuning/jobs', {
           method: 'POST',
@@ -6111,14 +6405,21 @@ async function wizardAdvance() {
         run.jobId = jobId;
         run.phase = 'tuning';
       } else {
-        await make(run.id, wiz.form.name, true);
+        if (!run.change) await make(run.id, wiz.form.name, true);
         run.phase = 'applying';
       }
     } else if (run.phase === 'tuning') {
       const job = await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(run.jobId)}`);
       wizLive.job = job;
       if (job.status !== 'running') {
-        if (job.winner) {
+        const winner = (job.candidates || []).find((c) => c.n === job.winner);
+        if (job.winner && run.change) {
+          run.verdict = job.verdict || '';
+          // Candidate options are what differs from the saved settings:
+          // none means the user's settings were already the best.
+          if (Object.keys(winner?.options || {}).length) run.phase = 'choosing';
+          else { run.verdict = 'Your settings were already the best.'; run.phase = 'applying'; }
+        } else if (job.winner) {
           run.verdict = job.verdict || '';
           run.phase = 'saving';
         } else {
@@ -6167,8 +6468,7 @@ async function wizardAdvance() {
 function wizardAresKey() {
   const s = wizLive.source;
   const job = s?.job;
-  const missing = (s?.tools || []).filter((t) => t.required && !t.path).length;
-  return `${job?.id}|${job?.kind}|${job?.status}|${wizardBuilt()}|${missing}`;
+  return `${job?.id}|${job?.kind}|${job?.status}|${wizardBuilt()}|${s?.running?.tag}`;
 }
 
 // A step is ticked once passed, and the first only once Ares is built.

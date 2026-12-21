@@ -26,6 +26,7 @@ allow_fs_browse = true
 default_theme = "system"
 
 [ui]
+mode = "auto"                     # auto | basic | advanced: how much the dashboard shows
 density = "comfortable"           # comfortable | compact
 chart_window_seconds = 300        # Overview chart history, 30 to 3600
 reduce_motion = false
@@ -42,11 +43,10 @@ max_restarts = 10                 # unexpected exits in a row; reset after 5 hea
 preload_active = true
 start_on_launch = true
 
-[ares.source]                     # where Easy-Ares gets Ares updates (docs/updates.md)
-channel = "experimental"          # a branch of the repository; "releases" once Ares publishes them
-repository = "https://github.com/prometheion/ares"
-branch = "main"
-cargo_args = []
+[ares.releases]                   # where Easy-Ares installs Ares from (docs/simple-mode.md §7)
+repository = "prometheion/ares"   # owner/name on GitHub
+prereleases = false
+api_url = "https://api.github.com" # only in this file; tests point it at a local server
 
 [ares.env]
 RUST_LOG = "info"
@@ -221,18 +221,22 @@ validator.
 ## Everyday and advanced settings
 
 Most Ares options are best left at their defaults. The catalog marks a short
-list as everyday settings; every other configuration option is advanced.
+list as basic settings (`basic!` in `src/options.rs`); every other
+configuration option is advanced.
 
-Everyday settings: model file, context, parallel sequences, KV format, RAM
-budget, prompt cache directory, drafters, image projector, thinking on/off,
-temperature, top-k, top-p, min-p, presence penalty and max tokens. Config id,
-display name and favorite are always shown too.
+Basic settings: model file, context, parallel requests, context precision
+(`kv`), thinking and the default reply limit, with the sampling templates
+and the Images and Speculative decoding switches. Display name and favorite
+are shown too.
 
-The configuration editor hides advanced settings unless **Show advanced
-settings** is on (remembered per browser). An advanced setting that the
-configuration sets is always shown, marked *advanced*, so nothing hidden
-changes what Ares does. A group with only advanced settings, none set, is
-hidden. Hiding is display only: saving keeps every value.
+`[ui] mode` decides what the dashboard shows (docs/simple-mode.md):
+**Auto** (the default) shows no settings at all, configurations are made and
+changed with the wizard; **Basic** shows the basic settings; **Advanced**
+shows every setting. The mode is a server setting, the same in every
+browser, and changes only the dashboard: the admin API, MCP and CLI can set
+everything in every mode. Hiding is display only: saving keeps every value.
+An option the installed Ares does not take is shown in every mode that shows
+the editor, to be cleared.
 
 An option added to the catalog is advanced unless it is wrapped in `basic!`.
 Server options are edited in Settings and are never hidden.
@@ -249,7 +253,7 @@ Server options are edited in Settings and are never hidden.
 - Ares builds are kept in `~/.local/share/easy-ares/builds/` (or
   `<home>/builds/` with `--home` or `EASY_ARES_HOME`): a read-only copy per
   build, and `index.json` with the build Ares runs. Ares runs only from
-  these: Easy-Ares makes them itself (Settings → Ares updates) and never runs
+  these: Easy-Ares installs them itself (Settings → Ares) and never runs
   an Ares installed elsewhere. An `ares.binary` key from an earlier version
   is ignored.
 - The settings file can be exported/imported through the API. Treat it as a

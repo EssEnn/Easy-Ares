@@ -117,10 +117,10 @@ started, like a build that fails at startup.
 ## Manual test against real Ares
 
 1. Start Easy-Ares with an isolated home.
-2. Settings → Ares updates: build Ares (CUDA 13+, `glslc`). To test a local
-   Ares checkout, set the repository to its path: Easy-Ares clones it into
-   its own data folder and builds there, without changing the checkout.
-   Easy-Ares runs only builds it stored, never `ares` on `PATH`.
+2. Settings → Ares: **Install Ares** downloads the release for this
+   machine. Easy-Ares runs only builds it stored, never `ares` on `PATH`; to
+   try an Ares that is not released, copy a stored build into the isolated
+   home (docs/handoff.md, "Testing by hand").
 3. Settings → Model directories.
 4. Configurations → new configuration → choose a GGUF.
 5. Apply & restart.

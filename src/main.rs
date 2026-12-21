@@ -78,6 +78,7 @@ enum Command {
 fn main() -> Result<()> {
     #[cfg(feature = "desktop")]
     easy_ares::desktop::prepare_environment();
+    easy_ares::util::install_tls_provider();
     let mut cli = Cli::parse();
     let command = cli.command.take().unwrap_or_else(default_command);
     let paths = Paths::discover_from(cli.home.clone())?;
@@ -247,8 +248,13 @@ async fn doctor(paths: Paths) -> Result<()> {
         _ => println!("Ares build:     {}", easy_ares::builds::NO_BUILD),
     }
     println!(
-        "Ares updates:   {} ({} {})",
-        data.ares.source.channel, data.ares.source.repository, data.ares.source.branch
+        "Ares releases:  {}{}",
+        data.ares.releases.repository,
+        if data.ares.releases.prereleases {
+            " (with pre-releases)"
+        } else {
+            ""
+        }
     );
     let output = tokio::process::Command::new("nvidia-smi")
         .args([

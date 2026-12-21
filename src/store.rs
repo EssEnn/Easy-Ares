@@ -23,8 +23,9 @@ pub struct Paths {
     /// Stored Ares builds: `~/.local/share/easy-ares/builds`, or `<home>/builds`
     /// when the home folder is given.
     pub builds_dir: PathBuf,
-    /// The Ares source checkout Easy-Ares builds from, next to the builds.
-    pub source_dir: PathBuf,
+    /// Unpacked Ares releases (their files besides the program), next to the
+    /// builds.
+    pub releases_dir: PathBuf,
 }
 
 impl Paths {
@@ -68,7 +69,7 @@ impl Paths {
             logs_dir,
             lock_file: home.join("easy-ares.lock"),
             builds_dir: data_dir.join("builds"),
-            source_dir: data_dir.join("source"),
+            releases_dir: data_dir.join("releases"),
             home,
         })
     }
@@ -162,6 +163,9 @@ impl Default for ServerSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
+    /// How much the dashboard shows: `auto` (the default), `basic` or
+    /// `advanced`. The admin API, MCP and CLI are the same in every mode.
+    pub mode: String,
     pub density: String,
     pub chart_window_seconds: u32,
     pub reduce_motion: bool,
@@ -171,6 +175,7 @@ pub struct UiSettings {
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
+            mode: "auto".into(),
             density: "comfortable".into(),
             chart_window_seconds: 300,
             reduce_motion: false,
@@ -178,6 +183,9 @@ impl Default for UiSettings {
         }
     }
 }
+
+/// The dashboard modes, from the simplest.
+pub const UI_MODES: &[&str] = &["auto", "basic", "advanced"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -194,10 +202,11 @@ pub struct AresSettings {
     pub max_restarts: u32,
     pub preload_active: bool,
     pub start_on_launch: bool,
-    /// Where Easy-Ares gets Ares from (`src/source.rs`): Easy-Ares runs only
-    /// the builds it made itself, never an Ares installed elsewhere.
-    /// Edited through `PUT /ares/source/settings`; `PUT /settings` keeps it.
-    pub source: AresSourceSettings,
+    /// Where Easy-Ares gets Ares from (`src/releases.rs`): the published
+    /// releases. Easy-Ares runs only the Ares it stored itself, never one
+    /// installed elsewhere. Edited through `PUT /ares/releases/settings`;
+    /// `PUT /settings` keeps it. An old `[ares.source]` table is ignored.
+    pub releases: AresReleaseSettings,
 }
 
 impl Default for AresSettings {
@@ -215,40 +224,35 @@ impl Default for AresSettings {
             max_restarts: 10,
             preload_active: true,
             start_on_launch: true,
-            source: AresSourceSettings::default(),
+            releases: AresReleaseSettings::default(),
         }
     }
 }
 
-/// The update channel that builds a branch of the Ares repository.
-pub const CHANNEL_EXPERIMENTAL: &str = "experimental";
-/// The update channel for published Ares releases; not available yet.
-pub const CHANNEL_RELEASES: &str = "releases";
+/// The Ares repository on GitHub whose releases Easy-Ares installs.
+pub const ARES_REPOSITORY: &str = "prometheion/ares";
+/// GitHub's API.
+pub const GITHUB_API: &str = "https://api.github.com";
 
-/// Where Easy-Ares gets Ares updates from.
+/// Where Easy-Ares gets Ares releases from (docs/simple-mode.md §7).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct AresSourceSettings {
-    /// `experimental`: build the newest commit of `branch`. `releases`
-    /// (download a published Ares release) is refused until Ares publishes
-    /// releases (docs/updates.md).
-    pub channel: String,
+pub struct AresReleaseSettings {
+    /// `owner/name` on GitHub.
     pub repository: String,
-    pub branch: String,
-    /// More `cargo build` arguments, for example `--features` of Ares.
-    pub cargo_args: Vec<String>,
-    /// Variables for the build only (for example `CUDA_PATH`).
-    pub env: BTreeMap<String, String>,
+    /// Offer pre-releases too.
+    pub prereleases: bool,
+    /// The GitHub API. Only in the settings file: tests point it at a local
+    /// server.
+    pub api_url: String,
 }
 
-impl Default for AresSourceSettings {
+impl Default for AresReleaseSettings {
     fn default() -> Self {
         Self {
-            channel: CHANNEL_EXPERIMENTAL.into(),
-            repository: "https://github.com/prometheion/ares".into(),
-            branch: "main".into(),
-            cargo_args: Vec::new(),
-            env: BTreeMap::new(),
+            repository: ARES_REPOSITORY.into(),
+            prereleases: false,
+            api_url: GITHUB_API.into(),
         }
     }
 }
@@ -492,14 +496,11 @@ fn normalize(mut data: FileData) -> FileData {
     if data.server.listen.trim().is_empty() {
         data.server.listen = "127.0.0.1:8080".into();
     }
-    if data.ares.source.channel.trim().is_empty() {
-        data.ares.source.channel = CHANNEL_EXPERIMENTAL.into();
+    if data.ares.releases.repository.trim().is_empty() {
+        data.ares.releases.repository = ARES_REPOSITORY.into();
     }
-    if data.ares.source.repository.trim().is_empty() {
-        data.ares.source.repository = AresSourceSettings::default().repository;
-    }
-    if data.ares.source.branch.trim().is_empty() {
-        data.ares.source.branch = "main".into();
+    if data.ares.releases.api_url.trim().is_empty() {
+        data.ares.releases.api_url = GITHUB_API.into();
     }
     if data.ares.internal_listen.trim().is_empty() {
         data.ares.internal_listen = "127.0.0.1:18000".into();
@@ -1000,6 +1001,20 @@ mod build_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_dashboard_mode_defaults_to_auto_and_round_trips() {
+        // A settings file from before the modes has no `mode`: it opens in Auto.
+        let old: FileData = toml::from_str("[ui]\ndensity = \"compact\"\n").unwrap();
+        assert_eq!(old.ui.mode, "auto");
+        assert_eq!(old.ui.density, "compact");
+        let mut data = FileData::default();
+        data.ui.mode = "advanced".into();
+        let text = toml::to_string(&data).unwrap();
+        let back: FileData = toml::from_str(&text).unwrap();
+        assert_eq!(back.ui.mode, "advanced");
+        assert!(UI_MODES.contains(&"basic"));
+    }
+
     fn temp_paths() -> Paths {
         let dir = std::env::temp_dir().join(format!("easy-ares-test-{}", random_token()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1012,7 +1027,7 @@ mod tests {
             logs_dir: dir.join("logs"),
             lock_file: dir.join("easy-ares.lock"),
             builds_dir: dir.join("builds"),
-            source_dir: dir.join("source"),
+            releases_dir: dir.join("releases"),
         }
     }
 

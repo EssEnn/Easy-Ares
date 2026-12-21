@@ -25,7 +25,8 @@
 | Search stops when no context helps, keeps a load for the drafter; measured profiles shown and forgettable; a context margin for tuned configurations; Flash-Next loads recorded and its estimate calibrated by them; a systemd user unit (`easy-ares systemd-unit`); recent requests on the Overview; `easy-ares tune` | Done | [auto-tune.md](auto-tune.md) §17 |
 | Desktop app: a window on the dashboard, a tray icon, an AppImage; Ares fetched from GitHub and built on request | Done | [desktop.md](desktop.md) |
 | Up to date with Ares `31ab584`: its December options (`keys`, `draft-device`, the `dflash` drafter Ares downloads), the load-end line it reworded; context in use counted from the running requests; a larger micro-batch recommended for mixtures on CUDA | Done | [ares-compatibility.md](ares-compatibility.md) |
-| Ares updates: Easy-Ares owns Ares (no program path; it runs only what it builds), update channels `experimental` now and `releases` later | First step done | [updates.md](updates.md) |
+| Ares updates: Easy-Ares owns Ares (no program path; it runs only the releases it installed) | Done; the file picker is to be checked against the first release | [updates.md](updates.md) |
+| Simple Easy-Ares: dashboard modes Auto / Basic / Advanced, a wizard for every configuration, Ares from releases only | In progress | [simple-mode.md](simple-mode.md) |
 
 Locked decisions (owner): [auto-tune.md](auto-tune.md) §2 and
 [ares-builds.md](ares-builds.md) §3. Do not change them without the owner.
@@ -37,7 +38,7 @@ overwrites a configuration.
 
 | # | Piece | Why | Where |
 |---|---|---|---|
-| 0 | Ares releases: the `releases` update channel, which downloads a release build once Ares publishes them | Building from source is the stopgap until then | [updates.md](updates.md) "Next" |
+| 0 | The first Ares release: check the file picker and archive layout against it, then retake the dashboard screenshots per mode | Release file names are not known yet; the screenshots show the dashboard before the modes | [simple-mode.md](simple-mode.md) §8 |
 | 1 | Ares upstream asks: [ares-builds.md](ares-builds.md) §15, filed as prometheion/ares#305 to #314 on 2026-12-14: reads not counted as use, unknown metadata keys, checkpoints out of RAM answered with a 500, telemetry (`/metrics` during a step, waiting requests, the load plan and each request's record as data, memory held per model, load progress, expert figures per request, why Ares exited, thinking tokens, bad tool calls) and releases. VRAM back after an unload is fixed (#157). Help in JSON and the preset check are done (#325) and used: options from `--help-json`, a preset checked before Ares is stopped | Easy-Ares unloads idle models itself because its own polling keeps Ares' idle timer from running out; the memory estimate and the request list read figures from Ares' English log lines, which a rewording breaks without an error | [ares-builds.md](ares-builds.md) §15 |
 | 2 | Read the Ares figures Easy-Ares ignores: refused, cancelled, outranked and displaced requests, prefix hits, graph failures, the SSD cache, checkpoint RAM, wasted expert reads, `/slots` | Ares already reports them; the Overview could show refusals and SSD cache activity | `src/stats.rs`; [ares-builds.md](ares-builds.md) §15, end of "Telemetry" |
 | 3 | Recommendations for several models sharing RAM, multi-GPU splits | Not needed on the development machine (one GPU) | `src/recommend.rs`; [auto-tune.md](auto-tune.md) §17 Phase 1 |

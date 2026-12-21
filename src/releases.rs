@@ -1,0 +1,1068 @@
+//! Ares from its published releases (docs/simple-mode.md §7): the only way
+//! Easy-Ares gets Ares. A check lists the releases on GitHub; a download
+//! takes the asset made for this machine, checks its SHA-256, unpacks it and
+//! stores the program in the build store (`src/builds.rs`) like any other
+//! build. The first one stored becomes the one Ares runs; later ones wait
+//! until the user switches. Nothing is checked or downloaded unless the user
+//! asks.
+//!
+//! An unpacked release stays in `<data>/releases/<tag>/` without its program
+//! (the build store keeps that), for the files Ares ships beside it, such as
+//! the draft vocabularies in `docs/user/draft-vocab`.
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+
+use crate::events::EventBus;
+use crate::store::AresReleaseSettings;
+use crate::util::{atomic_write, now_secs};
+
+/// Lines of a job's log kept for the dashboard.
+const LOG_LINES: usize = 200;
+/// Releases listed after a check.
+const RELEASES_SHOWN: usize = 20;
+/// The largest asset Easy-Ares downloads.
+const MAX_ASSET_BYTES: u64 = 8 << 30;
+
+/// One file of a release.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    /// GitHub's checksum of the file, `sha256:<hex>`, when it gives one.
+    pub digest: Option<String>,
+}
+
+/// A published release.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Release {
+    pub tag: String,
+    pub name: String,
+    /// ISO 8601, as GitHub gives it: newer releases sort after older ones.
+    pub published_at: String,
+    pub prerelease: bool,
+    pub url: String,
+    pub assets: Vec<Asset>,
+}
+
+/// A release stored in the build store.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Installed {
+    pub tag: String,
+    pub build_id: String,
+    pub published_at: String,
+    pub at: u64,
+}
+
+/// What the last check found, and the releases stored; kept across restarts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    pub checked_at: Option<u64>,
+    pub repository: String,
+    /// Newest first, pre-releases only when the settings offer them.
+    pub releases: Vec<Release>,
+    pub installed: Vec<Installed>,
+}
+
+impl Saved {
+    /// The newest release stored here.
+    pub fn newest_installed(&self) -> Option<&Installed> {
+        self.installed
+            .iter()
+            .max_by(|a, b| a.published_at.cmp(&b.published_at))
+    }
+
+    /// Tags of the releases found that are newer than any stored here: all of
+    /// them when none is stored.
+    pub fn newer(&self) -> Vec<String> {
+        let newest = self.newest_installed().map(|i| i.published_at.as_str());
+        self.releases
+            .iter()
+            .filter(|r| newest.is_none_or(|n| r.published_at.as_str() > n))
+            .map(|r| r.tag.clone())
+            .collect()
+    }
+}
+
+/// How far a download has come.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Progress {
+    /// `download`, `unpack` or `store`.
+    pub phase: String,
+    /// Bytes downloaded.
+    pub done: u64,
+    /// The asset's size.
+    pub total: u64,
+}
+
+/// A check or a download under way, or the last one.
+#[derive(Debug, Clone, Serialize)]
+pub struct Job {
+    pub id: String,
+    /// `check` or `download`.
+    pub kind: String,
+    /// running, done, failed or cancelled.
+    pub status: String,
+    pub step: String,
+    pub started_at: u64,
+    pub ended_at: Option<u64>,
+    pub error: Option<String>,
+    pub release: Option<String>,
+    pub asset: Option<String>,
+    /// The stored build a finished download gave.
+    pub build_id: Option<String>,
+    /// Whether that build became the one Ares runs (only when none was).
+    pub activated: bool,
+    pub progress: Option<Progress>,
+    pub log: VecDeque<String>,
+}
+
+struct Inner {
+    saved: Saved,
+    job: Option<Job>,
+    cancel: Option<watch::Sender<bool>>,
+}
+
+pub struct Releases {
+    /// `<data>/releases`: unpacked releases and the download folder.
+    dir: PathBuf,
+    state_file: PathBuf,
+    inner: Mutex<Inner>,
+    events: EventBus,
+}
+
+/// What this machine runs, for picking a release's asset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Machine {
+    pub os: String,
+    pub arch: String,
+    /// `cuda` or `vulkan`: the GPU backend asked for in Settings, else CUDA
+    /// when an NVIDIA GPU answers, else Vulkan.
+    pub backend: String,
+}
+
+impl Machine {
+    pub fn this(backend_setting: &str, nvidia: bool) -> Self {
+        let backend = match backend_setting.trim() {
+            "" if nvidia => "cuda",
+            "" => "vulkan",
+            other => other,
+        };
+        Self {
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            backend: backend.into(),
+        }
+    }
+}
+
+impl Releases {
+    pub fn open(dir: PathBuf, state_dir: &Path, events: EventBus) -> Self {
+        let state_file = state_dir.join("releases.json");
+        let saved = std::fs::read_to_string(&state_file)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Self {
+            dir,
+            state_file,
+            inner: Mutex::new(Inner {
+                saved,
+                job: None,
+                cancel: None,
+            }),
+            events,
+        }
+    }
+
+    pub fn saved(&self) -> Saved {
+        self.inner.lock().unwrap().saved.clone()
+    }
+
+    pub fn job(&self) -> Option<Job> {
+        self.inner.lock().unwrap().job.clone()
+    }
+
+    pub fn running(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .job
+            .as_ref()
+            .is_some_and(|j| j.status == "running")
+    }
+
+    /// Asks the running job to stop. False when none runs.
+    pub fn cancel(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        match (&inner.job, &inner.cancel) {
+            (Some(job), Some(cancel)) if job.status == "running" => {
+                let _ = cancel.send(true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Stops a running download and waits a little for it to end.
+    pub async fn shutdown(&self) {
+        if !self.cancel() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.running() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    fn begin(&self, kind: &str) -> Result<(String, watch::Receiver<bool>)> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(job) = &inner.job
+            && job.status == "running"
+        {
+            anyhow::bail!(
+                "an Ares release {} is already running; wait for it or cancel it",
+                job.kind
+            );
+        }
+        let id = crate::util::operation_id();
+        let (tx, rx) = watch::channel(false);
+        inner.cancel = Some(tx);
+        inner.job = Some(Job {
+            id: id.clone(),
+            kind: kind.into(),
+            status: "running".into(),
+            step: "starting".into(),
+            started_at: now_secs(),
+            ended_at: None,
+            error: None,
+            release: None,
+            asset: None,
+            build_id: None,
+            activated: false,
+            progress: None,
+            log: VecDeque::new(),
+        });
+        drop(inner);
+        self.announce();
+        Ok((id, rx))
+    }
+
+    fn announce(&self) {
+        let job = self.job();
+        self.events.send(
+            "releases",
+            serde_json::json!({
+                "kind": job.as_ref().map(|j| j.kind.clone()),
+                "status": job.as_ref().map(|j| j.status.clone()),
+                "step": job.as_ref().map(|j| j.step.clone()),
+            }),
+        );
+    }
+
+    fn with_job(&self, f: impl FnOnce(&mut Job)) {
+        if let Some(job) = self.inner.lock().unwrap().job.as_mut() {
+            f(job);
+        }
+    }
+
+    fn step(&self, step: &str) {
+        self.with_job(|job| {
+            job.step = step.into();
+            push_line(&mut job.log, format!("== {step}"));
+        });
+        self.announce();
+    }
+
+    fn line(&self, line: String) {
+        self.with_job(|job| push_line(&mut job.log, line));
+    }
+
+    fn phase(&self, phase: &str, total: u64) {
+        self.with_job(|job| {
+            job.progress = Some(Progress {
+                phase: phase.into(),
+                done: 0,
+                total,
+            });
+        });
+    }
+
+    fn finish(&self, result: &Result<()>, cancelled: bool) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.cancel = None;
+            if let Some(job) = inner.job.as_mut() {
+                job.ended_at = Some(now_secs());
+                match result {
+                    Ok(()) => {
+                        job.status = "done".into();
+                        job.step = "done".into();
+                    }
+                    Err(_) if cancelled => {
+                        job.status = "cancelled".into();
+                        job.step = "cancelled".into();
+                    }
+                    Err(error) => {
+                        job.status = "failed".into();
+                        job.error = Some(format!("{error:#}"));
+                        push_line(&mut job.log, format!("error: {error:#}"));
+                    }
+                }
+            }
+        }
+        self.announce();
+    }
+
+    fn save(&self) -> Result<()> {
+        let saved = self.saved();
+        atomic_write(
+            &self.state_file,
+            serde_json::to_string_pretty(&saved)?.as_bytes(),
+        )
+        .with_context(|| format!("writing {}", self.state_file.display()))
+    }
+
+    /// Lists the releases of the repository.
+    pub fn start_check(self: &Arc<Self>, settings: AresReleaseSettings) -> Result<String> {
+        validate_settings(&settings)?;
+        let (id, cancel) = self.begin("check")?;
+        let this = self.clone();
+        tokio::spawn(async move {
+            let result = this.check(&settings, cancel.clone()).await.map(|_| ());
+            this.finish(&result, *cancel.borrow());
+        });
+        Ok(id)
+    }
+
+    async fn check(
+        &self,
+        settings: &AresReleaseSettings,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Vec<Release>> {
+        self.step(&format!("listing the releases of {}", settings.repository));
+        let releases = until_cancelled(cancel, fetch_releases(settings)).await??;
+        self.line(format!("{} releases found", releases.len()));
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.saved.checked_at = Some(now_secs());
+            inner.saved.repository = settings.repository.clone();
+            inner.saved.releases = releases.clone();
+        }
+        self.save()?;
+        Ok(releases)
+    }
+
+    /// Downloads a release (`tag`, or the newest), checks it and stores its
+    /// program in the build store.
+    pub fn start_download(
+        self: &Arc<Self>,
+        state: crate::state::AppState,
+        tag: Option<String>,
+    ) -> Result<String> {
+        if let Some(tag) = &tag {
+            validate_tag(tag)?;
+        }
+        let settings = state.store.snapshot().ares.releases;
+        validate_settings(&settings)?;
+        let (id, cancel) = self.begin("download")?;
+        let this = self.clone();
+        tokio::spawn(async move {
+            let result = this.download(&state, &settings, tag, cancel.clone()).await;
+            this.finish(&result, *cancel.borrow());
+            if result.is_ok() {
+                state
+                    .events
+                    .send("builds", serde_json::json!({ "built": true }));
+            }
+        });
+        Ok(id)
+    }
+
+    async fn download(
+        &self,
+        state: &crate::state::AppState,
+        settings: &AresReleaseSettings,
+        tag: Option<String>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let releases = self.check(settings, cancel.clone()).await?;
+        let release = match &tag {
+            Some(tag) => releases
+                .iter()
+                .find(|r| &r.tag == tag)
+                .with_context(|| format!("{} has no release {tag}", settings.repository))?,
+            None => releases
+                .first()
+                .with_context(|| format!("{} has published no release yet", settings.repository))?,
+        };
+        let data = state.store.snapshot();
+        let hardware = crate::admin::read_hardware(state).await;
+        let machine = Machine::this(&data.ares.server.backend, !hardware.gpus.is_empty());
+        let asset = pick_asset(release, &machine)?.clone();
+        self.with_job(|job| {
+            job.release = Some(release.tag.clone());
+            job.asset = Some(asset.name.clone());
+        });
+        let client = http_client()?;
+        let expected = expected_sha256(&client, release, &asset).await?;
+
+        let staging = self.dir.join("download");
+        std::fs::create_dir_all(&staging)
+            .with_context(|| format!("creating {}", staging.display()))?;
+        let file = staging.join(&asset.name);
+        self.step(&format!("downloading {} ({})", asset.name, release.tag));
+        self.phase("download", asset.size);
+        let got = until_cancelled(cancel.clone(), self.fetch_to(&client, &asset, &file)).await??;
+        if !got.eq_ignore_ascii_case(&expected) {
+            let _ = std::fs::remove_file(&file);
+            anyhow::bail!(
+                "{} is not the file the release lists: SHA-256 {got}, expected {expected}; nothing was stored",
+                asset.name
+            );
+        }
+        self.line(format!("SHA-256 {got} checked"));
+
+        self.step("unpacking");
+        self.phase("unpack", 1);
+        let folder = self.dir.join(safe_name(&release.tag));
+        let program = {
+            let (file, folder) = (file.clone(), folder.clone());
+            tokio::task::spawn_blocking(move || unpack(&file, &folder))
+                .await
+                .context("unpacking")??
+        };
+        let _ = std::fs::remove_file(&file);
+
+        self.step("storing the program");
+        self.phase("store", 1);
+        // Looked at before this one is stored: with nothing to run yet, the
+        // new build becomes the one Ares runs.
+        let none_active = state.builds.current_binary().is_none();
+        let record = state
+            .builds
+            .import(
+                &program.to_string_lossy(),
+                &data.ares.working_dir,
+                &state.store.paths.state_dir,
+            )
+            .await
+            .context("storing the Ares release")?;
+        // The build store keeps the program; the rest of the release stays.
+        let _ = std::fs::remove_file(&program);
+        if record.label.is_empty() {
+            let _ = state
+                .builds
+                .set_label(&record.id, &format!("release {}", release.tag));
+        }
+        if none_active {
+            state.builds.set_active(&record.id)?;
+        }
+        let saved = crate::builds::saved(&state.store.snapshot().configs);
+        state.builds.prune(&saved);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(job) = inner.job.as_mut() {
+                job.build_id = Some(record.id.clone());
+                job.activated = none_active;
+                push_line(&mut job.log, format!("stored as {}", record.name()));
+            }
+            inner.saved.installed.retain(|i| i.tag != release.tag);
+            inner.saved.installed.push(Installed {
+                tag: release.tag.clone(),
+                build_id: record.id.clone(),
+                published_at: release.published_at.clone(),
+                at: now_secs(),
+            });
+        }
+        self.save()
+    }
+
+    /// Streams the asset into `file`; returns its SHA-256.
+    async fn fetch_to(
+        &self,
+        client: &reqwest::Client,
+        asset: &Asset,
+        file: &Path,
+    ) -> Result<String> {
+        let mut response = client
+            .get(&asset.url)
+            .header(reqwest::header::ACCEPT, "application/octet-stream")
+            .send()
+            .await
+            .with_context(|| format!("downloading {}", asset.name))?
+            .error_for_status()
+            .with_context(|| format!("downloading {}", asset.name))?;
+        let mut out =
+            std::fs::File::create(file).with_context(|| format!("creating {}", file.display()))?;
+        let mut hasher = Sha256::new();
+        let mut done = 0u64;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .with_context(|| format!("downloading {}", asset.name))?
+        {
+            done += chunk.len() as u64;
+            if done > MAX_ASSET_BYTES {
+                anyhow::bail!(
+                    "{} is larger than {} GiB",
+                    asset.name,
+                    MAX_ASSET_BYTES >> 30
+                );
+            }
+            hasher.update(&chunk);
+            out.write_all(&chunk)
+                .with_context(|| format!("writing {}", file.display()))?;
+            self.with_job(|job| {
+                if let Some(p) = job.progress.as_mut() {
+                    p.done = done;
+                }
+            });
+        }
+        out.sync_all().ok();
+        Ok(hex(&hasher.finalize()))
+    }
+}
+
+/// A GitHub client: GitHub refuses requests without a user agent.
+fn http_client() -> Result<reqwest::Client> {
+    crate::util::install_tls_provider();
+    reqwest::Client::builder()
+        .user_agent(concat!("easy-ares/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .build()
+        .context("building the HTTP client")
+}
+
+/// The releases of the repository, newest first: drafts left out, and
+/// pre-releases unless the settings offer them.
+pub async fn fetch_releases(settings: &AresReleaseSettings) -> Result<Vec<Release>> {
+    let url = format!(
+        "{}/repos/{}/releases?per_page={RELEASES_SHOWN}",
+        settings.api_url.trim_end_matches('/'),
+        settings.repository
+    );
+    let body: Value = http_client()?
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .with_context(|| format!("asking {} for releases", settings.repository))?
+        .error_for_status()
+        .with_context(|| format!("asking {} for releases", settings.repository))?
+        .json()
+        .await
+        .context("reading the release list")?;
+    let mut releases = parse_releases(&body, settings.prereleases);
+    releases.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    releases.truncate(RELEASES_SHOWN);
+    Ok(releases)
+}
+
+/// GitHub's release list, read tolerantly.
+pub fn parse_releases(body: &Value, prereleases: bool) -> Vec<Release> {
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+    body.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| !r.get("draft").and_then(Value::as_bool).unwrap_or(false))
+        .map(|r| Release {
+            tag: text(r, "tag_name"),
+            name: text(r, "name"),
+            published_at: text(r, "published_at"),
+            prerelease: r
+                .get("prerelease")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            url: text(r, "html_url"),
+            assets: r
+                .get("assets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|a| Asset {
+                    name: text(a, "name"),
+                    url: text(a, "browser_download_url"),
+                    size: a.get("size").and_then(Value::as_u64).unwrap_or(0),
+                    digest: a.get("digest").and_then(Value::as_str).map(str::to_owned),
+                })
+                .filter(|a| !a.name.is_empty() && !a.url.is_empty())
+                .collect(),
+        })
+        .filter(|r| !r.tag.is_empty() && validate_tag(&r.tag).is_ok())
+        .filter(|r| prereleases || !r.prerelease)
+        .collect()
+}
+
+/// Files of a release that are not a program: checksums and signatures.
+fn is_side_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".sha256",
+        ".sha256sum",
+        ".sig",
+        ".asc",
+        ".txt",
+        ".json",
+        ".md",
+        ".pem",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+        || lower.contains("sha256sums")
+        || lower.contains("checksums")
+}
+
+fn arch_names(arch: &str) -> &'static [&'static str] {
+    match arch {
+        "x86_64" => &["x86_64", "x86-64", "amd64", "x64"],
+        "aarch64" => &["aarch64", "arm64"],
+        _ => &[],
+    }
+}
+
+const BACKENDS: &[&str] = &["cuda", "vulkan"];
+
+/// The asset of `release` made for `machine`: it names this OS and
+/// architecture; when several do, the one naming this backend, else one
+/// naming no backend. Refused, with the assets listed, when none fits.
+pub fn pick_asset<'a>(release: &'a Release, machine: &Machine) -> Result<&'a Asset> {
+    let archs = arch_names(&machine.arch);
+    let lower = |a: &Asset| a.name.to_ascii_lowercase();
+    let fits: Vec<&Asset> = release
+        .assets
+        .iter()
+        .filter(|a| !is_side_file(&a.name))
+        .filter(|a| lower(a).contains(&machine.os))
+        .filter(|a| archs.iter().any(|n| lower(a).contains(n)))
+        .collect();
+    let named = |backend: &str| fits.iter().copied().find(|a| lower(a).contains(backend));
+    let plain = || {
+        fits.iter()
+            .copied()
+            .find(|a| !BACKENDS.iter().any(|b| lower(a).contains(b)))
+    };
+    named(&machine.backend).or_else(plain).with_context(|| {
+        let names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
+        format!(
+            "release {} has no file for {} {} with {}; it has: {}",
+            release.tag,
+            machine.os,
+            machine.arch,
+            machine.backend,
+            if names.is_empty() {
+                "nothing".into()
+            } else {
+                names.join(", ")
+            }
+        )
+    })
+}
+
+/// The SHA-256 the release gives for `asset`: GitHub's digest, else a line
+/// of a checksum file of the release. Without one nothing is downloaded.
+async fn expected_sha256(
+    client: &reqwest::Client,
+    release: &Release,
+    asset: &Asset,
+) -> Result<String> {
+    if let Some(hex) = asset
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+    {
+        return Ok(hex.to_ascii_lowercase());
+    }
+    for sums in release.assets.iter().filter(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower == format!("{}.sha256", asset.name.to_ascii_lowercase())
+            || lower.contains("sha256sums")
+            || lower.contains("checksums")
+    }) {
+        let text = client
+            .get(&sums.url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .with_context(|| format!("downloading {}", sums.name))?
+            .text()
+            .await
+            .with_context(|| format!("reading {}", sums.name))?;
+        if let Some(hex) = sum_for(&text, &asset.name) {
+            return Ok(hex);
+        }
+    }
+    anyhow::bail!(
+        "release {} gives no SHA-256 for {}, so it was not downloaded",
+        release.tag,
+        asset.name
+    )
+}
+
+/// The checksum of `name` in `sha256sum` output (`<hex>  <name>`, `*name`
+/// for binary mode); a file with a single bare checksum is taken as is.
+pub fn sum_for(text: &str, name: &str) -> Option<String> {
+    let is_hex = |s: &str| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit());
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    for line in &lines {
+        let mut parts = line.split_whitespace();
+        let (Some(sum), Some(file)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let file = file.trim_start_matches('*');
+        let file = file.rsplit('/').next().unwrap_or(file);
+        if is_hex(sum) && file == name {
+            return Some(sum.to_ascii_lowercase());
+        }
+    }
+    match lines.as_slice() {
+        [only] if is_hex(only) => Some(only.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// Unpacks `file` into `folder` (emptied first) and returns the `ares`
+/// program in it. A file that is not an archive is the program itself.
+pub fn unpack(file: &Path, folder: &Path) -> Result<PathBuf> {
+    if folder.exists() {
+        std::fs::remove_dir_all(folder)
+            .with_context(|| format!("emptying {}", folder.display()))?;
+    }
+    std::fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let program = if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        let reader =
+            std::fs::File::open(file).with_context(|| format!("opening {}", file.display()))?;
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(reader));
+        archive.set_preserve_permissions(true);
+        // `unpack` keeps every entry inside `folder` (no `..`, no absolute
+        // paths).
+        archive
+            .unpack(folder)
+            .with_context(|| format!("unpacking {}", file.display()))?;
+        find_program(folder)
+            .with_context(|| format!("{} holds no program named ares", file.display()))?
+    } else if [".zip", ".tar.xz", ".txz", ".tar.zst", ".tar.bz2", ".7z"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+    {
+        anyhow::bail!(
+            "{} is an archive Easy-Ares cannot unpack yet (it reads .tar.gz and bare programs)",
+            file.display()
+        );
+    } else {
+        let program = folder.join("ares");
+        std::fs::copy(file, &program).with_context(|| format!("copying {}", file.display()))?;
+        program
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("making {} executable", program.display()))?;
+    }
+    Ok(program)
+}
+
+/// The file named `ares` nearest the top of `folder`.
+fn find_program(folder: &Path) -> Option<PathBuf> {
+    walkdir::WalkDir::new(folder)
+        .max_depth(4)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file() && e.file_name() == "ares")
+        .min_by_key(|e| e.depth())
+        .map(|e| e.into_path())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A tag as a folder name.
+fn safe_name(tag: &str) -> String {
+    tag.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn push_line(log: &mut VecDeque<String>, line: String) {
+    if log.len() >= LOG_LINES {
+        log.pop_front();
+    }
+    log.push_back(line);
+}
+
+async fn until_cancelled<T>(
+    mut cancel: watch::Receiver<bool>,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    let cancelled = async {
+        while !*cancel.borrow_and_update() {
+            if cancel.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        value = work => Ok(value),
+        _ = cancelled => anyhow::bail!("cancelled"),
+    }
+}
+
+/// `owner/name` on GitHub.
+pub fn validate_repository(repository: &str) -> Result<()> {
+    let ok = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    match repository.split_once('/') {
+        Some((owner, name)) if ok(owner) && ok(name) => Ok(()),
+        _ => anyhow::bail!(
+            "repository must be owner/name on GitHub, such as prometheion/ares, not '{repository}'"
+        ),
+    }
+}
+
+/// A release tag: printable, no path separators.
+pub fn validate_tag(tag: &str) -> Result<()> {
+    if tag.is_empty()
+        || tag.len() > 100
+        || tag.contains(['/', '\\'])
+        || tag.contains("..")
+        || tag.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        anyhow::bail!("'{tag}' is not a release tag");
+    }
+    Ok(())
+}
+
+/// The API address: https, or http on this machine (tests).
+fn validate_api_url(url: &str) -> Result<()> {
+    let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+        .iter()
+        .any(|p| url.starts_with(p));
+    if url.starts_with("https://") || local {
+        Ok(())
+    } else {
+        anyhow::bail!("ares.releases.api_url must be an https address, not '{url}'")
+    }
+}
+
+pub fn validate_settings(settings: &AresReleaseSettings) -> Result<()> {
+    validate_repository(&settings.repository)?;
+    validate_api_url(&settings.api_url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset(name: &str) -> Asset {
+        Asset {
+            name: name.into(),
+            url: format!("https://example.invalid/{name}"),
+            size: 1,
+            digest: None,
+        }
+    }
+
+    fn release(names: &[&str]) -> Release {
+        Release {
+            tag: "v1.0.0".into(),
+            assets: names.iter().map(|n| asset(n)).collect(),
+            ..Release::default()
+        }
+    }
+
+    fn machine(backend: &str) -> Machine {
+        Machine {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            backend: backend.into(),
+        }
+    }
+
+    #[test]
+    fn the_asset_names_this_machine_and_its_backend() {
+        let r = release(&[
+            "ares-v1.0.0-linux-x86_64-vulkan.tar.gz",
+            "ares-v1.0.0-linux-x86_64-cuda.tar.gz",
+            "ares-v1.0.0-linux-aarch64-cuda.tar.gz",
+            "ares-v1.0.0-macos-arm64.tar.gz",
+            "SHA256SUMS",
+        ]);
+        assert_eq!(
+            pick_asset(&r, &machine("cuda")).unwrap().name,
+            "ares-v1.0.0-linux-x86_64-cuda.tar.gz"
+        );
+        assert_eq!(
+            pick_asset(&r, &machine("vulkan")).unwrap().name,
+            "ares-v1.0.0-linux-x86_64-vulkan.tar.gz"
+        );
+        // One file for every backend: taken whatever the GPU.
+        let one = release(&["ares-linux-amd64.tar.gz", "ares-linux-amd64.tar.gz.sha256"]);
+        assert_eq!(
+            pick_asset(&one, &machine("vulkan")).unwrap().name,
+            "ares-linux-amd64.tar.gz"
+        );
+        // Only a CUDA file and no NVIDIA GPU: refused, the files listed.
+        let cuda = release(&["ares-linux-x86_64-cuda.tar.gz"]);
+        let error = pick_asset(&cuda, &machine("vulkan"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ares-linux-x86_64-cuda.tar.gz"), "{error}");
+        assert!(pick_asset(&release(&[]), &machine("cuda")).is_err());
+    }
+
+    #[test]
+    fn checksums_come_from_sha256sum_lines() {
+        let sum = "a".repeat(64);
+        let text = format!(
+            "{}  other.tar.gz\n{sum} *ares-linux.tar.gz\n",
+            "b".repeat(64)
+        );
+        assert_eq!(sum_for(&text, "ares-linux.tar.gz"), Some(sum.clone()));
+        assert_eq!(sum_for(&text, "missing"), None);
+        assert_eq!(
+            sum_for(&format!("{}\n", sum.to_uppercase()), "x"),
+            Some(sum)
+        );
+        assert_eq!(sum_for("not a sum", "x"), None);
+    }
+
+    #[test]
+    fn the_release_list_is_read_tolerantly() {
+        let body = serde_json::json!([
+            { "tag_name": "v1.1.0-rc1", "prerelease": true, "published_at": "2026-12-20T00:00:00Z", "assets": [] },
+            { "tag_name": "v1.0.0", "published_at": "2026-12-19T00:00:00Z", "html_url": "https://x",
+              "assets": [{ "name": "ares-linux-x86_64.tar.gz", "browser_download_url": "https://x/a", "size": 5, "digest": "sha256:ab", "extra": 1 }] },
+            { "tag_name": "draft", "draft": true },
+            { "tag_name": "../evil", "assets": [] },
+            "not a release"
+        ]);
+        let stable = parse_releases(&body, false);
+        assert_eq!(stable.len(), 1);
+        assert_eq!(stable[0].assets[0].digest.as_deref(), Some("sha256:ab"));
+        assert_eq!(parse_releases(&body, true).len(), 2);
+    }
+
+    #[test]
+    fn newer_releases_are_those_after_the_newest_stored() {
+        let mut saved = Saved {
+            releases: vec![
+                Release {
+                    tag: "v2".into(),
+                    published_at: "2026-12-21".into(),
+                    ..Release::default()
+                },
+                Release {
+                    tag: "v1".into(),
+                    published_at: "2026-12-01".into(),
+                    ..Release::default()
+                },
+            ],
+            ..Saved::default()
+        };
+        assert_eq!(saved.newer(), ["v2", "v1"]);
+        saved.installed.push(Installed {
+            tag: "v1".into(),
+            published_at: "2026-12-01".into(),
+            ..Installed::default()
+        });
+        assert_eq!(saved.newer(), ["v2"]);
+    }
+
+    #[test]
+    fn settings_and_tags_are_checked() {
+        assert!(validate_repository("prometheion/ares").is_ok());
+        for bad in [
+            "prometheion",
+            "a/b/c",
+            "../x",
+            "a /b",
+            "https://github.com/prometheion/ares",
+        ] {
+            assert!(validate_repository(bad).is_err(), "{bad}");
+        }
+        assert!(validate_tag("v1.0.0-rc.1").is_ok());
+        for bad in ["", "a/b", "..", "a b"] {
+            assert!(validate_tag(bad).is_err(), "{bad}");
+        }
+        let mut s = AresReleaseSettings::default();
+        assert!(validate_settings(&s).is_ok());
+        s.api_url = "http://example.com".into();
+        assert!(validate_settings(&s).is_err());
+        s.api_url = "http://127.0.0.1:9000".into();
+        assert!(validate_settings(&s).is_ok());
+    }
+
+    #[test]
+    fn an_archive_is_unpacked_and_its_program_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("ares-linux-x86_64.tar.gz");
+        {
+            let file = std::fs::File::create(&archive).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            for (path, body) in [
+                ("ares-v1/bin/ares", "#!/bin/sh\n"),
+                ("ares-v1/docs/user/draft-vocab/qwen.txt", "x"),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, path, body.as_bytes()).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let folder = dir.path().join("v1");
+        let program = unpack(&archive, &folder).unwrap();
+        assert_eq!(program, folder.join("ares-v1/bin/ares"));
+        assert!(
+            folder
+                .join("ares-v1/docs/user/draft-vocab/qwen.txt")
+                .is_file()
+        );
+        // A bare program is the program.
+        let bare = dir.path().join("ares-linux-x86_64");
+        std::fs::write(&bare, "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            unpack(&bare, &dir.path().join("v2")).unwrap(),
+            dir.path().join("v2/ares")
+        );
+        let zip = dir.path().join("ares.zip");
+        std::fs::write(&zip, "PK").unwrap();
+        assert!(unpack(&zip, &dir.path().join("v3")).is_err());
+    }
+}

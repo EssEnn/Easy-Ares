@@ -21,6 +21,9 @@ pub fn router() -> Router<AppState> {
         .route("/setup", get(index))
         .route("/tests", get(index))
         .route("/welcome", get(index))
+        // The configuration wizard: a new configuration, new settings for one.
+        .route("/configs/new", get(index))
+        .route("/configs/{id}/setup", get(index))
         .route("/_easy/static/{*path}", get(asset))
 }
 

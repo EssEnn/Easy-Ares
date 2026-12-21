@@ -76,7 +76,7 @@ where
     };
     // Ares and a build in progress are stopped however the server ended: git
     // and cargo run in their own process group and would outlive Easy-Ares.
-    tokio::join!(state.source.shutdown(), state.supervisor.shutdown());
+    tokio::join!(state.releases.shutdown(), state.supervisor.shutdown());
     served
 }
 

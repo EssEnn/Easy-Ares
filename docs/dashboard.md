@@ -1,14 +1,31 @@
 # Using the dashboard
 
 Easy-Ares serves its dashboard on the same address as the API, by default
-<http://127.0.0.1:8080>. It has four pages, listed in the sidebar:
+<http://127.0.0.1:8080>. Its pages are listed in the sidebar:
 
 | Page | Use it to |
 |---|---|
 | **Overview** | See what Ares is serving, how fast, and how much memory it uses |
-| **Configurations** | Create and edit model configurations, check that they fit, apply them |
-| **Settings** | Update Ares, the memory limits, access and appearance |
+| **Configurations** | Set up models with the wizard, switch between them, change them |
+| **Tests** | Measure configurations and compare them (Advanced only) |
+| **Settings** | The dashboard mode, Ares and its updates, model folders, access and appearance |
 | **Logs** | Read the live output of Ares and Easy-Ares |
+
+## Dashboard modes
+
+**Settings → Dashboard mode** decides how much the dashboard shows. It
+changes nothing in Ares, applies to every browser, and the command line and
+MCP can still change everything ([simple-mode.md](simple-mode.md)).
+
+| Mode | Shows |
+|---|---|
+| **Auto** (the default) | No settings: Easy-Ares picks them for this machine. Each configuration is a card; **New configuration** and **Change settings** open the wizard |
+| **Basic** | The editor with the settings people change: context length, parallel requests, context precision, default reply limit, thinking, sampling templates, images and speculative decoding, and the memory fit. **Save & apply** saves and restarts Ares in one step. Settings adds the memory limits, start options and the admin token |
+| **Advanced** | Everything this page describes: every Ares option, drafts, history, trash, test loads and auto-tune, Ares builds, the Tests page |
+
+The sections below describe Advanced; what Auto and Basic hide is listed in
+[simple-mode.md](simple-mode.md) §4. The screenshots show the dashboard
+before the modes.
 
 The card at the bottom of the sidebar always shows whether Ares is running,
 which configuration is active and the Ares build. The **◐** button beside the
@@ -23,13 +40,10 @@ With no configuration yet, the dashboard opens the **setup wizard**
 (`/welcome`, also on the Setup page and in the "Setup needed" banner). It
 covers the whole first run in four steps, shown along the top:
 
-1. **Ares.** Lists the build tools found (git, cargo, the CUDA toolkit,
-   glslc) and what to install when one is missing. **Download and build
-   Ares** starts the same build as Settings → Ares updates, with a progress
-   bar: the download, then the crates compiled out of those expected (the
-   last ones are Ares itself and take the longest), then storing the build.
-   **Carry on while it builds** goes on to the next steps; a bar along the
-   top keeps showing the build.
+1. **Ares.** **Download Ares** installs the newest official release made
+   for this machine, as Settings → Ares does, with a progress bar: the
+   download, unpacking, storing. **Carry on while it downloads** goes on to
+   the next steps; a bar along the top keeps showing the download.
 2. **Models.** The model folders, one per line, with **Browse…** (a
    read-only folder picker; it is off when Settings turns folder browsing
    off) and **Remove**. **Scan the folders** saves them as Settings → Model
@@ -43,7 +57,8 @@ covers the whole first run in four steps, shown along the top:
    - **Power user**: up to 1M context, 4 requests at a time: as much as
      fits, tuned for the longest context.
 
-   A model trained for less gets its own length. Below them are the
+   A model trained for less gets its own length. Below them (in Basic and
+   Advanced; Auto shows only the **Name**) are the
    settings the preset filled in, which you can change: **Name**, **Model
    ID** (the name clients use), **Context length**, **Parallel requests**,
    **Context precision** (q8 unless you choose), **Default reply limit**,
@@ -58,7 +73,7 @@ covers the whole first run in four steps, shown along the top:
    a larger dense model), makes the best result
    the configuration `<id>` (a favorite) and applies it. **Set up without
    tuning** saves `<id>` as a favorite and applies it at once. If Ares is
-   still building, both wait for it. When nothing loads, or Ares does not
+   still downloading, both wait for it. When nothing loads, or Ares does not
    start, the wizard says why and offers to change the settings, try again
    or set up without tuning. At the end it shows the API address, the model
    ID and a `curl` line to try.
@@ -68,23 +83,32 @@ window picks it up again. **Skip setup** goes to the dashboard and the
 wizard does not open by itself again in that browser; the steps below do
 the same by hand.
 
-1. **Setup → Build Ares** (or Settings → Ares updates). Easy-Ares fetches
-   Ares and builds it with this machine's tools; the first build becomes the
-   one Ares runs. Easy-Ares runs only the Ares it builds itself, never one
+1. **Setup → Install Ares** (or Settings → Ares). Easy-Ares downloads the
+   official release for this machine; the first one becomes the one Ares
+   runs. Easy-Ares runs only the Ares it installed itself, never one
    installed elsewhere on the machine.
 2. **Settings → Model discovery.** List the folders that hold your GGUF files.
-3. **Settings → Memory limits.** Optional. Set a **VRAM limit** if you want to
-   keep some GPU memory for other programs, such as your desktop. Every
-   configuration's memory estimate uses this limit.
-4. Press **Save settings**.
-5. **Configurations → New configuration.** It starts from the model selected
-   in the **Model** list. Pick a [starting point](#starting-points), and check
-   that the [memory fit](#memory-fit) says **Fits**.
-6. Press **Apply & restart**. Easy-Ares writes the Ares preset, restarts Ares
-   and waits until it is healthy. If Ares does not start, the previous preset
-   is restored and the error is shown.
-7. Leave **Favorite** on to offer the configuration to clients: favorites are
-   the models in `GET /v1/models`.
+3. **Configurations → New configuration.** The same wizard, without the
+   Ares step: choose the model, how you will use it, and tune and start it.
+
+### The configuration wizard
+
+**New configuration** (every mode) and **Change settings** (on a card in
+Auto) open the wizard at `/configs/new` and `/configs/<id>/setup`:
+
+- **Model**: the model folders and the models Ares runs.
+- **Set up**: the three presets; in Basic and Advanced also the settings
+  under them, in Auto only the name.
+- **Tune and start**: **Auto-tune and set up** or **Set up without
+  tuning**, as above. In Advanced, **Open in the editor** saves the
+  configuration as a draft (not applied, not a favorite) and opens it in the
+  editor with every setting.
+- **Change settings** keeps the model, the ID and every other option of the
+  configuration. **Save and apply** saves your settings and restarts Ares
+  with them; **Auto-tune** saves them, tunes, and when a result beats them
+  offers **Use these settings** or **Keep mine** before starting Ares.
+- **Cancel** goes back to Configurations. A tuning run or an apply carries
+  on if you leave; the wizard shows it again when you come back.
 
 ## Overview
 
@@ -165,13 +189,16 @@ its **Apply & restart** applies them.
   model file. **All models** shows every configuration. Model files whose
   architecture Ares does not run (for example `inkling2`) are listed last,
   grey and struck through, and cannot be picked.
-- **New configuration** (beside the title) starts a configuration for the
-  selected model, or the first model found when **All models** is selected;
-  change **Model file** to use another. It is not saved until you press
-  **Save draft** or **Apply & restart**.
-- **Filter settings** (beside the title) shows only the settings whose name,
-  description or Ares flag matches, for example `penalty` or `--kv`. Matching
-  advanced settings are shown too.
+- **New configuration** (beside the title) opens the [configuration
+  wizard](#the-configuration-wizard); in Advanced its **Open in the editor**
+  brings the new configuration here as a draft.
+- **Filter settings** (beside the title, Advanced) shows only the settings
+  whose name, description or Ares flag matches, for example `penalty` or
+  `--kv`. Matching advanced settings are shown too.
+- In **Auto** this page is a card per configuration instead: its model,
+  context and parallel requests, whether it fits, and **Use now**,
+  **☆ Favorite**, **Change settings** (the wizard) and **Delete** (which
+  restarts Ares without an applied configuration).
 
 The header names the configuration and shows its state: **applied** (Ares
 runs this version), **not applied** (saved changes Ares does not have yet),
@@ -243,7 +270,7 @@ Ares build. **Read again** after changing hardware or Ares.
 
 For models whose makers publish recommended settings, **Templates** at the
 top of the **Sampling defaults** settings offers them as buttons; they are
-all the Everyday view shows of that group. The
+all Basic shows of that group. The
 Qwen3.8 27B and the Qwen3.8 Flash-Next have the same two, from their model
 cards:
 
@@ -273,24 +300,24 @@ trained for. **Custom** is selected when you set your own length.
 
 ### Settings
 
-**Everyday** shows only what most people change:
+**Basic** shows only what most people change:
 
-| Group | Everyday |
+| Group | Basic |
 |---|---|
 | Identity | **Model file**, **Display name**, **Favorite**, **Images**: Yes or No |
-| Context and parallel requests | **Context length**, **Parallel requests**, **Default reply limit** |
+| Context and parallel requests | **Context length**, **Parallel requests**, **Context precision** (q8 unless you choose another), **Default reply limit** |
 | Speculative decoding and batching | **Speculative decoding**: Auto, Yes or No |
 | Thinking | **Thinking** (beside speculative decoding) |
 | Sampling defaults | the model's [sampling templates](#sampling-templates) |
 
-**Everyday + advanced** shows every setting, among them the config id,
+**Advanced** shows every setting, among them the config id,
 aliases, load on startup, unload when idle, the exclusive VRAM limit, the
-Ares build, **Context precision** (q8 unless you choose another), the RAM
+Ares build, the RAM
 budget, the whole prompt cache (its Auto, Yes or No switch, folder and
 size), the drafter files, the batch sizes, the image projector file
 and its settings, GPU placement, the request queue, the chat template and
-the other sampling settings. **Compatibility** and a setting the installed
-Ares does not take show in Everyday too, when there is something to fix.
+the other sampling settings. A setting the installed
+Ares does not take shows in Basic too, when there is something to fix.
 Empty fields use the Ares default, which the field shows in grey.
 
 The switches stand for a few advanced settings each, and set them:
@@ -344,11 +371,11 @@ The switches stand for a few advanced settings each, and set them:
   tick **Never** to keep the model loaded. The Logs page says when a model
   was unloaded for being idle.
 
-With **Everyday + advanced**, the bottom of the page also has **Shared
+In Advanced, the bottom of the page also has **Shared
 server settings**, the server-wide values that every configuration uses
 (change them in Settings), **What Ares receives**, a preview of the preset
 section and command line for the saved version, **History**, **Test loads
-and auto-tune**, **Trash** and **Earlier applies**. Everyday hides them.
+and auto-tune**, **Trash** and **Earlier applies**. Basic hides them.
 
 ### Memory fit
 
@@ -513,7 +540,8 @@ Ares reads its configurations only when it starts. **Save draft** keeps your
 changes without touching Ares. **Apply & restart** saves them, stops Ares,
 installs the new preset, starts Ares and waits for it to be healthy; if it does
 not start, the previous preset is restored and the log tail is shown. Ares is
-unavailable for the few seconds this takes.
+unavailable for the few seconds this takes. In Basic there are no drafts:
+**Save & apply** does both at once.
 
 Every apply checks the files of every configuration, so one configuration
 whose model is gone stops all of them; the error names it.
@@ -549,19 +577,20 @@ Settings holds what every configuration shares, and how Easy-Ares itself
 runs. Point at **?** beside a field for details and when a change takes
 effect.
 
-| Section | Contains |
-|---|---|
-| **Running Ares** | The folder Ares runs in, extra arguments and environment |
-| **Ares updates** | Check the Ares repository for new commits, build the newest, and see the build's output; the channel, repository, branch and the tools the build uses |
-| **Ares builds** | The Ares builds kept to run and switch between |
-| **Memory limits** | The RAM and VRAM limits for Ares as a whole, and the GPU backend (CUDA or Vulkan; empty lets Ares choose, and Vulkan takes no VRAM limit) |
-| **Ares network** | The private address Easy-Ares uses for Ares, client timeout, CORS and host names |
-| **Logging** | Ares log level, format and file; prompts and replies are not logged unless you turn it on |
-| **Ares process** | Start with Easy-Ares, load the active model, timeouts and crash restarts |
-| **Easy-Ares address and access** | Public address, admin access, admin token, API key, folder browser |
-| **Model discovery** | Model folders, search depth, symbolic links, split models |
-| **Tuning** | The heat safeguard for test loads (on or off, and the highest GPU temperature), and what test loads measured |
-| **Appearance** | Theme, default theme, density, chart history, animations |
+| Section | Contains | Shown in |
+|---|---|---|
+| **Dashboard mode** | Auto, Basic or Advanced ([above](#dashboard-modes)); saved at once | every mode |
+| **Ares** | The Ares release that runs, **Check for updates**, **Install** / **Update**; in Advanced also every release and where they come from | every mode |
+| **Running Ares** | The folder Ares runs in, extra arguments and environment | Advanced |
+| **Ares builds** | The Ares builds kept to run and switch between | Advanced |
+| **Memory limits** | The RAM and VRAM limits for Ares as a whole; in Advanced also the GPU backend (CUDA or Vulkan; empty lets Ares choose, and Vulkan takes no VRAM limit) | Basic, Advanced |
+| **Ares network** | The private address Easy-Ares uses for Ares, client timeout, CORS and host names | Advanced |
+| **Logging** | Ares log level, format and file; prompts and replies are not logged unless you turn it on | Advanced |
+| **Ares process** | Start with Easy-Ares, load the active model; in Advanced also timeouts and crash restarts | Basic, Advanced |
+| **Easy-Ares address and access** | **Who can connect** (this computer or your network) and the API key; in Basic also admin access, the admin token and the folder browser; in Advanced also the public address | every mode |
+| **Model discovery** | Model folders with **Browse…**; in Advanced also search depth, symbolic links, split models | every mode |
+| **Tuning** | The heat safeguard for test loads (on or off, and the highest GPU temperature), and what test loads measured | Advanced |
+| **Appearance** | Theme; in Advanced also default theme, density, chart history, animations | every mode |
 
 ![Settings → Tuning](assets/settings-tuning.jpg)
 
@@ -576,19 +605,18 @@ VRAM to spare can fail on another day (on the RTX 4080 the room for the
 27B moved by about 1,000 tokens as the desktop took 200 MiB more). That is
 why recommendations keep 512 MiB to spare.
 
-### Ares updates
+### Ares
 
-**Check for updates** fetches the branch (the first time it clones Ares)
-and lists the commits after the last one built here. **Build** builds the
-newest and keeps the program under **Ares builds**; the output shows while it
-builds, and **Cancel** stops it. Ares keeps running meanwhile, and a new build
-waits until you switch to it, except the very first. **Channel, source and
-tools** holds the channel (**Experimental** builds a branch; **Releases** is
-offered once Ares publishes releases), the repository, the branch (a menu
-of the branches the repository has now; when they cannot be listed, a text
-field and the reason) and extra
-`cargo build` arguments, and whether `git`, `cargo`, `nvcc` and `glslc` were
-found. See [updates.md](updates.md) and [desktop.md](desktop.md).
+Easy-Ares installs Ares from its official releases on GitHub, only when you
+ask ([updates.md](updates.md)). The card says which release Ares runs.
+**Check for updates** lists the releases; **Install Ares** (nothing
+installed yet) or **Update to …** downloads the file made for this machine,
+checks its SHA-256 and keeps the program under **Ares builds**, with a
+progress bar and **Stop**. The first release installed becomes the one Ares
+runs; after **Update**, the dashboard asks before restarting Ares on the
+new one, and **Switch to …** stays on the card until you do. In Advanced,
+**Releases and where they come from** holds the repository, whether to
+offer pre-releases, and every release with **Install**.
 
 ### Ares builds
 
@@ -642,7 +670,7 @@ longer holds, for example after the desktop started taking more VRAM.
 
 ## Tests
 
-**Tests** measures configurations and keeps the results to compare later
+**Tests** (Advanced only) measures configurations and keeps the results to compare later
 (the full description is in [tests.md](tests.md)).
 
 - **New test run:** choose **Standard test** (the same fixed plan every

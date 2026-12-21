@@ -67,6 +67,7 @@ pub fn router() -> Router<AppState> {
         .route("/operations/{id}", get(get_operation))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/settings/rotate-token", post(rotate_token))
+        .route("/settings/mode", put(put_mode))
         .route("/options", get(get_options))
         .route("/options/check", get(check_options))
         .route("/models/scan", get(scan_models))
@@ -77,12 +78,11 @@ pub fn router() -> Router<AppState> {
         .route("/ares/stop", post(stop_ares))
         .route("/ares/restart", post(restart_ares))
         .route("/ares/builds", get(list_builds))
-        .route("/ares/source", get(get_source))
-        .route("/ares/source/settings", put(put_source_settings))
-        .route("/ares/source/branches", get(source_branches))
-        .route("/ares/source/check", post(check_source))
-        .route("/ares/source/build", post(build_source))
-        .route("/ares/source/cancel", post(cancel_source))
+        .route("/ares/releases", get(get_releases))
+        .route("/ares/releases/settings", put(put_release_settings))
+        .route("/ares/releases/check", post(check_releases))
+        .route("/ares/releases/download", post(download_release))
+        .route("/ares/releases/cancel", post(cancel_release))
         .route("/tuning/jobs", get(list_tuning_jobs).post(start_tuning_job))
         .route("/tuning/jobs/{id}", get(get_tuning_job))
         .route("/tuning/jobs/{id}/cancel", post(cancel_tuning_job))
@@ -223,6 +223,7 @@ pub async fn bootstrap(State(state): State<AppState>) -> Response {
         "has_configs": !data.configs.is_empty(),
         "has_applied": data.applied.is_some(),
         "listen": data.server.listen,
+        "mode": data.ui.mode,
     }))
     .into_response()
 }
@@ -1335,6 +1336,9 @@ async fn put_settings(
             "default_theme must be system, light or dark",
         );
     }
+    if !crate::store::UI_MODES.contains(&payload.ui.mode.as_str()) {
+        return json_error(StatusCode::BAD_REQUEST, MODE_ERROR);
+    }
     if !matches!(payload.ui.density.as_str(), "comfortable" | "compact") {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -1448,11 +1452,11 @@ async fn put_settings(
     match state.store.update(|data| {
         data.server = server.clone();
         data.ui = payload.ui.clone();
-        // The source settings have their own route: they stay as the store
+        // The release settings have their own route: they stay as the store
         // has them now, which a save there may have changed since `old`.
-        let source = data.ares.source.clone();
+        let releases = data.ares.releases.clone();
         data.ares = payload.ares.clone();
-        data.ares.source = source;
+        data.ares.releases = releases;
         data.models = payload.models.clone();
         if let Some(tuning) = &payload.tuning {
             data.tuning = tuning.clone();
@@ -1466,6 +1470,30 @@ async fn put_settings(
             "admin_token": (new_admin_token != old.server.admin_token).then_some(new_admin_token),
         }))
         .into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
+const MODE_ERROR: &str = "ui.mode must be auto, basic or advanced";
+
+#[derive(Debug, Deserialize)]
+struct ModePayload {
+    mode: String,
+}
+
+/// The dashboard mode alone, so switching it does not save the rest of the
+/// Settings form. It only changes what the dashboard shows: Ares is not
+/// restarted.
+async fn put_mode(State(state): State<AppState>, Json(payload): Json<ModePayload>) -> Response {
+    let mode = payload.mode.trim().to_owned();
+    if !crate::store::UI_MODES.contains(&mode.as_str()) {
+        return json_error(StatusCode::BAD_REQUEST, MODE_ERROR);
+    }
+    match state.store.update(|data| {
+        data.ui.mode = mode.clone();
+        Ok(())
+    }) {
+        Ok(()) => Json(json!({ "mode": mode })).into_response(),
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
 }
@@ -2405,10 +2433,9 @@ struct RecommendRequest {
     kv: Option<String>,
 }
 
-/// Ares' draft-vocabulary files, beside its source tree:
-/// `<ares>/target/release/ares` → `<ares>/docs/user/draft-vocab`. Looked for
-/// beside the program the active build was copied from, and in the checkout
-/// Easy-Ares builds Ares in.
+/// Ares' draft-vocabulary files, in the release (or source tree) the active
+/// build came from: `<release>/bin/ares` → `<release>/docs/user/draft-vocab`.
+/// The unpacked release stays in `<data>/releases/<tag>/` for this.
 fn draft_vocab_dir(state: &AppState) -> Option<std::path::PathBuf> {
     let beside_program = |path: std::path::PathBuf| {
         let path = path.canonicalize().unwrap_or(path);
@@ -2421,9 +2448,6 @@ fn draft_vocab_dir(state: &AppState) -> Option<std::path::PathBuf> {
         .builds
         .active()
         .and_then(|build| beside_program(std::path::PathBuf::from(build.source_path)))
-        .or_else(|| {
-            Some(state.source.checkout().join("docs/user/draft-vocab")).filter(|dir| dir.is_dir())
-        })
 }
 
 /// Safe runtime settings for a model on this machine, with reasons. It only
@@ -3462,133 +3486,112 @@ async fn judge_challenge(
 }
 
 // ---------------------------------------------------------------------------
-// Ares from its source (src/source.rs)
+// Ares from its releases (src/releases.rs)
 
-async fn get_source(State(state): State<AppState>) -> Response {
+async fn get_releases(State(state): State<AppState>) -> Response {
     let data = state.store.snapshot();
-    let checked = state.source.checked();
-    // A check of another repository or branch says nothing about this one.
-    let current = checked.repository == data.ares.source.repository
-        && checked.branch == data.ares.source.branch;
-    let built_stored = checked
-        .built_build
-        .as_deref()
-        .is_some_and(|id| state.builds.get(id).is_some());
+    let saved = state.releases.saved();
+    // A check of another repository says nothing about this one.
+    let current = saved.repository == data.ares.releases.repository;
+    let running = state
+        .builds
+        .active()
+        .and_then(|b| saved.installed.iter().find(|i| i.build_id == b.id).cloned());
+    let newer = if current { saved.newer() } else { Vec::new() };
     Json(json!({
-        "settings": data.ares.source,
-        "checkout": state.source.checkout(),
-        "cloned": state.source.checkout().join(".git").is_dir(),
-        "checked": checked,
-        "checked_current": current,
-        "built_stored": built_stored,
-        "update_available": current
-            && checked.latest.as_ref().map(|c| &c.hash) != checked.built.as_ref().map(|c| &c.hash),
-        "job": state.source.job(),
-        "tools": state.source.tools().await,
+        "settings": {
+            "repository": data.ares.releases.repository,
+            "prereleases": data.ares.releases.prereleases,
+        },
+        "checked_at": current.then_some(saved.checked_at).flatten(),
+        "releases": if current { saved.releases.clone() } else { Vec::new() },
+        "installed": saved.installed,
+        "running": running,
+        "newer": newer,
+        "update_available": !newer.is_empty() && !saved.installed.is_empty(),
+        "job": state.releases.job(),
         "builds_stored": !state.builds.list().is_empty(),
     }))
     .into_response()
 }
 
-async fn put_source_settings(
+#[derive(Deserialize)]
+struct ReleaseSettingsInput {
+    repository: String,
+    #[serde(default)]
+    prereleases: bool,
+}
+
+/// The repository and pre-releases. The API address stays as the settings
+/// file has it.
+async fn put_release_settings(
     State(state): State<AppState>,
-    Json(mut settings): Json<crate::store::AresSourceSettings>,
+    Json(input): Json<ReleaseSettingsInput>,
 ) -> Response {
-    settings.channel = match settings.channel.trim() {
-        "" => crate::store::CHANNEL_EXPERIMENTAL.to_owned(),
-        channel => channel.to_owned(),
-    };
-    settings.repository = settings.repository.trim().to_owned();
-    settings.branch = settings.branch.trim().to_owned();
-    settings.cargo_args.retain(|a| !a.trim().is_empty());
-    if let Err(error) = crate::source::validate_channel(&settings.channel)
-        .and_then(|()| crate::source::validate_repository(&settings.repository))
-        .and_then(|()| crate::source::validate_ref(&settings.branch))
-    {
+    let mut settings = state.store.snapshot().ares.releases;
+    settings.repository = input.repository.trim().to_owned();
+    settings.prereleases = input.prereleases;
+    if let Err(error) = crate::releases::validate_settings(&settings) {
         return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));
     }
-    if state.source.running() {
+    if state.releases.running() {
         return json_error(
             StatusCode::CONFLICT,
-            "an Ares check or build is running; wait for it or cancel it first",
+            "an Ares release check or download is running; wait for it or cancel it first",
         );
     }
     match state.store.update(|data| {
-        data.ares.source = settings.clone();
+        data.ares.releases = settings.clone();
         Ok(())
     }) {
-        Ok(()) => Json(json!({ "success": true, "settings": settings })).into_response(),
+        Ok(()) => Json(json!({ "success": true })).into_response(),
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
     }
 }
 
-#[derive(Deserialize, Default)]
-struct BranchesQuery {
-    /// The repository to list; the saved one when left out.
-    #[serde(default)]
-    repository: Option<String>,
-}
-
-/// The branches of the repository, for the Branch menu of Ares updates.
-async fn source_branches(
-    State(state): State<AppState>,
-    Query(query): Query<BranchesQuery>,
-) -> Response {
-    let saved = state.store.snapshot().ares.source.repository;
-    let repository = query
-        .repository
-        .map(|r| r.trim().to_owned())
-        .filter(|r| !r.is_empty())
-        .unwrap_or(saved);
-    match state.source.branches(&repository).await {
-        Ok(branches) => {
-            Json(json!({ "repository": repository, "branches": branches })).into_response()
-        }
-        Err(error) => json_error(StatusCode::BAD_GATEWAY, &format!("{error:#}")),
-    }
-}
-
-async fn check_source(State(state): State<AppState>) -> Response {
-    let source = state.store.snapshot().ares.source;
-    match state
-        .source
-        .start_check(source.repository.clone(), source.branch.clone())
-    {
+async fn check_releases(State(state): State<AppState>) -> Response {
+    let settings = state.store.snapshot().ares.releases;
+    match state.releases.start_check(settings) {
         Ok(id) => Json(json!({ "job_id": id })).into_response(),
         Err(error) => json_error(StatusCode::CONFLICT, &format!("{error:#}")),
     }
 }
 
 #[derive(Deserialize, Default)]
-struct BuildSource {
-    /// A commit of the branch; the newest when left out.
+struct DownloadRelease {
+    /// A release tag; the newest when left out.
     #[serde(default)]
-    commit: Option<String>,
+    tag: Option<String>,
 }
 
-async fn build_source(State(state): State<AppState>, body: Option<Json<BuildSource>>) -> Response {
-    let commit = body
-        .and_then(|Json(b)| b.commit)
-        .map(|c| c.trim().to_owned())
-        .filter(|c| !c.is_empty());
+async fn download_release(
+    State(state): State<AppState>,
+    body: Option<Json<DownloadRelease>>,
+) -> Response {
+    let tag = body
+        .and_then(|Json(b)| b.tag)
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
     // A bad request, not a conflict: 409 means a job is running.
-    if let Some(Err(error)) = commit.as_deref().map(crate::source::validate_commit) {
+    if let Some(Err(error)) = tag.as_deref().map(crate::releases::validate_tag) {
         return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));
     }
-    match state.source.start_build(state.clone(), commit) {
+    match state.releases.start_download(state.clone(), tag) {
         Ok(id) => Json(json!({ "job_id": id })).into_response(),
         Err(error) => json_error(StatusCode::CONFLICT, &format!("{error:#}")),
     }
 }
 
-async fn cancel_source(State(state): State<AppState>) -> Response {
-    if state.source.cancel() {
+async fn cancel_release(State(state): State<AppState>) -> Response {
+    if state.releases.cancel() {
         Json(json!({ "success": true })).into_response()
     } else {
-        json_error(StatusCode::CONFLICT, "no Ares check or build is running")
+        json_error(
+            StatusCode::CONFLICT,
+            "no Ares release check or download is running",
+        )
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

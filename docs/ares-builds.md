@@ -66,7 +66,7 @@ Confirmed by the owner (2026-11-29):
 | Question | Decision |
 |---|---|
 | When is a build "proven"? | When a config has loaded on it and Ares has not crashed while using it: proven after 5 minutes with a model loaded, or at a requested stop or restart after a load. A model being swapped out or unloaded, or the user stopping Ares, is not a crash. A later crash is counted and shown on the build. |
-| Is a new build adopted automatically? | No. Easy-Ares reports it; the user switches. (A new build is one Easy-Ares made from Settings → Ares updates: [updates.md](updates.md).) |
+| Is a new build adopted automatically? | No. Easy-Ares reports it; the user switches. (A new build is a release Easy-Ares installed from Settings → Ares: [updates.md](updates.md).) |
 | Fallback if the new build fails to start | **None.** The user may be trying settings out, so nothing is reset behind their back: the build stays selected, the error and log tail are shown, and the previous build is one click away. Before stopping Ares, a switch still refuses a build that lacks an option the applied configs or server settings use. |
 | Which builds are kept | The newest 5, the active build, and every build that is a saved config's last known good build. Settings → Ares builds lists them, and each can be disabled (kept, but not offered for switching), enabled again, or deleted. |
 | Per-config build pinning | Done (2026-11-30): a configuration runs on a kept build of its own; a new one stays on the build it was made on unless set to follow Settings |
@@ -716,10 +716,10 @@ Ares `c8eaf75` already reports these, and Easy-Ares does not read them yet:
     Flash-Next on a machine made to look like 16 GB of RAM
     ([auto-tune-small-machines.md](research/auto-tune-small-machines.md)).
     Auto-tune treats both as "this context does not fit".
-18. **Releases** (prometheion/ares#314). Ares has no tags and no releases,
-    so Easy-Ares builds it from source ([desktop.md](desktop.md), "Next").
-    The ask: tagged releases with a Linux x86_64 CUDA build, and a version
-    in `ares --version` that names the tag.
+18. **Releases** (prometheion/ares#314). Easy-Ares installs Ares only from
+    its releases ([updates.md](updates.md)); the file picker is to be
+    checked against the first one. The ask: tagged releases with a Linux
+    x86_64 CUDA build, and a version in `ares --version` that names the tag.
 
 ## 16. Testing
 
@@ -792,7 +792,7 @@ section 3, which differ from the first proposal in sections 9 and 10:
 
 - Ares **always** runs from a copy in the store, not only after a build is
   proven. Since [updates.md](updates.md) there is no program path: every
-  stored build is one Easy-Ares built itself (`src/source.rs`), and the copy
+  stored build is one Easy-Ares installed itself (`src/releases.rs`), and the copy
   is checked against its hash before every start. A build is then marked proven by the rule in
   section 3; until then it shows "not proven yet".
 - A failed switch is **not rolled back**: the build stays selected, the error

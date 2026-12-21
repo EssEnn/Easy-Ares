@@ -589,24 +589,23 @@ entries returned. Of a folder with more than 100,000 entries, only the first
 | `POST` | `/ares/stop` | graceful stop |
 | `POST` | `/ares/restart` | stop + start with current settings/preset |
 
-### Ares updates
+### Ares releases
 
-Easy-Ares runs only the Ares it makes itself: it keeps a checkout of the Ares
-repository and builds it on request; see [updates.md](updates.md) and
-[desktop.md](desktop.md). One check or build runs at a time (409
-otherwise).
+Easy-Ares runs only the Ares it installed itself, from the official
+releases on GitHub; see [simple-mode.md](simple-mode.md) §7 and
+[updates.md](updates.md). One check or download runs at a time (409
+otherwise). Nothing is checked or downloaded unless asked.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/ares/source` | `settings` (`channel`, `repository`, `branch`, `cargo_args`, `env`), `checkout`, `cloned`, `checked` (`at`, `repository`, `branch`, `latest`, `new_commits`, `built`, `built_build`, `built_at`, `built_units`: the crates the last build compiled; commits are `id`, `hash`, `at`, `subject`), `checked_current` (the check was of these settings), `update_available`, `built_stored`, `builds_stored`, `job` (`id`, `kind` `check`/`build`, `status` running/done/failed/cancelled, `step`, `started_at`, `ended_at`, `error`, `commit`, `build_id`, `activated`, `progress`: null until the job fetches, then `phase` `fetch` (`done` is the per cent downloaded, `total` 100), `build` (`done` crates compiled or up to date, `total` the crates expected: the last build's `built_units`, else the packages in `Cargo.lock`; an estimate, so `done` may pass it) or `store`, `log`: the last 400 lines), `tools` (`name`, `path`, `version`, `hint`, `required`) |
-| `GET` | `/ares/source/branches?repository=` | `repository`, `branches`: the branch names the repository has now (`git ls-remote --heads`, sorted, kept for a minute); the saved repository when `repository` is left out; 502 with git's message when it cannot be listed |
-| `PUT` | `/ares/source/settings` | `{"channel", "repository", "branch", "cargo_args", "env"}`; 400 for a repository or branch name that is not one, and for a channel other than `experimental` (`releases` is refused until Ares publishes releases), 409 while a job runs. `PUT /settings` keeps these |
-| `POST` | `/ares/source/check` | clones or fetches the branch and lists the commits after the last build; returns `job_id` |
-| `POST` | `/ares/source/build` | body (optional) `{"commit"}`, a commit hash (4 to 64 hex digits; 400 otherwise), the newest commit of the branch when left out: fetches, checks it out, builds and stores it; it becomes the active one when there is no build to run yet. Afterwards `checked` is current for the settings built. Returns `job_id`, or 409 while a job runs; SSE `builds` follows a finished build |
-| `POST` | `/ares/source/cancel` | stops the running job; 409 when none runs |
+| `GET` | `/ares/releases` | `settings` (`repository`, `prereleases`), `checked_at`, `releases` (newest first: `tag`, `name`, `published_at`, `prerelease`, `url`, `assets`: `name`, `url`, `size`, `digest`), `installed` (`tag`, `build_id`, `published_at`, `at`), `running` (the installed release Ares runs, or null), `newer` (tags newer than any installed; all when none is), `update_available` (a newer release and one installed already), `builds_stored`, `job` (`id`, `kind` `check`/`download`, `status` running/done/failed/cancelled, `step`, `started_at`, `ended_at`, `error`, `release`, `asset`, `build_id`, `activated`, `progress`: `phase` `download` (`done` and `total` bytes), `unpack` or `store`, `log`) |
+| `PUT` | `/ares/releases/settings` | `{"repository", "prereleases"}`; 400 for a repository that is not `owner/name`, 409 while a job runs. The API address (`api_url`) is only set in the settings file; `PUT /settings` keeps all of these |
+| `POST` | `/ares/releases/check` | lists the releases; returns `job_id` |
+| `POST` | `/ares/releases/download` | body (optional) `{"tag"}`, the newest release when left out: picks the asset for this machine (it names this OS and architecture, and the GPU backend when the release has several), checks its SHA-256 (GitHub's `digest`, else a `SHA256SUMS` file of the release), unpacks it into `<data>/releases/<tag>/` and stores its `ares` in the build store, labelled `release <tag>`. It becomes the active build only when none is. 400 for a tag that is not one; the job fails, storing nothing, for a wrong checksum or a release with no file for this machine. Returns `job_id`; SSE `builds` follows a stored release |
+| `POST` | `/ares/releases/cancel` | stops the running job; 409 when none runs |
 
-SSE `source` events (`kind`, `status`, `step`) mark each step; poll
-`GET /ares/source` for the output.
+SSE `releases` events (`kind`, `status`, `step`) mark each step; poll
+`GET /ares/releases` for the progress.
 
 ### Ares builds
 

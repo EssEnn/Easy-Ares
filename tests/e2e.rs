@@ -34,6 +34,12 @@ async fn raw_request(port: u16, method: &str, target: &str, body: &str) -> Strin
     String::from_utf8_lossy(&reply).into_owned()
 }
 
+/// A test HTTP client. reqwest has no TLS provider of its own here.
+fn http_client() -> reqwest::Client {
+    easy_ares::util::install_tls_provider();
+    reqwest::Client::new()
+}
+
 fn paths(home: &std::path::Path) -> Paths {
     Paths {
         home: home.to_path_buf(),
@@ -44,7 +50,7 @@ fn paths(home: &std::path::Path) -> Paths {
         logs_dir: home.join("logs"),
         lock_file: home.join("easy-ares.lock"),
         builds_dir: home.join("builds"),
-        source_dir: home.join("source"),
+        releases_dir: home.join("releases"),
     }
 }
 
@@ -117,7 +123,7 @@ async fn gateway_and_supervisor_work_against_the_fake_ares() {
         .unwrap();
     });
     let base = format!("http://127.0.0.1:{public_port}");
-    let client = reqwest::Client::new();
+    let client = http_client();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut healthy = false;
     while tokio::time::Instant::now() < deadline {
@@ -492,7 +498,7 @@ async fn a_key_ares_refuses_fails_the_start_and_leaves_a_running_ares_alone() {
     // Other settings still save with the key field left blank, and a new
     // key with a space is refused.
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let settings: serde_json::Value = client
         .get(format!("{base}/_easy/api/v1/settings"))
         .send()
@@ -636,7 +642,7 @@ async fn a_preset_the_build_refuses_is_refused_before_ares_is_stopped() {
     let checks = store_build(&store, &fake_variant(&home, "checks"));
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
 
     // The build's options come from --help-json, and it checks presets.
     let build = easy_ares::capabilities::probe(
@@ -822,7 +828,7 @@ async fn a_build_without_an_option_refuses_it_before_ares_is_stopped() {
     store_build(&store, &binary);
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let model = home.join("model.gguf").to_string_lossy().into_owned();
 
     // The dashboard's catalog marks --kv as not in this build.
@@ -914,7 +920,7 @@ async fn recommendations_read_only_and_are_kept_as_metadata() {
     let (store, home) = fake_store(true);
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let model = home.join("model.gguf").to_string_lossy().into_owned();
     let mcp = easy_ares::mcp::McpServer::new(easy_ares::mcp::Target {
         base: base.clone(),
@@ -1019,7 +1025,7 @@ async fn saves_deletes_and_applies_can_be_undone() {
     let (store, home) = fake_store(true);
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let api = |path: &str| format!("{base}/_easy/api/v1{path}");
     let model = home.join("model.gguf").to_string_lossy().into_owned();
     let send = |request: reqwest::RequestBuilder| request.header("X-Easy-Ares-Request", "1");
@@ -1320,11 +1326,11 @@ async fn mcp_tools_drive_the_admin_api() {
     let (error, message) = mcp_tool(
         &mcp,
         "update_settings",
-        serde_json::json!({ "ares": { "source": { "repository": "/tmp/elsewhere" } } }),
+        serde_json::json!({ "ares": { "releases": { "repository": "someone/else" } } }),
     )
     .await;
     assert!(
-        error && message.to_string().contains("/ares/source"),
+        error && message.to_string().contains("/ares/releases"),
         "{message}"
     );
     let (error, changed) = mcp_tool(
@@ -1336,8 +1342,8 @@ async fn mcp_tools_drive_the_admin_api() {
     assert!(!error, "{changed}");
     assert_eq!(store.snapshot().ui.density, "compact");
     assert_eq!(
-        store.snapshot().ares.source.repository,
-        easy_ares::store::AresSourceSettings::default().repository,
+        store.snapshot().ares.releases.repository,
+        easy_ares::store::ARES_REPOSITORY,
         "a refused change leaked through"
     );
 
@@ -1485,7 +1491,7 @@ async fn ares_runs_a_stored_build_and_switches_without_rollback() {
         .unwrap();
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let builds = || async {
         client
             .get(format!("{base}/_easy/api/v1/ares/builds"))
@@ -1647,7 +1653,7 @@ async fn a_configuration_runs_on_its_own_build() {
     store_build(&store, &fake_variant(&home, "first"));
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let exe = |state: &AppState| {
         let pid = state.supervisor.state().pid.expect("Ares runs");
         std::fs::read_link(format!("/proc/{pid}/exe")).unwrap()
@@ -1796,7 +1802,7 @@ async fn tuning_probes_candidates_and_puts_ares_back() {
     let (store, home) = applied_store();
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     state.supervisor.start().await.expect("start fake Ares");
     let before = state.supervisor.state().pid;
     let post = |path: &str, body: serde_json::Value| {
@@ -2044,7 +2050,7 @@ async fn undoing_an_apply_goes_back_to_the_build_that_ran_it() {
     store_build(&store, &fake_variant(&home, "one"));
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let mcp = easy_ares::mcp::McpServer::new(easy_ares::mcp::Target {
         base: base.clone(),
         token: None,
@@ -2106,7 +2112,7 @@ async fn a_search_ranks_and_a_result_becomes_a_new_configuration() {
         .unwrap();
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     state.supervisor.start().await.expect("start fake Ares");
     let post = |path: String, body: serde_json::Value| {
         client
@@ -2299,7 +2305,7 @@ async fn a_moved_model_is_found_again_and_the_apply_names_the_configuration() {
         .unwrap();
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let api = |path: &str| format!("{base}/_easy/api/v1{path}");
 
     let failed = apply_all(&client, &base).await;
@@ -2409,7 +2415,7 @@ async fn a_build_lacking_an_option_is_flagged_and_offers_a_migration_or_keep() {
         .unwrap();
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let api = |path: &str| format!("{base}/_easy/api/v1{path}");
     let get = |path: String| {
         let client = client.clone();
@@ -2560,7 +2566,7 @@ async fn a_request_refused_for_want_of_room_is_tried_again() {
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
     let started = std::time::Instant::now();
-    let response = reqwest::Client::new()
+    let response = http_client()
         .post(format!("{base}/v1/chat/completions"))
         .json(&serde_json::json!({ "model": "test-model", "messages": [] }))
         .send()
@@ -2589,7 +2595,7 @@ async fn an_update_without_an_idle_time_keeps_the_saved_one() {
         .unwrap();
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let model = home.join("model.gguf").to_string_lossy().into_owned();
     let saved = client
         .put(format!("{base}/_easy/api/v1/configs/test-model"))
@@ -2670,7 +2676,7 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
         .unwrap();
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     state.supervisor.start().await.expect("start fake Ares");
     let post = |path: &str, body: serde_json::Value| {
         client
@@ -2997,61 +3003,134 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// A git repository holding a tiny crate whose `ares` binary hands its
-/// arguments to the fake Ares, so a build of it is a working Ares build.
-fn ares_source_repo(home: &std::path::Path) -> std::path::PathBuf {
-    let repo = home.join("upstream-ares");
-    std::fs::create_dir_all(repo.join("src")).unwrap();
-    std::fs::write(
-        repo.join("Cargo.toml"),
-        "[package]\nname = \"ares\"\nversion = \"0.0.1\"\nedition = \"2021\"\n\n[[bin]]\nname = \"ares\"\npath = \"src/main.rs\"\n\n[workspace]\n",
-    )
-    .unwrap();
-    write_source_main(&repo, 1);
-    git(&repo, &["init", "--quiet", "--initial-branch=main"]);
-    let lock = std::process::Command::new(env!("CARGO"))
-        .args(["generate-lockfile", "--offline"])
-        .current_dir(&repo)
-        .status()
-        .unwrap();
-    assert!(lock.success());
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "--quiet", "-m", "first"]);
-    repo
+/// A stand-in for GitHub's release API: a release list, the files it names,
+/// and a file that never finishes downloading.
+#[derive(Clone, Default)]
+struct FakeGithub {
+    releases: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    files: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
 }
 
-fn write_source_main(repo: &std::path::Path, round: u32) {
-    std::fs::write(
-        repo.join("src/main.rs"),
-        format!(
-            "fn main() {{\n    std::hint::black_box(\"round {round}\");\n    let status = std::process::Command::new({:?})\n        .args(std::env::args_os().skip(1))\n        .status()\n        .expect(\"fake ares\");\n    std::process::exit(status.code().unwrap_or(1));\n}}\n",
-            env!("CARGO_BIN_EXE_fake-ares")
+impl FakeGithub {
+    async fn serve(&self) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::extract::{Path as UrlPath, State as Shared};
+        use axum::response::IntoResponse;
+        async fn list(Shared(hub): Shared<FakeGithub>) -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::Value::Array(
+                hub.releases.lock().unwrap().clone(),
+            ))
+        }
+        async fn file(
+            Shared(hub): Shared<FakeGithub>,
+            UrlPath(name): UrlPath<String>,
+        ) -> axum::response::Response {
+            match hub.files.lock().unwrap().get(&name) {
+                Some(bytes) => bytes.clone().into_response(),
+                None => axum::http::StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        // Headers, one chunk, and then nothing: a download under way.
+        async fn slow() -> axum::response::Response {
+            let stream = futures_util::stream::unfold(0u8, |n| async move {
+                if n > 0 {
+                    std::future::pending::<()>().await;
+                }
+                Some((
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"partial")),
+                    n + 1,
+                ))
+            });
+            axum::body::Body::from_stream(stream).into_response()
+        }
+        let app = axum::Router::new()
+            .route("/repos/prometheion/ares/releases", axum::routing::get(list))
+            .route("/files/slow", axum::routing::get(slow))
+            .route("/files/{name}", axum::routing::get(file))
+            .with_state(self.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base, server)
+    }
+
+    /// A release whose one asset is `bytes`, listed with `digest` (its own
+    /// SHA-256 when None).
+    fn release(
+        &self,
+        base: &str,
+        tag: &str,
+        published: &str,
+        asset: &str,
+        bytes: Vec<u8>,
+        digest: Option<String>,
+    ) {
+        use sha2::Digest;
+        let sum: String = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let name = format!("{tag}-{asset}");
+        self.files
+            .lock()
+            .unwrap()
+            .insert(name.clone(), bytes.clone());
+        self.releases.lock().unwrap().push(serde_json::json!({
+            "tag_name": tag,
+            "name": format!("Ares {tag}"),
+            "published_at": published,
+            "prerelease": false,
+            "draft": false,
+            "assets": [{
+                "name": name,
+                "browser_download_url": format!("{base}/files/{name}"),
+                "size": bytes.len(),
+                "digest": format!("sha256:{}", digest.unwrap_or(sum)),
+            }],
+        }));
+    }
+}
+
+/// A release archive: `ares-<tag>/bin/ares`, a script that hands its
+/// arguments to the fake Ares (the tag makes each a build of its own), and a
+/// draft vocabulary beside it.
+fn release_archive(tag: &str) -> Vec<u8> {
+    let script = format!(
+        "#!/bin/sh\n# Ares {tag}\nexec {:?} \"$@\"\n",
+        env!("CARGO_BIN_EXE_fake-ares")
+    );
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut archive = tar::Builder::new(gz);
+    for (path, body, mode) in [
+        (format!("ares-{tag}/bin/ares"), script.as_str(), 0o755),
+        (
+            format!("ares-{tag}/docs/user/draft-vocab/qwen.txt"),
+            "hello\n",
+            0o644,
         ),
-    )
-    .unwrap();
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(mode);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, path, body.as_bytes())
+            .unwrap();
+    }
+    archive.into_inner().unwrap().finish().unwrap()
 }
 
-fn git(repo: &std::path::Path, args: &[&str]) {
-    let status = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.name=Easy-Ares test",
-            "-c",
-            "user.email=test@invalid",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .current_dir(repo)
-        .status()
-        .unwrap();
-    assert!(status.success(), "git {args:?}");
-}
-
-async fn source_job(client: &reqwest::Client, base: &str, kind: &str) -> serde_json::Value {
+async fn release_job(
+    client: &reqwest::Client,
+    base: &str,
+    kind: &str,
+    body: serde_json::Value,
+) -> serde_json::Value {
     let started = client
-        .post(format!("{base}/_easy/api/v1/ares/source/{kind}"))
+        .post(format!("{base}/_easy/api/v1/ares/releases/{kind}"))
         .header("X-Easy-Ares-Request", "1")
+        .json(&body)
         .send()
         .await
         .unwrap();
@@ -3060,184 +3139,93 @@ async fn source_job(client: &reqwest::Client, base: &str, kind: &str) -> serde_j
         "{kind}: {}",
         started.text().await.unwrap()
     );
-    for _ in 0..3000 {
-        let source: serde_json::Value = client
-            .get(format!("{base}/_easy/api/v1/ares/source"))
+    for _ in 0..600 {
+        let releases: serde_json::Value = client
+            .get(format!("{base}/_easy/api/v1/ares/releases"))
             .send()
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
-        if source["job"]["status"] != "running" {
-            return source;
+        if releases["job"]["status"] != "running" {
+            return releases;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("the Ares {kind} did not finish");
-}
-
-/// Whether process `pid` is gone (or only waits to be reaped).
-fn process_gone(pid: &str) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => true,
-        Ok(stat) => stat
-            .rsplit(')')
-            .next()
-            .is_some_and(|rest| rest.trim_start().starts_with('Z')),
-    }
+    panic!("the Ares release {kind} did not finish");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_build_in_progress_stops_with_easy_ares() {
+async fn ares_is_downloaded_checked_and_stored_from_its_releases() {
+    // No build yet: the release downloaded here is the only Ares.
     let (store, home) = fake_store_without_build(false);
-    let repo = ares_source_repo(&home);
-    // A build script that says it runs, then waits far longer than the test.
-    let pid_file = home.join("build-script.pid");
-    std::fs::write(
-        repo.join("build.rs"),
-        format!(
-            "fn main() {{\n    std::fs::write({pid_file:?}, std::process::id().to_string()).unwrap();\n    std::thread::sleep(std::time::Duration::from_secs(600));\n}}\n"
-        ),
-    )
-    .unwrap();
-    git(&repo, &["add", "build.rs"]);
-    git(&repo, &["commit", "--quiet", "-m", "slow build"]);
+    let hub = FakeGithub::default();
+    let (hub_base, hub_server) = hub.serve().await;
     store
         .update(|data| {
-            data.ares.source.repository = repo.to_string_lossy().into_owned();
+            data.ares.releases.api_url = hub_base.clone();
             Ok(())
         })
         .unwrap();
     let state = AppState::new(store.clone());
-    state.source.start_build(state.clone(), None).unwrap();
-    let mut pid = None;
-    for _ in 0..1200 {
-        if let Ok(text) = std::fs::read_to_string(&pid_file)
-            && !text.is_empty()
-        {
-            pid = Some(text);
-            break;
-        }
-        assert!(state.source.running(), "{:#?}", state.source.job());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let pid = pid.expect("the build script did not start");
-
-    let stopping = std::time::Instant::now();
-    state.source.shutdown().await;
-    assert!(stopping.elapsed() < Duration::from_secs(15));
-    assert_eq!(state.source.job().unwrap().status, "cancelled");
-    // The whole build went, not only cargo.
-    for _ in 0..50 {
-        if process_gone(&pid) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(process_gone(&pid), "build script {pid} still runs");
-    assert!(state.builds.list().is_empty());
-    let _ = std::fs::remove_dir_all(home);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn ares_is_fetched_built_and_stored_from_its_source() {
-    // No build yet: the build made here is the only Ares.
-    let (store, home) = fake_store_without_build(false);
-    let repo = ares_source_repo(&home);
-    let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
+    let asset = format!("ares-linux-{}.tar.gz", std::env::consts::ARCH);
+    let asset = asset.as_str();
 
-    // Bad source settings are refused; a local repository is accepted.
+    // Bad settings are refused; the API address cannot be set from here.
     let refused = client
-        .put(format!("{base}/_easy/api/v1/ares/source/settings"))
+        .put(format!("{base}/_easy/api/v1/ares/releases/settings"))
         .header("X-Easy-Ares-Request", "1")
-        .json(&serde_json::json!({ "repository": "--upload-pack=touch x", "branch": "main" }))
+        .json(&serde_json::json!({ "repository": "--upload-pack=x" }))
         .send()
         .await
         .unwrap();
     assert_eq!(refused.status(), 400);
-    // Releases are a channel to come: refused until Ares publishes them.
-    let refused = client
-        .put(format!("{base}/_easy/api/v1/ares/source/settings"))
-        .header("X-Easy-Ares-Request", "1")
-        .json(&serde_json::json!({ "channel": "releases", "repository": repo, "branch": "main" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), 400);
-    assert!(refused.text().await.unwrap().contains("not available yet"));
     let saved = client
-        .put(format!("{base}/_easy/api/v1/ares/source/settings"))
+        .put(format!("{base}/_easy/api/v1/ares/releases/settings"))
         .header("X-Easy-Ares-Request", "1")
-        .json(&serde_json::json!({ "repository": repo, "branch": "main" }))
+        .json(&serde_json::json!({ "repository": "prometheion/ares", "api_url": "https://evil.invalid" }))
         .send()
         .await
         .unwrap();
     assert!(saved.status().is_success());
-
-    let bootstrap: serde_json::Value = client
-        .get(format!("{base}/_easy/api/v1/bootstrap"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(bootstrap["build_stored"], false);
-    assert_eq!(bootstrap["setup_required"], true);
+    assert_eq!(store.snapshot().ares.releases.api_url, hub_base);
 
     // No stored build: Ares cannot start, and the apply says where to get it.
     let applied = apply_all(&client, &base).await;
     assert_eq!(applied["status"], "failed", "{applied:#}");
     let error = applied["error"].as_str().unwrap();
-    assert!(error.contains("Ares updates"), "{error}");
+    assert!(error.contains("Settings → Ares"), "{error}");
     assert!(state.supervisor.state().pid.is_none());
 
-    // A commit must be a hash: a branch name would build the checkout's own
-    // stale branch.
-    let refused = client
-        .post(format!("{base}/_easy/api/v1/ares/source/build"))
-        .header("X-Easy-Ares-Request", "1")
-        .json(&serde_json::json!({ "commit": "--upload-pack=x" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), 400);
-
-    // A check clones and finds the commit to build.
-    let source = source_job(&client, &base, "check").await;
-    assert_eq!(source["job"]["status"], "done", "{source:#}");
-    assert_eq!(source["cloned"], true);
-    assert_eq!(source["update_available"], true);
-    assert_eq!(
-        source["checked"]["new_commits"].as_array().unwrap().len(),
-        1
+    // The first release: listed, downloaded, checked, stored and run.
+    hub.release(
+        &hub_base,
+        "v1.0.0",
+        "2026-12-20T10:00:00Z",
+        asset,
+        release_archive("v1.0.0"),
+        None,
     );
-    let first = source["checked"]["latest"]["hash"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    // The first build is stored and becomes the build Ares runs.
-    let source = source_job(&client, &base, "build").await;
-    assert_eq!(source["job"]["status"], "done", "{source:#}");
-    // Its progress counted the crates cargo made; the next build expects as
-    // many.
-    assert_eq!(source["job"]["progress"]["phase"], "store", "{source:#}");
-    assert!(
-        source["checked"]["built_units"].as_u64().unwrap_or(0) >= 1,
-        "{source:#}"
-    );
-    assert_eq!(source["job"]["activated"], true);
-    assert_eq!(source["checked"]["built"]["hash"], first.as_str());
-    assert_eq!(source["update_available"], false);
-    let first_build = source["job"]["build_id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        state.builds.active_id().as_deref(),
-        Some(first_build.as_str())
-    );
+    let releases = release_job(&client, &base, "check", serde_json::json!({})).await;
+    assert_eq!(releases["job"]["status"], "done", "{releases:#}");
+    assert_eq!(releases["newer"], serde_json::json!(["v1.0.0"]));
+    assert_eq!(releases["update_available"], false);
+    let releases = release_job(&client, &base, "download", serde_json::json!({})).await;
+    assert_eq!(releases["job"]["status"], "done", "{releases:#}");
+    assert_eq!(releases["job"]["activated"], true);
+    assert_eq!(releases["job"]["progress"]["phase"], "store");
+    assert_eq!(releases["running"]["tag"], "v1.0.0");
+    let first = releases["job"]["build_id"].as_str().unwrap().to_owned();
+    assert_eq!(state.builds.active_id().as_deref(), Some(first.as_str()));
+    assert_eq!(state.builds.get(&first).unwrap().label, "release v1.0.0");
+    // The release stays unpacked for the files beside the program; the
+    // program itself is only in the build store.
+    let unpacked = home.join("releases/v1.0.0/ares-v1.0.0");
+    assert!(unpacked.join("docs/user/draft-vocab/qwen.txt").is_file());
+    assert!(!unpacked.join("bin/ares").exists());
     let bootstrap: serde_json::Value = client
         .get(format!("{base}/_easy/api/v1/bootstrap"))
         .send()
@@ -3247,106 +3235,120 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
         .await
         .unwrap();
     assert_eq!(bootstrap["build_stored"], true);
-    let builds: serde_json::Value = client
-        .get(format!("{base}/_easy/api/v1/ares/builds"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        builds["builds"][0]["label"]
-            .as_str()
-            .unwrap()
-            .starts_with("main ")
-    );
-
-    // Ares starts from the stored build.
     let applied = apply_all(&client, &base).await;
     assert_eq!(applied["status"], "done", "{applied:#}");
-    assert_eq!(
-        state.builds.running_id().as_deref(),
-        Some(first_build.as_str())
-    );
+    assert_eq!(state.builds.running_id().as_deref(), Some(first.as_str()));
     state.supervisor.stop().await.unwrap();
 
-    // A new commit upstream: found by a check, built, stored, not switched to.
-    // The build goes to another target folder: the program cargo reports is
-    // stored, not the first build's left in the checkout.
-    write_source_main(&repo, 2);
-    git(&repo, &["commit", "--quiet", "-am", "second"]);
-    let elsewhere = home.join("elsewhere-target");
-    let saved = client
-        .put(format!("{base}/_easy/api/v1/ares/source/settings"))
-        .header("X-Easy-Ares-Request", "1")
-        .json(&serde_json::json!({
-            "repository": repo,
-            "branch": "main",
-            "env": { "CARGO_TARGET_DIR": elsewhere },
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert!(saved.status().is_success());
-    let source = source_job(&client, &base, "check").await;
-    assert_eq!(source["update_available"], true);
-    let fresh = source["checked"]["new_commits"].as_array().unwrap();
-    assert_eq!(fresh.len(), 1);
-    assert_eq!(fresh[0]["subject"], "second");
-    let source = source_job(&client, &base, "build").await;
-    assert_eq!(source["job"]["status"], "done", "{source:#}");
-    assert_eq!(source["job"]["activated"], false);
-    assert_eq!(source["update_available"], false);
-    let second_build = source["job"]["build_id"].as_str().unwrap().to_owned();
-    assert_ne!(second_build, first_build);
-    assert!(state.builds.get(&second_build).is_some());
-    assert_eq!(
-        state.builds.active_id().as_deref(),
-        Some(first_build.as_str())
+    // A newer release: found, stored, not switched to.
+    hub.release(
+        &hub_base,
+        "v1.1.0",
+        "2026-12-21T10:00:00Z",
+        asset,
+        release_archive("v1.1.0"),
+        None,
     );
-    assert!(
-        state.builds.get(&second_build).unwrap().source_path
-            == elsewhere.join("release/ares").to_string_lossy()
-    );
+    let releases = release_job(&client, &base, "check", serde_json::json!({})).await;
+    assert_eq!(releases["newer"], serde_json::json!(["v1.1.0"]));
+    assert_eq!(releases["update_available"], true);
+    let releases = release_job(&client, &base, "download", serde_json::json!({})).await;
+    assert_eq!(releases["job"]["status"], "done", "{releases:#}");
+    assert_eq!(releases["job"]["activated"], false);
+    assert_eq!(releases["update_available"], false);
+    let second = releases["job"]["build_id"].as_str().unwrap().to_owned();
+    assert_ne!(second, first);
+    assert_eq!(state.builds.active_id().as_deref(), Some(first.as_str()));
 
-    // Another branch, built without a check first: what the card shows
-    // afterwards is that branch, with nothing newer to build.
-    git(&repo, &["checkout", "--quiet", "-b", "dev"]);
-    write_source_main(&repo, 3);
-    git(&repo, &["commit", "--quiet", "-am", "on dev"]);
-    git(&repo, &["checkout", "--quiet", "main"]);
-    let saved = client
-        .put(format!("{base}/_easy/api/v1/ares/source/settings"))
-        .header("X-Easy-Ares-Request", "1")
-        .json(&serde_json::json!({ "repository": repo, "branch": "dev" }))
-        .send()
-        .await
-        .unwrap();
-    assert!(saved.status().is_success());
-    let source = source_job(&client, &base, "build").await;
-    assert_eq!(source["job"]["status"], "done", "{source:#}");
-    assert_eq!(source["job"]["activated"], false);
-    assert_eq!(
-        state.builds.active_id().as_deref(),
-        Some(first_build.as_str())
+    // A file that is not the one the release lists, and a release with
+    // nothing for this machine: refused, nothing stored.
+    let stored = state.builds.list().len();
+    hub.release(
+        &hub_base,
+        "v-bad",
+        "2026-12-01T00:00:00Z",
+        asset,
+        release_archive("v-bad"),
+        Some("0".repeat(64)),
     );
-    assert_eq!(source["checked_current"], true);
-    assert_eq!(source["checked"]["latest"]["subject"], "on dev");
-    assert_eq!(source["checked"]["built"]["subject"], "on dev");
-    assert_eq!(source["checked"]["new_commits"], serde_json::json!([]));
-    assert_eq!(source["update_available"], false);
-    let dev_build = source["job"]["build_id"].as_str().unwrap();
+    hub.release(
+        &hub_base,
+        "v-mac",
+        "2026-12-02T00:00:00Z",
+        "ares-macos-arm64.tar.gz",
+        release_archive("v-mac"),
+        None,
+    );
+    let releases = release_job(
+        &client,
+        &base,
+        "download",
+        serde_json::json!({ "tag": "v-bad" }),
+    )
+    .await;
+    assert_eq!(releases["job"]["status"], "failed", "{releases:#}");
     assert!(
-        state
-            .builds
-            .get(dev_build)
+        releases["job"]["error"]
+            .as_str()
             .unwrap()
-            .label
-            .starts_with("dev ")
+            .contains("SHA-256"),
+        "{releases:#}"
     );
+    let releases = release_job(
+        &client,
+        &base,
+        "download",
+        serde_json::json!({ "tag": "v-mac" }),
+    )
+    .await;
+    assert_eq!(releases["job"]["status"], "failed", "{releases:#}");
+    assert!(
+        releases["job"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("has no file for"),
+        "{releases:#}"
+    );
+    assert_eq!(state.builds.list().len(), stored);
+    let bad_tag = client
+        .post(format!("{base}/_easy/api/v1/ares/releases/download"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "tag": "../x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tag.status(), 400);
 
-    // Saving Settings keeps the source settings.
+    // A download under way stops with Easy-Ares.
+    hub.releases.lock().unwrap().push(serde_json::json!({
+        "tag_name": "v-slow",
+        "published_at": "2026-11-01T00:00:00Z",
+        "assets": [{
+            "name": format!("ares-linux-{}.tar.gz", std::env::consts::ARCH),
+            "browser_download_url": format!("{hub_base}/files/slow"),
+            "size": 1_000_000,
+            "digest": format!("sha256:{}", "a".repeat(64)),
+        }],
+    }));
+    state
+        .releases
+        .start_download(state.clone(), Some("v-slow".into()))
+        .unwrap();
+    for _ in 0..200 {
+        if state
+            .releases
+            .job()
+            .is_some_and(|j| j.step.starts_with("downloading"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(state.releases.running(), "{:#?}", state.releases.job());
+    state.releases.shutdown().await;
+    assert_eq!(state.releases.job().unwrap().status, "cancelled");
+
+    // Saving Settings keeps the release settings.
     let settings: serde_json::Value = client
         .get(format!("{base}/_easy/api/v1/settings"))
         .send()
@@ -3356,7 +3358,7 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
         .await
         .unwrap();
     let mut payload = settings.clone();
-    payload["ares"]["source"] = serde_json::json!({});
+    payload["ares"]["releases"] = serde_json::json!({ "api_url": "https://evil.invalid" });
     let put = client
         .put(format!("{base}/_easy/api/v1/settings"))
         .header("X-Easy-Ares-Request", "1")
@@ -3365,10 +3367,20 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
         .await
         .unwrap();
     assert!(put.status().is_success(), "{}", put.text().await.unwrap());
-    assert_eq!(
-        store.snapshot().ares.source.repository,
-        repo.to_string_lossy()
-    );
+    assert_eq!(store.snapshot().ares.releases.api_url, hub_base);
+
+    // The dashboard mode is saved on its own and refuses other values.
+    for (mode, status) in [("basic", 200), ("expert", 400)] {
+        let put = client
+            .put(format!("{base}/_easy/api/v1/settings/mode"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&serde_json::json!({ "mode": mode }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status().as_u16(), status, "{mode}");
+    }
+    assert_eq!(store.snapshot().ui.mode, "basic");
 
     // A blank admin token keeps the one there is; a short one is refused.
     let token = store.snapshot().server.admin_token;
@@ -3391,6 +3403,7 @@ async fn ares_is_fetched_built_and_stored_from_its_source() {
     }
 
     server.abort();
+    hub_server.abort();
     let _ = std::fs::remove_dir_all(home);
 }
 
@@ -3430,7 +3443,7 @@ async fn the_setup_saves_the_model_folders_and_finds_the_models_ares_runs() {
     tiny_gguf(&models.join("other.gguf"), "llama", "Some Llama");
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let put = |body: serde_json::Value| {
         client
             .put(format!("{base}/_easy/api/v1/models/directories"))
