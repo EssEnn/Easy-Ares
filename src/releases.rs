@@ -85,6 +85,13 @@ impl Saved {
             .max_by(|a, b| a.published_at.cmp(&b.published_at))
     }
 
+    /// Forgets the releases whose build is no longer in the build store
+    /// (pruned or deleted): they are not installed any more, so they are
+    /// offered again.
+    pub fn keep_stored(&mut self, stored: impl Fn(&str) -> bool) {
+        self.installed.retain(|i| stored(&i.build_id));
+    }
+
     /// Tags of the releases found that are newer than any stored here: all of
     /// them when none is stored.
     pub fn newer(&self) -> Vec<String> {
@@ -481,6 +488,8 @@ impl Releases {
                 push_line(&mut job.log, format!("stored as {}", record.name()));
             }
             inner.saved.installed.retain(|i| i.tag != release.tag);
+            // The prune above may have removed an earlier release's build.
+            inner.saved.keep_stored(|id| state.builds.get(id).is_some());
             inner.saved.installed.push(Installed {
                 tag: release.tag.clone(),
                 build_id: record.id.clone(),
@@ -1000,6 +1009,11 @@ mod tests {
             ..Installed::default()
         });
         assert_eq!(saved.newer(), ["v2"]);
+        // v1's build was deleted: v1 is not installed any more.
+        saved.installed[0].build_id = "gone".into();
+        saved.keep_stored(|id| id != "gone");
+        assert!(saved.installed.is_empty());
+        assert_eq!(saved.newer(), ["v2", "v1"]);
     }
 
     #[test]

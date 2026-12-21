@@ -3490,7 +3490,9 @@ async fn judge_challenge(
 
 async fn get_releases(State(state): State<AppState>) -> Response {
     let data = state.store.snapshot();
-    let saved = state.releases.saved();
+    let mut saved = state.releases.saved();
+    // A release whose build was pruned or deleted is not installed any more.
+    saved.keep_stored(|id| state.builds.get(id).is_some());
     // A check of another repository says nothing about this one.
     let current = saved.repository == data.ares.releases.repository;
     let running = state
@@ -3498,6 +3500,7 @@ async fn get_releases(State(state): State<AppState>) -> Response {
         .active()
         .and_then(|b| saved.installed.iter().find(|i| i.build_id == b.id).cloned());
     let newer = if current { saved.newer() } else { Vec::new() };
+    let builds_stored = !state.builds.list().is_empty();
     Json(json!({
         "settings": {
             "repository": data.ares.releases.repository,
@@ -3508,9 +3511,12 @@ async fn get_releases(State(state): State<AppState>) -> Response {
         "installed": saved.installed,
         "running": running,
         "newer": newer,
-        "update_available": !newer.is_empty() && !saved.installed.is_empty(),
+        // With a build stored, a newer release is an update, also when Ares
+        // runs a build from before releases (none installed yet). With none,
+        // the dashboard offers Install instead.
+        "update_available": !newer.is_empty() && builds_stored,
         "job": state.releases.job(),
-        "builds_stored": !state.builds.list().is_empty(),
+        "builds_stored": builds_stored,
     }))
     .into_response()
 }

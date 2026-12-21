@@ -3274,6 +3274,36 @@ async fn ares_is_downloaded_checked_and_stored_from_its_releases() {
     let second = releases["job"]["build_id"].as_str().unwrap().to_owned();
     assert_ne!(second, first);
     assert_eq!(state.builds.active_id().as_deref(), Some(first.as_str()));
+    // Its build deleted: the release is not installed any more, and is
+    // offered again.
+    let deleted = client
+        .delete(format!("{base}/_easy/api/v1/ares/builds/{second}"))
+        .header("X-Easy-Ares-Request", "1")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        deleted.status().is_success(),
+        "{}",
+        deleted.text().await.unwrap()
+    );
+    let releases: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/ares/releases"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tags: Vec<&str> = releases["installed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(tags, ["v1.0.0"], "{releases:#}");
+    assert_eq!(releases["newer"], serde_json::json!(["v1.1.0"]));
+    assert_eq!(releases["update_available"], true);
 
     // A file that is not the one the release lists, and a release with
     // nothing for this machine: refused, nothing stored.

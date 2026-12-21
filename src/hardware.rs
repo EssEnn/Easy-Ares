@@ -256,6 +256,14 @@ pub fn forget() {
     *CACHE.lock().unwrap() = None;
 }
 
+/// Whether a kept reading answers for this Ares program and storage path. A
+/// reading taken before Ares was installed, or of another build, does not:
+/// it names no build, or the wrong one, and its fingerprint differs.
+fn reading_fits(hw: &Hardware, binary: Option<&str>, storage_path: &Path) -> bool {
+    hw.storage.path == storage_path.to_string_lossy()
+        && hw.ares.binary == binary.unwrap_or_default()
+}
+
 /// Reads the machine. `storage_path` is where the prompt cache would go.
 pub async fn read(
     binary: Option<&str>,
@@ -265,7 +273,7 @@ pub async fn read(
 ) -> Hardware {
     if let Some((at, hw)) = CACHE.lock().unwrap().as_ref()
         && at.elapsed() < Duration::from_secs(30)
-        && hw.storage.path == storage_path.to_string_lossy()
+        && reading_fits(hw, binary, storage_path)
     {
         return hw.clone();
     }
@@ -385,5 +393,24 @@ mod tests {
             fingerprint(&[gpu(0)], Some("7f4937ccfc16")),
             fingerprint(&[gpu(0)], Some("b3f1c2d4e5f6"))
         );
+    }
+
+    #[test]
+    fn a_kept_reading_answers_only_for_its_own_ares() {
+        let storage = Path::new("/cache");
+        // Read before Ares was installed: no program.
+        let mut hw = Hardware::default();
+        hw.storage.path = "/cache".into();
+        assert!(reading_fits(&hw, None, storage));
+        assert!(!reading_fits(&hw, Some("/builds/abc/ares"), storage));
+        hw.ares.binary = "/builds/abc/ares".into();
+        assert!(reading_fits(&hw, Some("/builds/abc/ares"), storage));
+        // Another build, or another storage path.
+        assert!(!reading_fits(&hw, Some("/builds/def/ares"), storage));
+        assert!(!reading_fits(
+            &hw,
+            Some("/builds/abc/ares"),
+            Path::new("/other")
+        ));
     }
 }
