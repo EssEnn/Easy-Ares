@@ -9,12 +9,27 @@ use easy_ares::state::AppState;
 use easy_ares::store::{Applied, Config, Paths, Store};
 use easy_ares::util::{now_secs, random_token};
 
+/// A port for a listener started later (the fake Ares, Easy-Ares' public
+/// port). Taken from a counter below the kernel's ephemeral range (32768
+/// and up on Linux), not from a bind to port 0: between the probe and the
+/// real bind, a test running in parallel could be handed the same port by
+/// its own bind to port 0.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind a probe port")
-        .local_addr()
-        .expect("probe address")
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    const FIRST: u16 = 20_000;
+    const LAST: u16 = 32_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    // Start at a place of this process' own, so two test binaries at once
+    // rarely walk the same ports.
+    let start = (std::process::id() % 600) as u16 * 20;
+    for _ in FIRST..LAST {
+        let offset = NEXT.fetch_add(1, Ordering::SeqCst).wrapping_add(start);
+        let port = FIRST + offset % (LAST - FIRST);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port between {FIRST} and {LAST}");
 }
 
 /// An HTTP/1.1 request with its target sent exactly as written, and the
