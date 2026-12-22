@@ -302,7 +302,9 @@ This is the owner's setup; do not build any of it into the application.
 - **The apply shortcut** skips a restart only when the preset matches both
   the last applied hash and `state/preset.ini` on disk.
 - **Writing speed depends on the text** (drafts are accepted more on some
-  replies); compare with 3 repeats or more.
+  replies); compare with 3 replies or more. The test bench asks for long
+  replies and no longer forces them past their end (`ignore_eos`), where
+  models repeat themselves; auto-tune still does.
 - **The 27B keeps a recurrent state**: Ares resumes a cached prompt only at
   a checkpoint (end of a prompt, a message boundary, or every 8,192 tokens
   inside a message). A prompt changed inside a message replays from the last

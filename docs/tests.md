@@ -12,7 +12,9 @@ The methods are the ones used for the measurements in
 from a cache, reading speed as prompt tokens over the time to the first
 token, writing speed as the tokens after the first over the time to the
 last, the next turn as one more question in the same conversation, and
-several repeats with the median kept.
+several replies with the median kept. A prompt is read once: reading takes
+the same time every time, writing is what varies, so the repeats are
+replies written on top of the read prompt, from the prompt cache.
 
 ## How a run works
 
@@ -60,11 +62,11 @@ while it ran.
 
 | Test | What it does | What is kept |
 |---|---|---|
-| **Speed** | Per prompt size, a prompt of that many tokens (counted by Ares), then a reply of a set length (`ignore_eos`). Cold reads the whole prompt; warm is the conversation's next turn, from the prompt cache. Repeated, a new text each time. | Every reply's prompt tokens, cached and replayed tokens, time to the first token, reading and writing speed and drafts accepted, plus the median, lowest and highest of each |
+| **Speed** | Per prompt size, a prompt of that many tokens (counted by Ares), read once (cold), then the conversation's next turn (warm) and more replies on top of the read prompt (`again`), each from the prompt cache. Every reply is asked for more than it may write, so it runs to its length as ordinary text; it is not forced past its end (`ignore_eos`), where models repeat themselves and drafters guess unusually well. The sizes grow one text: each is read on top of the one before, and the time to read it whole is the steps added up (see below). | Every reply's prompt tokens, cached and replayed tokens, time to the first token, reading and writing speed and drafts accepted, plus the median, lowest and highest of each |
 | **Several at once** | As many requests together as the configuration's `parallel`, each with a prompt of the smallest size (cut to what one request may hold). Left out, with a note, when `parallel` is 1. | Requests completed and failed, writing speeds added up, the slowest first token, wall time |
-| **Recall** | A text of each recall size with one sentence hidden in it, `the vault code is <code>`, at each depth: 0 % is the start of the notes, 100 % the end. Then it asks for the code. Each depth reads its prompt in full (`cache_prompt: false`). | Found in the reply, found only while thinking (the reply ran out of tokens or lost it), the reply, how long reading took |
+| **Recall** | A text of each recall size with a sentence hidden at each depth, `the <name> vault code is <code>`, each vault with a name of its own: 0 % is the start of the notes, 100 % the end. Then it asks for one vault's code at a time. The first question reads the text; the others take it from the prompt cache. A size the context does not hold is tested once at the longest prompt it holds. Thinking gets a budget that leaves 512 tokens for the answer. | Found in the reply, found only while thinking (the reply ran out of tokens or lost it), the reply, why it ended and the tokens it wrote, how long reading took and what came from the cache |
 | **Answers** | Each question as its own one-turn chat. | The reply and the thinking (each cut to 6,000 characters), why it stopped, tokens and speed |
-| **Coding challenge** | Off unless ticked. Asks for a Rube Goldberg machine as one HTML file (see below), once per attempt. | The HTML file, whether it was complete, the reply and thinking, why it stopped, tokens, speed and time, and your verdict |
+| **Coding challenge** | Off unless ticked. Asks for a Rube Goldberg machine as one HTML file (see below), once per attempt, with a budget of thinking tokens. | The HTML file, whether it was complete, the reply and thinking, why it stopped, tokens, speed and time, and your verdict |
 
 Prompts are counted by Ares with the chat template and come out at 97 to
 100 % of their size, never over it. A prompt size larger than a
@@ -74,6 +76,19 @@ is left out for that configuration, with a note. A size at most 5 % larger
 is trimmed to fit, so **128K** on a 131,072-token context and **1M** on a
 1,048,576-token context are measured with the most tokens that context
 holds. Prompts from 256 to 1,048,576 tokens can be chosen.
+
+**Growing one text.** The speed test's sizes are one text, read in order
+from the smallest: a size is the size before plus more of the same text,
+and Ares takes the part it read already from the prompt cache. The time
+to read a size whole is the time the size before took for the part the
+cache gave, plus this step's time for its new tokens. Ares resumes from a
+checkpoint (one every 8,192 tokens and at every message boundary), so a
+step also computes again up to 8,192 tokens it had read; it reports them
+(replayed tokens), and they are taken out of the step. The longest prompt
+is then read once in all, where reading every size from nothing reads the
+sum of the sizes. My own test can read each size from nothing instead.
+The two were checked against each other on a real Ares; see
+[research/test-reading-once.md](research/test-reading-once.md).
 
 Answer, recall and challenge replies are kept, but the prompts are Easy-Ares' own
 synthetic text, so nothing a user wrote is logged. Ares' `--log-text` stays
@@ -103,6 +118,12 @@ prompt does.
   challenge is left out for that configuration.
 - **Attempts:** 1, or up to 3 in My own test. Each reads the prompt afresh
   (`cache_prompt: false`).
+- **Thinking budget:** 16,384 tokens (`reasoning_budget_tokens`), cut to
+  leave 8,192 tokens of the room for the file, or what My own test sets (0
+  for none). Once the thinking has spent it, Ares ends the thinking and
+  the model writes its answer, so an attempt ends with a file instead of
+  being cut off while still planning. A model that does not think refuses
+  a budget; the request is then sent without one.
 - **Sampling:** a standard run uses each configuration's own sampling, as
   when chatting; your own test uses the run's sampling.
 - **Judging is yours.** Nothing is checked automatically. Play each
@@ -122,18 +143,19 @@ all network requests), so it cannot reach the dashboard or its token.
 ## Standard test and your own test
 
 The **standard test** is the same plan every time, so its runs can be
-compared across models, builds and dates. Its version, `standard-v1`, is
+compared across models, builds and dates. Its version, `standard-v2`, is
 kept with each run. Whenever the plan changes, `STANDARD_VERSION` changes
 with it, and a comparison of runs from different versions says so.
 
-`standard-v1`:
+`standard-v2`:
 
 - **Speed:** 4K, 16K, 64K, 128K, 256K, 512K and 1M prompts (each only
-  where the context holds it), 256-token replies, 3 repeats (1 over 128K),
-  cold and warm.
+  where the context holds it), one growing text, each size read once, then
+  the warm turn and three 256-token replies in all for writing.
 - **Several at once:** prompts of the smallest size that fits.
-- **Recall:** 16K, 128K and 1M prompts, at 0, 25, 50, 75 and 100 % deep,
-  with 2,048 tokens for the reply.
+- **Recall:** 16K, 128K and 1M prompts (where one does not fit, the
+  longest the context holds, once), at 0, 25, 50, 75 and 100 % deep, all
+  in one prompt per size, with 2,048 tokens for the reply.
 - **Answers:** four short questions (arithmetic with a trap, a Rust
   function, a fact with a reason, following a format), each with 1,024
   tokens for the reply.
@@ -141,16 +163,25 @@ with it, and a comparison of runs from different versions says so.
   [research/](research/).
 
 - **Coding challenge:** only when ticked; one attempt, each configuration's
-  own sampling.
+  own sampling, thinking up to 16,384 tokens.
+
+`standard-v1` (before 20 December 2026) read every size three times (once
+over 128K), each from nothing with a text of its own, forced each reply to
+its full length (`ignore_eos`), read the recall prompt once per depth with
+one fact in it, and left out a recall size the context did not hold. The
+challenge had no thinking budget. Its runs stay readable, and a comparison
+with `standard-v2` runs says the plans differ.
 
 You can still choose which tests a standard run does.
 
 **Your own test** lets you set everything:
 
-- the prompt sizes, the reply length, and the repeats (with a separate count
-  over 128K);
-- cold only, or cold and warm;
-- the recall sizes, depths and reply room, and the questions;
+- the prompt sizes, the reply length, and the replies per size (with a
+  separate count over 128K);
+- cold only, or cold and warm, and whether the sizes grow one text or are
+  each read from nothing;
+- the recall sizes, depths and reply room, the questions, and the
+  challenge's attempts, room, thinking and thinking budget;
 - the sampling: **fixed** (values you set), **each configuration's own**
   (what you would get when chatting), or **greedy**, as auto-tune uses.
 
@@ -158,7 +189,8 @@ Writing speed with a drafter depends on sampling, so a comparison of runs
 that sampled differently says so.
 
 A long prompt takes minutes: 1M tokens at 2,000 tokens a second is more
-than eight minutes per reply, and the recall test reads it once per depth.
+than eight minutes. The speed test reads its longest prompt once, and the
+recall test reads each of its sizes once.
 
 ## Comparing
 

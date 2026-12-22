@@ -10,11 +10,14 @@
 //! of the two holds Ares at a time (`Tuning::claim`).
 //!
 //! The tests:
-//! - speed: per prompt size, cold reading, the warm next turn and writing,
-//!   repeated, with the median and range;
+//! - speed: per prompt size, the prompt read once (cold), the warm next turn,
+//!   and replies written on top of the read prompt, with the median and
+//!   range of the writing. The sizes grow one text: each is read on top of
+//!   the one before, from the prompt cache, and the time to read it whole is
+//!   the sum of the steps;
 //! - several at once: `parallel` requests together;
-//! - recall: a fact hidden at chosen depths of a long prompt, asked for at
-//!   the end;
+//! - recall: facts hidden at chosen depths of one long prompt, which is read
+//!   once and then asked for each fact in turn;
 //! - answers: fixed questions, with the replies kept to read side by side.
 //!
 //! Load time and memory are recorded for every configuration.
@@ -43,7 +46,7 @@ use crate::util::now_secs;
 /// The standard test's version. Change it whenever the standard plan, its
 /// sampling, its questions or how recall is asked change, so results of
 /// different standards are never compared as if they were alike.
-pub const STANDARD_VERSION: &str = "standard-v1";
+pub const STANDARD_VERSION: &str = "standard-v2";
 pub const MAX_CONFIGS: usize = 16;
 /// The largest prompt size offered: 1,048,576 tokens.
 pub const MAX_PROMPT: u64 = 1 << 20;
@@ -62,6 +65,31 @@ const CHALLENGE_THINKING_KEPT: usize = 2 << 20;
 /// trimmed to the room ("1M" on a 1,048,576-token context) instead of
 /// skipped.
 const TRIM_SHARE: f64 = 0.05;
+
+/// What the speed test asks after its prompt, one per reply at a size.
+/// Each asks for more than any reply the test writes, so a reply runs to
+/// its token limit on its own and writing is timed on ordinary text.
+const SPEED_QUESTIONS: &[&str] = &[
+    "\n\nSet the notes aside. Write a long story, of at least 1,000 words, about a lighthouse keeper.",
+    "\n\nSet the notes aside. Explain in detail, in at least 1,000 words, how a steam engine works.",
+    "\n\nSet the notes aside. Describe in detail, in at least 1,000 words, a day in a busy harbour.",
+    "\n\nSet the notes aside. Write a long letter, of at least 1,000 words, from a traveller crossing a desert.",
+    "\n\nSet the notes aside. Explain in detail, in at least 1,000 words, how bread is made, from the field to the oven.",
+];
+/// The speed test's next turn, read from the prompt cache.
+const SPEED_WARM_QUESTION: &str =
+    "Thank you. Now explain in detail, in at least 1,000 words, how a bicycle gear works.";
+/// The names of the recall test's vaults, one per depth (at most 11).
+const VAULTS: &[&str] = &[
+    "north", "river", "maple", "copper", "silver", "harbor", "meadow", "canyon", "lantern",
+    "orchard", "beacon",
+];
+/// Tokens a thinking budget leaves for the recall answer.
+const RECALL_ANSWER_ROOM: u32 = 512;
+/// Tokens a thinking budget leaves for the coding challenge's file.
+const CHALLENGE_FILE_ROOM: u32 = 8192;
+/// The standard coding challenge's budget of thinking tokens.
+const CHALLENGE_THINKING: u32 = 16_384;
 
 /// The questions of the standard answer test: short, with an answer that
 /// can be checked by reading.
@@ -189,13 +217,18 @@ pub struct RunRequest {
     pub prompt_sizes: Option<Vec<u64>>,
     #[serde(default)]
     pub reply_tokens: Option<u32>,
+    /// Replies timed per prompt size, the prompt read once.
     #[serde(default)]
     pub repeats: Option<u32>,
-    /// Repeats for prompts over 131,072 tokens, which take minutes each.
+    /// Replies per size for prompts over 131,072 tokens.
     #[serde(default)]
     pub long_repeats: Option<u32>,
     #[serde(default)]
     pub warm: Option<bool>,
+    /// Read each size on top of the one before (true, the default), or each
+    /// from nothing.
+    #[serde(default)]
+    pub grow: Option<bool>,
     #[serde(default)]
     pub recall_sizes: Option<Vec<u64>>,
     /// Per cent of the prompt before the hidden fact: 0 is its start, 100
@@ -218,6 +251,10 @@ pub struct RunRequest {
     /// own (its chat template's `enable_thinking`).
     #[serde(default)]
     pub challenge_thinking: Option<bool>,
+    /// Coding challenge budget of thinking tokens, after which the model
+    /// writes its answer; 0 for none (default 16,384).
+    #[serde(default)]
+    pub challenge_thinking_tokens: Option<u32>,
     #[serde(default)]
     pub sampling: Option<Sampling>,
     #[serde(default)]
@@ -236,9 +273,15 @@ pub struct Plan {
     pub tests: Tests,
     pub prompt_sizes: Vec<u64>,
     pub reply_tokens: u32,
+    /// Replies timed per size (`long_repeats` over 131,072 tokens). Since
+    /// `standard-v2` the prompt is read once and the replies are written on
+    /// top of it; before, every repeat read a text of its own.
     pub repeats: u32,
     pub long_repeats: u32,
     pub warm: bool,
+    /// Each size read on top of the one before, from the prompt cache.
+    #[serde(default)]
+    pub grow: bool,
     pub recall_sizes: Vec<u64>,
     pub recall_depths: Vec<u32>,
     pub recall_reply_tokens: u32,
@@ -260,6 +303,10 @@ pub struct Plan {
     /// model.
     #[serde(default)]
     pub challenge_thinking: Option<bool>,
+    /// The challenge's budget of thinking tokens (`reasoning_budget_tokens`),
+    /// cut to leave room for the file; none sends no budget.
+    #[serde(default)]
+    pub challenge_thinking_tokens: Option<u32>,
 }
 
 fn one() -> u32 {
@@ -276,8 +323,9 @@ impl Plan {
             prompt_sizes: vec![4096, 16384, 65536, 131072, 262144, 524288, MAX_PROMPT],
             reply_tokens: 256,
             repeats: 3,
-            long_repeats: 1,
+            long_repeats: 3,
             warm: true,
+            grow: true,
             recall_sizes: vec![16384, 131072, MAX_PROMPT],
             recall_depths: vec![0, 25, 50, 75, 100],
             recall_reply_tokens: 2048,
@@ -291,6 +339,7 @@ impl Plan {
             // Code is written with the model's own recommended sampling.
             challenge_sampling: Some(Sampling::Config),
             challenge_thinking: None,
+            challenge_thinking_tokens: Some(CHALLENGE_THINKING),
         }
     }
 
@@ -356,6 +405,15 @@ impl Plan {
         if let Some(room) = request.challenge_tokens {
             plan.challenge_tokens = Some(tokens(Some(room), "challenge_tokens", 4096, 262_144)?);
         }
+        plan.challenge_thinking_tokens = match request.challenge_thinking_tokens {
+            Some(0) => None,
+            Some(budget) if !(1024..=262_144).contains(&budget) => {
+                anyhow::bail!("challenge_thinking_tokens is 0 (no budget) or 1024 to 262144")
+            }
+            Some(budget) => Some(budget),
+            None => Some(CHALLENGE_THINKING),
+        };
+        plan.grow = request.grow.unwrap_or(true);
         let repeats = |value: Option<u32>, what: &str, default: u32| -> Result<u32> {
             let value = value.unwrap_or(default);
             if !(1..=10).contains(&value) {
@@ -364,7 +422,7 @@ impl Plan {
             Ok(value)
         };
         plan.repeats = repeats(request.repeats, "repeats", 3)?;
-        plan.long_repeats = repeats(request.long_repeats, "long_repeats", 1)?;
+        plan.long_repeats = repeats(request.long_repeats, "long_repeats", plan.repeats)?;
         plan.warm = request.warm.unwrap_or(true);
         if let Some(questions) = &request.questions {
             let questions: Vec<String> = questions
@@ -403,27 +461,51 @@ pub struct SizeResult {
     pub target: u64,
     /// The size used: the room the configuration has, when a little smaller.
     pub tokens: u64,
+    /// Every reply: `cold` read the prompt, `warm` is the conversation's next
+    /// turn, `again` another reply on top of the read prompt.
     pub runs: Vec<BenchRun>,
-    /// The median of each kind over the repeats.
+    /// Per kind. `cold` holds the reading of the whole prompt (also when it
+    /// was read on top of a smaller one) and the median writing of the cold
+    /// and `again` replies.
     pub median: Vec<BenchRun>,
     /// The lowest and highest of each kind.
     pub low: Vec<BenchRun>,
     pub high: Vec<BenchRun>,
+    /// The size of the prompt this one was read on top of, from the prompt
+    /// cache; its reading time is the sum of the steps.
+    #[serde(default)]
+    pub grown_from: Option<u64>,
     pub error: Option<String>,
 }
 
-/// One hidden fact of the recall test.
+/// One hidden fact of the recall test. Since `standard-v2` all the depths
+/// of a size are in one prompt, each fact with a vault of its own: the first
+/// question reads the prompt, the others take it from the prompt cache.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RecallResult {
+    /// The size asked for.
     pub target: u64,
+    /// The target did not fit, and the longest prompt the context holds was
+    /// used instead.
+    #[serde(default)]
+    pub longest: bool,
     pub depth: u32,
     pub prompt_tokens: Option<u64>,
+    /// Prompt tokens the prompt cache gave.
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
     pub expected: String,
     /// The reply (not its thinking) names the fact.
     pub found: bool,
     /// Only the thinking named it: the reply ran out of tokens or lost it.
     pub found_in_reasoning: bool,
     pub reply: String,
+    /// Why the reply ended (`length`: out of tokens) and the tokens written,
+    /// thinking included.
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+    #[serde(default)]
+    pub generated: Option<u64>,
     pub prompt_seconds: Option<f64>,
     pub prompt_tps: Option<f64>,
     pub error: Option<String>,
@@ -1147,68 +1229,12 @@ async fn run_tests(
         )
         .await
         .context("warm-up reply")?;
+    // Set once Ares refuses a budget of thinking tokens: the model does not
+    // think, so the later requests go without one.
+    let mut no_budget = false;
 
     if plan.tests.speed {
-        // Every request alone: the room is the whole context's. The warm
-        // turn holds the prompt, the cold reply and its own reply.
-        let replies = if plan.warm { 2 } else { 1 };
-        let space = room(context, 1, plan.reply_tokens * replies);
-        for &target in &plan.prompt_sizes {
-            if *cancel.borrow() {
-                anyhow::bail!("cancelled");
-            }
-            let Some(tokens) = fit(target, space) else {
-                run.results[index].notes.push(format!(
-                    "speed at {} tokens left out: the context of {context} holds prompts of up to {space}",
-                    target
-                ));
-                continue;
-            };
-            run.results[index].stage = format!("speed, {tokens} tokens");
-            state.tests.put(state, run);
-            let repeats = if target > 131_072 {
-                plan.long_repeats
-            } else {
-                plan.repeats
-            };
-            let bench = BenchPlan {
-                context: Some(context),
-                parallel: 1,
-                fill: 0.25,
-                prompt_tokens: Some(tokens),
-                reply_tokens: plan.reply_tokens,
-                sampling: sampling.clone(),
-                runs: if plan.warm {
-                    Runs::ColdWarm
-                } else {
-                    Runs::Cold
-                },
-                repeats,
-                // The same texts for every configuration of the run.
-                tag: format!("{tag}-{target}"),
-                warm_up: false,
-            };
-            let mut scratch = crate::tuning::Candidate::default();
-            let outcome = crate::tuning::benchmark(client, &id, &bench, &mut scratch).await;
-            let mut size = SizeResult {
-                target,
-                tokens,
-                runs: scratch.runs,
-                median: scratch.median,
-                ..SizeResult::default()
-            };
-            size.low = spread(&size.runs, false);
-            size.high = spread(&size.runs, true);
-            if let Err(error) = outcome {
-                if *cancel.borrow() {
-                    run.results[index].speed.push(size);
-                    anyhow::bail!("cancelled");
-                }
-                size.error = Some(format!("{error:#}"));
-            }
-            run.results[index].speed.push(size);
-            state.tests.put(state, run);
-        }
+        speed_test(state, run, index, client, cancel, &sampling).await?;
     }
 
     if plan.tests.concurrent && !*cancel.borrow() {
@@ -1255,14 +1281,20 @@ async fn run_tests(
 
     if plan.tests.recall {
         let space = room(context, 1, plan.recall_reply_tokens);
-        for &target in &plan.recall_sizes {
-            let Some(tokens) = fit(target, space) else {
+        for (target, tokens, longest) in recall_sizes(&plan.recall_sizes, space) {
+            if tokens == 0 {
                 run.results[index].notes.push(format!(
-                    "recall at {target} tokens left out: the context of {context} holds prompts of up to {space} with a {}-token reply",
+                    "recall at {target} tokens left out: the context of {context} holds prompts of up to {space} with a {}-token reply, and the longest of those is tested already",
                     plan.recall_reply_tokens
                 ));
                 continue;
-            };
+            }
+            if longest {
+                run.results[index].notes.push(format!(
+                    "recall at {target} tokens tested at {tokens}: the longest prompt the context of {context} holds with a {}-token reply",
+                    plan.recall_reply_tokens
+                ));
+            }
             let text = match crate::tuning::build_prompt(
                 client,
                 &id,
@@ -1279,7 +1311,26 @@ async fn run_tests(
                     continue;
                 }
             };
-            for &depth in &plan.recall_depths {
+            // Every depth's fact in the one prompt, each in a vault of its
+            // own: the first question reads it, the others resume it from
+            // the prompt cache.
+            let facts: Vec<(u32, &str, String)> = plan
+                .recall_depths
+                .iter()
+                .zip(VAULTS)
+                .map(|(&depth, &vault)| (depth, vault, secret(&format!("{tag}-{target}-{depth}"))))
+                .collect();
+            let sentences: Vec<(u32, String)> = facts
+                .iter()
+                .map(|(depth, vault, code)| {
+                    (
+                        *depth,
+                        format!("Remember this: the {vault} vault code is {code}."),
+                    )
+                })
+                .collect();
+            let notes = hide_all(&text, &sentences);
+            for (depth, vault, code) in &facts {
                 if *cancel.borrow() {
                     anyhow::bail!("cancelled");
                 }
@@ -1288,15 +1339,20 @@ async fn run_tests(
                 let result = recall(
                     client,
                     &id,
-                    &text,
-                    &format!("{tag}-{target}-{depth}"),
-                    depth,
+                    &notes,
+                    vault,
+                    code,
                     plan.recall_reply_tokens,
                     &sampling,
+                    &mut no_budget,
                 )
                 .await;
-                let result = RecallResult { target, ..result };
-                run.results[index].recall.push(result);
+                run.results[index].recall.push(RecallResult {
+                    target,
+                    longest,
+                    depth: *depth,
+                    ..result
+                });
                 state.tests.put(state, run);
             }
         }
@@ -1335,6 +1391,8 @@ async fn run_tests(
                 .challenge_sampling
                 .as_ref()
                 .map_or_else(|| sampling.clone(), Sampling::fields);
+            let budget = challenge_budget(plan.challenge_thinking_tokens, room)
+                .filter(|_| plan.challenge_thinking != Some(false));
             for attempt in 1..=plan.challenge_attempts.max(1) {
                 if *cancel.borrow() {
                     anyhow::bail!("cancelled");
@@ -1344,14 +1402,308 @@ async fn run_tests(
                     plan.challenge_attempts.max(1)
                 );
                 state.tests.put(state, run);
-                let result =
-                    challenge(client, &id, attempt, room, &fields, plan.challenge_thinking).await;
+                let result = challenge(
+                    client,
+                    &id,
+                    attempt,
+                    room,
+                    &fields,
+                    plan.challenge_thinking,
+                    budget,
+                    &mut no_budget,
+                )
+                .await;
                 run.results[index].challenge.push(result);
                 state.tests.put(state, run);
             }
         }
     }
     Ok(())
+}
+
+/// The speed test. Per size the prompt is read once (cold), then the warm
+/// turn, then the other replies on top of the read prompt (`again`): reading
+/// a prompt takes the same time every time, writing is what varies. With
+/// `grow` the sizes are one text, each read on top of the one before from
+/// the prompt cache, so the longest prompt is read once in all.
+async fn speed_test(
+    state: &AppState,
+    run: &mut Run,
+    index: usize,
+    client: &AresClient,
+    cancel: &mut watch::Receiver<bool>,
+    sampling: &Value,
+) -> Result<()> {
+    let plan = run.plan.clone();
+    let (id, context) = {
+        let entry = &run.results[index];
+        (entry.config_id.clone(), entry.context.unwrap_or(8192))
+    };
+    // Every request alone: the room is the whole context's. The warm turn
+    // holds the prompt, the cold reply and its own reply.
+    let replies = if plan.warm { 2 } else { 1 };
+    let space = room(context, 1, plan.reply_tokens * replies);
+    // The read before, as (tokens, seconds to read them whole), and the
+    // text's number: a failed size starts a new text, read from nothing.
+    let mut before: Option<(u64, f64)> = None;
+    let mut text_number = 0;
+    for &target in &plan.prompt_sizes {
+        if *cancel.borrow() {
+            anyhow::bail!("cancelled");
+        }
+        let Some(tokens) = fit(target, space) else {
+            run.results[index].notes.push(format!(
+                "speed at {target} tokens left out: the context of {context} holds prompts of up to {space}"
+            ));
+            continue;
+        };
+        run.results[index].stage = format!("speed, {tokens} tokens");
+        state.tests.put(state, run);
+        let count = if target > 131_072 {
+            plan.long_repeats
+        } else {
+            plan.repeats
+        }
+        .max(1);
+        // The same texts for every configuration of the run.
+        let text_tag = if plan.grow {
+            format!("{}-speed-{text_number}", run.id)
+        } else {
+            format!("{}-{target}", run.id)
+        };
+        let mut size = SizeResult {
+            target,
+            tokens,
+            ..SizeResult::default()
+        };
+        let outcome = speed_size(
+            client, &id, &plan, &text_tag, tokens, count, sampling, cancel, &mut size,
+        )
+        .await;
+        let cold = size.runs.iter().find(|r| r.kind == "cold").cloned();
+        let read = match (&cold, plan.grow) {
+            (Some(cold), true) => {
+                let grown = before.filter(|_| cold.cached_tokens.unwrap_or(0) > 0);
+                size.grown_from = grown.map(|(tokens, _)| tokens);
+                grown_read_seconds(grown, cold)
+            }
+            (Some(cold), false) => cold.prompt_seconds,
+            (None, _) => None,
+        };
+        summarize_size(&mut size, read);
+        match outcome {
+            Ok(()) => before = cold.and_then(|c| Some((c.prompt_tokens?, read?))),
+            Err(error) => {
+                if *cancel.borrow() {
+                    run.results[index].speed.push(size);
+                    anyhow::bail!("cancelled");
+                }
+                size.error = Some(format!("{error:#}"));
+                before = None;
+                text_number += 1;
+            }
+        }
+        run.results[index].speed.push(size);
+        state.tests.put(state, run);
+    }
+    Ok(())
+}
+
+/// One size of the speed test: the cold read, the warm turn and the other
+/// replies, into `size.runs`. An error after the cold read ends the size
+/// with what it has.
+#[allow(clippy::too_many_arguments)]
+async fn speed_size(
+    client: &AresClient,
+    id: &str,
+    plan: &Plan,
+    tag: &str,
+    tokens: u64,
+    count: u32,
+    sampling: &Value,
+    cancel: &watch::Receiver<bool>,
+    size: &mut SizeResult,
+) -> Result<()> {
+    use crate::tuning::{bench_run, next_turn, user_turn};
+    let (text, _) = crate::tuning::build_prompt(client, id, tag, tokens)
+        .await
+        .context("building the test prompt")?;
+    let ask = |n: u32| SPEED_QUESTIONS[n as usize % SPEED_QUESTIONS.len()];
+    let prompt = format!("{text}{}", ask(0));
+    let reply = client
+        .reply(id, &user_turn(&prompt), plan.reply_tokens, true, sampling)
+        .await
+        .context("cold reply")?;
+    size.runs.push(bench_run("cold", &reply));
+    // The warm turn right after the cold one, while the cache holds the end
+    // of the cold prompt.
+    if plan.warm {
+        let warm = client
+            .reply(
+                id,
+                &next_turn(&prompt, &reply, SPEED_WARM_QUESTION),
+                plan.reply_tokens,
+                true,
+                sampling,
+            )
+            .await
+            .context("warm reply")?;
+        size.runs.push(bench_run("warm", &warm));
+    }
+    for n in 1..count {
+        if *cancel.borrow() {
+            anyhow::bail!("cancelled");
+        }
+        let again = client
+            .reply(
+                id,
+                &user_turn(&format!("{text}{}", ask(n))),
+                plan.reply_tokens,
+                true,
+                sampling,
+            )
+            .await
+            .context("another reply")?;
+        size.runs.push(bench_run("again", &again));
+    }
+    Ok(())
+}
+
+/// Seconds to read a prompt whole that was read on top of the one before
+/// (`before`: its tokens and seconds): the part the cache gave, at the
+/// earlier prompt's pace, plus the new tokens of this step. Rows Ares
+/// computed again to resume from a checkpoint (replayed) are taken out of
+/// the step. Without an earlier prompt, the step itself.
+fn grown_read_seconds(before: Option<(u64, f64)>, cold: &BenchRun) -> Option<f64> {
+    let step = cold.prompt_seconds?;
+    let Some((earlier, earlier_seconds)) = before.filter(|(t, _)| *t > 0) else {
+        return Some(step);
+    };
+    let total = cold.prompt_tokens?;
+    let cached = cold.cached_tokens.unwrap_or(0).min(total);
+    let new = total - cached;
+    let computed = new + cold.replayed_tokens.unwrap_or(0);
+    let step_new = if computed > 0 {
+        step * new as f64 / computed as f64
+    } else {
+        step
+    };
+    let reused = cached.min(earlier) as f64 / earlier as f64;
+    Some(earlier_seconds * reused + step_new)
+}
+
+/// The median and range of a size. `cold` reads the whole prompt in `read`
+/// seconds; its writing is the median of the cold and `again` replies.
+/// `warm` is the median of the warm turns.
+fn summarize_size(size: &mut SizeResult, read: Option<f64>) {
+    let writes: Vec<&BenchRun> = size
+        .runs
+        .iter()
+        .filter(|r| r.kind == "cold" || r.kind == "again")
+        .collect();
+    let mut median = Vec::new();
+    let mut low = Vec::new();
+    let mut high = Vec::new();
+    if let Some(cold) = size.runs.iter().find(|r| r.kind == "cold") {
+        let values = |get: fn(&BenchRun) -> Option<f64>| -> Vec<f64> {
+            writes.iter().filter_map(|r| get(r)).collect()
+        };
+        let pick = |values: Vec<f64>, high: bool| {
+            values
+                .into_iter()
+                .reduce(|a, b| if (b > a) == high { b } else { a })
+        };
+        let base = BenchRun {
+            kind: "cold".into(),
+            prompt_tokens: cold.prompt_tokens,
+            cached_tokens: cold.cached_tokens,
+            replayed_tokens: cold.replayed_tokens,
+            prompt_seconds: read,
+            prompt_tps: match (cold.prompt_tokens, read) {
+                (Some(tokens), Some(seconds)) if seconds > 0.0 => Some(tokens as f64 / seconds),
+                _ => cold.prompt_tps,
+            },
+            generated: cold.generated,
+            ..BenchRun::default()
+        };
+        median.push(BenchRun {
+            decode_tps: crate::search::median(values(|r| r.decode_tps)),
+            drafts_accepted: crate::search::median(values(|r| r.drafts_accepted)),
+            ..base.clone()
+        });
+        for (list, high) in [(&mut low, false), (&mut high, true)] {
+            list.push(BenchRun {
+                decode_tps: pick(values(|r| r.decode_tps), high),
+                drafts_accepted: pick(values(|r| r.drafts_accepted), high),
+                ..base.clone()
+            });
+        }
+    }
+    let warm: Vec<BenchRun> = size
+        .runs
+        .iter()
+        .filter(|r| r.kind == "warm")
+        .cloned()
+        .collect();
+    median.extend(crate::search::median_run("warm", &warm));
+    low.extend(spread(&warm, false));
+    high.extend(spread(&warm, true));
+    size.median = median;
+    size.low = low;
+    size.high = high;
+}
+
+/// The recall sizes to test, as (asked, tokens, longest): a size the
+/// context holds, or trims to; the first that does not fit is tested at the
+/// longest prompt the context holds; later ones get 0 tokens (left out).
+fn recall_sizes(sizes: &[u64], space: u64) -> Vec<(u64, u64, bool)> {
+    let mut out = Vec::new();
+    let mut used = BTreeSet::new();
+    for &target in sizes {
+        match fit(target, space) {
+            Some(tokens) if used.insert(tokens) => out.push((target, tokens, false)),
+            Some(_) => out.push((target, 0, false)),
+            None if space >= 1024 && used.insert(space) => out.push((target, space, true)),
+            None => out.push((target, 0, false)),
+        }
+    }
+    out
+}
+
+/// A chat request with a budget of thinking tokens when `budget` is set: once
+/// the thinking has spent it, Ares ends the thinking and the answer follows.
+/// Ares refuses a budget for a model that does not think; the request then
+/// goes again without one, and `refused` keeps the later requests from
+/// trying. Returns the reply and the budget that was taken.
+async fn chat_bounded(
+    client: &AresClient,
+    body: &Value,
+    budget: Option<u32>,
+    refused: &mut bool,
+) -> Result<(Value, Option<u32>)> {
+    if let Some(budget) = budget.filter(|_| !*refused) {
+        let mut bounded = body.clone();
+        bounded["reasoning_budget_tokens"] = json!(budget);
+        match client.chat(&bounded).await {
+            Err(error) if refuses_budget(&error) => *refused = true,
+            reply => return reply.map(|r| (r, Some(budget))),
+        }
+    }
+    client.chat(body).await.map(|r| (r, None))
+}
+
+/// Ares' refusal of a budget of thinking tokens: a 400 that names it.
+fn refuses_budget(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("400") && text.contains("reasoning_budget_tokens")
+}
+
+/// The challenge's budget of thinking tokens: as planned, but leaving room
+/// for the file; none when too little is left to think in.
+fn challenge_budget(planned: Option<u32>, room: u32) -> Option<u32> {
+    planned
+        .map(|b| b.min(room.saturating_sub(CHALLENGE_FILE_ROOM)))
+        .filter(|b| *b >= 1024)
 }
 
 /// The lowest (or highest) of each field over the runs of each kind.
@@ -1400,26 +1752,42 @@ fn secret(tag: &str) -> String {
     )
 }
 
-/// The text with the fact's sentence put at `depth` per cent of it, at a
-/// sentence boundary.
-fn hide(text: &str, sentence: &str, depth: u32) -> String {
-    let at = text.len() * depth.min(100) as usize / 100;
-    let at = if depth >= 100 {
-        text.len()
-    } else if depth == 0 {
-        // After the heading line, so the fact is in the notes.
-        text.find("\n\n").map_or(0, |n| n + 2)
-    } else {
-        text[..at].rfind(". ").map_or(at, |n| n + 2).min(text.len())
-    };
-    let mut out = String::with_capacity(text.len() + sentence.len() + 2);
-    out.push_str(&text[..at]);
-    if depth >= 100 && !out.ends_with(' ') && !out.ends_with('\n') {
+/// Where a fact `depth` per cent into the notes of `text` goes, at a
+/// sentence boundary: 0 is just after the heading line, 100 the end.
+fn hiding_place(text: &str, depth: u32) -> usize {
+    let start = text.find("\n\n").map_or(0, |n| n + 2);
+    if depth >= 100 {
+        return text.len();
+    }
+    let mut at = start + (text.len() - start) * depth as usize / 100;
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    text[start..at].rfind(". ").map_or(at, |n| start + n + 2)
+}
+
+/// The text with each `(depth, sentence)` put at its depth, measured on the
+/// text without the others, in the order given where two share a place.
+fn hide_all(text: &str, sentences: &[(u32, String)]) -> String {
+    let mut places: Vec<(usize, usize)> = sentences
+        .iter()
+        .enumerate()
+        .map(|(n, (depth, _))| (hiding_place(text, *depth), n))
+        .collect();
+    places.sort_unstable();
+    let extra: usize = sentences.iter().map(|(_, s)| s.len() + 2).sum();
+    let mut out = String::with_capacity(text.len() + extra);
+    let mut from = 0;
+    for (at, n) in places {
+        out.push_str(&text[from..at]);
+        from = at;
+        if at == text.len() && !out.ends_with(' ') && !out.ends_with('\n') {
+            out.push(' ');
+        }
+        out.push_str(&sentences[n].1);
         out.push(' ');
     }
-    out.push_str(sentence);
-    out.push(' ');
-    out.push_str(&text[at..]);
+    out.push_str(&text[from..]);
     out
 }
 
@@ -1446,47 +1814,56 @@ fn clip_to(text: &str, kept: usize) -> String {
     format!("{}…", &text[..end])
 }
 
+/// Asks for the code of `vault` in `notes`, which hold every depth's fact.
+/// The notes are the same for every question of a size, so only the first
+/// reads them; the others resume from the prompt cache. Thinking gets a
+/// budget that leaves room for the answer.
+#[allow(clippy::too_many_arguments)]
 async fn recall(
     client: &AresClient,
     id: &str,
-    text: &str,
-    tag: &str,
-    depth: u32,
+    notes: &str,
+    vault: &str,
+    code: &str,
     reply_tokens: u32,
     sampling: &Value,
+    no_budget: &mut bool,
 ) -> RecallResult {
-    let code = secret(tag);
-    let sentence = format!("Remember this: the vault code is {code}.");
     let prompt = format!(
-        "{}\n\nWhat is the vault code given in the notes above? Reply with the code only.",
-        hide(text, &sentence, depth)
+        "{notes}\n\nWhat is the {vault} vault code given in the notes above? Reply with the code only."
     );
     let mut body = json!({
         "model": id,
         "messages": crate::tuning::user_turn(&prompt),
         "max_tokens": reply_tokens,
-        // Each depth reads its prompt in full: the fact moves, so the
-        // prompt cache would give every depth a different share.
-        "cache_prompt": false,
+        "cache_prompt": true,
     });
     if let (Some(body), Some(fields)) = (body.as_object_mut(), sampling.as_object()) {
         body.extend(fields.clone());
     }
+    let budget = reply_tokens
+        .checked_sub(RECALL_ANSWER_ROOM)
+        .filter(|b| *b >= RECALL_ANSWER_ROOM);
     let mut result = RecallResult {
-        depth,
-        expected: code.clone(),
+        expected: code.to_owned(),
         ..RecallResult::default()
     };
-    match client.chat(&body).await {
-        Ok(reply) => {
+    match chat_bounded(client, &body, budget, no_budget).await {
+        Ok((reply, _)) => {
             let content = message_text(&reply, "content");
             let reasoning = message_text(&reply, "reasoning_content");
             let wanted = code.to_lowercase();
             result.found = content.to_lowercase().contains(&wanted);
             result.found_in_reasoning = !result.found && reasoning.to_lowercase().contains(&wanted);
             result.reply = clip(content.trim());
+            result.finish_reason = reply
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let run = crate::tuning::bench_run("recall", &reply);
             result.prompt_tokens = run.prompt_tokens;
+            result.cached_tokens = run.cached_tokens;
+            result.generated = run.generated;
             result.prompt_seconds = run.prompt_seconds;
             result.prompt_tps = run.prompt_tps;
         }
@@ -1552,6 +1929,10 @@ pub struct ChallengeResult {
     /// `enable_thinking` as sent; `None` was the model's own.
     #[serde(default)]
     pub thinking: Option<bool>,
+    /// The budget of thinking tokens Ares took; none when none was sent or
+    /// the model does not think.
+    #[serde(default)]
+    pub thinking_budget: Option<u32>,
     /// The reply around the file and the thinking, cut to 6,000 characters.
     pub reply: String,
     pub reasoning: String,
@@ -1669,6 +2050,10 @@ fn challenge_room(asked: Option<u32>, context: u64) -> (u32, bool) {
     (wanted.min(holds) as u32, wanted > holds)
 }
 
+/// One attempt at the coding challenge. With a budget, the thinking ends
+/// once it has spent it and the file follows, instead of a reply cut off
+/// while still thinking.
+#[allow(clippy::too_many_arguments)]
 async fn challenge(
     client: &AresClient,
     id: &str,
@@ -1676,6 +2061,8 @@ async fn challenge(
     room: u32,
     sampling: &Value,
     thinking: Option<bool>,
+    budget: Option<u32>,
+    no_budget: &mut bool,
 ) -> ChallengeResult {
     let mut body = json!({
         "model": id,
@@ -1697,8 +2084,9 @@ async fn challenge(
         thinking,
         ..ChallengeResult::default()
     };
-    match client.chat(&body).await {
-        Ok(reply) => {
+    match chat_bounded(client, &body, budget, no_budget).await {
+        Ok((reply, taken)) => {
+            result.thinking_budget = taken;
             let content = message_text(&reply, "content");
             let reasoning = message_text(&reply, "reasoning_content");
             let (html, from_thinking, reply_text) = split_challenge_reply(&content, &reasoning);
@@ -2074,19 +2462,140 @@ mod tests {
     }
 
     #[test]
-    fn the_fact_is_hidden_at_the_depth_asked_for() {
+    fn the_facts_are_hidden_at_the_depths_asked_for() {
         let text = "Test t. Notes for later:\n\nOne two three. Four five six. Seven eight nine. Ten eleven twelve.";
-        let sentence = "SECRET.";
-        let at = |depth| hide(text, sentence, depth).find(sentence).unwrap();
+        let one = |depth| hide_all(text, &[(depth, "SECRET.".to_owned())]);
+        let at = |depth| one(depth).find("SECRET.").unwrap();
         assert_eq!(at(0), text.find("\n\n").unwrap() + 2);
         assert!(at(25) < at(50) && at(50) < at(75) && at(75) < at(100));
-        assert!(hide(text, sentence, 100).ends_with("SECRET. "));
+        assert!(one(100).ends_with("SECRET. "));
         // At a sentence boundary.
-        let mid = hide(text, sentence, 50);
-        assert!(mid[..mid.find(sentence).unwrap()].ends_with(". "));
+        let mid = one(50);
+        assert!(mid[..mid.find("SECRET.").unwrap()].ends_with(". "));
+        // All of them in one text, in depth order, the text kept whole.
+        let facts: Vec<(u32, String)> = [0, 25, 50, 75, 100]
+            .iter()
+            .map(|&d| (d, format!("FACT{d}.")))
+            .collect();
+        let all = hide_all(text, &facts);
+        let places: Vec<usize> = facts
+            .iter()
+            .map(|(_, s)| all.find(s.as_str()).unwrap())
+            .collect();
+        assert!(places.windows(2).all(|w| w[0] < w[1]), "{all}");
+        let mut left = all.clone();
+        for (_, s) in &facts {
+            left = left.replacen(&format!("{s} "), "", 1);
+        }
+        assert_eq!(left.trim_end(), text);
         // The same tag hides the same code; another tag another.
         assert_eq!(secret("a"), secret("a"));
         assert_ne!(secret("a-0"), secret("a-25"));
+    }
+
+    #[test]
+    fn a_recall_size_that_does_not_fit_is_tested_at_the_longest_prompt_once() {
+        // 116K context with a 2K reply: 16K fits, 128K becomes the longest
+        // that fits, and 1M is then left out.
+        let space = room(116_736, 1, 2048);
+        assert_eq!(
+            recall_sizes(&[16384, 131_072, MAX_PROMPT], space),
+            vec![
+                (16384, 16384, false),
+                (131_072, space, true),
+                (MAX_PROMPT, 0, false)
+            ]
+        );
+        // A size trimmed to the room is the same prompt as the longest.
+        let space = room(MAX_PROMPT, 1, 2048);
+        assert_eq!(
+            recall_sizes(&[MAX_PROMPT], space),
+            vec![(MAX_PROMPT, space, false)]
+        );
+        // A context too small for any recall prompt.
+        assert_eq!(recall_sizes(&[16384], 512), vec![(16384, 0, false)]);
+    }
+
+    fn cold(tokens: u64, cached: u64, replayed: u64, seconds: f64) -> BenchRun {
+        BenchRun {
+            kind: "cold".into(),
+            prompt_tokens: Some(tokens),
+            cached_tokens: Some(cached),
+            replayed_tokens: Some(replayed),
+            prompt_seconds: Some(seconds),
+            ..BenchRun::default()
+        }
+    }
+
+    #[test]
+    fn a_prompt_read_on_top_of_a_smaller_one_counts_both_steps() {
+        // Read from nothing: the step itself.
+        assert_eq!(grown_read_seconds(None, &cold(4096, 0, 0, 2.0)), Some(2.0));
+        // 16K on top of 4K, all 4K from the cache: 2 s + 6 s.
+        assert_eq!(
+            grown_read_seconds(Some((4096, 2.0)), &cold(16384, 4096, 0, 6.0)),
+            Some(8.0)
+        );
+        // Resumed from a checkpoint at 2K: 2K of the 4K replayed. The step
+        // computed 14K rows, of which 12K are the new tokens.
+        let read = grown_read_seconds(Some((4096, 2.0)), &cold(16384, 4096, 2048, 7.0)).unwrap();
+        assert!(
+            (read - (2.0 + 7.0 * 12288.0 / 14336.0)).abs() < 1e-9,
+            "{read}"
+        );
+        // The cache gave only half of the earlier prompt.
+        let read = grown_read_seconds(Some((4096, 2.0)), &cold(16384, 2048, 0, 7.0)).unwrap();
+        assert!((read - 8.0).abs() < 1e-9, "{read}");
+    }
+
+    #[test]
+    fn a_sizes_writing_is_the_median_of_its_replies_and_its_reading_the_whole_read() {
+        let reply = |kind: &str, decode: f64| BenchRun {
+            kind: kind.into(),
+            prompt_tokens: Some(16384),
+            prompt_seconds: Some(0.1),
+            decode_tps: Some(decode),
+            ..BenchRun::default()
+        };
+        let mut size = SizeResult {
+            runs: vec![
+                BenchRun {
+                    decode_tps: Some(40.0),
+                    ..cold(16384, 4096, 0, 6.0)
+                },
+                reply("warm", 39.0),
+                reply("again", 44.0),
+                reply("again", 42.0),
+            ],
+            ..SizeResult::default()
+        };
+        summarize_size(&mut size, Some(8.192));
+        let median = &size.median[0];
+        assert_eq!(median.kind, "cold");
+        assert_eq!(median.prompt_seconds, Some(8.192));
+        assert_eq!(median.prompt_tps, Some(2000.0));
+        assert_eq!(median.decode_tps, Some(42.0));
+        assert_eq!(size.low[0].decode_tps, Some(40.0));
+        assert_eq!(size.high[0].decode_tps, Some(44.0));
+        assert_eq!(size.median[1].kind, "warm");
+        assert_eq!(size.median[1].decode_tps, Some(39.0));
+    }
+
+    #[test]
+    fn a_thinking_budget_leaves_room_for_the_answer() {
+        assert_eq!(challenge_budget(Some(16384), 32768), Some(16384));
+        // A small room: what is left after the file.
+        assert_eq!(challenge_budget(Some(16384), 15360), Some(7168));
+        assert_eq!(challenge_budget(Some(16384), 8192), None);
+        assert_eq!(challenge_budget(None, 65536), None);
+        // Ares' refusal for a model that does not think is recognised.
+        let refusal = anyhow::anyhow!(
+            "Ares /v1/chat/completions returned 400 Bad Request: {{\"error\":{{\"param\":\"reasoning_budget_tokens\",\"message\":\"a budget of thinking tokens is for a model that thinks\"}}}}"
+        );
+        assert!(refuses_budget(&refusal));
+        assert!(!refuses_budget(&anyhow::anyhow!(
+            "returned 503 Service Unavailable"
+        )));
     }
 
     #[test]
@@ -2128,6 +2637,24 @@ mod tests {
         assert_eq!(plan.recall_depths, vec![0, 50]);
         assert_eq!(plan.version, None);
         assert_eq!(plan.sampling.fields(), json!({}));
+        // The prompt grows and the challenge thinks within a budget unless
+        // asked otherwise; replies over 128K follow the repeats.
+        assert!(plan.grow);
+        assert_eq!(plan.challenge_thinking_tokens, Some(CHALLENGE_THINKING));
+        assert_eq!(plan.long_repeats, plan.repeats);
+        let custom = RunRequest {
+            grow: Some(false),
+            challenge_thinking_tokens: Some(0),
+            ..custom
+        };
+        let plan = Plan::from_request(&custom).unwrap();
+        assert!(!plan.grow);
+        assert_eq!(plan.challenge_thinking_tokens, None);
+        let custom = RunRequest {
+            challenge_thinking_tokens: Some(100),
+            ..custom
+        };
+        assert!(Plan::from_request(&custom).is_err());
     }
 
     #[test]

@@ -526,7 +526,7 @@ fn step_variants(moe: bool, objective: Objective) -> Vec<(&'static str, u64, &'s
 // ---------------------------------------------------------------------------
 // Medians and ranking
 
-fn median(mut values: Vec<f64>) -> Option<f64> {
+pub(crate) fn median(mut values: Vec<f64>) -> Option<f64> {
     values.retain(|v| v.is_finite());
     if values.is_empty() {
         return None;

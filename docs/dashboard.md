@@ -647,10 +647,12 @@ longer holds, for example after the desktop started taking more VRAM.
 
 - **New test run:** choose **Standard test** (the same fixed plan every
   time, so runs compare across models, builds and dates) or **My own test**
-  (prompt sizes from 1K to 1M, repeats, cold or cold and warm, recall sizes
-  and depths, questions, sampling). Tick the tests you need: **Speed**,
+  (prompt sizes from 1K to 1M, replies per size, cold or cold and warm, one
+  growing text or each size from nothing, recall sizes and depths,
+  questions, sampling). Tick the tests you need: **Speed**,
   **Several at once**, **Recall**, **Answers** and the opt-in **Coding
-  challenge** (My own test also sets its attempts, 1 to 3, and token room). Load time and memory are
+  challenge** (My own test also sets its attempts, 1 to 3, token room and thinking
+  budget). Load time and memory are
   always recorded. Tick the configurations (drag the list's bottom corner
   to make it taller or shorter), give the run a name and press
   **Start test run**. Ares stops serving while the run goes; a banner on
