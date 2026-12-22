@@ -323,6 +323,19 @@ impl Builds {
         path.is_file().then(|| path.to_string_lossy().into_owned())
     }
 
+    /// The stored program a start on `wanted` (else the active build) would
+    /// run, without checking its hash: for asking it something before the
+    /// start (`--check-preset`). `None` when there is none; the start then
+    /// says why.
+    pub fn binary_for(&self, wanted: Option<&str>) -> Option<PathBuf> {
+        let id = wanted
+            .filter(|id| self.get(id).is_some())
+            .map(str::to_owned)
+            .or_else(|| self.active_id())?;
+        let path = self.binary_path(&id);
+        path.is_file().then_some(path)
+    }
+
     fn save_index(&self, index: &Index) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         crate::util::atomic_write(

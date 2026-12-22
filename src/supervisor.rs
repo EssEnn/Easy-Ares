@@ -210,6 +210,11 @@ impl Supervisor {
         let data = self.inner.store.snapshot();
         crate::preset::check_api_keys(&data)?;
         crate::preset::build_args(&data, &paths.preset, crate::preset::active_vram(&data))?;
+        //    A preset the build would refuse at its start (a missing file, a
+        //    bad value, an unknown architecture) is refused here too, when the
+        //    build can check one (`--check-preset`).
+        self.check_preset(&data, new_preset, build.as_deref())
+            .await?;
 
         // 1. Stop first. Nothing has been written yet, so a failed stop leaves
         //    the running Ares and its preset untouched.
@@ -252,6 +257,118 @@ impl Supervisor {
                         Err(error.context("no previous preset to restore; Ares is stopped"))
                     }
                 }
+            }
+        }
+    }
+
+    /// Asks the build an apply starts (`wanted`, else the active one) whether
+    /// it would start on `text`: `ares --check-preset` on a copy of it beside
+    /// the preset, with the model options of the start's command line and its
+    /// environment. Ares reads every section and each model file's metadata
+    /// and touches no device, so it runs beside the serving Ares. Its
+    /// problems refuse the apply, each named by its configuration. A build
+    /// without `--check-preset` (before Ares `9ff45848`), or a check that
+    /// cannot run or does not finish, is skipped: the start then finds what
+    /// it finds, and the apply rolls back as before.
+    async fn check_preset(
+        &self,
+        data: &crate::store::FileData,
+        text: &str,
+        wanted: Option<&str>,
+    ) -> Result<()> {
+        let Some(binary) = self.inner.builds.binary_for(wanted) else {
+            return Ok(());
+        };
+        let paths = &self.inner.store.paths;
+        let binary_text = binary.to_string_lossy().into_owned();
+        let build = match crate::capabilities::probe(
+            &binary_text,
+            &data.ares.working_dir,
+            &paths.state_dir,
+        )
+        .await
+        {
+            Ok(build) => build,
+            Err(error) => {
+                self.append_log(
+                    "easy-ares",
+                    format!("preset not checked: probing {binary_text} failed: {error:#}"),
+                );
+                return Ok(());
+            }
+        };
+        if !build.capabilities.checks_presets() {
+            return Ok(());
+        }
+        let file = paths.preset.with_extension("check.ini");
+        crate::util::atomic_write(&file, text.as_bytes())
+            .with_context(|| format!("writing {} to check it", file.display()))?;
+        let start = crate::preset::build_args(data, &file, crate::preset::active_vram(data))?;
+        let mut args = vec![
+            "--check-preset".to_owned(),
+            file.to_string_lossy().into_owned(),
+        ];
+        args.extend(crate::capabilities::model_args(&start, &build.capabilities));
+        let mut command = ares_command(&binary, &args, data);
+        command.kill_on_drop(true);
+        // tokio's child: the wait is not a blocking thread, and a check past
+        // the deadline is killed with the dropped future.
+        let outcome = tokio::time::timeout(CHECK_TIMEOUT, command.output()).await;
+        let _ = std::fs::remove_file(&file);
+        let label = build.identity.label();
+        let output = match outcome {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                self.append_log(
+                    "easy-ares",
+                    format!("preset not checked: running {label} --check-preset failed: {error}"),
+                );
+                return Ok(());
+            }
+            Err(_) => {
+                self.append_log(
+                    "easy-ares",
+                    format!(
+                        "preset not checked: {label} --check-preset did not finish within {} s",
+                        CHECK_TIMEOUT.as_secs()
+                    ),
+                );
+                return Ok(());
+            }
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match output.status.code() {
+            Some(0) => {
+                let said = String::from_utf8_lossy(&output.stdout);
+                let said = said.trim().rsplit(": ").next().unwrap_or("ok");
+                self.append_log("easy-ares", format!("preset checked by {label}: {said}"));
+                Ok(())
+            }
+            Some(1) => {
+                let problems = crate::preset::check_problems(text, &file, &stderr);
+                let message = format!(
+                    "{label} would not start on the new preset, so Ares was left as it was: {}",
+                    if problems.is_empty() {
+                        "it named no problem".to_owned()
+                    } else {
+                        problems.join("; ")
+                    }
+                );
+                self.append_log("easy-ares", format!("apply refused: {message}"));
+                anyhow::bail!("{message}")
+            }
+            // 2 is a command line Ares refuses: a fault of the check, not of
+            // the preset.
+            code => {
+                self.append_log(
+                    "easy-ares",
+                    format!(
+                        "preset not checked: {label} --check-preset exited with {}: {}",
+                        code.map_or("a signal".to_owned(), |c| c.to_string()),
+                        stderr.trim()
+                    ),
+                );
+                Ok(())
             }
         }
     }
@@ -659,6 +776,10 @@ pub(crate) fn signal(pid: u32, sig: i32) -> std::io::Result<()> {
 /// A run that stayed up this long counts as recovered: its crash starts the
 /// count, and the back-off, again from one.
 const STABLE_RUN_SECS: u64 = 300;
+
+/// How long `ares --check-preset` may run before the apply goes on without
+/// it. It reads each model file's metadata, about a second for a 30B model.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The number of unexpected exits in a row after one more, given how long the
 /// run that just ended lasted and whether it had become healthy.

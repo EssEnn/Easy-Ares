@@ -285,7 +285,7 @@ pub struct VersionInfo {
 
 use serde::Serialize;
 
-/// How long `ares --version` and `ares --help` may run before the child is
+/// How long `ares --version`, `--help` and `--help-json` may run before the child is
 /// killed.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -347,6 +347,13 @@ pub async fn validate_binary(binary: &str, working_dir: &str) -> Result<VersionI
 /// Run `<binary> --help` and return its text.
 pub async fn help_text(binary: &str, working_dir: &str, timeout: Duration) -> Result<String> {
     let (_, output) = probe(binary, working_dir, "--help", timeout).await?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Run `<binary> --help-json` (Ares `9ff45848` and later) and return its
+/// text. An older build exits with "unknown option": an error here.
+pub async fn help_json(binary: &str, working_dir: &str, timeout: Duration) -> Result<String> {
+    let (_, output) = probe(binary, working_dir, "--help-json", timeout).await?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 

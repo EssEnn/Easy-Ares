@@ -625,6 +625,90 @@ async fn failed_first_apply_leaves_no_preset_behind() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// A build with `--check-preset` (the fake's variant `checks`) is asked
+/// about the new preset before Ares is stopped: a preset it refuses leaves
+/// the running Ares and its preset alone, and the error names the
+/// configuration. The plain fake has no `--check-preset`, so the other apply
+/// tests take the start-and-roll-back path of an older build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preset_the_build_refuses_is_refused_before_ares_is_stopped() {
+    let (store, home) = fake_store(true);
+    let checks = store_build(&store, &fake_variant(&home, "checks"));
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = reqwest::Client::new();
+
+    // The build's options come from --help-json, and it checks presets.
+    let build = easy_ares::capabilities::probe(
+        &state.builds.current_binary().unwrap(),
+        "",
+        &store.paths.state_dir,
+    )
+    .await
+    .unwrap();
+    assert_eq!(build.identity.id, checks);
+    assert_eq!(build.capabilities.source, "help-json");
+    assert!(build.capabilities.checks_presets());
+    let records = store.paths.state_dir.join("capabilities");
+    assert!(records.join(format!("{checks}.help.json")).is_file());
+
+    // A good apply through the admin API is checked, then run.
+    let applied = apply_all(&client, &base).await;
+    assert_eq!(applied["status"], "done", "{applied}");
+    let logged = |text: &str| {
+        state
+            .supervisor
+            .logs(500)
+            .iter()
+            .any(|line| line.line.contains(text))
+    };
+    assert!(logged("ok, 1 model"), "the check did not run");
+    let running = state.supervisor.state();
+    assert_eq!(running.status, "running");
+    let installed = read(&store.paths.preset);
+
+    // A missing model file and what a model's own file is wrong in: refused,
+    // each problem named by its configuration, and Ares keeps running.
+    let model = home.join("model.gguf");
+    let bad = format!(
+        "[other]\nmodel = /nonexistent/easy-ares/missing.gguf\n\n\
+         [test-model]\nmodel = {}\nfake-check-refuses = architecture 'toy' is not known\n",
+        model.display()
+    );
+    let error = state
+        .supervisor
+        .apply(&bad, None)
+        .await
+        .expect_err("a preset the build refuses must be refused");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("would not start on the new preset")
+            && message.contains(
+                "configuration 'other': the model file '/nonexistent/easy-ares/missing.gguf' \
+                 does not exist"
+            )
+            && message.contains("configuration 'test-model': architecture 'toy' is not known"),
+        "unexpected error: {message}"
+    );
+    let after = state.supervisor.state();
+    assert_eq!(after.pid, running.pid, "Ares was stopped");
+    assert_eq!(after.status, "running");
+    assert_eq!(
+        read(&store.paths.preset),
+        installed,
+        "the preset was replaced"
+    );
+    assert!(
+        !store.paths.preset.with_extension("check.ini").exists(),
+        "the checked copy was left behind"
+    );
+    assert!(logged("apply refused"));
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn apply_installs_a_missing_preset_even_when_nothing_changed() {
     let (store, home) = fake_store(false);
