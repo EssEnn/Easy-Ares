@@ -3857,6 +3857,8 @@ async function switchBuild(id, name) {
       if (operation.status === 'done') state.newBuild = null;
       updateSideStatus();
       loadBuilds();
+      // The Ares card names the release Ares runs and offers the switch.
+      loadReleases();
       refreshAll();
       return;
     }
@@ -5272,14 +5274,16 @@ function releaseProgressText(job) {
   return 'Storing it';
 }
 
-function releaseJobHtml(job) {
+// `inUse`: the build this download stored is the one Ares runs now (it was
+// switched to since).
+function releaseJobHtml(job, inUse = false) {
   if (!job) return '';
   const running = job.status === 'running';
   let head;
   if (running && job.kind === 'download') {
     head = `<div class="wizard-progress-head"><strong>${esc(releaseProgressText(job))}</strong><span class="muted small">${releasePercent(job)} %</span></div>${progressBar(releasePercent(job), 'Ares download')}`;
   } else if (running) head = '<p class="small">Looking for Ares releases…</p>';
-  else if (job.status === 'done' && job.kind === 'download') head = `<p class="small"><strong>Ares ${esc(job.release || '')} is installed.</strong> ${job.activated ? 'Ares runs it from its next start.' : 'Ares keeps running the release it has until you switch.'}</p>`;
+  else if (job.status === 'done' && job.kind === 'download') head = `<p class="small"><strong>Ares ${esc(job.release || '')} is installed.</strong> ${job.activated ? 'Ares runs it from its next start.' : inUse ? 'Ares runs it now.' : 'Ares keeps running the release it has until you switch.'}</p>`;
   else if (job.status === 'cancelled') head = '<p class="small">Stopped.</p>';
   else if (job.status === 'failed') head = `<p class="error small">${job.kind === 'download' ? 'The download' : 'The check'} failed: ${esc(job.error || 'unknown error')}</p>`;
   else head = '';
@@ -5328,7 +5332,10 @@ async function loadReleases() {
   } else if (r.checked_at && !running) {
     offer = `<span class="muted small">Up to date, checked ${esc(when(r.checked_at))}.</span>`;
   }
-  const stored = job?.status === 'done' && job.kind === 'download' && !job.activated && job.build_id && state.build?.id !== job.build_id;
+  // What Easy-Ares says now, not the build this page loaded with: a switch
+  // since may have made this download's build the one Ares runs.
+  const inUse = !!job?.build_id && r.running?.build_id === job.build_id;
+  const stored = job?.status === 'done' && job.kind === 'download' && !job.activated && job.build_id && !inUse;
   // A release installed but not run yet: this download, or one before.
   const waiting = stored ? { id: job.build_id, name: `Ares ${job.release}` }
     : state.newBuild ? { id: state.newBuild.id, name: state.newBuild.label || state.newBuild.name || state.newBuild.id } : null;
@@ -5339,7 +5346,7 @@ async function loadReleases() {
       <span class="spacer"></span>
       ${running ? '<button type="button" class="ghost danger" id="release-cancel">Stop</button>' : '<button type="button" class="ghost" id="release-check">Check for updates</button>'}
     </div>
-    ${releaseJobHtml(job)}
+    ${releaseJobHtml(job, inUse)}
     ${waiting ? `<div class="actions"><span class="small">Installed, not in use yet: Ares restarts on it when you switch.</span><button type="button" id="release-switch">Switch to ${esc(waiting.name)}</button></div>` : ''}
     <details class="adv-only release-advanced">
       <summary class="muted small">Releases and where they come from</summary>
