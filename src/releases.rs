@@ -427,13 +427,30 @@ impl Releases {
         let client = http_client()?;
         let expected = expected_sha256(&client, release, &asset).await?;
 
+        // Only one job runs at a time: whatever is in the download folder was
+        // left by a download that failed, was stopped, or died with
+        // Easy-Ares.
         let staging = self.dir.join("download");
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging)
+                .with_context(|| format!("emptying {}", staging.display()))?;
+        }
         std::fs::create_dir_all(&staging)
             .with_context(|| format!("creating {}", staging.display()))?;
         let file = staging.join(&asset.name);
         self.step(&format!("downloading {} ({})", asset.name, release.tag));
         self.phase("download", asset.size);
-        let got = until_cancelled(cancel.clone(), self.fetch_to(&client, &asset, &file)).await??;
+        let fetched = until_cancelled(cancel.clone(), self.fetch_to(&client, &asset, &file))
+            .await
+            .and_then(|r| r);
+        let got = match fetched {
+            Ok(got) => got,
+            Err(error) => {
+                // A partial file is of no use, and may be gigabytes.
+                let _ = std::fs::remove_file(&file);
+                return Err(error);
+            }
+        };
         if !got.eq_ignore_ascii_case(&expected) {
             let _ = std::fs::remove_file(&file);
             anyhow::bail!(
@@ -446,13 +463,13 @@ impl Releases {
         self.step("unpacking");
         self.phase("unpack", 1);
         let folder = self.dir.join(safe_name(&release.tag));
-        let program = {
+        let unpacked = {
             let (file, folder) = (file.clone(), folder.clone());
-            tokio::task::spawn_blocking(move || unpack(&file, &folder))
-                .await
-                .context("unpacking")??
+            tokio::task::spawn_blocking(move || unpack(&file, &folder)).await
         };
+        // Unpacked or not, the archive is done with.
         let _ = std::fs::remove_file(&file);
+        let program = unpacked.context("unpacking")??;
 
         self.step("storing the program");
         self.phase("store", 1);
@@ -887,6 +904,47 @@ fn validate_api_url(url: &str) -> Result<()> {
     }
 }
 
+/// What was removed of the old Ares checkout.
+#[derive(Debug, PartialEq)]
+pub enum OldSource {
+    /// No checkout, or nothing to remove.
+    Nothing,
+    /// Its build output (`target/`); the sources stay for a stored build.
+    BuildOutput,
+    /// The whole checkout.
+    All,
+}
+
+/// Cleans up `<data>/source`, the Ares checkout Easy-Ares built from before
+/// it took Ares from releases. Its `target/` (gigabytes of build output) is
+/// removed: the builds made there are copies in the build store. The rest
+/// goes too unless a stored build came from it (`build_sources`), since the
+/// draft vocabularies are read beside that build's source
+/// (`docs/user/draft-vocab`).
+pub fn remove_old_source(source: &Path, build_sources: &[String]) -> Result<OldSource> {
+    if !source.is_dir() {
+        return Ok(OldSource::Nothing);
+    }
+    let canonical = source
+        .canonicalize()
+        .unwrap_or_else(|_| source.to_path_buf());
+    let used = build_sources
+        .iter()
+        .map(Path::new)
+        .any(|path| path.starts_with(source) || path.starts_with(&canonical));
+    if !used {
+        std::fs::remove_dir_all(source)
+            .with_context(|| format!("removing {}", source.display()))?;
+        return Ok(OldSource::All);
+    }
+    let target = source.join("target");
+    if !target.is_dir() {
+        return Ok(OldSource::Nothing);
+    }
+    std::fs::remove_dir_all(&target).with_context(|| format!("removing {}", target.display()))?;
+    Ok(OldSource::BuildOutput)
+}
+
 pub fn validate_settings(settings: &AresReleaseSettings) -> Result<()> {
     validate_repository(&settings.repository)?;
     validate_api_url(&settings.api_url)
@@ -1038,6 +1096,42 @@ mod tests {
         assert!(validate_settings(&s).is_err());
         s.api_url = "http://127.0.0.1:9000".into();
         assert!(validate_settings(&s).is_ok());
+    }
+
+    #[test]
+    fn the_old_checkout_is_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let make = || {
+            std::fs::create_dir_all(source.join("target/release")).unwrap();
+            std::fs::write(source.join("target/release/ares"), "x").unwrap();
+            std::fs::create_dir_all(source.join("docs/user/draft-vocab")).unwrap();
+        };
+        assert_eq!(remove_old_source(&source, &[]).unwrap(), OldSource::Nothing);
+        // A stored build came from it: only the build output goes.
+        make();
+        let built = source
+            .join("target/release/ares")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            remove_old_source(&source, std::slice::from_ref(&built)).unwrap(),
+            OldSource::BuildOutput
+        );
+        assert!(!source.join("target").exists());
+        assert!(source.join("docs/user/draft-vocab").is_dir());
+        assert_eq!(
+            remove_old_source(&source, std::slice::from_ref(&built)).unwrap(),
+            OldSource::Nothing
+        );
+        // No stored build came from it: all of it goes.
+        make();
+        let elsewhere = dir.path().join("releases/v1/bin/ares");
+        assert_eq!(
+            remove_old_source(&source, &[elsewhere.to_string_lossy().into_owned()]).unwrap(),
+            OldSource::All
+        );
+        assert!(!source.exists());
     }
 
     #[test]

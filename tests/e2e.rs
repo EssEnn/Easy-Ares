@@ -3379,19 +3379,25 @@ async fn ares_is_downloaded_checked_and_stored_from_its_releases() {
         .releases
         .start_download(state.clone(), Some("v-slow".into()))
         .unwrap();
+    // Waits for the first chunk, so the partial file is on disk.
     for _ in 0..200 {
         if state
             .releases
             .job()
-            .is_some_and(|j| j.step.starts_with("downloading"))
+            .and_then(|j| j.progress)
+            .is_some_and(|p| p.phase == "download" && p.done > 0)
         {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(state.releases.running(), "{:#?}", state.releases.job());
+    let partial = home.join("releases/download");
+    assert_eq!(std::fs::read_dir(&partial).unwrap().count(), 1);
     state.releases.shutdown().await;
     assert_eq!(state.releases.job().unwrap().status, "cancelled");
+    // The partial file went with it.
+    assert_eq!(std::fs::read_dir(&partial).unwrap().count(), 0);
 
     // Saving Settings keeps the release settings.
     let settings: serde_json::Value = client
@@ -3426,6 +3432,22 @@ async fn ares_is_downloaded_checked_and_stored_from_its_releases() {
         assert_eq!(put.status().as_u16(), status, "{mode}");
     }
     assert_eq!(store.snapshot().ui.mode, "basic");
+    // Saving Settings without a mode keeps it; a bad one is refused.
+    let mut without_mode = settings.clone();
+    without_mode["ui"].as_object_mut().unwrap().remove("mode");
+    let mut bad_mode = settings.clone();
+    bad_mode["ui"]["mode"] = "expert".into();
+    for (payload, status) in [(without_mode, 200), (bad_mode, 400)] {
+        let put = client
+            .put(format!("{base}/_easy/api/v1/settings"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status().as_u16(), status, "{payload}");
+        assert_eq!(store.snapshot().ui.mode, "basic");
+    }
 
     // A blank admin token keeps the one there is; a short one is refused.
     let token = store.snapshot().server.admin_token;

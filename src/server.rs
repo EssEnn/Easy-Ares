@@ -45,6 +45,7 @@ where
         });
     }
     ready(local);
+    remove_old_source(&state);
 
     let app = crate::app(state.clone());
     let mut shutdown = state.shutdown_receiver();
@@ -74,10 +75,44 @@ where
             Ok(())
         }
     };
-    // Ares and a build in progress are stopped however the server ended: git
-    // and cargo run in their own process group and would outlive Easy-Ares.
+    // Ares and a release download are stopped however the server ended: Ares
+    // runs in its own process group and would outlive Easy-Ares.
     tokio::join!(state.releases.shutdown(), state.supervisor.shutdown());
     served
+}
+
+/// Removes, in the background, what is left of the Ares checkout Easy-Ares
+/// built from before releases (`releases::remove_old_source`).
+fn remove_old_source(state: &AppState) {
+    let Some(source) = state
+        .store
+        .paths
+        .releases_dir
+        .parent()
+        .map(|data| data.join("source"))
+    else {
+        return;
+    };
+    let build_sources: Vec<String> = state
+        .builds
+        .list()
+        .into_iter()
+        .map(|b| b.source_path)
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        match crate::releases::remove_old_source(&source, &build_sources) {
+            Ok(crate::releases::OldSource::Nothing) => {}
+            Ok(crate::releases::OldSource::BuildOutput) => tracing::info!(
+                "removed the build output of the old Ares checkout {}; its sources stay for a stored build",
+                source.display()
+            ),
+            Ok(crate::releases::OldSource::All) => tracing::info!(
+                "removed the old Ares checkout {}: Ares comes from its releases now",
+                source.display()
+            ),
+            Err(error) => tracing::warn!("cleaning up the old Ares checkout: {error:#}"),
+        }
+    });
 }
 
 /// Ctrl-C or SIGTERM.

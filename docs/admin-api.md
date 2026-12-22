@@ -360,7 +360,9 @@ key or several separated by commas, none with a space (Ares refuses one; a
 stored key with a space, saved before this was checked, does not stop other
 settings from saving, but Ares does not start and an apply is refused, with
 a message saying to set a new key). `tuning` (`heat_guard`, `max_gpu_temp`
-from 50 to 100 °C) is optional; left out, it stays as it is. The response includes
+from 50 to 100 °C) is optional; left out, it stays as it is. So is
+`ui.mode` (`auto`, `basic` or `advanced`, 400 otherwise; `PUT
+/settings/mode` saves it alone). The response includes
 `ares_restart_required`, `easy_ares_restart_required` and, when changed,
 `admin_token`.
 

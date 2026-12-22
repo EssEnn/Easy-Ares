@@ -1265,12 +1265,22 @@ async fn get_operation(State(state): State<AppState>, Path(id): Path<String>) ->
 #[derive(Debug, Deserialize)]
 struct SettingsPayload {
     server: ServerPayload,
-    ui: UiSettings,
+    ui: UiPayload,
     ares: AresSettings,
     models: ModelSettings,
     /// Left out: kept as it is.
     #[serde(default)]
     tuning: Option<crate::store::TuningSettings>,
+}
+
+/// The `ui` section of `PUT /settings`. The mode may be left out: it has its
+/// own route, and a client that does not know it must not reset it to auto.
+#[derive(Debug, Deserialize)]
+struct UiPayload {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(flatten)]
+    rest: UiSettings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1336,10 +1346,12 @@ async fn put_settings(
             "default_theme must be system, light or dark",
         );
     }
-    if !crate::store::UI_MODES.contains(&payload.ui.mode.as_str()) {
+    if let Some(mode) = &payload.ui.mode
+        && !crate::store::UI_MODES.contains(&mode.as_str())
+    {
         return json_error(StatusCode::BAD_REQUEST, MODE_ERROR);
     }
-    if !matches!(payload.ui.density.as_str(), "comfortable" | "compact") {
+    if !matches!(payload.ui.rest.density.as_str(), "comfortable" | "compact") {
         return json_error(
             StatusCode::BAD_REQUEST,
             "density must be comfortable or compact",
@@ -1451,7 +1463,13 @@ async fn put_settings(
     let listen_changed = old.server.listen != server.listen;
     match state.store.update(|data| {
         data.server = server.clone();
-        data.ui = payload.ui.clone();
+        let mode = payload
+            .ui
+            .mode
+            .clone()
+            .unwrap_or_else(|| data.ui.mode.clone());
+        data.ui = payload.ui.rest.clone();
+        data.ui.mode = mode;
         // The release settings have their own route: they stay as the store
         // has them now, which a save there may have changed since `old`.
         let releases = data.ares.releases.clone();

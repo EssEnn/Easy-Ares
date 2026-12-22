@@ -37,7 +37,7 @@ Everything Easy-Ares needs for Ares is under its data folder
 | Path | What |
 |---|---|
 | `releases/<tag>/` | An unpacked release without its program: the files Ares ships beside it, such as `docs/user/draft-vocab` |
-| `releases/download/` | A download under way |
+| `releases/download/` | A download under way; emptied when a download starts, and its file removed when it fails or is stopped |
 | `builds/<id>/ares` | Stored builds, read-only copies; Ares runs only from these |
 | `builds/index.json` | The build Ares runs, the one before, each configuration's last good build |
 
@@ -47,7 +47,11 @@ Everything Easy-Ares needs for Ares is under its data folder
   `easy-ares doctor` and `GET /doctor` report the same.
 - **Builds stored before releases** (built from source) stay and keep
   working; the old `[ares.source]` table is ignored when read and dropped at
-  the next save.
+  the next save. At start, Easy-Ares cleans up the old checkout
+  (`<data>/source`): its build output (`target/`, often gigabytes) is
+  removed, as the builds are copies in the build store, and the whole
+  checkout too once no stored build came from it. While one does, its
+  sources stay for that build's draft vocabulary.
 - **A newer stored release** (installed, not switched to): `GET
   /ares/builds` gives it as `newer`; the dashboard shows a banner, and the
   Ares card in Settings a *Switch to* button.
