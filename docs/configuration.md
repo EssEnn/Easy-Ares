@@ -59,7 +59,7 @@ text = false                      # do not log prompts by default
 
 [ares.server]
 ram_limit = ""                    # total RAM for all models; empty = all
-vram = ""                         # global VRAM cap; empty = no cap
+vram = ""                         # global VRAM cap; empty = 92% of each GPU (CUDA)
 timeout = 600
 allowed_hosts = ""                # only for clients that reach Ares directly
 cors_origins = ""                 # also applies through the public API
@@ -207,8 +207,12 @@ that only Ares knows is caught at apply time and triggers rollback.
   directory is allowed by Ares; separate directories avoid eviction between
   models.
 - `context`, `kv` and `parallel` are the main KV-memory controls.
-- `vram` is global. Prefer leaving it empty unless you need a hard cap; use an
-  exclusive per-config cap only when a model must be isolated.
+- `vram` is global. Left empty, Easy-Ares starts Ares with `--vram` at 92% of
+  each GPU's memory (read once at launch; one size when the GPUs are alike,
+  else one per GPU), so a 16 GB card gives Ares about 14.7 GiB instead of the
+  about 12 GiB Ares plans by its own rules. On the Vulkan backend, which takes
+  no limit, empty means none. Use an exclusive per-config cap only when a
+  model must be isolated.
 
 ## Model discovery
 

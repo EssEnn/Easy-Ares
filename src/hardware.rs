@@ -5,7 +5,7 @@
 //! error, and the recommendation then leaves out what depends on it.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -88,6 +88,45 @@ impl Hardware {
 }
 
 const SUPPORTED_COMPUTE: &[&str] = &["8.6", "8.9"];
+
+/// The share of a GPU's memory Ares may use when Settings sets no VRAM limit.
+/// Without a limit Ares plans by its own rules, which keep a sixteenth of the
+/// card for a display and another for other programs: about 12 GiB of a 16 GiB
+/// card, too little for models that fit with a limit.
+pub const DEFAULT_VRAM_PERCENT: u64 = 92;
+
+static DEFAULT_VRAM: OnceLock<Option<String>> = OnceLock::new();
+
+/// `--vram` when Settings sets no limit: [`DEFAULT_VRAM_PERCENT`] of each GPU's
+/// memory, in MiB. One size when the GPUs are alike, else one per GPU by its
+/// index. None without a GPU.
+pub fn default_vram_for(gpus: &[Gpu]) -> Option<String> {
+    let share = |gpu: &Gpu| (gpu.vram_total >> 20) * DEFAULT_VRAM_PERCENT / 100;
+    let gpus: Vec<&Gpu> = gpus.iter().filter(|gpu| share(gpu) > 0).collect();
+    let first = share(gpus.first()?);
+    if gpus.iter().all(|gpu| share(gpu) == first) {
+        return Some(format!("{first}M"));
+    }
+    let each: Vec<String> = gpus
+        .iter()
+        .map(|gpu| format!("{}:{}M", gpu.index, share(gpu)))
+        .collect();
+    Some(each.join(","))
+}
+
+/// Reads the GPUs once, at launch, for [`default_vram`]. Blocking: it runs
+/// `nvidia-smi`.
+pub fn init_default_vram() -> Option<&'static str> {
+    DEFAULT_VRAM
+        .get_or_init(|| read_gpus().ok().and_then(|gpus| default_vram_for(&gpus)))
+        .as_deref()
+}
+
+/// The VRAM limit for Ares when Settings sets none, as read at launch. None
+/// before [`init_default_vram`] and on a machine without an NVIDIA GPU.
+pub fn default_vram() -> Option<&'static str> {
+    DEFAULT_VRAM.get().and_then(Option::as_deref)
+}
 
 fn mib(text: &str) -> u64 {
     text.trim().parse::<u64>().unwrap_or(0) * 1024 * 1024
@@ -342,6 +381,27 @@ pub fn warnings(hw: &Hardware) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_vram_limit_is_92_percent_of_each_gpu() {
+        let gpu = |index: u32, mib: u64| Gpu {
+            index,
+            vram_total: mib << 20,
+            ..Default::default()
+        };
+        // An RTX 4080: 16376 MiB.
+        assert_eq!(default_vram_for(&[gpu(0, 16376)]), Some("15065M".into()));
+        assert_eq!(
+            default_vram_for(&[gpu(0, 16376), gpu(1, 16376)]),
+            Some("15065M".into())
+        );
+        assert_eq!(
+            default_vram_for(&[gpu(0, 16376), gpu(1, 24576)]),
+            Some("0:15065M,1:22609M".into())
+        );
+        assert_eq!(default_vram_for(&[]), None);
+        assert_eq!(default_vram_for(&[gpu(0, 0)]), None);
+    }
 
     #[test]
     fn nvidia_smi_lines_parse() {

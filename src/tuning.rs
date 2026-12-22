@@ -1737,7 +1737,9 @@ pub fn profile_key_for(state: &AppState, hardware: &str, config: &Config) -> Str
         .unwrap_or("q8");
     let parallel = config_number(config, "parallel").unwrap_or(1).max(1);
     let cap = if config.exclusive_vram.trim().is_empty() {
-        data.ares.server.vram.clone()
+        crate::preset::server_vram(&data)
+            .map(|(vram, _)| vram)
+            .unwrap_or_default()
     } else {
         config.exclusive_vram.clone()
     };

@@ -36,6 +36,13 @@ where
             "admin access is tokenless on loopback; remote access needs the admin token"
         );
     }
+    // Read before Ares can start: with no VRAM limit in Settings, Ares gets
+    // 92% of each GPU (`preset::server_vram`).
+    if let Ok(Some(vram)) = tokio::task::spawn_blocking(crate::hardware::init_default_vram).await {
+        tracing::info!(
+            "without a VRAM limit in Settings, Ares may use {vram} (92% of each GPU's memory)"
+        );
+    }
     // With every configuration deleted, the applied one would only serve
     // what was deleted.
     if data.ares.start_on_launch && data.applied.is_some() && !data.configs.is_empty() {

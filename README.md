@@ -143,8 +143,9 @@ In the dashboard, open **Settings**:
 
 1. **Ares**: built in step 4, nothing to set.
 2. **Model discovery**: add the folders that hold your GGUF files.
-3. **Memory limits** (optional): set a **VRAM limit** to keep some GPU
-   memory for your desktop, such as `14.8G` on a 16 GB card.
+3. **Memory limits** (optional): left empty, Ares may use 92% of each GPU's
+   memory; set a lower **VRAM limit** to keep more for your desktop or other
+   programs.
 4. Press **Save settings**.
 
 ### 6. Make your first configuration

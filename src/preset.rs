@@ -320,12 +320,13 @@ pub fn build_args(
         args.push("--ram".into());
         args.push(data.ares.server.ram_limit.trim().into());
     }
-    let vram = vram_override.filter(|s| !s.trim().is_empty()).or_else(|| {
-        (!data.ares.server.vram.trim().is_empty()).then_some(data.ares.server.vram.trim())
-    });
+    let vram = vram_override
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| server_vram(data).map(|(vram, _)| vram));
     if let Some(vram) = vram {
         args.push("--vram".into());
-        args.push(vram.into());
+        args.push(vram);
     }
     // The keys go to Ares in a file of their own, never on the command
     // line, where every user of the machine could read them and the start
@@ -402,6 +403,28 @@ pub static MANAGED_FLAGS: &[&str] = &[
     "--check-preset",
     "--list-devices",
 ];
+
+/// Where the default VRAM limit comes from, for the memory estimate's reasons.
+pub const DEFAULT_VRAM_SOURCE: &str = "the default (92% of each GPU)";
+
+/// The VRAM limit Ares runs with when no configuration sets an exclusive
+/// one, and where it comes from: Settings, else 92% of each GPU
+/// (`hardware::default_vram`). None on the Vulkan backend, where Ares refuses
+/// a limit, and without an NVIDIA GPU.
+pub fn server_vram(data: &FileData) -> Option<(String, &'static str)> {
+    pick_server_vram(data, crate::hardware::default_vram())
+}
+
+fn pick_server_vram(data: &FileData, default: Option<&str>) -> Option<(String, &'static str)> {
+    let set = data.ares.server.vram.trim();
+    if !set.is_empty() {
+        return Some((set.to_owned(), "Settings"));
+    }
+    if data.ares.server.backend.trim() == "vulkan" {
+        return None;
+    }
+    default.map(|vram| (vram.to_owned(), DEFAULT_VRAM_SOURCE))
+}
 
 pub fn active_vram(data: &FileData) -> Option<&str> {
     let active = data.active.as_deref()?;
@@ -561,6 +584,39 @@ mod tests {
         )
         .unwrap();
         assert!(args.windows(2).any(|w| w == ["--vram", "10G"]));
+    }
+
+    #[test]
+    fn the_vram_limit_is_settings_else_the_default_except_on_vulkan() {
+        let mut data = data();
+        assert_eq!(
+            pick_server_vram(&data, Some("15065M")),
+            Some(("15065M".into(), DEFAULT_VRAM_SOURCE))
+        );
+        assert_eq!(pick_server_vram(&data, None), None);
+        data.ares.server.backend = "cuda".into();
+        assert_eq!(
+            pick_server_vram(&data, Some("15065M")).map(|(vram, _)| vram),
+            Some("15065M".into())
+        );
+        // Ares refuses a load on Vulkan with a limit.
+        data.ares.server.backend = "vulkan".into();
+        assert_eq!(pick_server_vram(&data, Some("15065M")), None);
+        data.ares.server.backend.clear();
+        data.ares.server.vram = " 14.8G ".into();
+        assert_eq!(
+            pick_server_vram(&data, Some("15065M")),
+            Some(("14.8G".into(), "Settings"))
+        );
+        let args = build_args(&data, std::path::Path::new("/tmp/preset.ini"), None).unwrap();
+        assert!(
+            args.windows(2).any(|w| w == ["--vram", "14.8G"]),
+            "{args:?}"
+        );
+        // An exclusive limit wins over Settings.
+        let args = build_args(&data, std::path::Path::new("/tmp/preset.ini"), Some("10G")).unwrap();
+        assert_eq!(args.iter().filter(|a| *a == "--vram").count(), 1);
+        assert!(args.windows(2).any(|w| w == ["--vram", "10G"]), "{args:?}");
     }
 
     #[test]

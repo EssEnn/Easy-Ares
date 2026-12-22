@@ -3238,7 +3238,7 @@ async function renderSettingsPage() {
         <p class="group-note muted small">Limits for Ares as a whole. Each configuration takes its share within them.</p>
         <div class="form-grid">
           ${field('RAM limit', `<input id="set-ram-limit" value="${esc(aresServer.ram_limit || '')}" placeholder="all the machine has">`, 'The most RAM Ares may use, for all models together.', withEffect('A size such as 48G. A configuration\'s RAM budget is its share of this. Without a limit Ares uses what the machine has free and gives memory back when other programs need it.', 'Ares restart'))}
-          ${specField('vram', `<input id="set-vram" value="${esc(aresServer.vram || '')}" placeholder="no limit">`)}
+          ${specField('vram', `<input id="set-vram" value="${esc(aresServer.vram || '')}" placeholder="92% of each GPU">`)}
           ${specField('backend', `<select id="set-backend">${[['', 'Ares chooses'], ['cuda', 'CUDA'], ['vulkan', 'Vulkan']].map(([value, label]) => `<option value="${value}"${(aresServer.backend || '') === value ? ' selected' : ''}>${label}</option>`).join('')}</select>`, 'adv-only')}
         </div>
       </div>
@@ -5547,15 +5547,19 @@ function wizardMatchPage() {
   const change = page.match(/^\/configs\/([^/]+)\/setup$/);
   const want = page === '/configs/new' ? 'new' : change ? 'change' : 'first';
   const target = change ? decodeURIComponent(change[1]) : null;
-  if (want === wizardFlow() && (want !== 'change' || wiz.target === target)) return true;
+  // A finished setup whose configuration was deleted since has nothing to
+  // show ("… is ready" for a configuration that is gone).
+  const gone = wiz.run?.phase === 'done' && state.configs && !state.configs.some((c) => c.id === wiz.run.id);
+  if (!gone && want === wizardFlow() && (want !== 'change' || wiz.target === target)) return true;
   if (wizardRunning()) {
     history.replaceState({}, '', wizardRoute());
     state.page = wizardRoute();
     return true;
   }
   if (want === 'first') {
-    // What another flow left (its model, form and target) is not this
-    // setup's: start it afresh, keeping the model folders.
+    // What another flow left (its model, form and target), or a setup
+    // finished before, is not this setup's: start it afresh, keeping the
+    // model folders.
     const folders = wiz.folders;
     resetWizard();
     wizLive.rec = null;

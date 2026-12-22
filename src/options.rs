@@ -1040,9 +1040,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Server",
         Server,
         Size,
-        "no limit",
+        "92% of each GPU's memory",
         "The most VRAM Ares may use on each GPU, for all models together.",
-        "One size for every GPU (10G) or one per GPU (0:10G,1:11G). Without a limit, Ares leaves some memory free on a GPU that drives a display or that other programs use. A configuration can set an exclusive limit instead."
+        "One size for every GPU (10G) or one per GPU (0:10G,1:11G). Left empty, Easy-Ares gives Ares 92% of each GPU's memory; with a limit Ares keeps no reserve for a display or other programs, so lower it if they need more. On the Vulkan backend Ares takes no limit. A configuration can set an exclusive limit instead."
     ),
     select!(
         "backend",

@@ -601,8 +601,9 @@ effect.
 the dashboard asks before restarting it.
 
 The **VRAM limit** is what the memory fit uses as the budget for every
-configuration without its own exclusive limit. On a GPU that also drives your
-display, a limit a little below the card's size keeps room for the desktop.
+configuration without its own exclusive limit. Left empty, Ares gets 92% of
+each GPU's memory, which leaves room for the desktop on a card that drives
+your display; set a lower limit if other programs need more.
 Other programs' VRAM varies from day to day: a context that loads with no
 VRAM to spare can fail on another day (on the RTX 4080 the room for the
 27B moved by about 1,000 tokens as the desktop took 200 MiB more). That is

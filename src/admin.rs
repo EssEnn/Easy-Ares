@@ -2485,7 +2485,8 @@ async fn recommend_config(
     let model = expand_path(&request.model, base.as_deref());
     let measured = state.memory.get(&model.to_string_lossy());
     let pid = state.supervisor.state().pid;
-    let cap = data.ares.server.vram.clone();
+    let (cap, cap_source) =
+        crate::preset::server_vram(&data).unwrap_or((String::new(), "Settings"));
     let server_ram_limit = crate::memory::parse_size(&data.ares.server.ram_limit);
     let models = data.models.clone();
     let cache_dir = shared_cache_dir(&data);
@@ -2522,7 +2523,7 @@ async fn recommend_config(
             measured,
             devices: Vec::new(),
             vram_cap: Some(cap.as_str()),
-            cap_source: "Settings",
+            cap_source,
             server_ram_limit,
         };
         let inputs = crate::recommend::Inputs {
@@ -2580,15 +2581,13 @@ pub async fn memory_estimate(
         Some(Value::String(s)) => s.split(',').filter_map(|p| p.trim().parse().ok()).collect(),
         _ => Vec::new(),
     };
-    let cap = if request.exclusive_vram.trim().is_empty() {
-        data.ares.server.vram.clone()
+    let (cap, cap_source) = if request.exclusive_vram.trim().is_empty() {
+        preset::server_vram(&data).unwrap_or((String::new(), "Settings"))
     } else {
-        request.exclusive_vram.clone()
-    };
-    let cap_source = if request.exclusive_vram.trim().is_empty() {
-        "Settings"
-    } else {
-        "this configuration's exclusive VRAM limit"
+        (
+            request.exclusive_vram.clone(),
+            "this configuration's exclusive VRAM limit",
+        )
     };
     let server_ram_limit = memory::parse_size(&data.ares.server.ram_limit);
     let result = tokio::task::spawn_blocking(move || {
