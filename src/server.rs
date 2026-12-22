@@ -36,7 +36,9 @@ where
             "admin access is tokenless on loopback; remote access needs the admin token"
         );
     }
-    if data.ares.start_on_launch && data.applied.is_some() {
+    // With every configuration deleted, the applied one would only serve
+    // what was deleted.
+    if data.ares.start_on_launch && data.applied.is_some() && !data.configs.is_empty() {
         let supervisor = state.supervisor.clone();
         tokio::spawn(async move {
             if let Err(error) = supervisor.start().await {
@@ -93,6 +95,7 @@ fn remove_old_source(state: &AppState) {
     else {
         return;
     };
+    let record = state.store.paths.state_dir.join("source.json");
     let build_sources: Vec<String> = state
         .builds
         .list()
@@ -100,7 +103,7 @@ fn remove_old_source(state: &AppState) {
         .map(|b| b.source_path)
         .collect();
     tokio::task::spawn_blocking(move || {
-        match crate::releases::remove_old_source(&source, &build_sources) {
+        match crate::releases::remove_old_source(&source, &record, &build_sources) {
             Ok(crate::releases::OldSource::Nothing) => {}
             Ok(crate::releases::OldSource::BuildOutput) => tracing::info!(
                 "removed the build output of the old Ares checkout {}; its sources stay for a stored build",

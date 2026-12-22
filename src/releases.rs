@@ -425,7 +425,8 @@ impl Releases {
             job.asset = Some(asset.name.clone());
         });
         let client = http_client()?;
-        let expected = expected_sha256(&client, release, &asset).await?;
+        let expected =
+            until_cancelled(cancel.clone(), expected_sha256(&client, release, &asset)).await??;
 
         // Only one job runs at a time: whatever is in the download folder was
         // left by a download that failed, was stopped, or died with
@@ -563,12 +564,15 @@ impl Releases {
     }
 }
 
-/// A GitHub client: GitHub refuses requests without a user agent.
+/// A GitHub client: GitHub refuses requests without a user agent. A server
+/// that stops sending fails the request after a minute rather than holding
+/// the job forever; a large download that keeps coming is not cut short.
 fn http_client() -> Result<reqwest::Client> {
     crate::util::install_tls_provider();
     reqwest::Client::builder()
         .user_agent(concat!("easy-ares/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
         .build()
         .context("building the HTTP client")
 }
@@ -662,19 +666,56 @@ fn arch_names(arch: &str) -> &'static [&'static str] {
 
 const BACKENDS: &[&str] = &["cuda", "vulkan"];
 
+/// Archives `unpack` reads.
+const ARCHIVES: &[&str] = &[".tar.gz", ".tgz"];
+/// Archives and packages `unpack` cannot read: never picked.
+const UNREADABLE: &[&str] = &[
+    ".zip",
+    ".tar.xz",
+    ".txz",
+    ".tar.zst",
+    ".tar.bz2",
+    ".7z",
+    ".deb",
+    ".rpm",
+    ".appimage",
+    ".dmg",
+    ".pkg",
+    ".msi",
+    ".exe",
+];
+
+/// How a release file is taken: 0 an archive `unpack` reads, 1 a bare
+/// program, None a format it cannot read.
+fn asset_rank(name: &str) -> Option<u8> {
+    let lower = name.to_ascii_lowercase();
+    if ARCHIVES.iter().any(|ext| lower.ends_with(ext)) {
+        Some(0)
+    } else if UNREADABLE.iter().any(|ext| lower.ends_with(ext)) {
+        None
+    } else {
+        Some(1)
+    }
+}
+
 /// The asset of `release` made for `machine`: it names this OS and
-/// architecture; when several do, the one naming this backend, else one
-/// naming no backend. Refused, with the assets listed, when none fits.
+/// architecture, in a form Easy-Ares can unpack (a `.tar.gz` before a bare
+/// program); when several do, the one naming this backend, else one naming
+/// no backend. Refused, with the assets listed, when none fits.
 pub fn pick_asset<'a>(release: &'a Release, machine: &Machine) -> Result<&'a Asset> {
     let archs = arch_names(&machine.arch);
     let lower = |a: &Asset| a.name.to_ascii_lowercase();
-    let fits: Vec<&Asset> = release
+    let mut fits: Vec<(u8, &Asset)> = release
         .assets
         .iter()
         .filter(|a| !is_side_file(&a.name))
         .filter(|a| lower(a).contains(&machine.os))
         .filter(|a| archs.iter().any(|n| lower(a).contains(n)))
+        .filter_map(|a| asset_rank(&a.name).map(|rank| (rank, a)))
         .collect();
+    // Stable: among files of one form, the release's order stays.
+    fits.sort_by_key(|(rank, _)| *rank);
+    let fits: Vec<&Asset> = fits.into_iter().map(|(_, a)| a).collect();
     let named = |backend: &str| fits.iter().copied().find(|a| lower(a).contains(backend));
     let plain = || {
         fits.iter()
@@ -776,7 +817,7 @@ pub fn unpack(file: &Path, folder: &Path) -> Result<PathBuf> {
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let program = if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+    let program = if asset_rank(&name) == Some(0) {
         let reader =
             std::fs::File::open(file).with_context(|| format!("opening {}", file.display()))?;
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(reader));
@@ -788,12 +829,9 @@ pub fn unpack(file: &Path, folder: &Path) -> Result<PathBuf> {
             .with_context(|| format!("unpacking {}", file.display()))?;
         find_program(folder)
             .with_context(|| format!("{} holds no program named ares", file.display()))?
-    } else if [".zip", ".tar.xz", ".txz", ".tar.zst", ".tar.bz2", ".7z"]
-        .iter()
-        .any(|ext| name.ends_with(ext))
-    {
+    } else if asset_rank(&name).is_none() {
         anyhow::bail!(
-            "{} is an archive Easy-Ares cannot unpack yet (it reads .tar.gz and bare programs)",
+            "{} is an archive or package Easy-Ares cannot unpack yet (it reads .tar.gz and bare programs)",
             file.display()
         );
     } else {
@@ -892,15 +930,21 @@ pub fn validate_tag(tag: &str) -> Result<()> {
     Ok(())
 }
 
-/// The API address: https, or http on this machine (tests).
+/// The API address: https, or http on this machine (tests). The host is
+/// compared whole: `http://localhost.example.com` is not this machine.
 fn validate_api_url(url: &str) -> Result<()> {
-    let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-        .iter()
-        .any(|p| url.starts_with(p));
-    if url.starts_with("https://") || local {
+    let parsed = reqwest::Url::parse(url).ok();
+    let ok = parsed.as_ref().is_some_and(|u| match u.scheme() {
+        "https" => u.host_str().is_some(),
+        "http" => matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        _ => false,
+    });
+    if ok {
         Ok(())
     } else {
-        anyhow::bail!("ares.releases.api_url must be an https address, not '{url}'")
+        anyhow::bail!(
+            "ares.releases.api_url must be an https address, or http on this machine, not '{url}'"
+        )
     }
 }
 
@@ -915,29 +959,38 @@ pub enum OldSource {
     All,
 }
 
-/// Cleans up `<data>/source`, the Ares checkout Easy-Ares built from before
-/// it took Ares from releases. Its `target/` (gigabytes of build output) is
-/// removed: the builds made there are copies in the build store. The rest
-/// goes too unless a stored build came from it (`build_sources`), since the
-/// draft vocabularies are read beside that build's source
-/// (`docs/user/draft-vocab`).
-pub fn remove_old_source(source: &Path, build_sources: &[String]) -> Result<OldSource> {
-    if !source.is_dir() {
+/// Cleans up the Ares checkout Easy-Ares built from before it took Ares
+/// from releases: `<data>/source/ares`, with its record `<state>/source.json`.
+/// Only a checkout with that record (Easy-Ares wrote it) and a `.git` is
+/// touched: with `--home`, `<data>/source` may be a folder of the user's.
+///
+/// Its `target/` (gigabytes of build output) is removed: the builds made
+/// there are copies in the build store. The rest goes too, with the record,
+/// unless a stored build came from it (`build_sources`), since the draft
+/// vocabularies are read beside that build's source (`docs/user/draft-vocab`).
+pub fn remove_old_source(
+    source: &Path,
+    record: &Path,
+    build_sources: &[String],
+) -> Result<OldSource> {
+    let checkout = source.join("ares");
+    if !record.is_file() || !checkout.join(".git").is_dir() {
         return Ok(OldSource::Nothing);
     }
-    let canonical = source
-        .canonicalize()
-        .unwrap_or_else(|_| source.to_path_buf());
+    let canonical = checkout.canonicalize().unwrap_or_else(|_| checkout.clone());
     let used = build_sources
         .iter()
         .map(Path::new)
-        .any(|path| path.starts_with(source) || path.starts_with(&canonical));
+        .any(|path| path.starts_with(&checkout) || path.starts_with(&canonical));
     if !used {
-        std::fs::remove_dir_all(source)
-            .with_context(|| format!("removing {}", source.display()))?;
+        std::fs::remove_dir_all(&checkout)
+            .with_context(|| format!("removing {}", checkout.display()))?;
+        std::fs::remove_file(record).with_context(|| format!("removing {}", record.display()))?;
+        // Easy-Ares made `source` for the checkout alone: gone once empty.
+        let _ = std::fs::remove_dir(source);
         return Ok(OldSource::All);
     }
-    let target = source.join("target");
+    let target = checkout.join("target");
     if !target.is_dir() {
         return Ok(OldSource::Nothing);
     }
@@ -1009,6 +1062,33 @@ mod tests {
             .to_string();
         assert!(error.contains("ares-linux-x86_64-cuda.tar.gz"), "{error}");
         assert!(pick_asset(&release(&[]), &machine("cuda")).is_err());
+        // A package or an archive it cannot read is passed over for the
+        // .tar.gz, whatever the order; alone, it is refused.
+        let mixed = release(&[
+            "ares-v1-linux-x86_64-cuda.deb",
+            "ares-v1-linux-x86_64-cuda.zip",
+            "ares-v1-linux-x86_64-cuda",
+            "ares-v1-linux-x86_64-cuda.tar.gz",
+        ]);
+        assert_eq!(
+            pick_asset(&mixed, &machine("cuda")).unwrap().name,
+            "ares-v1-linux-x86_64-cuda.tar.gz"
+        );
+        let bare = release(&[
+            "ares-v1-linux-x86_64-cuda.AppImage",
+            "ares-v1-linux-x86_64-cuda",
+        ]);
+        assert_eq!(
+            pick_asset(&bare, &machine("cuda")).unwrap().name,
+            "ares-v1-linux-x86_64-cuda"
+        );
+        assert!(
+            pick_asset(
+                &release(&["ares-v1-linux-x86_64-cuda.deb"]),
+                &machine("cuda")
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1092,46 +1172,79 @@ mod tests {
         }
         let mut s = AresReleaseSettings::default();
         assert!(validate_settings(&s).is_ok());
-        s.api_url = "http://example.com".into();
-        assert!(validate_settings(&s).is_err());
-        s.api_url = "http://127.0.0.1:9000".into();
-        assert!(validate_settings(&s).is_ok());
+        for bad in [
+            "http://example.com",
+            // A name that starts like this machine is not this machine.
+            "http://localhost.example.com",
+            "http://127.0.0.1.nip.io",
+            "ftp://127.0.0.1",
+            "not a url",
+        ] {
+            s.api_url = bad.into();
+            assert!(validate_settings(&s).is_err(), "{bad}");
+        }
+        for good in [
+            "http://127.0.0.1:9000",
+            "http://localhost:9000/",
+            "http://[::1]:9000",
+            "https://ghe.example.com/api/v3",
+        ] {
+            s.api_url = good.into();
+            assert!(validate_settings(&s).is_ok(), "{good}");
+        }
     }
 
     #[test]
     fn the_old_checkout_is_cleaned_up() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
+        let checkout = source.join("ares");
+        let record = dir.path().join("state/source.json");
         let make = || {
-            std::fs::create_dir_all(source.join("target/release")).unwrap();
-            std::fs::write(source.join("target/release/ares"), "x").unwrap();
-            std::fs::create_dir_all(source.join("docs/user/draft-vocab")).unwrap();
+            std::fs::create_dir_all(checkout.join(".git")).unwrap();
+            std::fs::create_dir_all(checkout.join("target/release")).unwrap();
+            std::fs::write(checkout.join("target/release/ares"), "x").unwrap();
+            std::fs::create_dir_all(checkout.join("docs/user/draft-vocab")).unwrap();
+            std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+            std::fs::write(&record, "{}").unwrap();
         };
-        assert_eq!(remove_old_source(&source, &[]).unwrap(), OldSource::Nothing);
+        let elsewhere = dir
+            .path()
+            .join("releases/v1/bin/ares")
+            .to_string_lossy()
+            .into_owned();
+        let clean = |sources: &[String]| remove_old_source(&source, &record, sources).unwrap();
+        assert_eq!(clean(&[]), OldSource::Nothing);
+
+        // Without Easy-Ares' record the folder is not its: left alone, even
+        // a git checkout named `ares` (`--home` over a folder of the user's).
+        make();
+        std::fs::remove_file(&record).unwrap();
+        assert_eq!(clean(std::slice::from_ref(&elsewhere)), OldSource::Nothing);
+        assert!(checkout.join("target/release/ares").is_file());
+        // Nor a folder without a checkout in it.
+        std::fs::write(&record, "{}").unwrap();
+        std::fs::remove_dir_all(checkout.join(".git")).unwrap();
+        assert_eq!(clean(std::slice::from_ref(&elsewhere)), OldSource::Nothing);
+        assert!(checkout.is_dir());
+
         // A stored build came from it: only the build output goes.
         make();
-        let built = source
+        let built = checkout
             .join("target/release/ares")
             .to_string_lossy()
             .into_owned();
-        assert_eq!(
-            remove_old_source(&source, std::slice::from_ref(&built)).unwrap(),
-            OldSource::BuildOutput
-        );
-        assert!(!source.join("target").exists());
-        assert!(source.join("docs/user/draft-vocab").is_dir());
-        assert_eq!(
-            remove_old_source(&source, std::slice::from_ref(&built)).unwrap(),
-            OldSource::Nothing
-        );
-        // No stored build came from it: all of it goes.
+        assert_eq!(clean(std::slice::from_ref(&built)), OldSource::BuildOutput);
+        assert!(!checkout.join("target").exists());
+        assert!(checkout.join("docs/user/draft-vocab").is_dir());
+        assert!(record.is_file());
+        assert_eq!(clean(std::slice::from_ref(&built)), OldSource::Nothing);
+
+        // No stored build came from it: the checkout and its record go.
         make();
-        let elsewhere = dir.path().join("releases/v1/bin/ares");
-        assert_eq!(
-            remove_old_source(&source, &[elsewhere.to_string_lossy().into_owned()]).unwrap(),
-            OldSource::All
-        );
+        assert_eq!(clean(std::slice::from_ref(&elsewhere)), OldSource::All);
         assert!(!source.exists());
+        assert!(!record.exists());
     }
 
     #[test]

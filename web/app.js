@@ -1306,10 +1306,26 @@ async function cardAction(action, id) {
   if (action === 'favorite') { await favoriteConfig(); return; }
   if (action === 'activate') { await activateConfig(); return; }
   if (action === 'delete') {
-    // No drafts in Auto: Ares stops offering an applied configuration at once.
-    if (!confirm(`Delete "${c.name}"?${c.applied ? ' Ares restarts without it.' : ''} It stays in the trash for 30 days.`)) return;
-    await deleteConfig();
-    if (c.applied && (state.configs || []).length) await applyConfig(null);
+    // No drafts in Auto: Ares stops offering an applied configuration at
+    // once. With none left there is nothing to apply, so Ares stops.
+    const last = (state.configs || []).length === 1;
+    const effect = !c.applied ? '' : last ? ' Ares stops: it is the last configuration.' : ' Ares restarts without it.';
+    if (!confirm(`Delete "${c.name}"?${effect} It stays in the trash for 30 days.`)) return;
+    if (!(await deleteConfig({ quiet: c.applied }))) return;
+    const undo = { label: 'Undo', run: () => restoreFromTrash(c.id) };
+    if (!c.applied) return;
+    if ((state.configs || []).length) {
+      toast(`"${c.name}" moved to the trash.`, 'info', undo);
+      await applyConfig(null);
+      return;
+    }
+    try {
+      await api('/_easy/api/v1/ares/stop', { method: 'POST' });
+      toast(`"${c.name}" moved to the trash, and Ares stopped.`, 'info', undo);
+    } catch (error) {
+      toast(`"${c.name}" moved to the trash, but Ares did not stop: ${error.message}`, 'error');
+    }
+    await refreshAll();
   }
 }
 
@@ -2614,7 +2630,7 @@ function bindConfigsPage() {
     if (card) setContextValue(Number(card.dataset.context));
   });
   $('#duplicate-config')?.addEventListener('click', duplicateConfig);
-  $('#delete-config')?.addEventListener('click', deleteConfig);
+  $('#delete-config')?.addEventListener('click', () => deleteConfig());
   $('#save-config')?.addEventListener('click', () => saveConfig());
   // Below Advanced there are no drafts: saving applies.
   $('#save-config-bottom')?.addEventListener('click', () => saveConfig(!modeAtLeast('advanced')));
@@ -3141,17 +3157,22 @@ function bindHistoryPanels() {
   $('#draft-redo')?.addEventListener('click', draftRedo);
 }
 
-async function deleteConfig() {
+// True once the configuration is in the trash.
+async function deleteConfig({ quiet = false } = {}) {
   const config = state.configDraft;
-  if (!config?.id) return;
+  if (!config?.id) return false;
   try {
     await api(`/_easy/api/v1/configs/${encodeURIComponent(config.id)}`, { method: 'DELETE' });
-    state.configDraft = null;
-    state.selectedConfig = '';
-    await loadConfigs();
-    renderConfigs();
-    toast(`"${config.name}" moved to the trash. Ares keeps serving it until the next apply.`, 'info', { label: 'Undo', run: () => restoreFromTrash(config.id) });
-  } catch (error) { toast(error.message, 'error'); }
+  } catch (error) {
+    toast(error.message, 'error');
+    return false;
+  }
+  state.configDraft = null;
+  state.selectedConfig = '';
+  await loadConfigs().catch(() => {});
+  renderConfigs();
+  if (!quiet) toast(`"${config.name}" moved to the trash. Ares keeps serving it until the next apply.`, 'info', { label: 'Undo', run: () => restoreFromTrash(config.id) });
+  return true;
 }
 
 async function previewConfig() {
@@ -5525,7 +5546,18 @@ function wizardMatchPage() {
     state.page = wizardRoute();
     return true;
   }
-  if (want === 'first') { wiz.flow = 'first'; wiz.step = null; saveWizard(); return true; }
+  if (want === 'first') {
+    // What another flow left (its model, form and target) is not this
+    // setup's: start it afresh, keeping the model folders.
+    const folders = wiz.folders;
+    resetWizard();
+    wizLive.rec = null;
+    wizLive.job = null;
+    wiz.folders = folders;
+    wiz.flow = 'first';
+    saveWizard();
+    return true;
+  }
   startWizard(want, target);
   return false;
 }
@@ -5989,6 +6021,14 @@ async function loadWizardModel() {
     const twins = (state.models || []).filter((m) => m.kind === 'model' && m.name === wiz.model.name).length > 1;
     const name = twins && wiz.model.quant ? `${wiz.model.name} ${wiz.model.quant}` : wiz.model.name;
     wiz.form = { ...wiz.form, id: uniqueConfigId(slug(name) || stem), name, kv: wizLive.rec.options?.kv || '' };
+    saveWizard();
+  } else if (wizardFlow() === 'change' && !(Number(wiz.form.context) >= 4096)) {
+    // A configuration saved without a context (through the API or MCP): the
+    // one recommended for this machine, else the first preset that fits.
+    // Auto hides the field, so it must not start empty.
+    const recommended = Number(wizLive.rec?.options?.context);
+    const first = WIZARD_PRESETS.find((p) => wizLive.fits[p.id]?.status !== 'over') || WIZARD_PRESETS[0];
+    wiz.form.context = recommended >= 4096 ? recommended : presetContext(first);
     saveWizard();
   }
 }

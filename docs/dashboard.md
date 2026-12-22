@@ -104,7 +104,8 @@ Auto) open the wizard at `/configs/new` and `/configs/<id>/setup`:
   configuration as a draft (not applied, not a favorite) and opens it in the
   editor with every setting.
 - **Change settings** keeps the model, the ID and every other option of the
-  configuration. **Save and apply** saves your settings and restarts Ares
+  configuration; one saved without a context gets the context recommended
+  for this machine. **Save and apply** saves your settings and restarts Ares
   with them; **Auto-tune** saves them, tunes, and when a result beats them
   offers **Use these settings** or **Keep mine** before starting Ares.
 - **Cancel** goes back to Configurations. A tuning run or an apply carries
@@ -198,7 +199,9 @@ its **Apply & restart** applies them.
 - In **Auto** this page is a card per configuration instead: its model,
   context and parallel requests, whether it fits, and **Use now**,
   **☆ Favorite**, **Change settings** (the wizard) and **Delete** (which
-  restarts Ares without an applied configuration).
+  restarts Ares without an applied configuration, or stops Ares when it
+  was the last one; Easy-Ares then does not start Ares at launch until a
+  configuration is saved again).
 
 The header names the configuration and shows its state: **applied** (Ares
 runs this version), **not applied** (saved changes Ares does not have yet),

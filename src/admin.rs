@@ -3511,6 +3511,11 @@ async fn get_releases(State(state): State<AppState>) -> Response {
     let mut saved = state.releases.saved();
     // A release whose build was pruned or deleted is not installed any more.
     saved.keep_stored(|id| state.builds.get(id).is_some());
+    // A check made while pre-releases were offered may hold some: with them
+    // turned off since, they are not offered (a download would not find them).
+    if !data.ares.releases.prereleases {
+        saved.releases.retain(|r| !r.prerelease);
+    }
     // A check of another repository says nothing about this one.
     let current = saved.repository == data.ares.releases.repository;
     let running = state

@@ -3305,6 +3305,48 @@ async fn ares_is_downloaded_checked_and_stored_from_its_releases() {
     assert_eq!(releases["newer"], serde_json::json!(["v1.1.0"]));
     assert_eq!(releases["update_available"], true);
 
+    // A pre-release, offered while pre-releases are on; once they are
+    // turned off it is offered no more, without a new check.
+    hub.releases.lock().unwrap().push(serde_json::json!({
+        "tag_name": "v1.2.0-rc1",
+        "published_at": "2026-12-22T10:00:00Z",
+        "prerelease": true,
+        "assets": [],
+    }));
+    let repository = store.snapshot().ares.releases.repository;
+    let set_prereleases = |on: bool| {
+        client
+            .put(format!("{base}/_easy/api/v1/ares/releases/settings"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&serde_json::json!({ "repository": repository, "prereleases": on }))
+            .send()
+    };
+    assert!(set_prereleases(true).await.unwrap().status().is_success());
+    let releases = release_job(&client, &base, "check", serde_json::json!({})).await;
+    assert_eq!(
+        releases["newer"],
+        serde_json::json!(["v1.2.0-rc1", "v1.1.0"]),
+        "{releases:#}"
+    );
+    assert!(set_prereleases(false).await.unwrap().status().is_success());
+    let releases: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/ares/releases"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        releases["newer"],
+        serde_json::json!(["v1.1.0"]),
+        "{releases:#}"
+    );
+    assert!(
+        !releases["releases"].to_string().contains("rc1"),
+        "{releases:#}"
+    );
+
     // A file that is not the one the release lists, and a release with
     // nothing for this machine: refused, nothing stored.
     let stored = state.builds.list().len();

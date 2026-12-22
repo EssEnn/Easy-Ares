@@ -48,10 +48,12 @@ Everything Easy-Ares needs for Ares is under its data folder
 - **Builds stored before releases** (built from source) stay and keep
   working; the old `[ares.source]` table is ignored when read and dropped at
   the next save. At start, Easy-Ares cleans up the old checkout
-  (`<data>/source`): its build output (`target/`, often gigabytes) is
-  removed, as the builds are copies in the build store, and the whole
-  checkout too once no stored build came from it. While one does, its
-  sources stay for that build's draft vocabulary.
+  (`<data>/source/ares`), and only when its own record of it,
+  `<state>/source.json`, is there too: with `--home`, `<data>/source` may
+  be a folder of the user's. Its build output (`target/`, often gigabytes)
+  is removed, as the builds are copies in the build store, and the whole
+  checkout with its record once no stored build came from it. While one
+  does, its sources stay for that build's draft vocabulary.
 - **A newer stored release** (installed, not switched to): `GET
   /ares/builds` gives it as `newer`; the dashboard shows a banner, and the
   Ares card in Settings a *Switch to* button.
@@ -66,8 +68,13 @@ asked for. Its file must name this OS (`linux`) and architecture (`x86_64`,
 backend (`cuda` when an NVIDIA GPU answers or Settings asks for CUDA, else
 `vulkan`), else one naming no backend. Checksum and signature files are left
 out. No match, or no checksum, refuses before anything is downloaded.
-`.tar.gz` archives and bare programs are read; the program is the file named
+`.tar.gz` archives and bare programs are read, a `.tar.gz` taken before a
+bare program; other archives and packages (`.zip`, `.tar.xz`, `.deb`,
+`.rpm`, `.AppImage` …) are never picked. The program is the file named
 `ares` nearest the top of the archive.
+
+A server that stops sending fails the request after a minute, and Stop ends
+a check or download at any step that waits on the network.
 
 The exact names Ares gives its files are not known until its first release
 (prometheion/ares#314): check the picker against it.

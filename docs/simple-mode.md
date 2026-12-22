@@ -199,7 +199,8 @@ cmake), and `tar` with `flate2` to unpack. See [updates.md](updates.md).
 An old `[ares.source]` table is ignored when the file is read, so existing
 settings files still load. Builds already in the build store keep working.
 At start, the old checkout's build output is removed, and the whole
-checkout once no stored build came from it ([updates.md](updates.md)).
+checkout once no stored build came from it; only a checkout Easy-Ares
+recorded is touched ([updates.md](updates.md)).
 
 ### 7.3 Picking the asset
 

@@ -41,12 +41,12 @@ graceful_stop_seconds = 60
 auto_restart = true
 max_restarts = 10                 # unexpected exits in a row; reset after 5 healthy minutes or a manual start
 preload_active = true
-start_on_launch = true
+start_on_launch = true          # not while no configuration is saved
 
 [ares.releases]                   # where Easy-Ares installs Ares from (docs/simple-mode.md §7)
 repository = "prometheion/ares"   # owner/name on GitHub
-prereleases = false
-api_url = "https://api.github.com" # only in this file; tests point it at a local server
+prereleases = false               # turned off, pre-releases found earlier are not offered
+api_url = "https://api.github.com" # only in this file; https, or http on 127.0.0.1, localhost or [::1] (tests)
 
 [ares.env]
 RUST_LOG = "info"
