@@ -64,7 +64,7 @@ while it ran.
 |---|---|---|
 | **Speed** | Per prompt size, a prompt of that many tokens (counted by Ares), read once (cold), then the conversation's next turn (warm) and more replies on top of the read prompt (`again`), each from the prompt cache. Every reply is asked for more than it may write, so it runs to its length as ordinary text; it is not forced past its end (`ignore_eos`), where models repeat themselves and drafters guess unusually well. The sizes grow one text: each is read on top of the one before, and the time to read it whole is the steps added up (see below). | Every reply's prompt tokens, cached and replayed tokens, time to the first token, reading and writing speed and drafts accepted, plus the median, lowest and highest of each |
 | **Several at once** | As many requests together as the configuration's `parallel`, each with a prompt of the smallest size (cut to what one request may hold). Left out, with a note, when `parallel` is 1. | Requests completed and failed, writing speeds added up, the slowest first token, wall time |
-| **Recall** | A text of each recall size with a sentence hidden at each depth, `the <name> vault code is <code>`, each vault with a name of its own: 0 % is the start of the notes, 100 % the end. Then it asks for one vault's code at a time. The first question reads the text; the others take it from the prompt cache. A size the context does not hold is tested once at the longest prompt it holds. Thinking gets a budget that leaves 512 tokens for the answer. | Found in the reply, found only while thinking (the reply ran out of tokens or lost it), the reply, why it ended and the tokens it wrote, how long reading took and what came from the cache |
+| **Recall** | A text of each recall size with a sentence hidden at each depth, `the <name> vault code is <code>`, each vault with a name of its own: 0 % is the start of the notes, 100 % the end. Then it asks for one vault's code at a time. The first question reads the text; the others take it from the prompt cache. A size the context does not hold is tested once at the longest prompt it holds. Thinking gets a budget that leaves 512 tokens for the answer, or the configuration's own where that is smaller. | Found in the reply, found only while thinking (the reply ran out of tokens or lost it), the reply, why it ended and the tokens it wrote, how long reading took and what came from the cache |
 | **Answers** | Each question as its own one-turn chat. | The reply and the thinking (each cut to 6,000 characters), why it stopped, tokens and speed |
 | **Coding challenge** | Off unless ticked. Asks for a Rube Goldberg machine as one HTML file (see below), once per attempt, with a budget of thinking tokens. | The HTML file, whether it was complete, the reply and thinking, why it stopped, tokens, speed and time, and your verdict |
 
@@ -124,6 +124,10 @@ prompt does.
   the model writes its answer, so an attempt ends with a file instead of
   being cut off while still planning. A model that does not think refuses
   a budget; the request is then sent without one.
+- **The configuration's own budget:** where the configuration sets a smaller
+  thinking budget (`reasoning-budget-tokens`), the recall test and the
+  challenge keep to that. Where it sets a larger one, the test's holds, with
+  a note.
 - **Sampling:** a standard run uses each configuration's own sampling, as
   when chatting; your own test uses the run's sampling.
 - **Judging is yours.** Nothing is checked automatically. Play each
@@ -201,7 +205,9 @@ Tick one or more runs:
   speeds, and the best of each column in bold. A run without the speed
   test gives one row per configuration with its load and memory.
 - **Recall:** a grid of prompt size by depth, ✓ or ✗ per configuration, with
-  the reply on hover.
+  the reply on hover. A mark with a size under it, such as `at 114K`, was
+  tested at the longest prompt that configuration's context holds, in place
+  of the size of the column.
 - **Answers:** each question with the configurations' replies side by side.
 - **What differs:** only the settings, builds, machines, VRAM limits and
   sampling that are not the same for every configuration compared.
@@ -210,7 +216,10 @@ Tick one or more runs:
   log tail.
 
 Warnings appear when the runs followed different plans, sampled
-differently or ran on different machines or drivers.
+differently or ran on different machines or drivers. For custom runs they
+name what differs between the plans of the tests both ran, and say when one
+is from before each prompt was read once (`standard-v2`), as its speed and
+recall were measured differently.
 
 **Export CSV** gives the speed table's rows. **Run again** fills the form
 with an earlier run's plan and configurations. **Rename** changes a run's

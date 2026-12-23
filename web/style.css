@@ -618,6 +618,7 @@ body:not(.show-advanced) .advanced-card { display: none; }
 .recall-hit { color: var(--ok-fg); background: var(--ok-bg); font-weight: 700; }
 .recall-miss { color: var(--over-fg); background: var(--over-bg); font-weight: 700; }
 .recall-half { color: var(--tight-fg); background: var(--tight-bg); font-size: 12px; }
+.recall-at { font-size: 11px; font-weight: 400; white-space: nowrap; }
 .answer-group { margin: 10px 0; }
 .answer-group > summary { cursor: pointer; padding: 6px 0; }
 .answer-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 8px; }

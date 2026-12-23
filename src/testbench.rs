@@ -280,8 +280,10 @@ pub struct Plan {
     pub long_repeats: u32,
     pub warm: bool,
     /// Each size read on top of the one before, from the prompt cache.
+    /// None in runs from before `standard-v2`, which measured differently:
+    /// see `repeats`.
     #[serde(default)]
-    pub grow: bool,
+    pub grow: Option<bool>,
     pub recall_sizes: Vec<u64>,
     pub recall_depths: Vec<u32>,
     pub recall_reply_tokens: u32,
@@ -325,7 +327,7 @@ impl Plan {
             repeats: 3,
             long_repeats: 3,
             warm: true,
-            grow: true,
+            grow: Some(true),
             recall_sizes: vec![16384, 131072, MAX_PROMPT],
             recall_depths: vec![0, 25, 50, 75, 100],
             recall_reply_tokens: 2048,
@@ -413,7 +415,7 @@ impl Plan {
             Some(budget) => Some(budget),
             None => Some(CHALLENGE_THINKING),
         };
-        plan.grow = request.grow.unwrap_or(true);
+        plan.grow = Some(request.grow.unwrap_or(true));
         let repeats = |value: Option<u32>, what: &str, default: u32| -> Result<u32> {
             let value = value.unwrap_or(default);
             if !(1..=10).contains(&value) {
@@ -1232,6 +1234,8 @@ async fn run_tests(
     // Set once Ares refuses a budget of thinking tokens: the model does not
     // think, so the later requests go without one.
     let mut no_budget = false;
+    // The configuration's own budget holds where it is the smaller one.
+    let own_budget = own_thinking_budget(&run.results[index].config);
 
     if plan.tests.speed {
         speed_test(state, run, index, client, cancel, &sampling).await?;
@@ -1281,6 +1285,11 @@ async fn run_tests(
 
     if plan.tests.recall {
         let space = room(context, 1, plan.recall_reply_tokens);
+        let budget = recall_budget(plan.recall_reply_tokens);
+        if let Some(note) = cut_budget_note("recall", budget, own_budget) {
+            run.results[index].notes.push(note);
+        }
+        let budget = smaller_budget(budget, own_budget);
         for (target, tokens, longest) in recall_sizes(&plan.recall_sizes, space) {
             if tokens == 0 {
                 run.results[index].notes.push(format!(
@@ -1344,6 +1353,7 @@ async fn run_tests(
                     code,
                     plan.recall_reply_tokens,
                     &sampling,
+                    budget,
                     &mut no_budget,
                 )
                 .await;
@@ -1393,6 +1403,10 @@ async fn run_tests(
                 .map_or_else(|| sampling.clone(), Sampling::fields);
             let budget = challenge_budget(plan.challenge_thinking_tokens, room)
                 .filter(|_| plan.challenge_thinking != Some(false));
+            if let Some(note) = cut_budget_note("coding challenge", budget, own_budget) {
+                run.results[index].notes.push(note);
+            }
+            let budget = smaller_budget(budget, own_budget);
             for attempt in 1..=plan.challenge_attempts.max(1) {
                 if *cancel.borrow() {
                     anyhow::bail!("cancelled");
@@ -1447,6 +1461,7 @@ async fn speed_test(
     // text's number: a failed size starts a new text, read from nothing.
     let mut before: Option<(u64, f64)> = None;
     let mut text_number = 0;
+    let grow = plan.grow != Some(false);
     for &target in &plan.prompt_sizes {
         if *cancel.borrow() {
             anyhow::bail!("cancelled");
@@ -1466,7 +1481,7 @@ async fn speed_test(
         }
         .max(1);
         // The same texts for every configuration of the run.
-        let text_tag = if plan.grow {
+        let text_tag = if grow {
             format!("{}-speed-{text_number}", run.id)
         } else {
             format!("{}-{target}", run.id)
@@ -1481,7 +1496,7 @@ async fn speed_test(
         )
         .await;
         let cold = size.runs.iter().find(|r| r.kind == "cold").cloned();
-        let read = match (&cold, plan.grow) {
+        let read = match (&cold, grow) {
             (Some(cold), true) => {
                 let grown = before.filter(|_| cold.cached_tokens.unwrap_or(0) > 0);
                 size.grown_from = grown.map(|(tokens, _)| tokens);
@@ -1706,6 +1721,37 @@ fn challenge_budget(planned: Option<u32>, room: u32) -> Option<u32> {
         .filter(|b| *b >= 1024)
 }
 
+/// The recall test's budget of thinking tokens: the reply less the room for
+/// the answer; none when too little is left to think in.
+fn recall_budget(reply_tokens: u32) -> Option<u32> {
+    reply_tokens
+        .checked_sub(RECALL_ANSWER_ROOM)
+        .filter(|b| *b >= RECALL_ANSWER_ROOM)
+}
+
+/// The budget of thinking tokens a configuration sets itself.
+fn own_thinking_budget(config: &Config) -> Option<u32> {
+    let own = config.options.get("reasoning-budget-tokens")?.as_u64()?;
+    Some(u32::try_from(own).unwrap_or(u32::MAX))
+}
+
+/// The budget to send. A request's budget replaces the configuration's own,
+/// so the smaller of the two is sent. Without one from the test none is, and
+/// the configuration's own holds.
+fn smaller_budget(test: Option<u32>, own: Option<u32>) -> Option<u32> {
+    test.map(|test| own.map_or(test, |own| own.min(test)))
+}
+
+/// Says that a test gives less thinking than the configuration allows.
+fn cut_budget_note(what: &str, test: Option<u32>, own: Option<u32>) -> Option<String> {
+    let (test, own) = (test?, own?);
+    (own > test).then(|| {
+        format!(
+            "{what}: thinking limited to {test} tokens, less than the configuration's own budget of {own}, to leave room for the answer"
+        )
+    })
+}
+
 /// The lowest (or highest) of each field over the runs of each kind.
 fn spread(runs: &[BenchRun], high: bool) -> Vec<BenchRun> {
     let pick = |values: Vec<f64>| {
@@ -1827,6 +1873,7 @@ async fn recall(
     code: &str,
     reply_tokens: u32,
     sampling: &Value,
+    budget: Option<u32>,
     no_budget: &mut bool,
 ) -> RecallResult {
     let prompt = format!(
@@ -1841,9 +1888,6 @@ async fn recall(
     if let (Some(body), Some(fields)) = (body.as_object_mut(), sampling.as_object()) {
         body.extend(fields.clone());
     }
-    let budget = reply_tokens
-        .checked_sub(RECALL_ANSWER_ROOM)
-        .filter(|b| *b >= RECALL_ANSWER_ROOM);
     let mut result = RecallResult {
         expected: code.to_owned(),
         ..RecallResult::default()
@@ -2363,6 +2407,7 @@ fn warnings(runs: &[Run]) -> Vec<String> {
             plans.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
+    out.extend(custom_plan_warnings(runs));
     let sampling: BTreeSet<String> = runs.iter().map(|r| r.plan.sampling.label()).collect();
     if sampling.len() > 1 {
         out.push(
@@ -2376,6 +2421,83 @@ fn warnings(runs: &[Run]) -> Vec<String> {
         .collect();
     if machines.len() > 1 {
         out.push("The runs were on different machines or drivers.".into());
+    }
+    out
+}
+
+/// What differs between the custom plans compared. A standard plan's
+/// version says it for the standard ones.
+fn custom_plan_warnings(runs: &[Run]) -> Vec<String> {
+    let plans: Vec<&Plan> = runs
+        .iter()
+        .map(|r| &r.plan)
+        .filter(|p| p.version.is_none())
+        .collect();
+    // Whether the plans that ran a test disagree on something of it.
+    let differs = |ran: fn(&Tests) -> bool, get: fn(&Plan) -> Value| {
+        let mut values = plans.iter().filter(|p| ran(&p.tests)).map(|p| get(p));
+        values
+            .next()
+            .is_some_and(|first| values.any(|value| value != first))
+    };
+    let mut out = Vec::new();
+    // Older runs have no `grow`: they measured speed and recall differently.
+    let method = |p: &Plan| json!(p.grow.is_some());
+    if differs(|t| t.speed || t.recall, method) {
+        out.push(
+            "Some of these custom runs are from before each prompt was read once: they read it again for every reply and recall question, and forced replies past their end. Their speed and recall are not measured alike."
+                .into(),
+        );
+    }
+    let fields: [(&str, bool); 7] = [
+        (
+            "prompt sizes",
+            differs(|t| t.speed || t.concurrent, |p| json!(p.prompt_sizes)),
+        ),
+        (
+            "reply length",
+            differs(|t| t.speed || t.concurrent, |p| json!(p.reply_tokens)),
+        ),
+        (
+            "replies per size",
+            differs(|t| t.speed, |p| json!([p.repeats, p.long_repeats, p.warm])),
+        ),
+        (
+            "how the sizes are read (one growing text, or each from nothing)",
+            differs(|t| t.speed, |p| json!(p.grow == Some(true))),
+        ),
+        (
+            "recall sizes, depths or reply room",
+            differs(
+                |t| t.recall,
+                |p| json!([p.recall_sizes, p.recall_depths, p.recall_reply_tokens]),
+            ),
+        ),
+        (
+            "questions or answer length",
+            differs(|t| t.answers, |p| json!([p.questions, p.answer_tokens])),
+        ),
+        (
+            "coding challenge room or thinking",
+            differs(
+                |t| t.challenge,
+                |p| {
+                    json!([
+                        p.challenge_tokens,
+                        p.challenge_thinking,
+                        p.challenge_thinking_tokens
+                    ])
+                },
+            ),
+        ),
+    ];
+    let named: Vec<&str> = fields
+        .iter()
+        .filter(|(_, differ)| *differ)
+        .map(|(name, _)| *name)
+        .collect();
+    if !named.is_empty() {
+        out.push(format!("The custom plans differ in: {}.", named.join("; ")));
     }
     out
 }
@@ -2599,6 +2721,66 @@ mod tests {
     }
 
     #[test]
+    fn a_configurations_own_thinking_budget_holds_where_it_is_smaller() {
+        let config = |options: Value| -> Config {
+            serde_json::from_value(json!({
+                "id": "c", "name": "c", "model": "/m.gguf", "options": options
+            }))
+            .unwrap()
+        };
+        let own = own_thinking_budget(&config(json!({ "reasoning-budget-tokens": 1024 })));
+        assert_eq!(own, Some(1024));
+        assert_eq!(own_thinking_budget(&config(json!({}))), None);
+        assert_eq!(recall_budget(2048), Some(1536));
+        assert_eq!(recall_budget(600), None);
+        assert_eq!(smaller_budget(Some(1536), own), Some(1024));
+        assert_eq!(cut_budget_note("recall", Some(1536), own), None);
+        // A larger one is cut, with a note.
+        assert_eq!(smaller_budget(Some(1536), Some(8192)), Some(1536));
+        let note = cut_budget_note("recall", Some(1536), Some(8192)).unwrap();
+        assert!(note.contains("1536") && note.contains("8192"), "{note}");
+        assert_eq!(smaller_budget(Some(1536), None), Some(1536));
+        // No budget from the test: none is sent, and the own one holds.
+        assert_eq!(smaller_budget(None, own), None);
+    }
+
+    #[test]
+    fn custom_runs_measured_or_planned_differently_are_told_apart() {
+        let run = |change: fn(&mut Plan)| -> Run {
+            let request = RunRequest {
+                kind: Kind::Custom,
+                ..RunRequest::default()
+            };
+            let mut plan = Plan::from_request(&request).unwrap();
+            change(&mut plan);
+            Run {
+                plan,
+                ..Run::default()
+            }
+        };
+        let now = run(|_| {});
+        assert!(warnings(&[now.clone(), run(|_| {})]).is_empty());
+        // A run kept from before has no `grow` in its file.
+        let mut old = serde_json::to_value(&now.plan).unwrap();
+        old.as_object_mut().unwrap().remove("grow");
+        let old = Run {
+            plan: serde_json::from_value(old).unwrap(),
+            ..Run::default()
+        };
+        let text = warnings(&[old, now.clone()]).join("\n");
+        assert!(text.contains("not measured alike"), "{text}");
+        let text = warnings(&[now.clone(), run(|p| p.grow = Some(false))]).join("\n");
+        assert!(text.contains("each from nothing"), "{text}");
+        assert!(!text.contains("not measured alike"), "{text}");
+        // A field of a test that was not run does not matter.
+        let other = run(|p| {
+            p.tests.answers = false;
+            p.questions = vec!["Other?".into()];
+        });
+        assert!(warnings(&[now, other]).is_empty());
+    }
+
+    #[test]
     fn a_standard_run_keeps_its_plan_and_a_custom_one_is_checked() {
         let request = RunRequest {
             kind: Kind::Standard,
@@ -2639,7 +2821,7 @@ mod tests {
         assert_eq!(plan.sampling.fields(), json!({}));
         // The prompt grows and the challenge thinks within a budget unless
         // asked otherwise; replies over 128K follow the repeats.
-        assert!(plan.grow);
+        assert_eq!(plan.grow, Some(true));
         assert_eq!(plan.challenge_thinking_tokens, Some(CHALLENGE_THINKING));
         assert_eq!(plan.long_repeats, plan.repeats);
         let custom = RunRequest {
@@ -2648,7 +2830,7 @@ mod tests {
             ..custom
         };
         let plan = Plan::from_request(&custom).unwrap();
-        assert!(!plan.grow);
+        assert_eq!(plan.grow, Some(false));
         assert_eq!(plan.challenge_thinking_tokens, None);
         let custom = RunRequest {
             challenge_thinking_tokens: Some(100),

@@ -674,7 +674,9 @@ longer holds, for example after the desktop started taking more VRAM.
   CSV** downloads the rows of the runs ticked.
 - **Comparison:** speeds with bars and their range (the best of each column
   in bold), first token cold and warm, drafts accepted, load and memory; the
-  recall grid (✓ or ✗ per prompt size and depth, the reply on hover); the
+  recall grid (✓ or ✗ per prompt size and depth, the reply on hover,
+  and under the mark the size tested where a context does not hold the
+  column's size); the
   answers side by side; the coding challenge, each attempt playing in a
   sandboxed frame with **Play**, **Larger** and **Download**, and your
   score (0 to 5), a tick per element that works and a note, saved with

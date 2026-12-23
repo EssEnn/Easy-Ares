@@ -2872,6 +2872,15 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
 
     // The coding challenge alone, twice: the HTML file kept whole, the room
     // limited to what the 16K context holds, and the user's verdict kept.
+    // The configuration's own thinking budget is smaller than the test's.
+    store
+        .update(|data| {
+            data.configs[0]
+                .options
+                .insert("reasoning-budget-tokens".into(), serde_json::json!(4096));
+            Ok(())
+        })
+        .unwrap();
     let started: serde_json::Value = post(
         "tests",
         serde_json::json!({
@@ -2897,8 +2906,9 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
     assert_eq!(attempts[0]["complete"], true);
     assert_eq!(attempts[0]["version"], "rube-goldberg-v2");
     assert_eq!(attempts[1]["room"], 15360);
-    // Thinking bounded so the file still fits: the room less 8,192 tokens.
-    assert_eq!(attempts[0]["thinking_budget"], 7168);
+    // The room less 8,192 tokens for the file would allow 7,168 tokens of
+    // thinking; the configuration's own 4,096 holds.
+    assert_eq!(attempts[0]["thinking_budget"], 4096);
     assert!(
         run["results"][0]["notes"]
             .to_string()

@@ -4511,7 +4511,7 @@ async function runAgain(id) {
     f.sizes = new Set(p.prompt_sizes);
     f.recallSizes = new Set(p.recall_sizes);
     Object.assign(f, {
-      reply: p.reply_tokens, repeats: p.repeats, longRepeats: p.long_repeats, warm: p.warm, grow: p.grow !== false,
+      reply: p.reply_tokens, repeats: p.repeats, longRepeats: p.long_repeats, warm: p.warm, grow: p.grow === true,
       depths: p.recall_depths.join(', '), recallReply: p.recall_reply_tokens,
       questions: p.questions.join('\n'), sampling: p.sampling.mode,
       attempts: p.challenge_attempts || 1, room: p.challenge_tokens || '', thinking: p.challenge_thinking == null ? '' : p.challenge_thinking ? 'on' : 'off', budget: p.challenge_thinking_tokens ?? 0,
@@ -4662,27 +4662,27 @@ function recallHtml(results, label) {
   for (const { r } of withRecall) {
     for (const x of r.recall) {
       const key = `${x.target}@${x.depth}`;
-      const known = keys.find((k) => k.key === key);
-      if (known) known.longest ||= x.longest;
-      else keys.push({ key, target: x.target, depth: x.depth, longest: !!x.longest });
+      if (!keys.some((k) => k.key === key)) keys.push({ key, target: x.target, depth: x.depth });
     }
   }
   keys.sort((a, b) => a.target - b.target || a.depth - b.depth);
   const cell = (x) => {
     if (!x) return '<td class="muted">—</td>';
-    if (x.error) return `<td class="recall-miss" title="${esc(x.error)}">error</td>`;
+    // Only this configuration was tested below the size of the column.
+    const at = x.longest ? `<br><span class="recall-at">${x.prompt_tokens ? `at ${Math.round(x.prompt_tokens / 1024).toLocaleString()}K` : 'shorter'}</span>` : '';
+    if (x.error) return `<td class="recall-miss" title="${esc(x.error)}">error${at}</td>`;
     const stopped = x.finish_reason === 'length' ? `; ran out of its ${Number(x.generated || 0).toLocaleString()} tokens` : '';
     const cached = x.cached_tokens > 100 ? ' from the prompt cache' : '';
     const title = `Expected ${x.expected}; replied: ${x.reply || '(nothing)'}${stopped}${x.prompt_tokens ? `; a ${Number(x.prompt_tokens).toLocaleString()}-token prompt` : ''}${x.prompt_seconds ? `, read${cached} in ${secs(x.prompt_seconds)}` : ''}`;
-    if (x.found) return `<td class="recall-hit" title="${esc(title)}">✓</td>`;
-    if (x.found_in_reasoning) return `<td class="recall-half" title="${esc(`Found only while thinking: the reply ran out of tokens or lost it. ${title}`)}">thinking</td>`;
-    return `<td class="recall-miss" title="${esc(title)}">✗</td>`;
+    if (x.found) return `<td class="recall-hit" title="${esc(title)}">✓${at}</td>`;
+    if (x.found_in_reasoning) return `<td class="recall-half" title="${esc(`Found only while thinking: the reply ran out of tokens or lost it. ${title}`)}">thinking${at}</td>`;
+    return `<td class="recall-miss" title="${esc(title)}">✗${at}</td>`;
   };
   return `<div class="card">
     <h2>Recall</h2>
-    <p class="muted small">A code hidden at each depth of a prompt of each size, each in a vault of its own, then asked for one vault at a time. ✓ the reply named it, ✗ it did not; hover for the reply. "Longest" is the longest prompt the context holds, where the size asked for does not fit.</p>
+    <p class="muted small">A code hidden at each depth of a prompt of each size, each in a vault of its own, then asked for one vault at a time. ✓ the reply named it, ✗ it did not; hover for the reply. A size under a mark, such as "at 114K", is the longest prompt that configuration\'s context holds, tested in place of the column\'s size.</p>
     <div class="table-wrap"><table class="recall-table">
-      <thead><tr><th></th>${keys.map((k) => `<th class="center">${tokensLabel(k.target)}${k.longest ? '<br><span class="muted small">longest</span>' : ''}<br><span class="muted">${k.depth} %</span></th>`).join('')}<th>Found</th></tr></thead>
+      <thead><tr><th></th>${keys.map((k) => `<th class="center">${tokensLabel(k.target)}<br><span class="muted">${k.depth} %</span></th>`).join('')}<th>Found</th></tr></thead>
       <tbody>${withRecall.map((item) => `<tr><td>${label(item)}</td>${keys.map((k) => cell(item.r.recall.find((x) => x.target === k.target && x.depth === k.depth))).join('')}<td>${item.r.recall.filter((x) => x.found).length}/${item.r.recall.length}</td></tr>`).join('')}</tbody>
     </table></div></div>`;
 }
