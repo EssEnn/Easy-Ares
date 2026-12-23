@@ -4189,9 +4189,9 @@ async function labelBuild(id, current) {
 
 const TEST_SIZES = [1024, 4096, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
 const TEST_KINDS = {
-  speed: ['Speed', 'Reading, first token cold and warm, writing and drafts at each prompt size.'],
+  speed: ['Speed', 'Reading, first token cold and warm, writing and drafts at each prompt size. Each prompt is read once; the sizes grow one text.'],
   concurrent: ['Several at once', 'As many requests together as the configuration\'s parallel; left out when it is 1.'],
-  recall: ['Recall', 'A fact hidden at chosen depths of a long prompt, then asked for.'],
+  recall: ['Recall', 'Facts hidden at chosen depths of one long prompt, read once, then asked for one by one.'],
   answers: ['Answers', 'Fixed questions; the replies are kept to read side by side.'],
   challenge: ['Coding challenge', 'One HTML file of a 2D Rube Goldberg machine (three ramps, a see-saw pulling a string, a trap door, a finale); minutes per attempt; you watch and judge it.'],
 };
@@ -4286,8 +4286,9 @@ function standardSummary(plan) {
   const s = plan.sampling || {};
   return `<p class="muted small"><strong>${esc(plan.version)}:</strong>
     speed at ${plan.prompt_sizes.map(tokensLabel).join(', ')} tokens (each only where the context holds it),
-    ${plan.reply_tokens}-token replies, ${plan.repeats} repeats (${plan.long_repeats} over 128K), cold and warm;
-    recall at ${plan.recall_sizes.map(tokensLabel).join(', ')} tokens, ${plan.recall_depths.join(', ')} % deep;
+    each prompt read once${plan.grow ? ' on top of the size before' : ''}, then ${plan.repeats} ${plan.reply_tokens}-token replies and the warm turn;
+    recall at ${plan.recall_sizes.map(tokensLabel).join(', ')} tokens (the longest that fits where one does not), ${plan.recall_depths.join(', ')} % deep, all in one prompt;
+    coding challenge thinking up to ${(plan.challenge_thinking_tokens || 0).toLocaleString()} tokens;
     ${plan.questions.length} questions; sampling temperature ${s.temperature}, top-p ${s.top_p}, top-k ${s.top_k}, seed ${s.seed}.
     The same plan every time, so runs compare across models, builds and days.</p>`;
 }
@@ -4316,15 +4317,16 @@ function renderTestForm() {
     ${custom ? `<div class="form-grid">
       ${field('Prompt sizes', sizeChips(f.sizes, 'sizes'), 'Speed test prompt lengths in tokens.', 'A size larger than a configuration\'s context is left out for it, with a note; one up to 5 % larger is trimmed to fit (1M on a 1,048,576 context).')}
       ${field('Reply tokens', `<input id="test-reply" type="number" min="16" max="4096" value="${esc(f.reply ?? 256)}">`, 'Tokens each timed reply writes.', '')}
-      ${field('Repeats', `<div class="input-row"><input id="test-repeats" type="number" min="1" max="10" value="${esc(f.repeats ?? 3)}"><span class="muted">over 128K:</span><input id="test-long-repeats" type="number" min="1" max="10" value="${esc(f.longRepeats ?? 1)}"></div>`, 'Times each size is timed; the middle value and the range are kept.', 'Long prompts take minutes each, so they have their own count.')}
+      ${field('Replies', `<div class="input-row"><input id="test-repeats" type="number" min="1" max="10" value="${esc(f.repeats ?? 3)}"><span class="muted">over 128K:</span><input id="test-long-repeats" type="number" min="1" max="10" value="${esc(f.longRepeats ?? f.repeats ?? 3)}"></div>`, 'Replies written per size on top of the prompt, which is read once; the middle writing speed and the range are kept.', 'Each reply is short beside reading a long prompt, so a long size can take as many.')}
+      ${field('Reading', `<select id="test-grow"><option value="true" ${f.grow !== false ? 'selected' : ''}>Grow one text</option><option value="false" ${f.grow === false ? 'selected' : ''}>Each size from nothing</option></select>`, 'Grow reads each size on top of the one before, from the prompt cache; the time to read a size whole is the sum of the steps.', 'The longest prompt is then read once in all. Each size from nothing reads every size in full.')}
       ${field('Runs', `<select id="test-warm"><option value="true" ${f.warm !== false ? 'selected' : ''}>Cold and warm</option><option value="false" ${f.warm === false ? 'selected' : ''}>Cold only</option></select>`, 'Warm is the conversation\'s next turn, from the prompt cache.', '')}
-      ${field('Recall sizes', sizeChips(f.recallSizes, 'recall'), 'Prompt lengths the fact is hidden in.', 'Each size is read in full once per depth.')}
+      ${field('Recall sizes', sizeChips(f.recallSizes, 'recall'), 'Prompt lengths the facts are hidden in.', 'Each size is read once, with a fact at every depth; a size larger than the context is tested at the longest prompt it holds.')}
       ${field('Recall depths', `<input id="test-depths" value="${esc(f.depths ?? '0, 25, 50, 75, 100')}">`, 'Per cent of the prompt before the fact: 0 is its start, 100 its end.', '')}
       ${field('Recall reply tokens', `<input id="test-recall-reply" type="number" min="16" max="16384" value="${esc(f.recallReply ?? 2048)}">`, 'Room for the answer, and for thinking on models that think first.', '')}
       ${field('Sampling', `<select id="test-sampling"><option value="fixed" ${sampling === 'fixed' ? 'selected' : ''}>Fixed for every configuration</option><option value="config" ${sampling === 'config' ? 'selected' : ''}>Each configuration's own</option><option value="greedy" ${sampling === 'greedy' ? 'selected' : ''}>Greedy (temperature 0)</option></select>
         ${sampling === 'fixed' ? `<div class="input-row test-sampling"><label>temp <input id="test-temp" type="number" step="0.05" min="0" max="2" value="${esc(f.temp ?? 0.6)}"></label><label>top-p <input id="test-top-p" type="number" step="0.01" min="0" max="1" value="${esc(f.topP ?? 0.95)}"></label><label>top-k <input id="test-top-k" type="number" min="0" value="${esc(f.topK ?? 20)}"></label><label>seed <input id="test-seed" type="number" min="0" value="${esc(f.seed ?? 42)}"></label></div>` : ''}`, 'Writing speed with a drafter depends on sampling.', 'Fixed compares models like for like; each configuration\'s own measures what you would get.')}
       ${field('Questions', `<textarea id="test-questions" rows="5">${esc(questions)}</textarea>`, 'One question a line, for the answer test.', '')}
-      ${field('Coding challenge', `<div class="input-row"><input id="test-attempts" type="number" min="1" max="3" value="${esc(f.attempts ?? 1)}"><span class="muted">attempts, room</span><input id="test-room" type="number" min="4096" step="1024" placeholder="auto" value="${esc(f.room ?? '')}"><span class="muted">tokens, thinking</span><select id="test-thinking">${[['', "model's own"], ['on', 'on'], ['off', 'off']].map(([v, l]) => `<option value="${v}" ${(f.thinking ?? '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`, 'Attempts per configuration, the tokens a reply may take with its thinking, and whether the model thinks first.', 'Auto is the larger of 32,768 tokens and a quarter of the context, cut to what the context holds.')}
+      ${field('Coding challenge', `<div class="input-row"><input id="test-attempts" type="number" min="1" max="3" value="${esc(f.attempts ?? 1)}"><span class="muted">attempts, room</span><input id="test-room" type="number" min="4096" step="1024" placeholder="auto" value="${esc(f.room ?? '')}"><span class="muted">tokens, thinking</span><select id="test-thinking">${[['', "model's own"], ['on', 'on'], ['off', 'off']].map(([v, l]) => `<option value="${v}" ${(f.thinking ?? '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select><span class="muted">up to</span><input id="test-budget" type="number" min="0" step="1024" value="${esc(f.budget ?? 16384)}"><span class="muted">tokens</span></div>`, 'Attempts per configuration, the tokens a reply may take with its thinking, whether the model thinks first, and how long it may think before it writes the file.', 'Auto room is the larger of 32,768 tokens and a quarter of the context, cut to what the context holds. The thinking budget is cut to leave 8,192 tokens for the file; 0 sends none.')}
     </div>` : ''}
     <div class="form-grid">
       ${field('Name', `<input id="test-name" value="${esc(f.name || '')}" placeholder="e.g. 35B: MTP on and off">`, 'Shown in the list of runs.', '')}
@@ -4352,6 +4354,8 @@ function readTestForm() {
     f.attempts = value('#test-attempts');
     f.room = value('#test-room');
     f.thinking = value('#test-thinking');
+    f.budget = value('#test-budget');
+    f.grow = value('#test-grow') !== 'false';
     if ($('#test-temp')) {
       f.temp = value('#test-temp');
       f.topP = value('#test-top-p');
@@ -4406,8 +4410,9 @@ function testRequest() {
       prompt_sizes: [...f.sizes].sort((a, b) => a - b),
       reply_tokens: n(f.reply, 256),
       repeats: n(f.repeats, 3),
-      long_repeats: n(f.longRepeats, 1),
+      long_repeats: n(f.longRepeats, n(f.repeats, 3)),
       warm: f.warm !== false,
+      grow: f.grow !== false,
       recall_sizes: [...f.recallSizes].sort((a, b) => a - b),
       recall_depths: depths,
       recall_reply_tokens: n(f.recallReply, 2048),
@@ -4415,6 +4420,7 @@ function testRequest() {
       challenge_attempts: n(f.attempts, 1),
       challenge_tokens: f.room ? Number(f.room) : undefined,
       challenge_thinking: f.thinking === 'on' ? true : f.thinking === 'off' ? false : undefined,
+      challenge_thinking_tokens: n(f.budget, 16384),
       sampling: (f.sampling || 'fixed') === 'fixed'
         ? { mode: 'fixed', temperature: n(f.temp, 0.6), top_p: n(f.topP, 0.95), top_k: n(f.topK, 20), seed: n(f.seed, 42) }
         : { mode: f.sampling },
@@ -4696,10 +4702,10 @@ async function runAgain(id) {
     f.sizes = new Set(p.prompt_sizes);
     f.recallSizes = new Set(p.recall_sizes);
     Object.assign(f, {
-      reply: p.reply_tokens, repeats: p.repeats, longRepeats: p.long_repeats, warm: p.warm,
+      reply: p.reply_tokens, repeats: p.repeats, longRepeats: p.long_repeats, warm: p.warm, grow: p.grow === true,
       depths: p.recall_depths.join(', '), recallReply: p.recall_reply_tokens,
       questions: p.questions.join('\n'), sampling: p.sampling.mode,
-      attempts: p.challenge_attempts || 1, room: p.challenge_tokens || '', thinking: p.challenge_thinking == null ? '' : p.challenge_thinking ? 'on' : 'off',
+      attempts: p.challenge_attempts || 1, room: p.challenge_tokens || '', thinking: p.challenge_thinking == null ? '' : p.challenge_thinking ? 'on' : 'off', budget: p.challenge_thinking_tokens ?? 0,
       temp: p.sampling.temperature, topP: p.sampling.top_p, topK: p.sampling.top_k, seed: p.sampling.seed,
       name: `${run.name} (again)`, notes: run.notes,
     });
@@ -4818,7 +4824,7 @@ function compareHtml(compared, runs) {
       ${(compared.warnings || []).map((w) => `<p class="banner warn small">${esc(w)}</p>`).join('')}
       ${runs.map((run) => `<p class="muted small"><strong>${esc(run.name)}</strong>: ${esc(when(run.created_at))} · ${esc(run.plan.version || 'own plan')} · sampling ${esc(samplingText(run.plan.sampling))} · ${esc(machineText(run))}${run.vram_limit ? ` · VRAM limit ${esc(run.vram_limit)}` : ''}${run.notes ? ` · ${esc(run.notes)}` : ''}</p>`).join('')}
       <div class="table-wrap"><table class="test-table">
-        <thead><tr>${many ? '<th>Run</th>' : ''}<th>Configuration</th><th>Prompt</th><th title="Prompt tokens read per second, cold (middle of the repeats, then the range)">Reading tok/s</th><th title="Time to the first token reading the whole prompt">First token</th><th title="The conversation's next turn, from the prompt cache">Warm</th><th title="Tokens written per second after the first (middle, then the range)">Writing tok/s</th><th>Drafts</th><th title="All parallel requests at once, their writing speeds added up">Together</th><th>Load</th><th title="VRAM Ares took, as it logged; most RAM the test Ares held">Memory</th><th title="Hidden facts found">Recall</th><th title="Your mean score of the coding challenge">Challenge</th><th></th></tr></thead>
+        <thead><tr>${many ? '<th>Run</th>' : ''}<th>Configuration</th><th>Prompt</th><th title="Prompt tokens read per second, the whole prompt from nothing (read once; in a run that grows one text, the sum of its steps)">Reading tok/s</th><th title="Time to the first token reading the whole prompt">First token</th><th title="The conversation's next turn, from the prompt cache">Warm</th><th title="Tokens written per second after the first (middle, then the range)">Writing tok/s</th><th>Drafts</th><th title="All parallel requests at once, their writing speeds added up">Together</th><th>Load</th><th title="VRAM Ares took, as it logged; most RAM the test Ares held">Memory</th><th title="Hidden facts found">Recall</th><th title="Your mean score of the coding challenge">Challenge</th><th></th></tr></thead>
         <tbody>${speedRows}</tbody></table></div>
     </div>
     ${recallHtml(results, label)}
@@ -4853,15 +4859,19 @@ function recallHtml(results, label) {
   keys.sort((a, b) => a.target - b.target || a.depth - b.depth);
   const cell = (x) => {
     if (!x) return '<td class="muted">—</td>';
-    if (x.error) return `<td class="recall-miss" title="${esc(x.error)}">error</td>`;
-    const title = `Expected ${x.expected}; replied: ${x.reply || '(nothing)'}${x.prompt_seconds ? `; read in ${secs(x.prompt_seconds)}` : ''}`;
-    if (x.found) return `<td class="recall-hit" title="${esc(title)}">✓</td>`;
-    if (x.found_in_reasoning) return `<td class="recall-half" title="${esc(`Found only while thinking: the reply ran out of tokens or lost it. ${title}`)}">thinking</td>`;
-    return `<td class="recall-miss" title="${esc(title)}">✗</td>`;
+    // Only this configuration was tested below the size of the column.
+    const at = x.longest ? `<br><span class="recall-at">${x.prompt_tokens ? `at ${Math.round(x.prompt_tokens / 1024).toLocaleString()}K` : 'shorter'}</span>` : '';
+    if (x.error) return `<td class="recall-miss" title="${esc(x.error)}">error${at}</td>`;
+    const stopped = x.finish_reason === 'length' ? `; ran out of its ${Number(x.generated || 0).toLocaleString()} tokens` : '';
+    const cached = x.cached_tokens > 100 ? ' from the prompt cache' : '';
+    const title = `Expected ${x.expected}; replied: ${x.reply || '(nothing)'}${stopped}${x.prompt_tokens ? `; a ${Number(x.prompt_tokens).toLocaleString()}-token prompt` : ''}${x.prompt_seconds ? `, read${cached} in ${secs(x.prompt_seconds)}` : ''}`;
+    if (x.found) return `<td class="recall-hit" title="${esc(title)}">✓${at}</td>`;
+    if (x.found_in_reasoning) return `<td class="recall-half" title="${esc(`Found only while thinking: the reply ran out of tokens or lost it. ${title}`)}">thinking${at}</td>`;
+    return `<td class="recall-miss" title="${esc(title)}">✗${at}</td>`;
   };
   return `<div class="card">
     <h2>Recall</h2>
-    <p class="muted small">A code hidden at each depth of a prompt of each size, then asked for at the end. ✓ the reply named it, ✗ it did not; hover for the reply.</p>
+    <p class="muted small">A code hidden at each depth of a prompt of each size, each in a vault of its own, then asked for one vault at a time. ✓ the reply named it, ✗ it did not; hover for the reply. A size under a mark, such as "at 114K", is the longest prompt that configuration\'s context holds, tested in place of the column\'s size.</p>
     <div class="table-wrap"><table class="recall-table">
       <thead><tr><th></th>${keys.map((k) => `<th class="center">${tokensLabel(k.target)}<br><span class="muted">${k.depth} %</span></th>`).join('')}<th>Found</th></tr></thead>
       <tbody>${withRecall.map((item) => `<tr><td>${label(item)}</td>${keys.map((k) => cell(item.r.recall.find((x) => x.target === k.target && x.depth === k.depth))).join('')}<td>${item.r.recall.filter((x) => x.found).length}/${item.r.recall.length}</td></tr>`).join('')}</tbody>

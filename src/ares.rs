@@ -167,6 +167,29 @@ impl AresClient {
         self.chat(&body).await
     }
 
+    /// A reply for measuring speed that ends where the model ends it, or at
+    /// `max_tokens`: unlike [`AresClient::benchmark`], no `ignore_eos`, so a
+    /// reply is never forced past its end, where a model tends to repeat
+    /// itself and a drafter guesses unusually well. Ask for something longer
+    /// than `max_tokens` to time a full reply.
+    pub async fn reply(
+        &self,
+        model: &str,
+        messages: &Value,
+        max_tokens: u32,
+        cache_prompt: bool,
+        sampling: &Value,
+    ) -> Result<Value> {
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "cache_prompt": cache_prompt,
+        });
+        merge(&mut body, sampling);
+        self.chat(&body).await
+    }
+
     /// A non-streaming chat completion with `body` as given (model,
     /// messages, sampling, `max_tokens`). Returns Ares' reply.
     pub async fn chat(&self, body: &Value) -> Result<Value> {

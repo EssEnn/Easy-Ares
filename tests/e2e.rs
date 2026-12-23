@@ -2734,7 +2734,7 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
             "kind": "custom",
             "prompt_sizes": [2048, 4096, 1048576],
             "repeats": 2,
-            "recall_sizes": [2048],
+            "recall_sizes": [2048, 1048576],
             "recall_depths": [0, 50, 100],
             "questions": ["Say hi."],
             "sampling": { "mode": "config" },
@@ -2798,24 +2798,56 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
     let speed = good["speed"].as_array().unwrap();
     assert_eq!(speed.len(), 2, "{good}");
     assert_eq!(speed[0]["target"], 2048);
-    assert_eq!(
-        speed[0]["runs"].as_array().unwrap().len(),
-        4,
-        "two cold, two warm"
-    );
+    // The prompt read once: the cold reply, the warm turn and one more.
+    let kinds: Vec<&str> = speed[0]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["cold", "warm", "again"], "{good}");
     assert_eq!(speed[0]["median"][0]["decode_tps"], 40.0);
     let prompt = speed[1]["median"][0]["prompt_tokens"].as_u64().unwrap();
     assert!((3970..=4220).contains(&prompt), "{prompt}");
+    // The 4K prompt read on top of the 2K one: only the new part is read,
+    // and the time to read it whole is the two steps (the fake reads a
+    // token a millisecond).
+    assert!(speed[1]["grown_from"].as_u64().is_some(), "{good}");
+    let cold = &speed[1]["runs"][0];
+    assert!(cold["cached_tokens"].as_u64().unwrap() > 1500, "{cold}");
+    let read = speed[1]["median"][0]["prompt_seconds"].as_f64().unwrap();
+    let whole = prompt as f64 / 1000.0;
+    assert!(
+        (read - whole).abs() < whole * 0.1,
+        "{read} for {prompt} tokens"
+    );
     let notes = good["notes"].to_string();
     assert!(notes.contains("1048576 tokens left out"), "{notes}");
     // Two requests at once.
     assert_eq!(good["concurrent"]["requests"], 2, "{good}");
     assert_eq!(good["concurrent"]["completed"], 2, "{good}");
-    // The fact found at every depth (the fake reads it back).
+    // Every fact found (the fake reads back the vault asked for), at 2K and
+    // at the longest prompt the 16K context holds, in place of 1M; the
+    // prompt read once per size, the other questions from the cache.
     let recall = good["recall"].as_array().unwrap();
-    assert_eq!(recall.len(), 3, "{good}");
+    assert_eq!(recall.len(), 6, "{good}");
     assert!(recall.iter().all(|r| r["found"] == true), "{good}");
     assert_eq!(recall[1]["depth"], 50);
+    assert_ne!(recall[0]["expected"], recall[1]["expected"]);
+    assert!(
+        recall[1]["cached_tokens"].as_u64().unwrap() > 1500,
+        "{good}"
+    );
+    assert_eq!(recall[3]["target"], 1048576);
+    assert_eq!(recall[3]["longest"], true);
+    assert!(
+        (13000..=14100).contains(&recall[3]["prompt_tokens"].as_u64().unwrap()),
+        "{good}"
+    );
+    assert!(
+        notes.contains("recall at 1048576 tokens tested at"),
+        "{notes}"
+    );
     // The answers kept.
     assert_eq!(good["answers"][0]["question"], "Say hi.");
     assert_eq!(good["answers"][0]["reply"], "hello from fake ares");
@@ -2853,7 +2885,7 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
     let second = started["run_id"].as_str().unwrap().to_owned();
     let run = test_run(&client, &base, &second).await;
     assert_eq!(run["status"], "done", "{run}");
-    assert_eq!(run["plan"]["version"], "standard-v1");
+    assert_eq!(run["plan"]["version"], "standard-v2");
     let only = &run["results"][0];
     assert!(only["speed"].as_array().unwrap().is_empty(), "{only}");
     assert!(only["recall"].as_array().unwrap().is_empty(), "{only}");
@@ -2861,6 +2893,15 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
 
     // The coding challenge alone, twice: the HTML file kept whole, the room
     // limited to what the 16K context holds, and the user's verdict kept.
+    // The configuration's own thinking budget is smaller than the test's.
+    store
+        .update(|data| {
+            data.configs[0]
+                .options
+                .insert("reasoning-budget-tokens".into(), serde_json::json!(4096));
+            Ok(())
+        })
+        .unwrap();
     let started: serde_json::Value = post(
         "tests",
         serde_json::json!({
@@ -2886,6 +2927,9 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
     assert_eq!(attempts[0]["complete"], true);
     assert_eq!(attempts[0]["version"], "rube-goldberg-v2");
     assert_eq!(attempts[1]["room"], 15360);
+    // The room less 8,192 tokens for the file would allow 7,168 tokens of
+    // thinking; the configuration's own 4,096 holds.
+    assert_eq!(attempts[0]["thinking_budget"], 4096);
     assert!(
         run["results"][0]["notes"]
             .to_string()
@@ -2960,7 +3004,7 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
     // first: 2 sizes of test-model + too-big's load; second: its load.
     assert_eq!(rows.len(), 4, "{compared}");
     assert_eq!(rows[0]["writing_tps"], 40.0);
-    assert_eq!(rows[0]["recall_found"], 3);
+    assert_eq!(rows[0]["recall_found"], 6);
     let warnings = compared["warnings"].to_string();
     assert!(warnings.contains("different plans"), "{warnings}");
     assert!(warnings.contains("sampled differently"), "{warnings}");
@@ -2997,7 +3041,7 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
         .await
         .unwrap();
     assert!(list["runs"].to_string().contains("renamed"), "{list}");
-    assert_eq!(list["standard"]["version"], "standard-v1");
+    assert_eq!(list["standard"]["version"], "standard-v2");
     let deleted = client
         .delete(format!("{base}/_easy/api/v1/tests/{id}"))
         .header("X-Easy-Ares-Request", "1")

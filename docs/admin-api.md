@@ -853,8 +853,9 @@ run reads only `tests` and `load_timeout_seconds`):
   "prompt_sizes": [4096, 16384, 1048576],
   "reply_tokens": 256,
   "repeats": 3,
-  "long_repeats": 1,
+  "long_repeats": 3,
   "warm": true,
+  "grow": true,
   "recall_sizes": [16384],
   "recall_depths": [0, 25, 50, 75, 100],
   "recall_reply_tokens": 2048,
@@ -862,13 +863,21 @@ run reads only `tests` and `load_timeout_seconds`):
   "answer_tokens": 1024,
   "challenge_attempts": 2,
   "challenge_tokens": 32768,
+  "challenge_thinking_tokens": 16384,
   "sampling": { "mode": "fixed", "temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 42 },
   "load_timeout_seconds": 900
 }
 ```
 
 `sampling.mode` is `fixed`, `config` (each configuration's own) or
-`greedy`. A `tests` object leaves out every test it does not name. While a
+`greedy`. `repeats` is the replies timed per size (`long_repeats` over
+131,072 tokens): the prompt is read once and the replies are written on top
+of it. `grow` (default true) reads each size on top of the one before,
+from the prompt cache; false reads each from nothing. A recall size the
+context does not hold is tested once at the longest prompt it holds.
+`challenge_thinking_tokens` is the challenge's budget of thinking tokens
+(`reasoning_budget_tokens`), cut to leave 8,192 tokens for the file; 0
+sends none. A `tests` object leaves out every test it does not name. While a
 run goes, `GET /status` has `testing: {id, name, stage}`, the public API
 answers 503 and the routes that start Ares answer 409, as for a tuning job.
 

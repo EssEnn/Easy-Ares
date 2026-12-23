@@ -535,9 +535,19 @@ async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
     app.prompt_tokens.fetch_add(5, Ordering::Relaxed);
     app.generated_tokens.fetch_add(4, Ordering::Relaxed);
     let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("fake");
-    // The test bench hides a vault code in long prompts and asks for it.
+    // The test bench hides vault codes in long prompts and asks for one by
+    // the vault's name.
+    let asked = text
+        .rsplit("What is the ")
+        .next()
+        .and_then(|rest| rest.split(" vault code").next())
+        .filter(|vault| !vault.is_empty() && !vault.contains(' '));
+    let wanted = asked.map_or_else(
+        || "vault code is ".to_owned(),
+        |vault| format!("the {vault} vault code is "),
+    );
     let reply = text
-        .split("vault code is ")
+        .split(wanted.as_str())
         .nth(1)
         .and_then(|rest| rest.split('.').next())
         .map_or_else(|| "hello from fake ares".to_owned(), str::to_owned);
