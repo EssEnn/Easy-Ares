@@ -25,7 +25,8 @@ This page lists the rest of the documentation.
 | [Auto-tune and safe defaults](auto-tune.md) | Hardware detection, recommended settings, undo, tuning jobs, search and measured profiles (done) |
 | [Ares builds and compatibility](ares-builds.md) | Build detection, per-build options, kept builds, a build per configuration and config compatibility (done) |
 | [Desktop app](desktop.md) | The window and tray, Ares from GitHub (check, build, store), the AppImage, and what is next |
-| [Ares updates](updates.md) | Easy-Ares owns Ares: no program path, the update channels (experimental now, releases later), the branch menu, and what is next |
+| [Ares updates](updates.md) | Easy-Ares owns Ares: no program path, installed from its releases, and what is next |
+| [Simple Easy-Ares](simple-mode.md) | Dashboard modes (Auto, Basic, Advanced), the configuration wizard, Ares from releases |
 | [Roadmap](roadmap.md) | What is built, what is left in order, and where each piece is designed |
 | [Handoff](handoff.md) | Start here to take over: rules, build, test, code map, sharp edges |
 | [Agent notes](../AGENTS.md) | Rules and extension points for coding agents |

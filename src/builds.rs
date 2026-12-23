@@ -1,7 +1,7 @@
 //! Kept Ares builds (`docs/ares-builds.md` Phase B).
 //!
 //! Ares always runs from a copy in the build store, and only from a build
-//! Easy-Ares made itself (`src/source.rs`; later a downloaded release): an
+//! Easy-Ares stored itself (a release it downloaded, `src/releases.rs`): an
 //! Ares installed elsewhere is never run, read or watched (docs/updates.md).
 //! A new build cannot change the program under a running or restarting
 //! Easy-Ares, and an earlier build stays available to switch back to.
@@ -22,8 +22,8 @@ use crate::capabilities::BuildIdentity;
 use crate::util::now_secs;
 
 /// The error before Easy-Ares has made a build.
-pub const NO_BUILD: &str = "no Ares build yet: build Ares in Settings → Ares updates \
-     (Easy-Ares runs only the Ares it builds itself)";
+pub const NO_BUILD: &str = "Ares is not installed yet: install it in Settings → Ares \
+     (Easy-Ares runs only the Ares releases it installed itself)";
 
 /// Builds kept regardless of use: the newest this many.
 pub const KEEP_RECENT: usize = 5;
@@ -353,7 +353,7 @@ impl Builds {
         .with_context(|| format!("writing build.json of {}", record.id))
     }
 
-    /// Copies a program Easy-Ares made (`src/source.rs`) into the store,
+    /// Copies a program Easy-Ares got (`src/releases.rs`) into the store,
     /// unless that build is already there, and returns its record.
     pub async fn import(
         &self,

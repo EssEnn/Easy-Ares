@@ -226,7 +226,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "How many requests run at the same time; further requests wait.",
         "Each one needs extra VRAM for its state, so fewer leaves more room for context. 1 suits a single user. At least 1; Flash-Next allows at most 8."
     )),
-    select!(
+    basic!(select!(
         "kv",
         "--kv",
         "Context precision",
@@ -236,7 +236,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "How precisely the context (the K/V cache) is stored.",
         "f16 is exact. q8 down to q4 use fewer bits, so more context fits in the same memory, with a small loss of accuracy at each step down.",
         ["", "f16", "q8", "q7", "q6", "q5", "q4"]
-    ),
+    )),
     select!(
         "keys",
         "--keys",
@@ -1040,9 +1040,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Server",
         Server,
         Size,
-        "no limit",
+        "92% of each GPU's memory",
         "The most VRAM Ares may use on each GPU, for all models together.",
-        "One size for every GPU (10G) or one per GPU (0:10G,1:11G). Without a limit, Ares leaves some memory free on a GPU that drives a display or that other programs use. A configuration can set an exclusive limit instead."
+        "One size for every GPU (10G) or one per GPU (0:10G,1:11G). Left empty, Easy-Ares gives Ares 92% of each GPU's memory; with a limit Ares keeps no reserve for a display or other programs, so lower it if they need more. On the Vulkan backend Ares takes no limit. A configuration can set an exclusive limit instead."
     ),
     select!(
         "backend",
@@ -1481,7 +1481,9 @@ OPTIONS:
     }
 
     #[test]
-    fn only_everyday_options_are_basic() {
+    fn only_the_basic_mode_options_are_basic() {
+        // The settings Basic mode shows (docs/simple-mode.md §6).
+
         let mut basic: Vec<_> = OPTIONS
             .iter()
             .filter(|o| o.scope != Scope::Server && !o.advanced)
@@ -1490,7 +1492,14 @@ OPTIONS:
         basic.sort();
         assert_eq!(
             basic,
-            ["context", "max-tokens", "model", "parallel", "reasoning"]
+            [
+                "context",
+                "kv",
+                "max-tokens",
+                "model",
+                "parallel",
+                "reasoning"
+            ]
         );
         // Server options are edited in Settings and never hidden.
         assert!(server_options().all(|o| !o.advanced));

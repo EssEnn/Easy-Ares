@@ -212,17 +212,19 @@ The budget follows Ares' own rules (Ares `docs/user/hardware.md#vram`), from
   the reserve out already (total = reserve + used + free), less what the
   running Ares holds (a new plan replaces it), and what the engine's context holds (~240 MiB, measured
   when available);
-- with a cap (`vram` in Settings or the configuration's exclusive VRAM
-  limit): the lower of that and the cap; without one, less a sixteenth of
-  the card for a display and up to a sixteenth for other programs;
+- with a cap (`vram` in Settings, else 92% of each GPU when Settings leaves
+  it empty, or the configuration's exclusive VRAM limit): the lower of that
+  and the cap; without one (the Vulkan backend, or no GPU reading at
+  launch), less a sixteenth of the card for a display and up to a sixteenth
+  for other programs;
 - less the 256 MiB Ares leaves unreserved.
 - for a dense model, less what Ares' plan came above what the load then
   took when it last loaded the file ("with this plan" against "taken"; 184
   MiB for Muse Glimmer), else 112 MiB: Ares decides whether a context fits
   by its own plan (Flash-Next's plan keeps no 256 MiB and no margin).
 
-The panel names the limit and where it is set (Settings, or the
-configuration's exclusive VRAM limit), and says when other programs leave
+The panel names the limit and where it is set (Settings, the default of 92%
+of each GPU, or the configuration's exclusive VRAM limit), and says when other programs leave
 less than the limit. The largest context that fits, the starting-point
 cards and the "fits up to" marker under the context slider all use this
 budget.

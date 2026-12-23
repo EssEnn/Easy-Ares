@@ -36,7 +36,16 @@ where
             "admin access is tokenless on loopback; remote access needs the admin token"
         );
     }
-    if data.ares.start_on_launch && data.applied.is_some() {
+    // Read before Ares can start: with no VRAM limit in Settings, Ares gets
+    // 92% of each GPU (`preset::server_vram`).
+    if let Ok(Some(vram)) = tokio::task::spawn_blocking(crate::hardware::init_default_vram).await {
+        tracing::info!(
+            "without a VRAM limit in Settings, Ares may use {vram} (92% of each GPU's memory)"
+        );
+    }
+    // With every configuration deleted, the applied one would only serve
+    // what was deleted.
+    if data.ares.start_on_launch && data.applied.is_some() && !data.configs.is_empty() {
         let supervisor = state.supervisor.clone();
         tokio::spawn(async move {
             if let Err(error) = supervisor.start().await {
@@ -45,6 +54,7 @@ where
         });
     }
     ready(local);
+    remove_old_source(&state);
 
     let app = crate::app(state.clone());
     let mut shutdown = state.shutdown_receiver();
@@ -74,10 +84,45 @@ where
             Ok(())
         }
     };
-    // Ares and a build in progress are stopped however the server ended: git
-    // and cargo run in their own process group and would outlive Easy-Ares.
-    tokio::join!(state.source.shutdown(), state.supervisor.shutdown());
+    // Ares and a release download are stopped however the server ended: Ares
+    // runs in its own process group and would outlive Easy-Ares.
+    tokio::join!(state.releases.shutdown(), state.supervisor.shutdown());
     served
+}
+
+/// Removes, in the background, what is left of the Ares checkout Easy-Ares
+/// built from before releases (`releases::remove_old_source`).
+fn remove_old_source(state: &AppState) {
+    let Some(source) = state
+        .store
+        .paths
+        .releases_dir
+        .parent()
+        .map(|data| data.join("source"))
+    else {
+        return;
+    };
+    let record = state.store.paths.state_dir.join("source.json");
+    let build_sources: Vec<String> = state
+        .builds
+        .list()
+        .into_iter()
+        .map(|b| b.source_path)
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        match crate::releases::remove_old_source(&source, &record, &build_sources) {
+            Ok(crate::releases::OldSource::Nothing) => {}
+            Ok(crate::releases::OldSource::BuildOutput) => tracing::info!(
+                "removed the build output of the old Ares checkout {}; its sources stay for a stored build",
+                source.display()
+            ),
+            Ok(crate::releases::OldSource::All) => tracing::info!(
+                "removed the old Ares checkout {}: Ares comes from its releases now",
+                source.display()
+            ),
+            Err(error) => tracing::warn!("cleaning up the old Ares checkout: {error:#}"),
+        }
+    });
 }
 
 /// Ctrl-C or SIGTERM.

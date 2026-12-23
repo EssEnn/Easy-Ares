@@ -176,6 +176,19 @@ pub fn is_executable(path: &Path) -> bool {
     }
 }
 
+/// reqwest uses rustls without a crypto provider of its own (the default one
+/// needs cmake to build): `ring` is installed once, before any HTTP client is
+/// made. Every place that builds a client calls this.
+pub fn install_tls_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // Err only when another provider was installed first: that one serves.
+        #[allow(deprecated)]
+        // ring has no post-quantum key exchange; TLS 1.3 with X25519 is fine for downloads.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

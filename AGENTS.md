@@ -39,7 +39,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/lib.rs` | Axum router composition |
 | `src/server.rs` | Running Easy-Ares: listener, Ares at launch, orderly stop (`serve` and the desktop app) |
 | `src/desktop.rs` | Feature `desktop`: the window (wry/tao, WebKitGTK) on the dashboard and the tray icon (ksni) |
-| `src/source.rs` | Ares updates, channel `experimental`: the repository's branches, checkout, check for new commits, `cargo build`, store the program |
+| `src/releases.rs` | Ares from its releases: list them on GitHub, pick the file for this machine, check its SHA-256, unpack, store the program |
 | `src/state.rs` | `AppState`, operation records, shared counters |
 | `src/store.rs` | Settings + configuration schema, validation, atomic persistence |
 | `src/preset.rs` | Deterministic preset renderer and Ares CLI arguments |
@@ -74,8 +74,9 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
 | `packaging/appimage/` | AppImage: `build.sh`, `AppRun`, the `.desktop` file |
-| `docs/desktop.md` | The desktop app and Ares from GitHub: decisions, design, AppImage, next steps |
-| `docs/updates.md` | Ares updates: Easy-Ares owns Ares (no program path), the update channels, next steps |
+| `docs/desktop.md` | The desktop app: decisions, design, AppImage, next steps |
+| `docs/updates.md` | Ares updates: Easy-Ares owns Ares (no program path), installed from its releases, next steps |
+| `docs/simple-mode.md` | Dashboard modes (Auto, Basic, Advanced), the configuration wizard, Ares from releases: decisions and design |
 | `docs/auto-tune.md` | Auto-tune: safe defaults, undo, tuning jobs, search and profiles (done) |
 | `docs/tests.md` | Test runs: the tests, the standard plan, storage and comparison |
 | `docs/ares-builds.md` | Ares builds: identity, capabilities, the build store, config compatibility and a build per configuration (done) |
@@ -208,11 +209,14 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - a preset a build with `--check-preset` refuses (the fake's variant
   `checks`), refused before Ares is stopped, naming the configurations
 - an unchanged apply with the preset file missing
-- Ares from its source: a local git repository with a tiny crate whose
-  `ares` hands its arguments to the fake is checked, built, stored and
-  applied; a second commit is found, built and stored but not switched to;
-  bad source settings and the `releases` channel are refused, and
-  `PUT /settings` keeps them; with no build stored, apply says to build Ares
+- Ares from its releases: a stand-in GitHub serves a release list and
+  `.tar.gz` archives whose `ares` hands its arguments to the fake; the first
+  release is listed, downloaded, checked, stored and applied, a newer one is
+  stored but not switched to, a wrong checksum and a release with no file
+  for this machine are refused storing nothing, a download under way stops
+  with Easy-Ares; bad release settings are refused and `PUT /settings` keeps
+  them; with nothing installed, apply says to install Ares; the dashboard
+  mode is saved on its own
 - an Ares build without some options (a copy of the fake with a marker
   appended): the dashboard marks them, save and apply refuse them before Ares
   is stopped, a start with an unsupported server flag is refused
@@ -302,26 +306,34 @@ applies migrations from `options::OPTION_CHANGES`, which you extend when
 Ares renames or removes an option; the build store records where each
 configuration loaded or failed.
 
-## Desktop app and Ares from GitHub
+## Desktop app
 
 `docs/desktop.md` is the design. The desktop app (feature `desktop`,
 `src/desktop.rs`) is a window and a tray around the same server `serve`
 runs (`src/server.rs`); keep Easy-Ares logic out of it. Closing the window
-keeps Ares running; Quit stops it. Easy-Ares builds Ares only when the user
-asks (`src/source.rs`): it runs the user's `git` and `cargo` without a
-shell, with validated repository and ref names, and stores the result in
-the build store; a new build is not switched to unless none can run. When
-Ares publishes releases, downloading them is the next step (updates.md,
-"Next"). The AppImage links the system WebKitGTK; do not bundle it.
+keeps Ares running; Quit stops it. The AppImage links the system
+WebKitGTK; do not bundle it.
 
 ## Ares updates: Easy-Ares owns Ares
 
-`docs/updates.md` is the design. Easy-Ares runs only the
-Ares it builds itself (later also releases it downloads) and keeps it in its
-data folder. There is no program path: never run, import, watch or change an
-Ares installed elsewhere (`PATH`, a checkout's `target/`). Before the first
-build, starts refuse with `builds::NO_BUILD`. Update channels live in
-`[ares.source] channel`: `experimental` (a branch, built on request) works;
-`releases` is refused until Ares publishes releases. Updates happen only
-when the user asks. `ares.source` is dashboard-only for MCP, like `ares.env`. The Branch menu
-lists the repository's live branches (`Source::branches`, `git ls-remote`).
+`docs/updates.md` is the design. Easy-Ares runs only the Ares releases it
+installed itself (`src/releases.rs`, owner 2026-12-21: releases only, no
+building from source) and keeps them in its data folder. There is no
+program path: never run, import, watch or change an Ares installed
+elsewhere (`PATH`, a checkout's `target/`). Before the first install,
+starts refuse with `builds::NO_BUILD`. A download is checked against its
+SHA-256 before anything is stored; the first release becomes the one Ares
+runs, later ones wait for a switch. Updates happen only when the user asks.
+`ares.releases` is dashboard-only for MCP, like `ares.env`, and its
+`api_url` only in the settings file. reqwest uses rustls with `ring`: call
+`util::install_tls_provider` before building any HTTP client.
+
+## Dashboard modes
+
+`docs/simple-mode.md` is the design and holds the owner's decisions.
+`[ui] mode` is `auto` (the default), `basic` or `advanced`; it changes only
+what the dashboard shows (`basic-up` and `adv-only` classes, `modeAtLeast`
+in `web/app.js`), never what the API, MCP or CLI can do. Every new
+configuration is made with the wizard (`startWizard` in `web/app.js`). The
+Tests page shows only in Advanced. Basic settings are the `basic!` options;
+add to them only with the owner.

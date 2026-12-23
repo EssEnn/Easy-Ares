@@ -99,6 +99,7 @@ pub(crate) struct AdminClient {
 
 impl AdminClient {
     pub(crate) fn new(target: Target) -> Self {
+        crate::util::install_tls_provider();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .build()
@@ -467,7 +468,7 @@ fn tools() -> &'static [ToolSpec] {
         ToolSpec {
             name: "update_settings",
             title: "Update settings",
-            description: "Change server-wide settings in the ui, ares, models and tuning sections; nested objects are merged. tuning.max_gpu_temp (50 to 100 °C) is the GPU temperature that stops a tuning job; turning the heat safeguard (tuning.heat_guard) off is dashboard-only. Access, security and executable settings (the server section, the Ares update source, working directory, extra arguments, environment, listen address, allowed hosts, CORS and prompt logging) are refused here and must be changed in the dashboard.",
+            description: "Change server-wide settings in the ui, ares, models and tuning sections; nested objects are merged. tuning.max_gpu_temp (50 to 100 °C) is the GPU temperature that stops a tuning job; turning the heat safeguard (tuning.heat_guard) off is dashboard-only. Access, security and executable settings (the server section, where Ares releases come from, working directory, extra arguments, environment, listen address, allowed hosts, CORS and prompt logging) are refused here and must be changed in the dashboard.",
             effect: Write,
             input: || {
                 object(
@@ -873,8 +874,8 @@ fn merge(target: &mut Value, patch: &Value) {
 /// Settings an agent may not change through MCP: they control who can reach
 /// Easy-Ares or Ares, what gets executed, and whether prompts are logged.
 const PROTECTED_SETTINGS: &[&str] = &[
-    // What Easy-Ares builds and runs: changed in the dashboard only.
-    "/ares/source",
+    // Where Easy-Ares gets the Ares it runs: changed in the dashboard only.
+    "/ares/releases",
     // A safety limit on the hardware: switched in the dashboard only.
     "/tuning/heat_guard",
     "/ares/working_dir",

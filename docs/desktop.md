@@ -1,7 +1,7 @@
 # The desktop app
 
 > Branch `desktop`, started 2026-12-09. Easy-Ares as a stand-alone Linux
-> desktop app (an AppImage) that gets and builds Ares itself.
+> desktop app (an AppImage) that installs Ares itself.
 
 ## What the owner asked for
 
@@ -10,9 +10,7 @@
 | Form | A Linux AppImage, still all Rust |
 | Window | The existing dashboard (`web/`) in a native window (WebKitGTK through `wry`/`tao`); no browser, no npm |
 | Closing the window | Easy-Ares and Ares keep running behind a tray icon; **Quit** in the tray menu stops both |
-| Getting Ares, for now | Easy-Ares clones the Ares repository from GitHub, builds it with the machine's toolchains and stores the program in the build store |
-| What to build | The newest commit of `main`, **on request**: *Check for updates* lists the new commits, *Build* builds |
-| Getting Ares, later | Once Ares publishes releases, check GitHub releases and download a release build (not built yet; see "Next") |
+| Getting Ares | Easy-Ares downloads the official Ares release for this machine and stores the program in the build store (since 2026-12-21; it used to build Ares from source) |
 
 ## How it fits together
 
@@ -23,7 +21,7 @@ easy-ares (no command, in a desktop session)
  └─ tokio runtime: server::run ── the same Easy-Ares as `easy-ares serve`
                                    ├─ /v1 gateway, admin API, dashboard
                                    ├─ supervisor ── Ares (stored build)
-                                   └─ source ── git / cargo ── build store
+                                   └─ releases ── GitHub ── build store
 ```
 
 - `src/desktop.rs` (feature `desktop`): the window, the tray, the event
@@ -32,7 +30,7 @@ easy-ares (no command, in a desktop session)
   with `serve`.
 - `src/server.rs`: the listener, Ares at launch and the orderly stop, shared
   by `serve` and the desktop app.
-- `src/source.rs`: the Ares checkout, checks and builds (below).
+- `src/releases.rs`: Ares from its releases (below).
 
 ### Commands
 
@@ -69,88 +67,18 @@ easy-ares (no command, in a desktop session)
 - The desktop app logs to `<home>/logs/easy-ares.log` as well as stderr;
   past 10 MB the log is moved to `easy-ares.log.1` at the next start.
 
-## Ares from GitHub (`src/source.rs`)
+## Ares
 
-Settings → **Ares updates**, and the Setup page. This is the `experimental`
-channel; Easy-Ares runs only the Ares it builds this way
-([updates.md](updates.md)):
-
-1. **Check for updates** clones the repository the first time
-   (`~/.local/share/easy-ares/source/ares`, or `<home>/source/ares` with
-   `--home`), afterwards fetches the branch, and lists the commits after the
-   last one built here (at most 50).
-2. **Build** fetches again, checks out that commit (detached), runs
-   `cargo build --release --locked --bin ares` in the checkout
-   (`CARGO_TARGET_DIR` is the checkout's `target/` unless `[ares.source.env]`
-   sets one), and stores the program cargo reports it made (its JSON
-   messages name it, wherever a target, profile or target folder put it) in
-   the build store like any other build, labelled `<branch> <commit>`. The
-   check is then current: the newest commit of the branch and the commits
-   after the one built.
-3. A build becomes the build Ares runs when there is none to run yet (the
-   first). Later builds are only stored: switching stays the user's choice
-   ([ares-builds.md](ares-builds.md) §3).
-
-The build's output streams into the card; a check or build can be
-cancelled: the whole process group gets SIGTERM, and SIGKILL after 10
-seconds. Quitting Easy-Ares (or stopping `serve`) cancels a running job the
-same way, so no git or cargo outlives it. One job runs at a time. Ares keeps
-running while it builds. git runs without a terminal: ssh is told not to
-ask (`BatchMode=yes`, unless `GIT_SSH_COMMAND` or `GIT_SSH` is set), so a
-repository that needs a host key or passphrase fails at once.
-
-### Tools
-
-The build uses the machine's own tools; the card lists each with its
-version or what to install:
-
-| Tool | Needed for | Looked for in |
-|---|---|---|
-| `git` | fetching | `PATH` |
-| `cargo` | building; rustup installs the toolchain the Ares repository names | `PATH`, `~/.cargo/bin` |
-| `nvcc` | NVIDIA cards (CUDA 13) | `PATH`, `$CUDA_PATH/bin`, `$CUDA_HOME/bin`, `/opt/cuda/bin`, `/usr/local/cuda/bin` |
-| `glslc` | Vulkan shaders | `PATH`, `~/.local/bin`, `/opt/shaderc/bin` |
-
-A program started from a desktop menu often lacks the shell's `PATH`, so the
-folders of the tools found are added to the build's `PATH`. Inside an
-AppImage, the AppImage's own variables (`APPDIR`, `APPIMAGE`,
-`LD_LIBRARY_PATH` …) are removed from the build's environment.
-
-### Settings
-
-`[ares.source]` in `easy-ares.toml`, edited in the card's **Channel, source
-and tools** (or `PUT /ares/source/settings`; `PUT /settings` keeps them):
-
-```toml
-[ares.source]
-channel = "experimental"   # "releases" once Ares publishes them (updates.md)
-repository = "https://github.com/prometheion/ares"   # https, ssh or a local path
-branch = "main"
-cargo_args = []          # more cargo build arguments, e.g. ["--features", "x"]
-
-[ares.source.env]        # variables for the build only
-# CUDA_PATH = "/opt/cuda"
-```
-
-The build variables are set last, after Easy-Ares' own (also under the
-AppImage, whose `LD_LIBRARY_PATH` is otherwise dropped). A `PATH` there comes
-first, before the folders where Easy-Ares found the tools.
-
-Branch names are limited to letters, digits, `.`, `_`, `-` and `/` and may
-not start with `-`; a commit to build is a hash (4 to 64 hex digits), since
-a branch name would name the checkout's own stale branch. Repositories must
-be https, ssh, `git@…`, `file://` or an absolute path. Commands are run
-without a shell. The tool list (with each tool's `--version`) is kept for a
-minute and made again when a check or build starts.
-
-### No other Ares
+Easy-Ares installs Ares from its official releases (`src/releases.rs`):
+Settings → **Ares**, the Setup page and the first step of the setup wizard.
+No toolchain is needed. Building from source was removed on 2026-12-21
+([simple-mode.md](simple-mode.md) §7, [updates.md](updates.md)). A download
+under way stops when Easy-Ares quits.
 
 Easy-Ares has no program path: it never runs, imports or watches an Ares
-installed elsewhere ([updates.md](updates.md)). Before the first build, Apply
-and start say to build Ares, and `easy-ares doctor` (which also works while
-Easy-Ares runs) says the same. Recommendations find Ares'
-`docs/user/draft-vocab` beside the folder the active build was built in, or
-in the checkout.
+installed elsewhere. Before the first install, Apply and start say to
+install Ares, and `easy-ares doctor` (which also works while Easy-Ares runs)
+says the same.
 
 ## The AppImage
 
@@ -176,14 +104,6 @@ first if it is to live elsewhere.
 
 ## Next
 
-1. **Releases.** When Ares publishes GitHub releases (asked in
-   prometheion/ares#314): the `releases` channel
-   ([updates.md](updates.md)), which checks
-   `api.github.com/repos/<owner>/ares/releases`, lists newer ones, downloads the asset for this machine (checksum checked)
-   and stores it in the build store like a built one. Building from source
-   stays for branches and commits.
-2. A *new commits* notice: a check at start (opt-in), shown like the new
-   build banner.
-3. An `easy-ares desktop-entry` command that installs a menu entry for the
+1. An `easy-ares desktop-entry` command that installs a menu entry for the
    AppImage, for users without AppImageLauncher or Gear Lever.
-4. MCP tools for the source (check, build, status).
+2. What is left for releases is in [updates.md](updates.md) "Next".

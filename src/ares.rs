@@ -21,6 +21,7 @@ pub struct AresClient {
 impl AresClient {
     pub fn from_settings(data: &FileData) -> Self {
         let base = format!("http://{}", data.ares.internal_listen.trim());
+        crate::util::install_tls_provider();
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(60))

@@ -45,9 +45,12 @@ From [AGENTS.md](../AGENTS.md) and the owner, in short:
   Tuning never overwrites a configuration by itself; Use these settings
   writes a result into it on request, as an undoable revision.
 - A failed Ares build switch is not rolled back (the owner's choice).
-- Easy-Ares runs only the Ares it builds itself
+- Easy-Ares runs only the Ares releases it installed itself
   ([updates.md](updates.md)): no program path, nothing on `PATH`, no other
-  installation read or changed.
+  installation read or changed, and (since 2026-12-21) no building from
+  source.
+- The dashboard mode (Auto, Basic, Advanced; [simple-mode.md](simple-mode.md))
+  hides things in the dashboard only; the API, MCP and CLI keep everything.
 - Check features by hand against the **real Ares**, not only the fake (see
   "Testing by hand").
 - Commit, push and restart the owner's running Easy-Ares only when the owner
@@ -61,7 +64,7 @@ Locked decisions: [auto-tune.md](auto-tune.md) §2 and
 Needs a recent Rust toolchain (the development machine has 1.100) on Linux.
 Running Ares needs an NVIDIA RTX 30/40 GPU (other GPUs run only some
 models, through Vulkan) and an Ares build: Easy-Ares
-builds Ares itself on request (Settings → Ares updates, `src/source.rs`) and
+installs Ares from its releases on request (Settings → Ares, `src/releases.rs`) and
 runs nothing else ([updates.md](updates.md)). The desktop app (window, tray,
 AppImage) is built with the `desktop` feature
 (`cargo build --release --features desktop`); see [desktop.md](desktop.md).
@@ -95,7 +98,7 @@ only used for that check here, never as a build step).
 | CLI (`desktop`, `serve`, `doctor`, `token`, `mcp`, `model-info`, `systemd-unit`, `tune`) | `src/main.rs` |
 | Running Easy-Ares (listener, Ares at launch, orderly stop), shared by `serve` and the desktop app | `src/server.rs` |
 | Desktop window and tray (feature `desktop`) | `src/desktop.rs` |
-| Ares from its repository: branches, check, build, store | `src/source.rs` |
+| Ares from its releases: list, pick the file, check, unpack, store | `src/releases.rs` |
 | Router | `src/lib.rs` |
 | Live events for SSE | `src/events.rs` |
 | Atomic writes, paths, time | `src/util.rs` |
@@ -181,10 +184,6 @@ internal_listen = "127.0.0.1:18093"
 start_on_launch = false
 preload_active = false
 
-[ares.source]
-repository = "/home/mo/ares"   # the local checkout; cloned, never changed
-branch = "main"
-
 [ares.server]
 vram = "14.8G"
 ```
@@ -193,10 +192,12 @@ vram = "14.8G"
 ./target/release/easy-ares --home /tmp/easy-ares-test serve
 ```
 
-- The test instance runs only an Ares it built itself: build one first
-  (`POST /_easy/api/v1/ares/source/build` on port 8093, or its Settings →
-  Ares updates). The first build there takes several minutes; keep the
-  folder between sessions so its `source/ares/target` stays warm.
+- The test instance runs only an Ares it installed itself: install the
+  release (`POST /_easy/api/v1/ares/releases/download` on port 8093, or its
+  Settings → Ares). Until Ares publishes a release, copy a stored build
+  instead: `~/.local/share/easy-ares/builds/<id>/` into
+  `/tmp/easy-ares-test/builds/<id>/`, with a `builds/index.json` there
+  naming it as `active` (the format is `builds::Index`).
 
 - Copy a configuration into it through the admin API, pointing its
   `cache` at a folder of the test, and apply it.
@@ -237,7 +238,8 @@ This is the owner's setup; do not build any of it into the application.
   systemd user unit (README → Day to day); the owner has not installed it,
   so check with `systemctl --user status easy-ares` before assuming either.
 - Ares: built by Easy-Ares from `https://github.com/prometheion/ares`
-  (Settings → Ares updates names the branch) and run from its stored
+  before releases (the source builds were removed on 2026-12-21; the builds
+  stay and keep working) and run from its stored
   builds in `~/.local/share/easy-ares/builds/`, on `127.0.0.1:18000`, VRAM
   limit 14.8G, RTX 4080 16 GB, 62.6 GiB RAM. On 2026-12-17 the Settings
   build was `80f3cb80f036` (Ares `31ab584`); several configurations keep

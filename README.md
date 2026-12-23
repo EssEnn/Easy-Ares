@@ -7,8 +7,9 @@ server for you. You pick a model and its settings in a web dashboard;
 Easy-Ares starts Ares with them, checks that it came up, and serves the
 models to any OpenAI or Anthropic client on one address.
 
-> **Status: pre-release.** Ares is experimental and has no release. The two
-> projects are developed against each other, so expect changes.
+> **Status: pre-release.** Easy-Ares installs Ares from its official
+> releases; the two projects are developed against each other, so expect
+> changes.
 
 ![Easy-Ares Overview: what Ares is serving, speed, and GPU and RAM use](docs/assets/dashboard.jpg)
 
@@ -20,10 +21,8 @@ models to any OpenAI or Anthropic client on one address.
 - An NVIDIA RTX 30 or RTX 40 card. Other GPUs only run some models through
   Vulkan; see Ares' own docs.
 - Rust 1.95 or newer: <https://rustup.rs>.
-- To build Ares: `git`, the CUDA toolkit 13 or newer and `glslc` 2024 or
-  newer. The
-  [Ares quickstart](https://github.com/prometheion/ares/blob/main/docs/user/quickstart.md)
-  lists them and how to install them.
+- An NVIDIA driver for CUDA 13, or Vulkan. Easy-Ares downloads Ares itself;
+  no toolchain is needed for it.
 - For the desktop app only: WebKitGTK 4.1 (`webkit2gtk-4.1`; most desktops
   have it). The server needs nothing graphical.
 - A model as a GGUF file, such as `Qwen3.8-27B-UD-Q4_K_S.gguf`.
@@ -95,17 +94,18 @@ The first time you open the dashboard, with no configuration yet, it opens
 the **setup wizard**; it is also on the **Setup** page. It takes you from
 nothing to a running model in four steps:
 
-1. **Ares.** **Download and build Ares** fetches Ares from GitHub and builds
-   it with your Rust and CUDA tools, with a progress bar; the first build
-   takes several minutes. You can go on to the next steps while it builds.
+1. **Ares.** **Download Ares** installs the official Ares release made for
+   this machine, with a progress bar. You can go on to the next steps while
+   it downloads.
 2. **Models.** Name the folders that hold your GGUF files (**Browse…**
    helps), and **Scan the folders**. Each model is marked **compatible** or
    with the architecture Ares does not run. Choose the one to set up.
 3. **Set up.** Pick how you will use it: **Quick chat** (128K context, one
    request at a time), **Agentic** (256K, two at a time) or **Power user**
    (up to 1M, four at a time), each marked whether it fits this machine.
-   Change any of the settings below the presets: context length, parallel
-   requests, context precision, reply limit, thinking and the tuning goal.
+   In Basic and Advanced mode you can change the settings below the
+   presets: context length, parallel requests, context precision, reply
+   limit, thinking and the tuning goal.
 4. **Tune and start.** **Auto-tune and set up** saves the configuration,
    loads it on Ares up to eight times with settings near yours (about a
    minute each, usually a few minutes in all), times the replies, keeps the best as your configuration (a favorite) and starts
@@ -115,20 +115,27 @@ nothing to a running model in four steps:
 **Skip setup** leaves the wizard for the dashboard; the steps below do the
 same by hand.
 
-### 4. Build Ares
+### 4. Install Ares
 
-
-On the **Setup** page (or Settings → **Ares updates**) press **Build
-Ares**. Easy-Ares fetches Ares from GitHub, builds it with your Rust and CUDA
-tools and keeps the program; the first build takes several minutes. Later,
-**Check for updates** lists the new commits and **Build** builds the newest;
-a new build is kept, and Ares switches to it when you choose it under
-**Ares builds**. To build another branch, pick it under **Channel, source and
-tools** (the menu lists the branches the repository has now). See
+On the **Setup** page (or Settings → **Ares**) press **Install Ares**.
+Easy-Ares downloads the official release made for this machine, checks it
+and keeps the program. Later, **Check for updates** shows a newer release
+and **Update** installs it and asks before Ares restarts on it. See
 [docs/updates.md](docs/updates.md).
 
-Easy-Ares runs only the Ares it builds itself and keeps it in its own data
-folder; it never runs or changes an Ares installed elsewhere on the machine.
+Easy-Ares runs only the Ares it installed itself and keeps it in its own
+data folder; it never runs or changes an Ares installed elsewhere on the
+machine.
+
+### Dashboard modes
+
+**Settings → Dashboard mode** sets how much the dashboard shows: **Auto**
+(the default) sets everything for this machine and makes and changes
+configurations with the wizard; **Basic** also lets you set the context,
+parallel requests, thinking, sampling, images, drafting, context precision
+and reply limit; **Advanced** shows every Ares option, Ares builds, test
+loads and the Tests page. The command line and MCP can change everything in
+any mode. See [docs/dashboard.md](docs/dashboard.md#dashboard-modes).
 
 ### 5. Tell it where your models are
 
@@ -136,24 +143,24 @@ In the dashboard, open **Settings**:
 
 1. **Ares**: built in step 4, nothing to set.
 2. **Model discovery**: add the folders that hold your GGUF files.
-3. **Memory limits** (optional): set a **VRAM limit** to keep some GPU
-   memory for your desktop, such as `14.8G` on a 16 GB card.
+3. **Memory limits** (optional): left empty, Ares may use 92% of each GPU's
+   memory; set a lower **VRAM limit** to keep more for your desktop or other
+   programs.
 4. Press **Save settings**.
 
 ### 6. Make your first configuration
 
 A configuration is one model with its settings, under a name clients use.
 
-1. Open **Configurations**, choose your model in the **Model** list and press
-   **New configuration**. It starts with settings chosen for this machine;
-   each one says why. Sampling comes from the model's recommended settings.
-2. Pick a starting point (**Chat**, **Coding** or **Long documents**) if you
-   like, and change what you want. Every setting has a tooltip.
-3. Check the **Memory fit** panel: it should say **Fits**. It also shows the
-   longest context that fits.
-4. Leave **Favorite** on. Only favorites are offered to clients.
-5. Press **Apply & restart**. Ares restarts with the configuration. If it
-   fails to start, Easy-Ares puts the previous setup back and shows why.
+1. Open **Configurations** and press **New configuration**. The wizard asks
+   which model and how you will use it, picks settings for this machine
+   (sampling from the model's recommended settings), tunes them if you like
+   and starts Ares with it. It is a favorite, so clients see it.
+2. To change it later: in Auto, **Change settings** on its card runs the
+   wizard again; in Basic and Advanced, edit it, check that the **Memory
+   fit** panel says **Fits**, and press **Save & apply** (Basic) or **Apply
+   & restart** (Advanced). If Ares fails to start, Easy-Ares puts the
+   previous setup back and shows why.
 
 ![Configuration editor with the live memory fit](docs/assets/configurations.jpg)
 
@@ -185,7 +192,7 @@ Ares loads it when needed.
 
 ### 8. Optional: find the best settings
 
-On a configuration, under **Test loads and auto-tune**, press **Find the best
+In Advanced mode, on a configuration, under **Test loads and auto-tune**, press **Find the best
 settings** (or run `easy-ares tune <configuration> --goal speed` in a terminal). Easy-Ares tries settings on the real Ares, measures memory and
 speed, and offers the best as a new configuration. Your configuration is not
 changed. Ares is put back afterwards.
@@ -197,7 +204,7 @@ puts it back), or **Keep as a new configuration**.
 
 ### 9. Optional: measure and compare
 
-Open **Tests**, tick the configurations to compare and the tests you need
+In Advanced mode, open **Tests**, tick the configurations to compare and the tests you need
 (speed at prompt sizes from 1K to 1M tokens, several requests at once,
 recall of a fact hidden at 0 to 100 % of a long prompt, and answers to fixed
 questions, plus an opt-in coding challenge: a Rube Goldberg machine as one
@@ -236,12 +243,13 @@ Other clients and the list of tools: [docs/mcp.md](docs/mcp.md).
   enable-linger` once. Stopping Easy-Ares stops Ares too.
 - **Watch it:** the **Overview** page shows speed, GPU and RAM; **Logs**
   shows Ares' output.
-- **Change a configuration:** edit it and press **Apply & restart**. Renaming
+- **Change a configuration:** **Change settings** (Auto), or edit it and
+  press **Save & apply** (Basic) or **Apply & restart** (Advanced). Renaming
   and **Favorite** apply without a restart.
 - **Undo:** undo and redo while editing, the last 20 saved versions of each
   configuration, a 30-day trash, and undo of the last 5 applies.
-- **Update Ares:** **Check for updates** and **Build** as in step 4. Nothing changes until
-  you choose: **Settings → Ares builds** shows the new build with **Switch to
+- **Update Ares:** **Check for updates** and **Update** as in step 4. Nothing changes until
+  you choose: **Settings → Ares** shows the new release with **Switch to
   it**, and keeps the old one to switch back to. A configuration can also be
   kept on a build of its own (its **Ares build** field).
 - **Something is wrong:** run `./target/release/easy-ares doctor`; it checks
@@ -272,9 +280,10 @@ The [dashboard guide](docs/dashboard.md) explains every page and button.
 - **Recent requests** on the Overview: prompt tokens and cache use, time to
   the first token, writing speed, and refusals with Ares' reason.
 - **Sampling templates**: the settings a model's makers recommend per mode.
-- **Ares updates and builds**: Easy-Ares fetches and builds Ares itself, only
-  when you ask, from the branch you pick, and never touches another Ares on
-  the machine. A new build changes nothing until you switch; the options each build accepts are read from it,
+- **Ares updates and builds**: Easy-Ares installs Ares from its official
+  releases, only when you ask, checks each download's SHA-256, and never
+  touches another Ares on the machine. A new release changes nothing until
+  you switch; the options each build accepts are read from it,
   each configuration shows whether a build can run it, renamed or removed
   options are migrated on your say-so, and a configuration can stay on a
   build of its own.
@@ -292,7 +301,7 @@ The [dashboard guide](docs/dashboard.md) explains every page and button.
 ~/.config/easy-ares/state/           the Ares preset, history, trash, measurements, tuning reports, test runs
 ~/.config/easy-ares/logs/            logs
 ~/.local/share/easy-ares/builds/     the kept Ares builds
-~/.local/share/easy-ares/source/     the Ares checkout Easy-Ares builds from
+~/.local/share/easy-ares/releases/   the unpacked Ares releases (their files besides the program)
 ```
 
 `--home <dir>` or `EASY_ARES_HOME` uses another folder. The settings file is
