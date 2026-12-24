@@ -1778,9 +1778,11 @@ async fn a_configuration_runs_on_its_own_build() {
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// Waits for a tuning job to finish and returns it.
+/// Waits for a tuning job to finish and returns it. A search of six loads takes
+/// 30 s in a debug build (each load checks the build's SHA-256), more beside
+/// other tests.
 async fn tuning_job(client: &reqwest::Client, base: &str, id: &str) -> serde_json::Value {
-    for _ in 0..300 {
+    for _ in 0..1200 {
         let job: serde_json::Value = client
             .get(format!("{base}/_easy/api/v1/tuning/jobs/{id}"))
             .send()
