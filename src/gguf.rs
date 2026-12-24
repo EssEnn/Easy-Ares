@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -486,7 +486,13 @@ fn split_parts(path: &Path) -> Option<(String, u32, u32)> {
     Some((prefix.to_owned(), index, total))
 }
 
-/// Scan the configured directories for GGUF files.
+/// What the parts of one split model share: their folder, name and count. The
+/// same model in another folder is another copy, not more parts of this one.
+fn split_key(path: &Path, prefix: &str, total: u32) -> String {
+    let folder = path.parent().unwrap_or(Path::new(""));
+    format!("{}::{prefix}::{total}", folder.display())
+}
+
 /// A Flash-Next MTP file as the model's makers publish it: architecture
 /// `qwen4exp` like the model, holding only the block. Only such a file's
 /// tensors tell it from a model, so they are read for one-file `qwen4exp`
@@ -497,8 +503,10 @@ fn own_mtp_file(path: &Path, arch: Option<&str>) -> bool {
         && crate::companions::layout(path).is_ok_and(|l| crate::companions::is_drafter_file(&l))
 }
 
+/// Scan the configured directories for GGUF files.
 pub fn scan(settings: &ModelSettings) -> Vec<ScannedModel> {
-    let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    // Sets: model folders may lie inside each other, and a file counts once.
+    let mut groups: HashMap<String, BTreeSet<PathBuf>> = HashMap::new();
     for dir in &settings.directories {
         let dir = expand_path(dir, None);
         if !dir.is_dir() {
@@ -517,17 +525,18 @@ pub fn scan(settings: &ModelSettings) -> Vec<ScannedModel> {
             }
             let key = if settings.group_split_files {
                 split_parts(path)
-                    .map(|(prefix, _, _)| format!("{}::{}", dir.display(), prefix))
+                    .map(|(prefix, _, total)| split_key(path, &prefix, total))
                     .unwrap_or_else(|| path.to_string_lossy().into_owned())
             } else {
                 path.to_string_lossy().into_owned()
             };
-            groups.entry(key).or_default().push(path.to_path_buf());
+            groups.entry(key).or_default().insert(path.to_path_buf());
         }
     }
 
     let mut out = Vec::new();
-    for (key, mut paths) in groups {
+    for (key, paths) in groups {
+        let mut paths: Vec<PathBuf> = paths.into_iter().collect();
         paths.sort_by(|a, b| {
             let ai = split_parts(a).map(|(_, i, _)| i).unwrap_or(0);
             let bi = split_parts(b).map(|(_, i, _)| i).unwrap_or(0);
@@ -635,5 +644,43 @@ mod tests {
     fn reads_split_names() {
         let path = Path::new("/models/Qwen-00002-of-00004.gguf");
         assert_eq!(split_parts(path), Some(("Qwen".to_string(), 2, 4)));
+    }
+
+    #[test]
+    fn copies_of_a_split_model_are_models_of_their_own_size() {
+        let root =
+            std::env::temp_dir().join(format!("easy-ares-scan-{}", crate::util::random_token()));
+        for folder in ["a", "b/UD-Q6"] {
+            let folder = root.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("Big-Q6_K-00001-of-00002.gguf"), [0u8; 300]).unwrap();
+            std::fs::write(folder.join("Big-Q6_K-00002-of-00002.gguf"), [0u8; 200]).unwrap();
+        }
+        std::fs::write(root.join("a/Small-Q4_0.gguf"), [0u8; 70]).unwrap();
+        // The second folder lies inside the first: its files are found twice.
+        let settings = ModelSettings {
+            directories: vec![
+                root.to_string_lossy().into_owned(),
+                root.join("a").to_string_lossy().into_owned(),
+            ],
+            ..ModelSettings::default()
+        };
+        let mut found: Vec<(String, u64, u32)> = scan(&settings)
+            .into_iter()
+            .map(|m| {
+                let path = Path::new(&m.path).strip_prefix(&root).unwrap();
+                (path.display().to_string(), m.size_bytes, m.split_count)
+            })
+            .collect();
+        found.sort();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            found,
+            [
+                ("a/Big-Q6_K-00001-of-00002.gguf".to_owned(), 500, 2),
+                ("a/Small-Q4_0.gguf".to_owned(), 70, 1),
+                ("b/UD-Q6/Big-Q6_K-00001-of-00002.gguf".to_owned(), 500, 2),
+            ]
+        );
     }
 }

@@ -406,9 +406,10 @@ nothing twice.
 ### GGUF scanner (`src/gguf.rs`)
 
 Reads a bounded prefix of a GGUF file to extract architecture, name, context
-length and block count. Groups split files, detects projectors/drafters and
-falls back to filename quantization detection. It is intentionally not a full
-GGUF implementation.
+length and block count. Groups the split files of one folder (a copy in
+another folder is a model of its own), detects projectors/drafters and falls
+back to filename quantization detection. It is intentionally not a full GGUF
+implementation.
 
 ## Extensibility
 
