@@ -144,7 +144,7 @@ Auto.
      and the context precision (K/V format) in every mode, and is tuned for
      speed at that context. The estimate of both memories follows the
      settings. Change settings opens on Custom with the configuration's own
-     values. Basic and Advanced show the Basic
+     values and that goal. Basic and Advanced show the Basic
      settings under them (name, model ID, context, parallel, context
      precision, reply limit, thinking, tuning goal); Auto shows only the
      name.

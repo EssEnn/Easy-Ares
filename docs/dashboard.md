@@ -66,7 +66,8 @@ covers the whole first run in four steps, shown along the top:
    **Model ID** (the name clients use), **Context length**, **Parallel
    requests**, **Context precision** (q8 unless you choose), **Default
    reply limit**, **Thinking** and the **Tuning goal**. Changing the context
-   or the parallel requests of a preset makes it Custom. The VRAM and RAM
+   or the parallel requests of a preset makes it Custom, with the goal **Fastest**
+   unless you chose another. The VRAM and RAM
    bars under the settings follow your changes; the RAM leaves out the
    prompt cache, which only uses what is free. Everything else is the [recommended
    settings](#recommended-settings) and the model's first [sampling
@@ -526,8 +527,10 @@ Both modes:
   applied; pick it in the **Configuration** list and press **Apply &
   restart** to use it. Your configuration is not changed.
 - **A new configuration leaves … of the context free**: none, 5 % or 10 %
-  (5 % is chosen for a Longest context run). A longest-context result loads
-  with no VRAM to spare and can fail on a day the desktop takes more (on
+  (5 % is chosen for a Longest context run, and for a Balanced run that found
+  the longest context that keeps the drafter). Such a result has no VRAM to
+  spare: on a day the desktop takes more it can fail to load, or Ares leaves
+  the drafter out and it writes much slower (on
   the RTX 4080 the room for the 27B moved from 100,480 to 89,984 tokens in a
   day); the margin shortens the new configuration's context by that share,
   rounded down to 1,024 tokens.

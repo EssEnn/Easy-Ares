@@ -1689,10 +1689,12 @@ async fn search_start(state: &AppState, base: &Config) -> crate::search::Start {
     let dir =
         (!data.ares.working_dir.trim().is_empty()).then(|| PathBuf::from(&data.ares.working_dir));
     let model = crate::util::expand_path(&base.model, dir.as_deref());
-    let facts = tokio::task::spawn_blocking(move || crate::memory::model_facts(&model).ok())
-        .await
-        .ok()
-        .flatten();
+    let (has_mtp, facts) = tokio::task::spawn_blocking(move || {
+        let facts = crate::memory::model_facts(&model).ok();
+        (has_mtp_block(&model), facts)
+    })
+    .await
+    .unwrap_or_default();
     let host = tokio::task::spawn_blocking(|| crate::memory::read_host(None))
         .await
         .unwrap_or_default();
@@ -1705,7 +1707,7 @@ async fn search_start(state: &AppState, base: &Config) -> crate::search::Start {
             .or(facts.as_ref().map(|f| f.trained_context))
             .unwrap_or(0),
         moe: facts.as_ref().is_some_and(|f| f.is_moe()),
-        has_mtp: facts.as_ref().is_some_and(|f| f.mtp_bytes > 0),
+        has_mtp,
         // Every expert, the K and V of the base's context (in RAM since Ares
         // e67c0cd) and what the engine needs, as the recommendation counts.
         moe_ram_need: facts.as_ref().filter(|f| f.is_moe()).map(|f| {
@@ -1733,11 +1735,22 @@ async fn drafts_with(state: &AppState, base: &Config) -> (bool, bool) {
     let dir =
         (!data.ares.working_dir.trim().is_empty()).then(|| PathBuf::from(&data.ares.working_dir));
     let model = crate::util::expand_path(&base.model, dir.as_deref());
-    tokio::task::spawn_blocking(move || crate::memory::model_facts(&model).ok())
-        .await
-        .ok()
-        .flatten()
-        .map_or((false, false), |f| (f.mtp_bytes > 0, f.is_moe()))
+    tokio::task::spawn_blocking(move || {
+        let moe = crate::memory::model_facts(&model).is_ok_and(|f| f.is_moe());
+        (has_mtp_block(&model), moe)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Whether the model file has an MTP block of a form Ares drafts with: its
+/// last block, or Flash-Next's `mtp.*` tensors.
+fn has_mtp_block(model: &Path) -> bool {
+    crate::gguf::read_layout(model).is_ok_and(|l| {
+        crate::companions::ModelShape::from_layout(&l)
+            .mtp_block
+            .is_some()
+    })
 }
 
 /// The measured-profile key for a configuration on this machine: model,

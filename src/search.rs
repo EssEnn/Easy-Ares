@@ -110,14 +110,18 @@ pub fn context_of(config: &Config, overrides: &BTreeMap<String, Value>) -> Optio
 
 /// Whether a configuration drafts with a model drafter (its MTP block, a
 /// DFlash drafter, a file). With `drafters` unset Ares drafts with everything
-/// a 27B has; a mixture drafts only with a drafter named here.
+/// a 27B has; a mixture drafts only with a drafter named here. `mtp` names the
+/// block in the model file, so it is no drafter where the file has none.
 pub fn asks_for_drafter(options: &BTreeMap<String, Value>, has_mtp: bool, moe: bool) -> bool {
+    let names_one = |item: &str| match item.trim() {
+        "" | "none" => false,
+        "mtp" => has_mtp,
+        _ => true,
+    };
     match options.get("drafters") {
         None | Some(Value::Null) => has_mtp && !moe,
-        Some(Value::Array(items)) => {
-            !items.is_empty() && !items.iter().all(|i| i.as_str() == Some("none"))
-        }
-        Some(Value::String(s)) => !s.trim().is_empty() && s.trim() != "none",
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).any(names_one),
+        Some(Value::String(s)) => s.split(',').any(names_one),
         Some(_) => true,
     }
 }
@@ -215,6 +219,9 @@ pub const MIN_USEFUL_CONTEXT: u64 = 8192;
 
 /// At most this many context probes, the boundary is then close enough.
 const CONTEXT_PROBES: usize = 5;
+
+/// A limit narrowed down to this many tokens is close enough.
+pub const NARROWED: u64 = 2048;
 
 /// At most this many loads between a context that keeps the drafter and one
 /// that does not.
@@ -470,7 +477,7 @@ impl Search {
             return None;
         }
         let (at, why) = match self.drafting {
-            Some(kept) if dropped > kept + 2048 => (
+            Some(kept) if dropped > kept + NARROWED => (
                 round_down(kept + (dropped - kept) / 2),
                 "halfway between what kept the drafter and what Ares loaded without it",
             ),
@@ -560,7 +567,7 @@ impl Search {
             (None, _) => false,
         };
         if let (Some(loaded), Some(failed), false) = (self.loaded, self.failed, figure_trusted)
-            && failed > loaded + 2048
+            && failed > loaded + NARROWED
         {
             let at = round_down(loaded + (failed - loaded) / 2);
             if at > loaded && !self.tried.contains(&at) {
@@ -840,13 +847,14 @@ fn shared_speeds(candidates: &[Candidate]) -> BTreeMap<usize, std::rc::Rc<Shared
     let mut shared = BTreeMap::new();
     for mut group in groups.into_values() {
         group.sort_by(|a, b| a.low.total_cmp(&b.low));
-        // Runs of candidates whose ranges overlap, one after another.
+        // Candidates whose ranges all overlap each other: a chain of small
+        // steps must not make the ends of it equal.
         let mut from = 0;
         while from < group.len() {
             let mut high = group[from].high;
             let mut to = from + 1;
             while to < group.len() && group[to].low <= high {
-                high = high.max(group[to].high);
+                high = high.min(group[to].high);
                 to += 1;
             }
             let same = &group[from..to];
@@ -1512,6 +1520,7 @@ mod rank_context_tests {
         // drafter, which takes room from the experts' slots.
         let start = Start {
             moe: true,
+            has_mtp: true,
             trained: 262_144,
             ..Start::default()
         };
@@ -1856,6 +1865,18 @@ mod drafter_tests {
         assert!(!asks_for_drafter(&BTreeMap::new(), true, true));
         assert!(!asks_for_drafter(&options(json!(["none"])), true, false));
         assert!(asks_for_drafter(&options(json!(["mtp"])), true, true));
+        // The file has no MTP block: Ares cannot have left it out.
+        assert!(!asks_for_drafter(&options(json!(["mtp"])), false, false));
+        assert!(!asks_for_drafter(
+            &options(json!("mtp, none")),
+            false,
+            false
+        ));
+        assert!(asks_for_drafter(
+            &options(json!(["mtp", "/m/drafter.gguf"])),
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -1903,6 +1924,17 @@ mod drafter_tests {
         let (rows, why) = rank(&base(77_824, true), &[short, slow], Objective::Balanced);
         assert_eq!(rows[0].n, 1, "{why}");
         assert!(!why.contains("count as equal"), "{why}");
+        // Each step is close to the next, but the ends are far apart: the
+        // longest does not win with less than half the speed.
+        let chain = [
+            drafted(1, 65_536, [130.0; 3]),
+            drafted(2, 73_728, [100.0; 3]),
+            drafted(3, 81_920, [78.0; 3]),
+            drafted(4, 90_112, [60.0; 3]),
+        ];
+        let (rows, why) = rank(&base(77_824, true), &chain, Objective::Balanced);
+        assert_eq!(rows[0].n, 2, "130 and 100 count as equal: {why}");
+        assert!(rows[0].score > rows[3].score + 0.1, "{rows:?}");
     }
 
     #[test]

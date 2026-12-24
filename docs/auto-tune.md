@@ -1033,9 +1033,9 @@ Ctrl+C and asks before stopping Ares unless given `--yes`.
   context + 0.10 steadiness (each against the best of the job), `context`
   (longest, then writing), `speed` (writing, then reading). A failed load is
   never ranked, nor one with less than 8,192 tokens of context. Drafted
-  candidates that differ only in context and whose cold runs overlap (each
-  range widened by 15 %, since one timing shows no spread) are scored with
-  those runs together, so the longer context wins: how much of a text the drafter guesses
+  candidates that differ only in context and whose cold runs all overlap each
+  other (each range widened by 15 %, since one timing shows no spread) are
+  scored with those runs together, so the longer context wins: how much of a text the drafter guesses
   moves the speed far more than context does (95 to 227 tok/s seen with the
   same settings, against 1 % between contexts without a drafter). `winner`
   and `verdict` say which and why.
@@ -1052,8 +1052,10 @@ Ctrl+C and asks before stopping Ares unless given `--yes`.
   `measured`. With a drafter that room does not count, since Ares may have
   loaded that context without it: the profile keeps the longest context that
   kept the drafter (`drafting`) and the shortest that lost it (`dropped`),
-  for the drafter measured, and a recommendation with that drafter uses
-  those. When no context lost it, `drafting` only raises the estimate.
+  for the drafter measured. A recommendation with that drafter keeps the
+  estimate between the two, and uses `drafting` itself where they are within
+  2,048 tokens. Ares' own figure of the room (`held`) is a limit with a
+  drafter too, also when no context kept it.
 - Refined after tuning nine quants (2026-11-30,
   [research/auto-tune-results.md](research/auto-tune-results.md)): halving
   when Ares' figure comes out below what already loaded; waiting for the GPU

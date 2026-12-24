@@ -1778,9 +1778,11 @@ async fn a_configuration_runs_on_its_own_build() {
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// Waits for a tuning job to finish and returns it.
+/// Waits for a tuning job to finish and returns it. A search of six loads takes
+/// 30 s in a debug build (each load checks the build's SHA-256), more beside
+/// other tests.
 async fn tuning_job(client: &reqwest::Client, base: &str, id: &str) -> serde_json::Value {
-    for _ in 0..300 {
+    for _ in 0..1200 {
         let job: serde_json::Value = client
             .get(format!("{base}/_easy/api/v1/tuning/jobs/{id}"))
             .send()
@@ -2118,6 +2120,8 @@ async fn undoing_an_apply_goes_back_to_the_build_that_ran_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_search_finds_the_longest_context_that_keeps_the_drafter() {
     let (store, home) = applied_store();
+    // Only a model file with an MTP block has a drafter to lose.
+    gguf_with_mtp_block(&home.join("model.gguf"));
     store
         .update(|data| {
             let options = &mut data.configs[0].options;
@@ -3638,6 +3642,43 @@ async fn ares_is_downloaded_checked_and_stored_from_its_releases() {
     server.abort();
     hub_server.abort();
     let _ = std::fs::remove_dir_all(home);
+}
+
+/// A GGUF header of a two-block 27B-like model whose last block is its MTP
+/// block.
+fn gguf_with_mtp_block(path: &std::path::Path) {
+    fn string(out: &mut Vec<u8>, value: &str) {
+        out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+    let keys = [
+        ("block_count", 2u32),
+        ("nextn_predict_layers", 1),
+        ("context_length", 262_144),
+    ];
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GGUF");
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&2u64.to_le_bytes());
+    bytes.extend_from_slice(&(1 + keys.len() as u64).to_le_bytes());
+    string(&mut bytes, "general.architecture");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    string(&mut bytes, "qwen35");
+    for (key, value) in keys {
+        string(&mut bytes, &format!("qwen35.{key}"));
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    for block in 0..2u64 {
+        string(&mut bytes, &format!("blk.{block}.attn_k.weight"));
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&32u64.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&(block * 128).to_le_bytes());
+    }
+    // The tensors' data, from the next multiple of 32 bytes.
+    bytes.resize(bytes.len().next_multiple_of(32) + 2 * 128, 0);
+    std::fs::write(path, bytes).unwrap();
 }
 
 /// A GGUF file with only a metadata header: enough for the model scan.

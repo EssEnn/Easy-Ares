@@ -3966,6 +3966,18 @@ async function cancelTuning() {
   } catch (error) { toast(error.message, 'error'); }
 }
 
+// The share of the context, in per cent, a result leaves free when it is
+// kept. The longest context that loads has no VRAM to spare; nor has the
+// longest that keeps the drafter, which Ares drops without an error when
+// another program takes a little more.
+function tunedMargin(job) {
+  if (job.objective === 'context') return 5;
+  const candidates = job.candidates || [];
+  const winner = candidates.find((c) => c.n === job.winner);
+  const lost = candidates.some((c) => c.status === 'done' && c.drafter_dropped);
+  return job.objective === 'balanced' && lost && winner && !winner.drafter_dropped && 'context' in (winner.options || {}) ? 5 : 0;
+}
+
 function candidateLabel(c) {
   const parts = Object.entries(c.options || {}).map(([k, v]) => `${k} ${v === null ? 'default' : v}`);
   return parts.length ? parts.join(' · ') : 'as saved';
@@ -4018,7 +4030,7 @@ function renderTuning() {
       <thead><tr><th>#</th><th>Settings</th><th>Result</th><th>Load</th><th>VRAM Ares took</th><th title="Time to the first token reading the whole prompt (middle of the repeats)">First token, cold</th><th title="The conversation's next turn, from the prompt cache">First token, warm</th><th>Writing</th><th></th></tr></thead>
       <tbody>${tuningRowsHtml(job)}</tbody></table></div>` : ''}
     ${job.verdict && !running ? `<p class="small"><strong>Best:</strong> ${esc(job.verdict)}</p>` : ''}
-    ${!running && job.winner ? `<p class="small"><label>A new configuration leaves <select id="tuned-margin">${[0, 5, 10].map((m) => `<option value="${m}" ${m === (job.objective === 'context' ? 5 : 0) ? 'selected' : ''}>${m ? `${m} %` : 'none'}</option>`).join('')}</select> of the context free</label> <span class="muted">so it still loads on a day the desktop takes more VRAM.</span></p>` : ''}
+    ${!running && job.winner ? `<p class="small"><label>A new configuration leaves <select id="tuned-margin">${[0, 5, 10].map((m) => `<option value="${m}" ${m === tunedMargin(job) ? 'selected' : ''}>${m ? `${m} %` : 'none'}</option>`).join('')}</select> of the context free</label> <span class="muted">so it still loads, and keeps its drafter, on a day the desktop takes more VRAM.</span></p>` : ''}
     ${(job.created || []).length ? `<p class="small">Made from this run: ${job.created.map((id) => `<code>${esc(id)}</code>`).join(', ')}. Pick it in the Configuration list, then Apply &amp; restart to use it.</p>` : ''}
     ${(job.suggestions || []).map((s) => `<p class="small"><strong>Your choice:</strong> ${esc(s)}</p>`).join('')}
     ${job.restore ? `<p class="muted small">${esc(job.restore)}${job.error ? '' : '.'}</p>` : ''}
@@ -5508,7 +5520,9 @@ function startWizard(flow, configId = null) {
       kv: o.kv || '',
       'max-tokens': o['max-tokens'] ?? '',
       reasoning: o.reasoning || '',
-      objective: GOAL_BY_LABEL[config.tuned?.objective] || 'speed',
+      // Custom keeps the context asked for, whatever it was tuned for before:
+      // Auto does not show the goal.
+      objective: 'speed',
     };
   }
   wiz.step = wizardSteps()[0][0];
@@ -6158,6 +6172,7 @@ function wizardSetupStep(body) {
     </div>`;
   const form = $('#wiz-form', body);
   const read = () => {
+    const before = wiz.form || {};
     wiz.form = {
       ...wiz.form,
       name: $('#wiz-name').value.trim(),
@@ -6169,14 +6184,22 @@ function wizardSetupStep(body) {
       reasoning: $('#wiz-reasoning').value,
       objective: $('#wiz-objective').value,
     };
-    // A context or parallel count of its own is no longer the preset.
+    // A context or parallel count of its own is no longer the preset. Only
+    // an edit makes it so: what a preset fits can change between visits.
     const preset = presetById(wiz.preset);
-    if (wiz.preset !== WIZARD_CUSTOM.id && (wiz.form.context !== presetContext(preset) || wiz.form.parallel !== preset.parallel)) {
+    const edited = wiz.form.context !== before.context || wiz.form.parallel !== before.parallel;
+    if (wiz.preset !== WIZARD_CUSTOM.id && edited && (wiz.form.context !== presetContext(preset) || wiz.form.parallel !== preset.parallel)) {
       wiz.preset = WIZARD_CUSTOM.id;
       $$('[data-preset]', body).forEach((b) => {
         b.classList.toggle('on', b.dataset.preset === wiz.preset);
         b.setAttribute('aria-pressed', b.dataset.preset === wiz.preset);
       });
+      // The preset's own goal goes with it: Custom keeps the context asked
+      // for. A goal the user chose stays.
+      if (wiz.form.objective === preset.objective) {
+        wiz.form.objective = 'speed';
+        $('#wiz-objective').value = 'speed';
+      }
     }
     $('#wiz-context-label').textContent = tokensLabel(Number(wiz.form.context));
     saveWizard();
@@ -6537,6 +6560,7 @@ async function wizardAdvance() {
           else { run.verdict = 'Your settings were already the best.'; run.phase = 'applying'; }
         } else if (job.winner) {
           run.verdict = job.verdict || '';
+          run.margin = tunedMargin(job);
           run.phase = 'saving';
         } else {
           wizardFail(job.status === 'cancelled' ? 'Tuning was stopped before anything loaded.' : 'None of the settings tried loaded.', job.error || '');
@@ -6547,7 +6571,7 @@ async function wizardAdvance() {
       if (!(state.configs || []).some((c) => c.id === run.id)) {
         await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(run.jobId)}/configs`, {
           method: 'POST',
-          body: { id: run.id, name: wiz.form.name, context_margin: wiz.form.objective === 'context' ? 5 : 0 },
+          body: { id: run.id, name: wiz.form.name, context_margin: run.margin ?? (wiz.form.objective === 'context' ? 5 : 0) },
         });
         wiz.created = [...(wiz.created || []), run.id];
       }
@@ -6662,7 +6686,7 @@ function retuneConfig() {
 }
 
 function retuneMargin(job, winner) {
-  return job.objective === 'context' && winner?.options && 'context' in winner.options ? 5 : 0;
+  return winner?.options && 'context' in winner.options ? tunedMargin(job) : 0;
 }
 
 function renderRetune() {
@@ -6702,7 +6726,7 @@ function renderRetune() {
     const gain = baseline?.decode_tps && winner.decode_tps ? ` (yours as saved: ${baseline.decode_tps.toFixed(1)} tok/s${baseline.status !== 'done' ? ', did not load' : ''})` : baseline && baseline.status !== 'done' ? ' (yours as saved did not load)' : '';
     body = `<p class="small"><strong>Best:</strong> #${winner.n}, ${esc(candidateLabel(winner))}${winner.decode_tps ? `, ${winner.decode_tps.toFixed(1)} tok/s` : ''}${esc(gain)}.</p>
       ${job.verdict ? `<p class="muted small">${esc(job.verdict)}</p>` : ''}
-      ${retuneMargin(job, winner) ? '<p class="muted small">5 % of the context is left free, so it still loads on a day the desktop takes more VRAM.</p>' : ''}
+      ${retuneMargin(job, winner) ? '<p class="muted small">5 % of the context is left free, so it still loads, and keeps its drafter, on a day the desktop takes more VRAM.</p>' : ''}
       <div class="actions"><span class="spacer"></span>
         <button type="button" class="small" id="retune-new" title="Keep this configuration as it is and make a new one with the tuned settings.">Keep as a new configuration</button>
         <button type="button" class="small primary" id="retune-use" title="Write the tuned settings into this configuration as a saved draft; Undo puts the previous one back.">Use these settings</button>
