@@ -102,10 +102,12 @@ nothing to a running model in four steps:
    with the architecture Ares does not run. Choose the one to set up.
 3. **Set up.** Pick how you will use it: **Quick chat** (128K context, one
    request at a time), **Agentic** (256K, two at a time) or **Power user**
-   (up to 1M, four at a time), each marked whether it fits this machine.
-   In Basic and Advanced mode you can change the settings below the
-   presets: context length, parallel requests, context precision, reply
-   limit, thinking and the tuning goal.
+   (up to 1M, four at a time), each marked whether it fits this machine
+   and with the VRAM and RAM it takes. Or choose **Custom** and set the
+   context length, the parallel requests and the context precision (the
+   quantization of the K/V cache) yourself, with the memory they take shown
+   as you change them. In Basic and Advanced mode the reply limit, thinking
+   and the tuning goal can be changed too.
 4. **Tune and start.** **Auto-tune and set up** saves the configuration,
    loads it on Ares up to eight times with settings near yours (about a
    minute each, usually a few minutes in all), times the replies, keeps the best as your configuration (a favorite) and starts

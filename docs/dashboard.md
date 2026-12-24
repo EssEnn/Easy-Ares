@@ -50,20 +50,25 @@ covers the whole first run in four steps, shown along the top:
    discovery does, then lists each folder (or "not found"), the models
    Ares runs, marked **compatible**, and under a fold the models it does not
    run, with their architecture.
-3. **Set up.** Three presets, each marked whether it fits this machine
-   from the memory estimate:
+3. **Set up.** Three presets, each marked whether it fits this machine,
+   with the VRAM and RAM it takes, from the memory estimate:
    - **Quick chat**: 128K context, 1 request at a time, tuned for speed.
    - **Agentic**: 256K context, 2 requests at a time, tuned for speed.
    - **Power user**: up to 1M context, 4 requests at a time: as much as
      fits, tuned for the longest context.
 
-   A model trained for less gets its own length. Below them (in Basic and
-   Advanced; Auto shows only the **Name**) are the
-   settings the preset filled in, which you can change: **Name**, **Model
-   ID** (the name clients use), **Context length**, **Parallel requests**,
-   **Context precision** (q8 unless you choose), **Default reply limit**,
-   **Thinking** and the **Tuning goal**. The memory bar under them follows
-   your changes. Everything else is the [recommended
+   A model trained for less gets its own length. The fourth choice,
+   **Custom**, asks for your own **Context length**, **Parallel requests**
+   and **Context precision** (the quantization of the K/V cache), starting
+   from the preset you were on; its tuning keeps the context you ask for.
+   With a preset, Auto shows only the **Name** below the choices; Basic and
+   Advanced always show the settings, which you can change: **Name**,
+   **Model ID** (the name clients use), **Context length**, **Parallel
+   requests**, **Context precision** (q8 unless you choose), **Default
+   reply limit**, **Thinking** and the **Tuning goal**. Changing the context
+   or the parallel requests of a preset makes it Custom. The VRAM and RAM
+   bars under the settings follow your changes; the RAM leaves out the
+   prompt cache, which only uses what is free. Everything else is the [recommended
    settings](#recommended-settings) and the model's first [sampling
    template](#sampling-templates), as for a new configuration.
 4. **Tune and start.** **Auto-tune and set up** saves the settings as

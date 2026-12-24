@@ -687,7 +687,9 @@ body:not(.mode-advanced) #config-fields:not(.filtering) #options-root > .option-
 .wizard-presets .tier { min-height: 128px; }
 .wizard-fields-label { margin-top: 8px; margin-bottom: 0; }
 .wizard-fit { display: grid; gap: 8px; }
-.wizard-fit-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+.wizard-pools { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px 20px; }
+.tier-foot-slot { display: contents; }
+.tier-foot { display: grid; gap: 2px; margin-top: auto; padding-top: 6px; }
 .wizard-candidates li > span:last-child { text-align: right; }
 .wide-modal { width: min(560px, 92vw); }
 .folder-path { overflow-wrap: anywhere; }

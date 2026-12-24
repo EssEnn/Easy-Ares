@@ -5411,6 +5411,10 @@ const WIZARD_PRESETS = [
   { id: 'power', name: 'Power user', context: 1048576, parallel: 4, objective: 'context', upTo: true, detail: 'Up to 1M context · 4 requests at a time', blurb: 'The longest context this machine holds, shared by four requests.' },
 ];
 
+// The fourth choice: the user's own context, parallel requests and K/V
+// format, asked for in every mode (docs/simple-mode.md §5).
+const WIZARD_CUSTOM = { id: 'custom', name: 'Custom', detail: 'Your own settings', blurb: 'Choose the context length, parallel requests and the quantization of the K/V cache.' };
+
 const WIZARD_GOALS = [
   ['speed', 'Fastest at this context'],
   ['context', 'Longest context that loads'],
@@ -5421,7 +5425,11 @@ const WIZARD_GOALS = [
 const wiz = (() => {
   try {
     const saved = JSON.parse(localStorage.getItem(WIZARD_KEY) || 'null');
-    if (saved && typeof saved === 'object') return saved;
+    if (saved && typeof saved === 'object') {
+      // A goal that is gone since the form was filled in.
+      if (saved.form && !WIZARD_GOALS.some(([id]) => id === saved.form.objective)) saved.form.objective = 'speed';
+      return saved;
+    }
   } catch { /* storage blocked or damaged: start over */ }
   return {};
 })();
@@ -5490,6 +5498,8 @@ function startWizard(flow, configId = null) {
     wiz.model = { path: config.model, name: model?.name || config.name, architecture: model?.architecture, quant: model?.quant, size_bytes: model?.size_bytes, context_length: model?.context_length, split_count: model?.split_count };
     // The settings the configuration has: everything else stays as it is.
     wiz.baseOptions = clone(o);
+    // Its context, parallel requests and K/V format are the user's own.
+    wiz.preset = WIZARD_CUSTOM.id;
     wiz.form = {
       id: config.id,
       name: config.name,
@@ -5498,7 +5508,7 @@ function startWizard(flow, configId = null) {
       kv: o.kv || '',
       'max-tokens': o['max-tokens'] ?? '',
       reasoning: o.reasoning || '',
-      objective: GOAL_BY_LABEL[config.tuned?.objective] || 'balanced',
+      objective: GOAL_BY_LABEL[config.tuned?.objective] || 'speed',
     };
   }
   wiz.step = wizardSteps()[0][0];
@@ -5948,6 +5958,17 @@ function presetContext(preset) {
 }
 
 function applyPreset(id) {
+  if (id === WIZARD_CUSTOM.id) {
+    // Starts from what is on screen. Fastest keeps the context asked for;
+    // the other goals look for another one.
+    wiz.preset = id;
+    wiz.form = { ...(wiz.form || {}), objective: 'speed' };
+    saveWizard();
+    return;
+  }
+  // A K/V format chosen under Custom does not stay behind on a preset, where
+  // Auto does not show it.
+  if (wiz.preset === WIZARD_CUSTOM.id && wiz.form) wiz.form.kv = wizardBaseOptions().kv || '';
   const preset = presetById(id);
   wiz.preset = preset.id;
   wiz.form = {
@@ -5993,6 +6014,22 @@ async function wizardEstimate(options) {
   return api('/_easy/api/v1/configs/estimate', { method: 'POST', body: { model: wiz.model.path, options, exclusive_vram: '' } });
 }
 
+// What an estimate says of a preset: whether it fits and the memory it takes.
+function wizardFitFacts(e) {
+  return { status: e.status, max_fit: e.context?.max_fit || null, headline: e.headline, memory: wizardMemory(e) };
+}
+
+// The memory a configuration takes: the VRAM Ares plans, and the RAM for the
+// context and experts kept there. The prompt cache is left out of the RAM: it
+// takes what is free and gives it back.
+function wizardMemory(e) {
+  const segments = (e.ram?.segments || []).filter((s) => s.key !== 'prompt_cache');
+  return {
+    vram: e.vram || null,
+    ram: e.ram ? { ...e.ram, segments, used: segments.reduce((sum, s) => sum + s.bytes, 0) } : null,
+  };
+}
+
 // Recommended runtime settings, the model's sampling template and whether
 // each preset fits, read once per model.
 async function loadWizardModel() {
@@ -6011,8 +6048,13 @@ async function loadWizardModel() {
   await Promise.all(WIZARD_PRESETS.map(async (preset) => {
     const options = { ...wizardBaseOptions(), context: Math.min(preset.context, wiz.model.context_length || preset.context), parallel: preset.parallel };
     try {
-      const e = await wizardEstimate(options);
-      wizLive.fits[preset.id] = { status: e.status, max_fit: e.context?.max_fit || null, headline: e.headline };
+      wizLive.fits[preset.id] = wizardFitFacts(await wizardEstimate(options));
+      // "Up to": the memory is that of the context the preset really gives.
+      const context = presetContext(preset);
+      if (context < options.context) {
+        const { memory } = wizardFitFacts(await wizardEstimate({ ...options, context }));
+        wizLive.fits[preset.id].memory = memory;
+      }
     } catch {
       wizLive.fits[preset.id] = { status: 'unknown' };
     }
@@ -6040,6 +6082,8 @@ async function loadWizardModel() {
 
 function presetFitHtml(preset) {
   const fit = wizLive.fits[preset.id];
+  // Custom says what it takes once it is the one chosen.
+  if (preset === WIZARD_CUSTOM && (!fit || wiz.preset !== preset.id)) return '';
   const trained = wiz.model?.context_length;
   const capped = trained && trained < preset.context;
   const notes = [];
@@ -6049,7 +6093,10 @@ function presetFitHtml(preset) {
   else if (fit.status === 'tight') notes.push(['over-trained', 'Fits, with little to spare']);
   else if (fit.status === 'fits') notes.push(['fits', 'Fits on this machine']);
   if (capped && !preset.upTo) notes.push(['over-trained', `Model trained for ${tokensLabel(trained)}`]);
-  return notes.map(([cls, text]) => `<span class="tier-fit ${cls}">${esc(text)}</span>`).join('');
+  const { vram, ram } = fit?.memory || {};
+  const memory = [vram && `VRAM ${bytes(vram.used)}`, ram && `RAM ${bytes(ram.used)}`].filter(Boolean);
+  return `<span class="tier-foot">${memory.map((line) => `<span class="small mono">${esc(line)}</span>`).join('')}
+    ${notes.map(([cls, text]) => `<span class="tier-fit ${cls}">${esc(text)}</span>`).join('')}</span>`;
 }
 
 function wizardSelect(id, value, choices, defaultLabel) {
@@ -6064,7 +6111,12 @@ function wizardSetupStep(body) {
     loadWizardModel().then(() => { if (wiz.step === 'setup') wizardSetupStep($('#wiz-body')); });
     return;
   }
+  const presets = [...WIZARD_PRESETS, WIZARD_CUSTOM];
+  if (!presets.some((p) => p.id === wiz.preset)) wiz.preset = WIZARD_CUSTOM.id;
   const f = wiz.form || {};
+  // Custom asks for its three settings in every mode, Auto included.
+  const custom = wiz.preset === WIZARD_CUSTOM.id;
+  const own = custom ? '' : 'basic-up';
   const kvSpec = state.options.find((s) => s.key === 'kv');
   const reasoningSpec = state.options.find((s) => s.key === 'reasoning');
   const kvChoices = (kvSpec?.choices || ['f16', 'q8', 'q7', 'q6', 'q5', 'q4']).filter(Boolean).map((c) => [c, c === 'q8' ? 'q8 (recommended)' : c === 'f16' ? 'f16 (exact, twice the memory)' : `${c} (more context, less accurate)`]);
@@ -6079,16 +6131,16 @@ function wizardSetupStep(body) {
     ${wizLive.rec?.error ? `<div class="banner warn"><span>${esc(wizLive.rec.error)}</span></div>` : ''}
     <div class="section-label"><h3>How will you use it?</h3></div>
     <div class="tier-cards wizard-presets">
-      ${WIZARD_PRESETS.map((p) => `<button type="button" class="tier ${wiz.preset === p.id ? 'on' : ''}" data-preset="${p.id}">
-        <strong>${esc(p.name)}</strong><span class="small">${esc(p.detail)}</span><span class="muted small">${esc(p.blurb)}</span>${presetFitHtml(p)}</button>`).join('')}
+      ${presets.map((p) => `<button type="button" class="tier ${wiz.preset === p.id ? 'on' : ''}" data-preset="${p.id}" aria-pressed="${wiz.preset === p.id}">
+        <strong>${esc(p.name)}</strong><span class="small">${esc(p.detail)}</span><span class="muted small">${esc(p.blurb)}</span><span class="tier-foot-slot">${presetFitHtml(p)}</span></button>`).join('')}
     </div>
-    <div class="section-label wizard-fields-label basic-up"><h3>Settings</h3><span class="muted small">The preset fills these in; change anything you like.</span></div>
+    <div class="section-label wizard-fields-label ${own}"><h3>Settings</h3><span class="muted small">${custom ? 'Set these as you like; the memory they take is below.' : 'The preset fills these in; change anything you like.'}</span></div>
     <div class="form-grid" id="wiz-form">
       ${field('Name', `<input id="wiz-name" value="${esc(f.name || '')}">`, 'Shown in the dashboard.')}
       ${field('Model ID', `<input id="wiz-id" value="${esc(f.id || '')}" spellcheck="false"${change ? " readonly" : ""}>`, 'The name clients ask for in /v1/models.', 'Letters, digits, dots, dashes and underscores.', "basic-up")}
-      ${specField('context', `<div class="input-row"><input id="wiz-context" type="number" min="4096" step="1024" value="${esc(f.context ?? '')}"><span class="muted small" id="wiz-context-label">${esc(tokensLabel(Number(f.context)))}</span></div>`, 'basic-up')}
-      ${specField('parallel', `<div class="stepper"><button type="button" data-wiz-step="-1" aria-label="Fewer parallel requests">−</button><input id="wiz-parallel" type="number" min="1" max="16" value="${esc(f.parallel ?? 1)}"><button type="button" data-wiz-step="1" aria-label="More parallel requests">+</button></div>`, 'basic-up')}
-      ${specField('kv', wizardSelect('wiz-kv', f.kv || '', kvChoices, `Default (${kvSpec?.default || 'q8'})`), 'basic-up')}
+      ${specField('context', `<div class="input-row"><input id="wiz-context" type="number" min="4096" step="1024" value="${esc(f.context ?? '')}"><span class="muted small" id="wiz-context-label">${esc(tokensLabel(Number(f.context)))}</span></div>`, own)}
+      ${specField('parallel', `<div class="stepper"><button type="button" data-wiz-step="-1" aria-label="Fewer parallel requests">−</button><input id="wiz-parallel" type="number" min="1" max="16" value="${esc(f.parallel ?? 1)}"><button type="button" data-wiz-step="1" aria-label="More parallel requests">+</button></div>`, own)}
+      ${specField('kv', wizardSelect('wiz-kv', f.kv || '', kvChoices, `Default (${kvSpec?.default || 'q8'})`), own)}
       ${specField('max-tokens', `<input id="wiz-max-tokens" type="number" min="1" value="${esc(f['max-tokens'] ?? '')}" placeholder="${esc(state.options.find((s) => s.key === 'max-tokens')?.default || 'none')}">`, 'basic-up')}
       ${specField('reasoning', wizardSelect('wiz-reasoning', f.reasoning || '', reasoningChoices, `Default (${reasoningSpec?.default || 'auto'})`), 'basic-up')}
       ${field('Tuning goal', wizardSelect('wiz-objective', f.objective || 'speed', WIZARD_GOALS, null), 'What auto-tune looks for.', 'Fastest keeps your context and tries what makes replies quicker. Longest context finds the most context that loads, up to what the model was trained for. Balanced weighs writing speed most, then reading speed and context.', 'basic-up')}
@@ -6119,9 +6171,12 @@ function wizardSetupStep(body) {
     };
     // A context or parallel count of its own is no longer the preset.
     const preset = presetById(wiz.preset);
-    if (wiz.preset && (wiz.form.context !== presetContext(preset) || wiz.form.parallel !== preset.parallel)) {
-      wiz.preset = null;
-      $$('[data-preset]', body).forEach((b) => b.classList.remove('on'));
+    if (wiz.preset !== WIZARD_CUSTOM.id && (wiz.form.context !== presetContext(preset) || wiz.form.parallel !== preset.parallel)) {
+      wiz.preset = WIZARD_CUSTOM.id;
+      $$('[data-preset]', body).forEach((b) => {
+        b.classList.toggle('on', b.dataset.preset === wiz.preset);
+        b.setAttribute('aria-pressed', b.dataset.preset === wiz.preset);
+      });
     }
     $('#wiz-context-label').textContent = tokensLabel(Number(wiz.form.context));
     saveWizard();
@@ -6146,8 +6201,20 @@ function wizardSetupStep(body) {
 }
 
 let wizFitTimer = null;
+let wizFitSeq = 0;
+
+// One memory of the fit under the form: what is taken of the budget, as a bar.
+function wizardPoolHtml(name, pool) {
+  if (!pool) return '';
+  return `<div class="mem-pool">
+    <div class="mem-pool-head"><strong>${name}</strong><span class="mono">about ${esc(bytes(pool.used))}${pool.budget ? ` of ${esc(bytes(pool.budget))}` : ''}</span></div>
+    ${pool.segments?.length ? memoryBar(pool) : ''}</div>`;
+}
+
 function wizardFit() {
   clearTimeout(wizFitTimer);
+  // An answer to earlier settings must not replace a later one.
+  const seq = ++wizFitSeq;
   wizFitTimer = setTimeout(async () => {
     const box = $('#wiz-fit');
     if (!box || !wiz.model) return;
@@ -6155,12 +6222,16 @@ function wizardFit() {
     if (!options.context) { box.innerHTML = ''; return; }
     try {
       const e = await wizardEstimate(options);
-      if (!$('#wiz-fit')) return;
-      const vram = e.vram;
-      box.innerHTML = `<div class="wizard-fit-head"><span class="tier-fit ${e.status === 'over' ? 'over' : e.status === 'tight' ? 'over-trained' : 'fits'}">${esc(e.headline || '')}</span>
-        ${vram?.budget ? `<span class="muted small">VRAM: ${esc(bytes(vram.used))} of ${esc(bytes(vram.budget))}</span>` : ''}</div>
-        ${vram?.segments?.length ? memoryBar(vram) : ''}`;
+      if (seq !== wizFitSeq || !$('#wiz-fit')) return;
+      const facts = wizardFitFacts(e);
+      box.innerHTML = `<span class="tier-fit ${e.status === 'over' ? 'over' : e.status === 'tight' ? 'over-trained' : 'fits'}">${esc(e.headline || '')}</span>
+        <div class="wizard-pools">${wizardPoolHtml('VRAM', facts.memory.vram)}${wizardPoolHtml('RAM', facts.memory.ram)}</div>
+        ${facts.memory.ram ? '<p class="muted small">Estimates. RAM leaves out the prompt cache, which uses what is free and gives it back when other programs need it.</p>' : ''}`;
+      wizLive.fits[WIZARD_CUSTOM.id] = facts;
+      const slot = $('[data-preset="custom"] .tier-foot-slot');
+      if (slot) slot.innerHTML = presetFitHtml(WIZARD_CUSTOM);
     } catch (error) {
+      if (seq !== wizFitSeq) return;
       box.innerHTML = `<p class="muted small">${esc(error.message)}</p>`;
     }
   }, 250);
