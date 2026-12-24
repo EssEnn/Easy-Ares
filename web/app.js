@@ -3901,9 +3901,8 @@ function tuningCardHtml() {
         </div>
         <div class="form-grid">
           ${state.tuneMode === 'list' ? `
-          ${field('Context lengths', '<input id="tune-contexts" placeholder="as saved, e.g. 65536, 98304">', 'Tokens of context to try, separated by commas.', '')}
-          ${field('Parallel requests', '<input id="tune-parallel" placeholder="as saved, e.g. 1, 2">', 'Numbers of parallel requests to try.', '')}` : `
-          ${field('Goal', '<select id="tune-objective"><option value="balanced" selected>Balanced</option><option value="context">Longest context</option><option value="speed">Fastest</option><option value="throughput">Several users at once</option></select>', 'What the best settings are best at.', 'Balanced weighs writing speed most, then reading speed, context and steadiness. Longest context finds the most context that loads. Fastest keeps the context and tries what makes replies quicker. Several users at once keeps the context, tries 2 and 4 parallel requests and sends that many at once, ranking by their writing speeds added up.')}
+          ${field('Context lengths', '<input id="tune-contexts" placeholder="as saved, e.g. 65536, 98304">', 'Tokens of context to try, separated by commas.', '')}` : `
+          ${field('Goal', '<select id="tune-objective"><option value="balanced" selected>Balanced</option><option value="context">Longest context</option><option value="speed">Fastest</option></select>', 'What the best settings are best at.', 'Balanced weighs writing speed most, then reading speed, context and steadiness. Longest context finds the most context that loads. Fastest keeps the context and tries what makes replies quicker.')}
           ${field('Most loads', '<input id="tune-loads" type="number" min="2" max="16" step="1" value="12">', 'How many settings it may load, each a minute or two.', 'It starts from the estimate and narrows the context with the room Ares reports, then tries the drafter on and off, then larger micro-batches, which read prompts faster for some context; on Flash-Next also the RAM budget.')}`}
           ${field('Repeats', `<input id="tune-repeats" type="number" min="1" max="5" step="1" value="${state.tuneMode === 'list' ? 1 : 3}">`, 'Times each load is timed; the middle value counts.', '')}
           ${field('Measure speed', '<label class="check"><input id="tune-bench" type="checkbox" checked> Time replies on each load</label>', 'A prompt that fills part of the context, then a 128-token reply.', '')}
@@ -3922,19 +3921,9 @@ function listInput(id, parse) {
 
 function tuningCandidates() {
   const contexts = listInput('#tune-contexts', (s) => Number(s.replace(/[_\s]/g, '')));
-  const parallels = listInput('#tune-parallel', Number);
-  if ([...contexts, ...parallels].some((n) => !Number.isInteger(n) || n <= 0)) {
-    throw new Error('Context lengths and parallel requests must be whole numbers.');
-  }
-  let candidates = [{}];
-  const expand = (key, values) => {
-    if (!values.length) return;
-    candidates = candidates.flatMap((c) => values.map((v) => ({ ...c, [key]: v })));
-  };
-  expand('context', contexts);
-  expand('parallel', parallels);
-  if (candidates.length > 16) throw new Error(`That is ${candidates.length} combinations; at most 16 per run.`);
-  return candidates.length === 1 && !Object.keys(candidates[0]).length ? [] : candidates;
+  if (contexts.some((n) => !Number.isInteger(n) || n <= 0)) throw new Error('Context lengths must be whole numbers.');
+  if (contexts.length > 16) throw new Error(`That is ${contexts.length} context lengths; at most 16 per run.`);
+  return contexts.map((context) => ({ context }));
 }
 
 async function startTuning() {
@@ -3991,10 +3980,6 @@ function tuningRowsHtml(job) {
     const warm = pick('warm');
     const secs = (s) => (s === undefined || s === null ? '' : `${s < 10 ? s.toFixed(1) : Math.round(s)} s`);
     const speed = c.decode_tps ? `${c.decode_tps.toFixed(1)} tok/s` : '';
-    const k = c.concurrent;
-    const together = k
-      ? `${k.requests} at once: ${k.delivered_tps != null ? `${k.delivered_tps.toFixed(1)} tok/s together` : 'no timing'}${k.slowest_first_token != null ? `, slowest first token ${secs(k.slowest_first_token)}` : ''}${k.failed ? `, ${k.failed} failed` : ''}`
-      : '';
     const coldCell = cold.prompt_tokens
       ? `${secs(cold.prompt_seconds)} <span class="muted small">${Number(cold.prompt_tokens).toLocaleString()} tokens${cold.prompt_tps ? ` at ${Math.round(cold.prompt_tps)} tok/s` : ''}</span>`
       : '';
@@ -4012,7 +3997,7 @@ function tuningRowsHtml(job) {
       <td><span class="status ${c.status === 'done' ? 'loaded' : c.status === 'failed' ? 'failed' : ''}">${esc(c.status)}</span></td>
       <td>${c.load_seconds ? `${c.load_seconds.toFixed(0)} s` : ''}</td>
       <td>${m.taken ? esc(bytes(m.taken)) : ''}</td>
-      <td>${coldCell}</td><td>${warmCell}</td><td>${esc(speed)}${together ? `<br><span class="muted small">${esc(together)}</span>` : ''}</td>
+      <td>${coldCell}</td><td>${warmCell}</td><td>${esc(speed)}</td>
       <td class="small">${c.error ? esc(c.error) : c.drafts_accepted ? `drafts ${Math.round(c.drafts_accepted * 100)} % accepted` : ''}${made ? `<br>${made}` : ''}</td>
     </tr>`;
   }).join('');
@@ -4024,7 +4009,7 @@ function renderTuning() {
   if (!box) return;
   if (!job || job.base_config_id !== state.configDraft?.id) { box.innerHTML = ''; return; }
   const running = job.status === 'running';
-  const goal = { balanced: 'balanced', context: 'longest context', speed: 'fastest', throughput: 'several users at once' }[job.objective] || 'balanced';
+  const goal = { balanced: 'balanced', context: 'longest context', speed: 'fastest' }[job.objective] || 'balanced';
   box.innerHTML = `<div class="tuning-head">
       <strong>${running ? 'Running' : esc(job.status)}</strong> <span class="muted small">${job.search ? `finding the best settings, ${esc(goal)} · ` : ''}${esc(job.stage || '')}${job.build ? ` · ${esc(job.build)}` : ''}</span>
       ${running ? '<button type="button" id="cancel-tuning" class="small ghost danger">Cancel</button>' : ''}
@@ -5430,7 +5415,6 @@ const WIZARD_GOALS = [
   ['speed', 'Fastest at this context'],
   ['context', 'Longest context that loads'],
   ['balanced', 'Balanced'],
-  ['throughput', 'Several users at once'],
 ];
 
 // What the wizard keeps between visits.
@@ -6107,7 +6091,7 @@ function wizardSetupStep(body) {
       ${specField('kv', wizardSelect('wiz-kv', f.kv || '', kvChoices, `Default (${kvSpec?.default || 'q8'})`), 'basic-up')}
       ${specField('max-tokens', `<input id="wiz-max-tokens" type="number" min="1" value="${esc(f['max-tokens'] ?? '')}" placeholder="${esc(state.options.find((s) => s.key === 'max-tokens')?.default || 'none')}">`, 'basic-up')}
       ${specField('reasoning', wizardSelect('wiz-reasoning', f.reasoning || '', reasoningChoices, `Default (${reasoningSpec?.default || 'auto'})`), 'basic-up')}
-      ${field('Tuning goal', wizardSelect('wiz-objective', f.objective || 'speed', WIZARD_GOALS, null), 'What auto-tune looks for.', 'Fastest keeps your context and tries what makes replies quicker. Longest context finds the most context that loads, up to what the model was trained for. Balanced weighs writing speed most, then reading speed and context. Several users at once tries 2 and 4 parallel requests.', 'basic-up')}
+      ${field('Tuning goal', wizardSelect('wiz-objective', f.objective || 'speed', WIZARD_GOALS, null), 'What auto-tune looks for.', 'Fastest keeps your context and tries what makes replies quicker. Longest context finds the most context that loads, up to what the model was trained for. Balanced weighs writing speed most, then reading speed and context.', 'basic-up')}
     </div>
     <div id="wiz-fit" class="wizard-fit"></div>
     ${(wizLive.rec?.warnings || []).map((w) => `<p class="warnings">${esc(w)}</p>`).join('')}
@@ -6543,7 +6527,7 @@ function wizardStepDone(i, index) {
 // settings", a saved revision Undo reverses) or become a new one.
 
 // The goal a configuration was last tuned for, from the label it keeps.
-const GOAL_BY_LABEL = { balanced: 'balanced', 'longest context': 'context', fastest: 'speed', 'several users at once': 'throughput' };
+const GOAL_BY_LABEL = { balanced: 'balanced', 'longest context': 'context', fastest: 'speed' };
 
 // Jobs started from this button in this tab: their results are offered
 // here; older jobs stay in the Test loads card.
@@ -6571,7 +6555,7 @@ function retuneConfig() {
     <div class="modal">
       <h2>Auto-tune "${esc(config.name || config.id)}" again</h2>
       <p class="small">Easy-Ares loads the saved configuration on Ares up to ${WIZARD_LOADS} times with settings near it and times its replies. Each load takes about a minute. <strong>Ares stops serving while this runs</strong> (clients get "503, try again") and is put back afterwards.</p>
-      ${field('Goal', wizardSelect('retune-goal', last, WIZARD_GOALS, null), config.tuned ? `Last tuned for: ${config.tuned.objective}.` : 'What the best settings are best at.', 'Fastest keeps the context and tries what makes replies quicker. Longest context finds the most context that loads. Balanced weighs writing speed most, then reading speed and context. Several users at once tries 2 and 4 parallel requests.')}
+      ${field('Goal', wizardSelect('retune-goal', last, WIZARD_GOALS, null), config.tuned ? `Last tuned for: ${config.tuned.objective}.` : 'What the best settings are best at.', 'Fastest keeps the context and tries what makes replies quicker. Longest context finds the most context that loads. Balanced weighs writing speed most, then reading speed and context.')}
       <p class="muted small">Nothing changes until you choose what to do with the result. Sampling and the context precision stay as they are.</p>
       <div class="actions">
         <button type="button" class="ghost" id="retune-cancel">Cancel</button>

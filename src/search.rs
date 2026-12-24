@@ -31,9 +31,6 @@ pub enum Objective {
     Context,
     /// The fastest writing at the configuration's context.
     Speed,
-    /// The most tokens per second for several requests at once, at the
-    /// configuration's context: tries 2 and 4 parallel requests.
-    Throughput,
 }
 
 impl Objective {
@@ -42,9 +39,16 @@ impl Objective {
             Objective::Balanced => "balanced",
             Objective::Context => "longest context",
             Objective::Speed => "fastest",
-            Objective::Throughput => "several users at once",
         }
     }
+}
+
+/// The goal of a stored job. Jobs from before 2026-12-24 may name a goal that
+/// is gone ("throughput", several users at once): they stay readable, as
+/// `balanced`. A new job with such a goal is refused.
+pub fn stored_objective<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Objective, D::Error> {
+    let value = Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 const GIB: u64 = 1 << 30;
@@ -248,12 +252,11 @@ impl Search {
                 Stage::Baseline => {
                     // Flash-Next too: its context is in RAM, but the indexer's
                     // keys are on the GPU, so a small card needs a shorter one.
-                    self.stage =
-                        if matches!(self.objective, Objective::Speed | Objective::Throughput) {
-                            Stage::Variants
-                        } else {
-                            Stage::Context
-                        };
+                    self.stage = if self.objective == Objective::Speed {
+                        Stage::Variants
+                    } else {
+                        Stage::Context
+                    };
                     if let Some(c) = context_of(&self.base, &BTreeMap::new()) {
                         self.tried.insert(c);
                     }
@@ -359,7 +362,7 @@ impl Search {
     /// The context the variants run at.
     fn variant_context(&self) -> Option<u64> {
         match self.objective {
-            Objective::Speed | Objective::Throughput => context_of(&self.base, &BTreeMap::new()),
+            Objective::Speed => context_of(&self.base, &BTreeMap::new()),
             // Nothing loaded: the shortest context tried, where a variant
             // that takes less VRAM (no drafter) has the best chance.
             _ => self
@@ -448,24 +451,6 @@ impl Search {
                         "the most RAM Ares may take, for more experts in RAM".into()
                     },
                 ));
-            }
-        }
-        // Several users: the same context shared by more requests at once,
-        // timed with that many requests together.
-        if self.objective == Objective::Throughput {
-            let base_parallel = self
-                .base
-                .options
-                .get("parallel")
-                .and_then(Value::as_u64)
-                .unwrap_or(1);
-            for parallel in [2u64, 4] {
-                if parallel != base_parallel {
-                    list.push((
-                        at_context([("parallel".to_string(), json!(parallel))].into()),
-                        format!("{parallel} requests at once, sharing the context: their writing speeds added up"),
-                    ));
-                }
             }
         }
         // Step sizes: how many prompt rows a step takes. They change reading
@@ -595,12 +580,6 @@ pub struct Rank {
     pub decode_tps: Option<f64>,
     pub prompt_tps: Option<f64>,
     pub steadiness: f64,
-    /// Requests at once and the tokens per second they got together: the
-    /// concurrency round, or the single request's writing speed.
-    #[serde(default)]
-    pub parallel: u64,
-    #[serde(default)]
-    pub delivered_tps: Option<f64>,
 }
 
 /// Ranks the candidates that loaded, best first, and says why the first won.
@@ -619,12 +598,6 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
                 decode_tps: cold.as_ref().and_then(|r| r.decode_tps),
                 prompt_tps: cold.as_ref().and_then(|r| r.prompt_tps),
                 steadiness: steadiness(&c.runs),
-                parallel: c.concurrent.as_ref().map(|k| k.requests).unwrap_or(1),
-                delivered_tps: match &c.concurrent {
-                    Some(k) if k.failed == 0 => k.delivered_tps,
-                    Some(_) => Some(0.0),
-                    None => cold.as_ref().and_then(|r| r.decode_tps),
-                },
             }
         })
         .collect();
@@ -647,7 +620,6 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
     let max_decode = top(&|r| r.decode_tps.unwrap_or(0.0));
     let max_prompt = top(&|r| r.prompt_tps.unwrap_or(0.0));
     let max_context = top(&|r| r.context.unwrap_or(0) as f64);
-    let max_delivered = top(&|r| r.delivered_tps.unwrap_or(0.0));
     for row in &mut rows {
         let decode = row.decode_tps.unwrap_or(0.0) / max_decode;
         let prompt = row.prompt_tps.unwrap_or(0.0) / max_prompt;
@@ -658,9 +630,6 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
             }
             Objective::Context => context + 0.01 * decode,
             Objective::Speed => decode + 0.01 * prompt,
-            Objective::Throughput => {
-                row.delivered_tps.unwrap_or(0.0) / max_delivered + 0.01 * decode
-            }
         };
     }
     rows.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap().then(a.n.cmp(&b.n)));
@@ -695,17 +664,6 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
         Objective::Speed => format!(
             "#{} writes fastest: {}, at {}.",
             best.n,
-            speed(best),
-            context(best)
-        ),
-        Objective::Throughput => format!(
-            "#{} delivers the most to several users: {} request{} at once got {} together (one alone writes {}), at {}.",
-            best.n,
-            best.parallel,
-            if best.parallel == 1 { "" } else { "s" },
-            best.delivered_tps
-                .map(|d| format!("{d:.1} tok/s"))
-                .unwrap_or_else(|| "no timing".into()),
             speed(best),
             context(best)
         ),
@@ -1217,63 +1175,54 @@ mod rank_context_tests {
     }
 
     #[test]
-    fn several_users_tries_parallel_requests_and_ranks_what_they_get_together() {
-        let start = Start {
-            trained: 262_144,
-            has_mtp: true,
-            ..Start::default()
-        };
-        let mut search = Search::new(Objective::Throughput, base(90_112, true), start, 12, far());
-        let mut done = Vec::new();
-        let mut parallel = Vec::new();
-        while let Some((c, _)) = search.next(&done) {
-            assert!(
-                c.get("context").is_none_or(|v| v == &json!(90_112)),
-                "the context stays"
-            );
-            if let Some(p) = c.get("parallel") {
-                parallel.push(p.as_u64().unwrap());
-            }
-            done.push(result(done.len() + 1, c, true, None));
-        }
-        parallel.sort();
-        assert_eq!(parallel, [2, 4]);
-        assert!(crate::recommend::RUNTIME_KEYS.contains(&"parallel"));
+    fn a_stored_job_with_a_goal_that_is_gone_still_opens_and_a_new_one_is_refused() {
+        let mut job = serde_json::to_value(crate::tuning::Job::default()).unwrap();
+        job["objective"] = json!("throughput");
+        job["candidates"] = json!([{
+            "n": 1, "options": { "parallel": 2 }, "status": "done", "load_seconds": 20.0,
+            "measured": null, "decode_tps": 90.0, "prompt_tps": null,
+            "drafts_accepted": null, "error": null, "log_tail": [],
+            "concurrent": { "requests": 2, "delivered_tps": 160.0 }
+        }]);
+        job["ranking"] = json!([{
+            "n": 1, "score": 1.0, "context": 90_112, "decode_tps": 90.0,
+            "prompt_tps": null, "steadiness": 1.0, "parallel": 2, "delivered_tps": 160.0
+        }]);
+        let job: crate::tuning::Job = serde_json::from_value(job).unwrap();
+        assert_eq!(job.objective, Objective::Balanced);
+        assert_eq!(job.candidates[0].decode_tps, Some(90.0));
+        assert_eq!(job.ranking[0].n, 1);
+        let speed: crate::tuning::Job = serde_json::from_value({
+            let mut job = serde_json::to_value(crate::tuning::Job::default()).unwrap();
+            job["objective"] = json!("speed");
+            job
+        })
+        .unwrap();
+        assert_eq!(speed.objective, Objective::Speed);
+        assert!(serde_json::from_value::<Objective>(json!("throughput")).is_err());
+    }
 
-        let run = |decode: f64| BenchRun {
-            kind: "cold".into(),
-            decode_tps: Some(decode),
-            prompt_tps: Some(1500.0),
-            ..BenchRun::default()
-        };
-        let mut one = result(1, BTreeMap::new(), true, None);
-        one.runs = vec![run(100.0)];
-        let mut two = result(2, [("parallel".to_string(), json!(2))].into(), true, None);
-        two.runs = vec![run(90.0)];
-        two.concurrent = Some(crate::tuning::Concurrent {
-            requests: 2,
-            completed: 2,
-            delivered_tps: Some(160.0),
-            ..Default::default()
-        });
-        let mut four = result(3, [("parallel".to_string(), json!(4))].into(), true, None);
-        four.runs = vec![run(80.0)];
-        four.concurrent = Some(crate::tuning::Concurrent {
-            requests: 4,
-            completed: 3,
-            failed: 1,
-            delivered_tps: Some(240.0),
-            ..Default::default()
-        });
-        let list = vec![one, two, four];
-        let (rows, why) = rank(&base(90_112, true), &list, Objective::Throughput);
-        assert_eq!(
-            rows[0].n, 2,
-            "a round with a failed request counts for nothing: {why}"
-        );
-        assert!(why.contains("2 requests at once got 160.0 tok/s"), "{why}");
-        let (rows, _) = rank(&base(90_112, true), &list, Objective::Speed);
-        assert_eq!(rows[0].n, 1, "one user: the fastest single request");
+    #[test]
+    fn a_search_never_changes_the_parallel_requests() {
+        for moe in [false, true] {
+            for objective in [Objective::Balanced, Objective::Context, Objective::Speed] {
+                let start = Start {
+                    trained: 262_144,
+                    has_mtp: true,
+                    moe,
+                    ..Start::default()
+                };
+                let mut config = base(90_112, true);
+                config.options.insert("parallel".into(), json!(2));
+                let mut search = Search::new(objective, config, start, 12, far());
+                let mut done = Vec::new();
+                while let Some((c, why)) = search.next(&done) {
+                    assert!(!c.contains_key("parallel"), "{why}");
+                    done.push(result(done.len() + 1, c, true, None));
+                }
+                assert!(done.len() > 1);
+            }
+        }
     }
 
     #[test]
@@ -1337,12 +1286,7 @@ mod rank_context_tests {
     #[test]
     fn every_setting_a_search_tries_is_one_tuning_may_change() {
         for moe in [false, true] {
-            for objective in [
-                Objective::Balanced,
-                Objective::Context,
-                Objective::Speed,
-                Objective::Throughput,
-            ] {
+            for objective in [Objective::Balanced, Objective::Context, Objective::Speed] {
                 for (key, _, _) in step_variants(moe, objective) {
                     assert!(
                         crate::recommend::RUNTIME_KEYS.contains(&key),

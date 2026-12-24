@@ -485,9 +485,10 @@ POST /applied/{id}/restore
 ## 12. Auto-tune job
 
 > **As built** (section 17, Phases 3 and 4): the modes are the objectives
-> `balanced`, `context`, `speed` and `throughput` (`recommend` is `POST /configs/recommend`);
+> `balanced`, `context` and `speed` (`recommend` is `POST /configs/recommend`);
 > K/V is never varied (section 2), so `allowed_kv` and `allow_lower_kv` do not
-> exist; parallel requests are searched only for `throughput`; the benchmark fills a share of
+> exist; parallel requests are the user's choice and never searched or timed
+> together (owner, 2026-12-24); the benchmark fills a share of
 > the context and times cold and warm runs; the heat safeguard is set in
 > Settings → Tuning. The rest of this section is the original design.
 
@@ -980,7 +981,7 @@ still depends on what is written.
 `POST /tuning/jobs`, `POST /tuning/jobs/{id}/configs`, the MCP tools
 `start_tuning` (with `search`) and `create_tuned_config`, **Find the best
 settings** under **Test loads and auto-tune** on the Configurations page, and
-`easy-ares tune <configuration> [--goal balanced|context|speed|throughput]
+`easy-ares tune <configuration> [--goal balanced|context|speed]
 [--loads N] [--repeats N] [--create [--margin P]] [--yes]` in a terminal,
 which follows the job, prints each candidate as it finishes, cancels on
 Ctrl+C and asks before stopping Ares unless given `--yes`.
@@ -1009,21 +1010,14 @@ Ctrl+C and asks before stopping Ares unless given `--yes`.
 - **Repeats and medians.** `repeats` (default 3 for a search, else 1) times
   each candidate on a text of its own per repeat; `median` holds the middle
   value of each figure per kind.
-- **Several requests at once.** A candidate with `parallel` above 1 is also
-  timed with that many cold requests sent together, each with a text of
-  its own (`concurrent`: `requests`, `completed`, `failed`,
-  `delivered_tps` = their writing speeds added up, `slowest_first_token`,
-  `wall_seconds`). The `throughput` goal keeps the configuration's context
-  and tries `parallel` 2 and 4 (the context is shared, so each request may
-  hold less). On the RTX 4080 with the 27B IQ3_XXS at 90,112 tokens
-  (2026-12-03): one request 105.6 tok/s; 2 at once 181.1 tok/s together
-  (slowest first token 28.8 s); 4 at once 214.7 tok/s (57.1 s).
+- **Parallel requests** are an option the user sets, not something to tune
+  (owner, 2026-12-24): a search keeps `parallel`, and no candidate is timed
+  with several requests at once. The earlier goal `throughput` (tried 2 and
+  4) is gone; jobs stored with it still open, as `balanced`. A test run
+  measures several requests at once ([tests.md](tests.md)).
 - **Ranking** (`objective`): `balanced` 0.55 writing + 0.20 reading + 0.15
   context + 0.10 steadiness (each against the best of the job), `context`
-  (longest, then writing), `speed` (writing, then reading), `throughput`
-  (the tokens per second several requests get together; one request's
-  writing speed for `parallel` 1; a round where a request failed counts as
-  nothing). A failed load is
+  (longest, then writing), `speed` (writing, then reading). A failed load is
   never ranked, nor one with less than 8,192 tokens of context. `winner`
   and `verdict` say which and why.
 - **Tuned configuration.** From any candidate that loaded (the winner by
@@ -1037,8 +1031,6 @@ Ctrl+C and asks before stopping Ares unless given `--yes`.
   figure of the room. A recommendation for the same key uses that room, less
   the usual 512 MiB to spare, instead of the estimate, and says
   `measured`.
-- Not done: parallel requests in a search (one-request timings cannot judge
-  them; a concurrency benchmark would be needed), and a CLI.
 - Refined after tuning nine quants (2026-11-30,
   [research/auto-tune-results.md](research/auto-tune-results.md)): halving
   when Ares' figure comes out below what already loaded; waiting for the GPU

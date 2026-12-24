@@ -46,7 +46,7 @@ enum Command {
     Tune {
         /// The configuration id.
         config: String,
-        /// balanced, context, speed or throughput (several users at once).
+        /// balanced, context or speed.
         #[arg(long, default_value = "balanced")]
         goal: String,
         /// Most settings to load (2 to 16; 12 by default).

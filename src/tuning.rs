@@ -119,7 +119,8 @@ fn yes() -> bool {
 }
 
 /// Several requests sent at once, as many as the configuration's
-/// `parallel`: what one request's timing cannot show.
+/// `parallel`: what one request's timing cannot show. Only test runs
+/// (`testbench`) measure it; tuning leaves `parallel` as the user set it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Concurrent {
     pub requests: u64,
@@ -158,9 +159,6 @@ pub struct Candidate {
     /// Why a search tried it.
     #[serde(default)]
     pub purpose: String,
-    /// `parallel` requests at once, when the candidate takes more than one.
-    #[serde(default)]
-    pub concurrent: Option<Concurrent>,
     pub error: Option<String>,
     pub log_tail: Vec<String>,
 }
@@ -182,7 +180,7 @@ pub struct Job {
     pub runs: Runs,
     #[serde(default)]
     pub search: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::search::stored_objective")]
     pub objective: crate::search::Objective,
     #[serde(default = "one")]
     pub repeats: u32,
@@ -1367,13 +1365,6 @@ pub(crate) async fn benchmark(
                 .context("warm reply")?;
             candidate.runs.push(bench_run("warm", &reply));
         }
-    }
-    if plan.parallel > 1 {
-        candidate.concurrent = Some(
-            concurrent(client, id, plan, target)
-                .await
-                .context("several requests at once")?,
-        );
     }
     candidate.median = ["cold", "warm"]
         .into_iter()
