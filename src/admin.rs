@@ -2408,6 +2408,9 @@ async fn list_profiles(State(state): State<AppState>) -> Response {
                 "loaded": profile.loaded,
                 "held": profile.held,
                 "room": profile.room(),
+                "drafter": profile.drafter,
+                "drafting": profile.drafting,
+                "dropped": profile.dropped,
                 "decode_tps": profile.decode_tps,
                 "at": profile.at,
                 "job": profile.job,
@@ -2492,7 +2495,7 @@ async fn recommend_config(
     let cache_dir = shared_cache_dir(&data);
     // What test loads measured for this model on this machine, with one
     // request at a time and this K/V format, under the VRAM limit.
-    let measured_room = {
+    let profile = {
         let mut probe = Config {
             model: request.model.clone(),
             ..Config::default()
@@ -2508,10 +2511,7 @@ async fn recommend_config(
             ),
         );
         let key = crate::tuning::profile_key_for(&state, &hardware.fingerprint, &probe);
-        state.profiles.get(&key).and_then(|p| {
-            p.room()
-                .map(|room| (room, format!("test load job {}", p.job)))
-        })
+        state.profiles.get(&key)
     };
     let backend = data.ares.server.backend.clone();
     let vocab = draft_vocab_dir(&state);
@@ -2535,7 +2535,7 @@ async fn recommend_config(
             cache_dir,
             draft_vocab_dir: vocab,
             kv: request.kv.clone().filter(|k| !k.trim().is_empty()),
-            measured_room,
+            profile: profile.as_ref(),
             backend: &backend,
         };
         let recommendation = crate::recommend::recommend(&model, &inputs);

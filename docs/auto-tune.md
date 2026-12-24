@@ -994,9 +994,23 @@ Ctrl+C and asks before stopping Ares unless given `--yes`.
   figure); at most 5 context loads, and the last load of the job is kept
   for the drafter. A load that fails on the model itself (its weights alone
   more than the card gives: `search::context_can_help`) ends the search,
-  since no context helps. Then the drafter on and off at that
+  since no context helps. **The drafter's room** (2026-12-24): a dense
+  model whose context leaves its drafter no room is loaded by Ares without
+  it and without an error, and may write at less than half the speed. Such
+  a candidate is marked `drafter_dropped` (the plan line says "no
+  speculation" though a drafter was asked for). The search then halves
+  between the longest context that kept the drafter and the shortest that
+  did not, to within 2,048 tokens and with at most 4 loads; when the saved
+  context itself lost it, it first tries the estimate or an eighth less.
+  For Balanced that context is the one the variants run at, and no longer
+  one is tried, unless the drafter writes less than 10 % faster. Longest
+  context still looks for the longest that loads first, and the verdict
+  names the longest that kept the drafter. A wider micro-batch that takes
+  the drafter's room is measured once more where Ares' plans say it has
+  room again. Then the drafter on and off at that
   context (`drafters = ["none"]` and no `draft-vocab`, which Ares refuses
-  without the MTP drafter). Flash-Next, whose context is in RAM, searches
+  without the MTP drafter), unless a context probe ran without it already.
+  Flash-Next, whose context is in RAM, searches
   its context only downward, when the card cannot hold it (the indexer's
   keys are in VRAM): halving, never below 8,192, then halfway back up. When
   nothing loads, the variants run at the shortest context tried. For
@@ -1018,7 +1032,12 @@ Ctrl+C and asks before stopping Ares unless given `--yes`.
 - **Ranking** (`objective`): `balanced` 0.55 writing + 0.20 reading + 0.15
   context + 0.10 steadiness (each against the best of the job), `context`
   (longest, then writing), `speed` (writing, then reading). A failed load is
-  never ranked, nor one with less than 8,192 tokens of context. `winner`
+  never ranked, nor one with less than 8,192 tokens of context. Drafted
+  candidates that differ only in context and whose cold runs overlap (each
+  range widened by 15 %, since one timing shows no spread) are scored with
+  those runs together, so the longer context wins: how much of a text the drafter guesses
+  moves the speed far more than context does (95 to 227 tok/s seen with the
+  same settings, against 1 % between contexts without a drafter). `winner`
   and `verdict` say which and why.
 - **Tuned configuration.** From any candidate that loaded (the winner by
   default): the job's base as it was, with only that candidate's settings
@@ -1030,7 +1049,11 @@ Ctrl+C and asks before stopping Ares unless given `--yes`.
   requests and VRAM limit: the longest context that loaded and Ares' own
   figure of the room. A recommendation for the same key uses that room, less
   the usual 512 MiB to spare, instead of the estimate, and says
-  `measured`.
+  `measured`. With a drafter that room does not count, since Ares may have
+  loaded that context without it: the profile keeps the longest context that
+  kept the drafter (`drafting`) and the shortest that lost it (`dropped`),
+  for the drafter measured, and a recommendation with that drafter uses
+  those. When no context lost it, `drafting` only raises the estimate.
 - Refined after tuning nine quants (2026-11-30,
   [research/auto-tune-results.md](research/auto-tune-results.md)): halving
   when Ares' figure comes out below what already loaded; waiting for the GPU

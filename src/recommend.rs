@@ -101,6 +101,26 @@ impl Recommendation {
     }
 }
 
+/// The context measured to fit, and whether a longer one was measured not
+/// to. With a drafter only loads that ran with the same one count: Ares loads
+/// a longer context without the drafter, much slower, and its own figure of
+/// the room is for that.
+fn measured_room(
+    profile: &crate::search::Profile,
+    drafts: bool,
+    options: &BTreeMap<String, Value>,
+) -> Option<(u64, bool)> {
+    if !drafts {
+        return profile.room().map(|room| (room, true));
+    }
+    if profile.drafter.as_deref() != Some(crate::search::drafter_key(options).as_str()) {
+        return None;
+    }
+    profile
+        .drafting
+        .map(|kept| (kept, profile.dropped.is_some()))
+}
+
 /// Everything a recommendation reads besides the model.
 pub struct Inputs<'a> {
     pub hardware: &'a Hardware,
@@ -118,9 +138,9 @@ pub struct Inputs<'a> {
     /// The K/V format set on the configuration: the user's choice, kept.
     /// None: q8.
     pub kv: Option<String>,
-    /// The context room Ares reported in test loads of this model on this
-    /// machine (same K/V format, parallel requests and VRAM limit), and when.
-    pub measured_room: Option<(u64, String)>,
+    /// What test loads measured of this model on this machine (same K/V
+    /// format, parallel requests and VRAM limit).
+    pub profile: Option<&'a crate::search::Profile>,
     /// Settings' `--backend`: `cuda`, `vulkan`, or empty for Ares to choose.
     pub backend: &'a str,
 }
@@ -715,14 +735,24 @@ pub fn recommend_facts(
         );
         // What test loads measured on this machine beats the estimate: the
         // room Ares reported, less the same 512 MiB to spare.
-        if let Some((room, when)) = &inputs.measured_room {
+        let drafts = crate::search::asks_for_drafter(&trial, facts.mtp_bytes > 0, false);
+        if let Some((room, bounded)) = inputs
+            .profile
+            .and_then(|p| measured_room(p, drafts, &trial))
+        {
             let spare = (512 * MIB).checked_div(per_1000.max(1) / 1000).unwrap_or(0);
             let measured = (room.saturating_sub(spare).min(facts.trained_context) / 1024) * 1024;
-            if measured >= 4096 {
+            if measured >= 4096 && (bounded || measured > context) {
                 context = measured;
                 reason = format!(
-                    "Measured on this machine: Ares has room for {} tokens with these settings ({when}); {} leaves 512 MiB to spare.",
-                    tokens(*room),
+                    "Measured on this machine: Ares has room for {} tokens {} (test load job {}); {} leaves 512 MiB to spare.",
+                    tokens(room),
+                    if drafts {
+                        "beside the drafter"
+                    } else {
+                        "with these settings"
+                    },
+                    inputs.profile.map_or("", |p| p.job.as_str()),
                     tokens(measured)
                 );
                 measured_context = true;
@@ -892,6 +922,15 @@ mod tests {
     }
 
     fn plan_with_kv(vram_mib: u64, build: Option<&Build>, kv: Option<&str>) -> Recommendation {
+        plan_with(vram_mib, build, kv, None)
+    }
+
+    fn plan_with(
+        vram_mib: u64,
+        build: Option<&Build>,
+        kv: Option<&str>,
+        profile: Option<&crate::search::Profile>,
+    ) -> Recommendation {
         let reading = memory::GpuReading {
             index: 0,
             name: "test card".into(),
@@ -943,11 +982,51 @@ mod tests {
             cache_dir: "~/.cache/ares-prompts".into(),
             draft_vocab_dir: None,
             kv: kv.map(str::to_owned),
-            measured_room: None,
+            profile,
             backend: "",
         };
         let model = Path::new("/m/Qwen3.8-27B-UD-IQ3_XXS.gguf");
         recommend_facts(model, &qwen27b(), &inputs, Recommendation::default())
+    }
+
+    #[test]
+    fn a_measured_context_counts_only_with_the_drafter_it_was_measured_with() {
+        use crate::search::{Profile, drafter_key};
+        let estimated = plan_for(16 * 1024, None);
+        let context = |r: &Recommendation| r.options["context"].as_u64().unwrap();
+        let plan = |p: &Profile| plan_with(16 * 1024, None, None, Some(p));
+        assert!(crate::search::asks_for_drafter(
+            &estimated.options,
+            true,
+            false
+        ));
+        // Seen on the 27B: 107,520 loaded, but without the drafter. The room
+        // Ares names is for that, so it does not count for a drafter.
+        let mut p = Profile {
+            loaded: Some(107_520),
+            held: Some(108_032),
+            job: "tune-1".into(),
+            ..Profile::default()
+        };
+        assert_eq!(context(&plan(&p)), context(&estimated));
+        // The longest that kept it does, less the spare 512 MiB.
+        let key = drafter_key(&estimated.options);
+        p.note_drafter(key.clone(), Some(91_136), Some(93_184));
+        let measured = plan(&p);
+        assert!(
+            (74_000..=78_000).contains(&context(&measured)),
+            "{:?}",
+            measured.options
+        );
+        assert!(measured.reasons["context"].contains("beside the drafter"));
+        // One short context that kept it says nothing of the limit.
+        let mut short = Profile::default();
+        short.note_drafter(key, Some(16_384), None);
+        assert_eq!(context(&plan(&short)), context(&estimated));
+        // Nor does another drafter.
+        let mut other = Profile::default();
+        other.note_drafter("/m/other.gguf".into(), Some(20_480), Some(24_576));
+        assert_eq!(context(&plan(&other)), context(&estimated));
     }
 
     #[test]
@@ -1172,7 +1251,7 @@ mod tests {
             cache_dir: "~/.cache/ares-prompts".into(),
             draft_vocab_dir: None,
             kv: None,
-            measured_room: None,
+            profile: None,
             backend,
         };
         let model = Path::new("/m/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf");
@@ -1283,7 +1362,7 @@ mod tests {
             cache_dir: "~/.cache/ares-prompts".into(),
             draft_vocab_dir: None,
             kv: None,
-            measured_room: None,
+            profile: None,
             backend: "",
         };
         let model = dir.path().join("Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf");

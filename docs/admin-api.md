@@ -622,7 +622,7 @@ or `<home>/builds` with `--home` or `EASY_ARES_HOME`). See
 | `DELETE` | `/ares/builds/{id}?force=true` | deletes the stored copy; 409 for the running build, and 409 with `needed_by` for a build a saved configuration last worked on unless `force` |
 | `POST` | `/ares/builds/{id}/activate` | an operation (`switch-build`) that restarts Ares on that build. Body (optional): `{"keep": [config ids]}` sets those configurations to the build they run on now (a revision each, action `kept on build`) before the switch. Options the build lacks in the configurations moving to it are refused before Ares is stopped, naming each. A build that fails to start is not rolled back; the error names the build to switch back to. |
 | `GET` | `/ares/builds/{id}/compat` | every configuration's compatibility with the build: `build`, `build_name`, `blocked` (configurations a switch would move that it cannot run), `configs` (the fields of `/configs/{id}/compat` plus `name` and `moves`) |
-| `GET` | `/profiles` | what test loads measured: `machine` (this machine's fingerprint) and `profiles` (newest first: `key`, `machine`, `this_machine`, `model`, `model_name`, `kv`, `parallel`, `vram_limit`, `loaded`, `held`, `room`, `decode_tps`, `at`, `job`); recommendations use the ones of this machine and build |
+| `GET` | `/profiles` | what test loads measured: `machine` (this machine's fingerprint) and `profiles` (newest first: `key`, `machine`, `this_machine`, `model`, `model_name`, `kv`, `parallel`, `vram_limit`, `loaded`, `held`, `room`, `drafter`, `drafting` (the longest context that ran with that drafter), `dropped` (the shortest Ares loaded without it), `decode_tps`, `at`, `job`); recommendations use the ones of this machine and build |
 | `DELETE` | `/profiles?key=` | forgets one profile, so recommendations go back to the estimate; 404 when there is none |
 | `GET` | `/configs/{id}/compat?build=` | `config`, `build`, `build_name`, `status` (`verified`, `compatible`, `needs-migration`, `incompatible`, `failed`), `missing` (options the build lacks), `migrations` (`key`, `kind` `renamed`/`removed`, `to`, `value`, `since_commit`, `note`), `notes` (options whose meaning changed), `failure` (Ares' reason); the build defaults to the one the configuration runs on |
 | `POST` | `/configs/{id}/migrate` | `{"build", "accept": [keys]}` applies those migrations as a revision (action `migrated`); returns `migrated`, `config`, `compat`. 400 when nothing accepted applies |
@@ -803,7 +803,7 @@ A job has `status` (`running`, `done`, `failed`, `cancelled`, `stopped` by
 the heat safeguard, `interrupted`), `stage`, `build`, `ares_was_running`,
 `restore`, `error`, `suggestions`, `search`, `objective`, `repeats`, `base`
 (the base configuration as it was), `ranking` (best first: `n`, `score`,
-`context`, `decode_tps`, `prompt_tps`, `steadiness`), `winner`, `verdict`
+`context`, `decode_tps`, `prompt_tps`, `steadiness`, `drafter_dropped`), `winner`, `verdict`
 (why it won) and `created` (configurations made from it), and per candidate `status` (`pending`,
 `starting`, `loading`, `benchmarking`, `done`, `failed`, `cancelled`,
 `stopped`, `skipped`), `load_seconds`,
@@ -814,14 +814,15 @@ the heat safeguard, `interrupted`), `stage`, `build`, `ares_was_running`,
 the first token, `prompt_tps` for the tokens read, `decode_tps`, `generated`,
 `drafts_accepted`), `median` (the middle value per kind over the repeats),
 `purpose` (why a search tried it), `decode_tps`, `prompt_tps` and
-`drafts_accepted` of the cold median, `error` and `log_tail`. Every change is sent
+`drafts_accepted` of the cold median, `drafter_dropped` (Ares ran it without
+the drafter it asked for, which had no room beside the context), `error` and `log_tail`. Every change is sent
 as a `tuning` SSE event, and `GET /status` has `tuning` while one runs.
 
 While a job runs, the public API answers `503` with `Retry-After: 60`, and
 apply, start, stop, restart, load, activate, switch build and undo apply
 answer 409.
 
-Measured profiles are kept in `state/tuning-profiles.json` and used by `POST /configs/recommend` (its `confidence` is then `measured`); there is no route to list them yet.
+Measured profiles are kept in `state/tuning-profiles.json` and used by `POST /configs/recommend` (its `confidence` is then `measured`); `GET /profiles` lists them.
 
 ## Test runs
 

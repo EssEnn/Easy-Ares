@@ -3769,7 +3769,7 @@ async function loadProfiles() {
       ${profiles.map((p) => `<tr>
         <td><strong title="${esc(p.model)}">${esc(p.model_name)}</strong>${p.this_machine ? '' : ' <span class="tag" title="Measured on other hardware or another Ares build: recommendations here do not use it">other machine or build</span>'}</td>
         <td>${esc(p.kv)}</td><td>${p.parallel ?? ''}</td><td>${esc(p.vram_limit || 'none')}</td>
-        <td class="mono right">${p.room ? Number(p.room).toLocaleString() : '—'}</td>
+        <td class="mono right">${p.room ? Number(p.room).toLocaleString() : '—'}${p.drafting ? `<br><span class="muted small">${Number(p.drafting).toLocaleString()} with the drafter</span>` : ''}</td>
         <td class="mono right">${p.decode_tps ? `${p.decode_tps.toFixed(1)} tok/s` : '—'}</td>
         <td class="small">${esc(when(p.at))}<br><span class="muted">${esc(p.job)}</span></td>
         <td><button type="button" class="small ghost" data-forget-profile="${esc(p.key)}">Forget</button></td>
@@ -3998,7 +3998,7 @@ function tuningRowsHtml(job) {
       <td>${c.load_seconds ? `${c.load_seconds.toFixed(0)} s` : ''}</td>
       <td>${m.taken ? esc(bytes(m.taken)) : ''}</td>
       <td>${coldCell}</td><td>${warmCell}</td><td>${esc(speed)}</td>
-      <td class="small">${c.error ? esc(c.error) : c.drafts_accepted ? `drafts ${Math.round(c.drafts_accepted * 100)} % accepted` : ''}${made ? `<br>${made}` : ''}</td>
+      <td class="small">${c.error ? esc(c.error) : c.drafter_dropped ? 'Ares left the drafter out: no room beside this context' : c.drafts_accepted ? `drafts ${Math.round(c.drafts_accepted * 100)} % accepted` : ''}${made ? `<br>${made}` : ''}</td>
     </tr>`;
   }).join('');
 }

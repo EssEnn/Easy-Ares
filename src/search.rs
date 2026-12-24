@@ -6,8 +6,11 @@
 //! dense model it looks for the longest context that loads, starting at the
 //! estimate and narrowing with what Ares itself reports on a failed load
 //! ("the devices hold about N tokens"); then it tries the drafter on and off
-//! at that context. For a mixture-of-experts model (Flash-Next), whose
-//! context lives in RAM, it tries the RAM budget that holds every expert.
+//! at that context. Ares loads a context that leaves its drafter no room
+//! without the drafter and without an error, which can halve the writing
+//! speed, so the search also finds the longest context that keeps it. For a
+//! mixture-of-experts model (Flash-Next), whose context lives in RAM, it
+//! tries the RAM budget that holds every expert.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -105,6 +108,53 @@ pub fn context_of(config: &Config, overrides: &BTreeMap<String, Value>) -> Optio
         .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
+/// Whether a configuration drafts with a model drafter (its MTP block, a
+/// DFlash drafter, a file). With `drafters` unset Ares drafts with everything
+/// a 27B has; a mixture drafts only with a drafter named here.
+pub fn asks_for_drafter(options: &BTreeMap<String, Value>, has_mtp: bool, moe: bool) -> bool {
+    match options.get("drafters") {
+        None | Some(Value::Null) => has_mtp && !moe,
+        Some(Value::Array(items)) => {
+            !items.is_empty() && !items.iter().all(|i| i.as_str() == Some("none"))
+        }
+        Some(Value::String(s)) => !s.trim().is_empty() && s.trim() != "none",
+        Some(_) => true,
+    }
+}
+
+/// Whether a load that asked for a drafter ran without one: Ares' plan line
+/// says "no speculation" and no draft was accepted. Nothing is said when the
+/// log had no such line.
+pub fn left_drafter_out(asked: bool, candidate: &Candidate) -> bool {
+    asked
+        && candidate.drafts_accepted.is_none()
+        && candidate
+            .measured
+            .as_ref()
+            .is_some_and(|m| m.mtp == Some(false) && !m.dflash)
+}
+
+/// The drafter a measured limit holds for: the drafters named (`mtp` when
+/// unset) and whether they draft from a smaller vocabulary, since each takes
+/// other VRAM.
+pub fn drafter_key(options: &BTreeMap<String, Value>) -> String {
+    let named = match options.get("drafters") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(","),
+        Some(Value::String(s)) => s.trim().to_owned(),
+        _ => "mtp".into(),
+    };
+    let vocabulary = options
+        .get("draft-vocab")
+        .and_then(Value::as_str)
+        .is_some_and(|v| !v.trim().is_empty());
+    format!("{named}{}", if vocabulary { "+draft-vocab" } else { "" })
+}
+
 /// Facts the search starts from, read once when the job begins.
 #[derive(Debug, Clone, Default)]
 pub struct Start {
@@ -144,6 +194,17 @@ pub struct Search {
     tried: BTreeSet<u64>,
     variants: Vec<(BTreeMap<String, Value>, String)>,
     planned: bool,
+    /// The longest context that ran with the drafter asked for, and the
+    /// shortest Ares loaded without it.
+    drafting: Option<u64>,
+    dropped: Option<u64>,
+    drafter_probes: usize,
+    /// Writing speeds of the context probes with the drafter and without.
+    drafted_tps: Vec<f64>,
+    dropped_tps: Vec<f64>,
+    /// A load without the drafter: its context, the VRAM its plan counted
+    /// and the VRAM of 1000 tokens, to tell what a wider step takes.
+    plain: Option<(u64, u64, u64)>,
     /// A load failed in a way no context helps: nothing else is tried.
     pub hopeless: Option<String>,
 }
@@ -154,6 +215,14 @@ pub const MIN_USEFUL_CONTEXT: u64 = 8192;
 
 /// At most this many context probes, the boundary is then close enough.
 const CONTEXT_PROBES: usize = 5;
+
+/// At most this many loads between a context that keeps the drafter and one
+/// that does not.
+const DRAFTER_PROBES: usize = 4;
+
+/// A drafter sets the context when it writes this much faster than Ares
+/// without it; for less, more context is worth more.
+const DRAFTER_PAYS: f64 = 1.1;
 
 impl Search {
     pub fn new(
@@ -177,6 +246,12 @@ impl Search {
             tried: BTreeSet::new(),
             variants: Vec::new(),
             planned: false,
+            drafting: None,
+            dropped: None,
+            drafter_probes: 0,
+            drafted_tps: Vec::new(),
+            dropped_tps: Vec::new(),
+            plain: None,
             hopeless: None,
         }
     }
@@ -208,6 +283,13 @@ impl Search {
             }
             return;
         }
+        if candidate.status == "done"
+            && candidate.drafter_dropped
+            && candidate.options.contains_key("ubatch-size")
+        {
+            self.wider_step_without_drafter(context, candidate);
+            return;
+        }
         // Only candidates that differ from the base in context and in
         // nothing that takes VRAM per token say where the boundary is.
         let context_only = candidate.options.keys().all(|k| k == "context");
@@ -215,7 +297,20 @@ impl Search {
             return;
         }
         match candidate.status.as_str() {
-            "done" => self.loaded = Some(self.loaded.map_or(context, |l| l.max(context))),
+            "done" => {
+                self.loaded = Some(self.loaded.map_or(context, |l| l.max(context)));
+                if candidate.drafter_dropped {
+                    self.dropped = Some(self.dropped.map_or(context, |d| d.min(context)));
+                    self.dropped_tps.extend(candidate.decode_tps);
+                    self.plain = candidate
+                        .measured
+                        .as_ref()
+                        .and_then(|m| Some((context, m.planned?, m.kv_per_1000?)));
+                } else if self.asks_for_drafter() {
+                    self.drafting = Some(self.drafting.map_or(context, |d| d.max(context)));
+                    self.drafted_tps.extend(candidate.decode_tps);
+                }
+            }
             "failed"
                 if self.loaded.is_none()
                     && candidate
@@ -232,6 +327,59 @@ impl Search {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// A wider step took the drafter's room at a context that kept it: try it
+    /// where the VRAM its plan counted beyond the usual step is free again,
+    /// and nothing wider still, which would cost more context.
+    fn wider_step_without_drafter(&mut self, context: u64, candidate: &Candidate) {
+        if self.drafting.is_none_or(|d| d < context) {
+            return;
+        }
+        let rows =
+            |options: &BTreeMap<String, Value>| options.get("ubatch-size").and_then(Value::as_u64);
+        let step = rows(&candidate.options);
+        self.variants.retain(|(options, _)| rows(options) <= step);
+        let planned = candidate.measured.as_ref().and_then(|m| m.planned);
+        let (Some((at, plain, per_1000)), Some(planned)) = (self.plain, planned) else {
+            return;
+        };
+        let per_token = per_1000 as f64 / 1000.0;
+        let usual = plain as f64 + (context as f64 - at as f64) * per_token;
+        let tokens = (planned as f64 - usual) / per_token;
+        if !tokens.is_finite() || tokens <= 0.0 {
+            return;
+        }
+        let shorter = round_down(context.saturating_sub(tokens.ceil() as u64 + 1024));
+        if shorter >= MIN_USEFUL_CONTEXT {
+            let mut options = candidate.options.clone();
+            options.insert("context".into(), json!(shorter));
+            self.variants.push((
+                options,
+                format!("the same step, at {shorter} tokens, where the drafter has room again"),
+            ));
+        }
+    }
+
+    /// Whether the model has an MTP block, and is a mixture.
+    pub fn drafts_with(&self) -> (bool, bool) {
+        (self.start.has_mtp, self.start.moe)
+    }
+
+    fn asks_for_drafter(&self) -> bool {
+        asks_for_drafter(&self.base.options, self.start.has_mtp, self.start.moe)
+    }
+
+    /// Whether the drafter writes enough faster to keep it over a longer
+    /// context. Assumed so until both were timed.
+    fn drafter_pays(&self) -> bool {
+        match (
+            median(self.drafted_tps.clone()),
+            median(self.dropped_tps.clone()),
+        ) {
+            (Some(with), Some(without)) => with > without * DRAFTER_PAYS,
+            _ => true,
         }
     }
 
@@ -274,7 +422,6 @@ impl Search {
                         continue;
                     }
                     if let Some(next) = self.next_context() {
-                        self.probes += 1;
                         self.tried.insert(next.0);
                         return Some(([("context".to_string(), json!(next.0))].into(), next.1));
                     }
@@ -295,7 +442,71 @@ impl Search {
         }
     }
 
+    /// The next context to load. Where Ares left the drafter out, a context
+    /// that keeps it: first when the drafter pays, since a longer one only
+    /// writes slower, and last for the goal of the longest context.
     fn next_context(&mut self) -> Option<(u64, String)> {
+        if self.dropped.is_none() || self.start.moe {
+            return self.next_longest();
+        }
+        if self.objective == Objective::Context {
+            return self.next_longest().or_else(|| self.next_drafting());
+        }
+        if self.drafter_pays() {
+            if let Some(next) = self.next_drafting() {
+                return Some(next);
+            }
+            if self.drafting.is_some() {
+                return None;
+            }
+        }
+        self.next_longest()
+    }
+
+    /// Narrows down the longest context that keeps the drafter.
+    fn next_drafting(&mut self) -> Option<(u64, String)> {
+        let dropped = self.dropped?;
+        if self.drafter_probes >= DRAFTER_PROBES {
+            return None;
+        }
+        let (at, why) = match self.drafting {
+            Some(kept) if dropped > kept + 2048 => (
+                round_down(kept + (dropped - kept) / 2),
+                "halfway between what kept the drafter and what Ares loaded without it",
+            ),
+            Some(_) => return None,
+            None => {
+                let estimate = self
+                    .start
+                    .estimate_context
+                    .map(round_down)
+                    .filter(|e| *e < dropped && !self.tried.contains(e));
+                match estimate {
+                    Some(at) => (
+                        at,
+                        "Ares left the drafter out; the longest context the estimate says keeps it",
+                    ),
+                    None => (
+                        round_down(dropped.saturating_sub((dropped / 8).max(8192))),
+                        "Ares left the drafter out; a shorter context, to give it room",
+                    ),
+                }
+            }
+        };
+        if at < MIN_USEFUL_CONTEXT || self.tried.contains(&at) {
+            return None;
+        }
+        self.drafter_probes += 1;
+        Some((at, why.into()))
+    }
+
+    fn next_longest(&mut self) -> Option<(u64, String)> {
+        let next = self.longest_probe();
+        self.probes += usize::from(next.is_some());
+        next
+    }
+
+    fn longest_probe(&self) -> Option<(u64, String)> {
         if self.probes >= CONTEXT_PROBES {
             return None;
         }
@@ -363,6 +574,12 @@ impl Search {
     fn variant_context(&self) -> Option<u64> {
         match self.objective {
             Objective::Speed => context_of(&self.base, &BTreeMap::new()),
+            // The longest that keeps a drafter worth keeping.
+            Objective::Balanced
+                if self.dropped.is_some() && self.drafting.is_some() && self.drafter_pays() =>
+            {
+                self.drafting
+            }
             // Nothing loaded: the shortest context tried, where a variant
             // that takes less VRAM (no drafter) has the best chance.
             _ => self
@@ -372,17 +589,11 @@ impl Search {
         }
     }
 
-    /// Whether the variants start with the drafter on or off.
+    /// Whether the variants start with the drafter on or off. Not once a
+    /// context probe already ran without it.
     fn drafter_variant(&self) -> bool {
-        let drafting = match self.base.options.get("drafters") {
-            None | Some(Value::Null) => self.start.has_mtp && !self.start.moe,
-            Some(Value::Array(items)) => {
-                !items.is_empty() && !items.iter().all(|i| i.as_str() == Some("none"))
-            }
-            Some(Value::String(s)) => !s.trim().is_empty() && s.trim() != "none",
-            Some(_) => true,
-        };
-        drafting || (self.start.has_mtp && !self.start.moe)
+        self.dropped.is_none()
+            && (self.asks_for_drafter() || (self.start.has_mtp && !self.start.moe))
     }
 
     /// Plans the variants once; false when there are none.
@@ -401,30 +612,24 @@ impl Search {
             }
             map
         };
-        // The drafter, on and off: it changes speed, never the text.
-        // Ares drafts with everything a 27B has when `drafters` is not set
-        // (Flash-Next: nothing); `none` turns speculation off.
-        let drafting = match self.base.options.get("drafters") {
-            None | Some(Value::Null) => self.start.has_mtp && !self.start.moe,
-            Some(Value::Array(items)) => {
-                !items.is_empty() && !items.iter().all(|i| i.as_str() == Some("none"))
+        // The drafter, on and off: it changes speed, never the text. `none`
+        // turns speculation off. A probe Ares ran without the drafter showed
+        // that speed already.
+        if self.asks_for_drafter() {
+            if self.dropped.is_none() {
+                list.push((
+                    // A draft vocabulary only goes with the MTP drafter: Ares refuses
+                    // one without it.
+                    at_context(
+                        [
+                            ("drafters".to_string(), json!(["none"])),
+                            ("draft-vocab".to_string(), Value::Null),
+                        ]
+                        .into(),
+                    ),
+                    "without the drafter, to see what it gives".into(),
+                ));
             }
-            Some(Value::String(s)) => !s.trim().is_empty() && s.trim() != "none",
-            Some(_) => true,
-        };
-        if drafting {
-            list.push((
-                // A draft vocabulary only goes with the MTP drafter: Ares refuses
-                // one without it.
-                at_context(
-                    [
-                        ("drafters".to_string(), json!(["none"])),
-                        ("draft-vocab".to_string(), Value::Null),
-                    ]
-                    .into(),
-                ),
-                "without the drafter, to see what it gives".into(),
-            ));
         } else if self.start.has_mtp && !self.start.moe {
             list.push((
                 at_context([("drafters".to_string(), json!(["mtp"]))].into()),
@@ -580,6 +785,136 @@ pub struct Rank {
     pub decode_tps: Option<f64>,
     pub prompt_tps: Option<f64>,
     pub steadiness: f64,
+    /// Ares ran it without the drafter it asked for.
+    #[serde(default)]
+    pub drafter_dropped: bool,
+}
+
+/// How far a drafted reply's speed can lie from the next one's with the same
+/// settings: a candidate timed once has no spread of its own to judge by.
+const DRAFT_SPREAD: f64 = 0.15;
+
+/// What a drafted candidate is scored with.
+#[derive(PartialEq)]
+struct Shared {
+    decode: f64,
+    prompt: Option<f64>,
+    steadiness: f64,
+}
+
+/// What each drafted candidate is scored with: writing and reading speed and
+/// steadiness.
+///
+/// With a drafter the writing speed depends on how much of the text it
+/// guesses, and each context is timed on a text of its own length, so the
+/// same settings vary far more (95 to 227 tok/s seen) than context changes
+/// them (1 % without a drafter). Candidates that differ only in context and
+/// whose runs come close are therefore scored with their runs together; else
+/// luck with the text would pick the context.
+fn shared_speeds(candidates: &[Candidate]) -> BTreeMap<usize, std::rc::Rc<Shared>> {
+    let mut groups: BTreeMap<String, Vec<ColdRuns>> = BTreeMap::new();
+    for c in candidates {
+        let speeds: Vec<f64> = c
+            .runs
+            .iter()
+            .filter(|r| r.kind == "cold")
+            .filter_map(|r| r.decode_tps)
+            .collect();
+        if c.status != "done" || c.drafts_accepted.is_none() || speeds.is_empty() {
+            continue;
+        }
+        let mut rest = c.options.clone();
+        rest.remove("context");
+        groups
+            .entry(serde_json::to_string(&rest).unwrap_or_default())
+            .or_default()
+            .push(ColdRuns {
+                n: c.n,
+                low: speeds.iter().cloned().fold(f64::MAX, f64::min) * (1.0 - DRAFT_SPREAD),
+                high: speeds.iter().cloned().fold(f64::MIN, f64::max) * (1.0 + DRAFT_SPREAD),
+                prompt: median_run("cold", &c.runs).and_then(|r| r.prompt_tps),
+                steadiness: steadiness(&c.runs),
+                speeds,
+            });
+    }
+    let mut shared = BTreeMap::new();
+    for mut group in groups.into_values() {
+        group.sort_by(|a, b| a.low.total_cmp(&b.low));
+        // Runs of candidates whose ranges overlap, one after another.
+        let mut from = 0;
+        while from < group.len() {
+            let mut high = group[from].high;
+            let mut to = from + 1;
+            while to < group.len() && group[to].low <= high {
+                high = high.max(group[to].high);
+                to += 1;
+            }
+            let same = &group[from..to];
+            let speed = median(same.iter().flat_map(|g| g.speeds.clone()).collect());
+            let steady = same.iter().map(|g| g.steadiness).sum::<f64>() / same.len() as f64;
+            if let Some(decode) = speed.filter(|_| same.len() > 1) {
+                let together = std::rc::Rc::new(Shared {
+                    decode,
+                    prompt: median(same.iter().filter_map(|g| g.prompt).collect()),
+                    steadiness: steady,
+                });
+                shared.extend(same.iter().map(|g| (g.n, together.clone())));
+            }
+            from = to;
+        }
+    }
+    shared
+}
+
+/// The cold runs of one drafted candidate.
+struct ColdRuns {
+    n: usize,
+    low: f64,
+    high: f64,
+    prompt: Option<f64>,
+    steadiness: f64,
+    speeds: Vec<f64>,
+}
+
+/// What the ranking says of contexts Ares ran without the drafter.
+fn drafter_note(rows: &[Rank], candidates: &[Candidate], objective: Objective) -> Option<String> {
+    // A wider step takes the drafter's room too; only the context counts.
+    let context_only = |r: &&Rank| {
+        candidates
+            .iter()
+            .any(|c| c.n == r.n && c.options.keys().all(|k| k == "context"))
+    };
+    let speed = |r: &Rank| {
+        r.decode_tps
+            .map(|d| format!(" (writing {d:.1} tok/s)"))
+            .unwrap_or_default()
+    };
+    let first = rows
+        .iter()
+        .filter(context_only)
+        .filter(|r| r.drafter_dropped)
+        .min_by_key(|r| r.context)?;
+    let from = first.context?;
+    let mut note = format!(
+        " Ares left the drafter out at {from} tokens{}, without an error.",
+        speed(first)
+    );
+    let kept = rows
+        .iter()
+        .filter(|r| !r.drafter_dropped && r.context.is_some_and(|c| c < from))
+        .max_by_key(|r| r.context);
+    if let Some(kept) = kept
+        && (objective == Objective::Context || rows[0].drafter_dropped)
+        && kept.decode_tps > first.decode_tps
+    {
+        note.push_str(&format!(
+            " The longest that kept it: #{}, {} tokens{}.",
+            kept.n,
+            kept.context.unwrap_or_default(),
+            speed(kept)
+        ));
+    }
+    Some(note)
 }
 
 /// Ranks the candidates that loaded, best first, and says why the first won.
@@ -598,6 +933,7 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
                 decode_tps: cold.as_ref().and_then(|r| r.decode_tps),
                 prompt_tps: cold.as_ref().and_then(|r| r.prompt_tps),
                 steadiness: steadiness(&c.runs),
+                drafter_dropped: c.drafter_dropped,
             }
         })
         .collect();
@@ -617,16 +953,32 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
         return (rows, "Nothing loaded, so nothing is ranked.".into());
     }
     let top = |get: &dyn Fn(&Rank) -> f64| rows.iter().map(get).fold(0.0_f64, f64::max).max(1e-9);
-    let max_decode = top(&|r| r.decode_tps.unwrap_or(0.0));
-    let max_prompt = top(&|r| r.prompt_tps.unwrap_or(0.0));
+    let shared = shared_speeds(candidates);
+    let decode_of = |r: &Rank| {
+        shared
+            .get(&r.n)
+            .map(|s| s.decode)
+            .or(r.decode_tps)
+            .unwrap_or(0.0)
+    };
+    let steady_of = |r: &Rank| shared.get(&r.n).map_or(r.steadiness, |s| s.steadiness);
+    let prompt_of = |r: &Rank| {
+        shared
+            .get(&r.n)
+            .and_then(|s| s.prompt)
+            .or(r.prompt_tps)
+            .unwrap_or(0.0)
+    };
+    let max_decode = top(&decode_of);
+    let max_prompt = top(&prompt_of);
     let max_context = top(&|r| r.context.unwrap_or(0) as f64);
     for row in &mut rows {
-        let decode = row.decode_tps.unwrap_or(0.0) / max_decode;
-        let prompt = row.prompt_tps.unwrap_or(0.0) / max_prompt;
+        let decode = decode_of(row) / max_decode;
+        let prompt = prompt_of(row) / max_prompt;
         let context = row.context.unwrap_or(0) as f64 / max_context;
         row.score = match objective {
             Objective::Balanced => {
-                0.55 * decode + 0.20 * prompt + 0.15 * context + 0.10 * row.steadiness
+                0.55 * decode + 0.20 * prompt + 0.15 * context + 0.10 * steady_of(row)
             }
             Objective::Context => context + 0.01 * decode,
             Objective::Speed => decode + 0.01 * prompt,
@@ -675,7 +1027,14 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
             speed(second),
             context(second)
         ));
+        if objective == Objective::Balanced
+            && shared.contains_key(&best.n)
+            && shared.get(&best.n) == shared.get(&second.n)
+        {
+            why.push_str(" Their writing speeds differ by the text the drafter guessed, not by the context, so they count as equal.");
+        }
     }
+    why.push_str(&drafter_note(&rows, candidates, objective).unwrap_or_default());
     (rows, why)
 }
 
@@ -690,6 +1049,14 @@ pub struct Profile {
     pub loaded: Option<u64>,
     /// Ares' own figure of how much fits, from a load that did not.
     pub held: Option<u64>,
+    /// With the drafter `drafter` names (`drafter_key`): the longest context
+    /// that ran with it, and the shortest Ares loaded without it.
+    #[serde(default)]
+    pub drafter: Option<String>,
+    #[serde(default)]
+    pub drafting: Option<u64>,
+    #[serde(default)]
+    pub dropped: Option<u64>,
     pub decode_tps: Option<f64>,
     pub at: u64,
     pub job: String,
@@ -702,6 +1069,20 @@ impl Profile {
             (Some(h), Some(l)) => Some(h.max(l)),
             (h, l) => h.or(l),
         }
+    }
+
+    /// Takes in what a job measured of one drafter. A job that saw Ares
+    /// leave it out replaces longer contexts measured before: the card has
+    /// less to give now.
+    pub fn note_drafter(&mut self, drafter: String, kept: Option<u64>, dropped: Option<u64>) {
+        if self.drafter.as_ref() != Some(&drafter) {
+            (self.drafting, self.dropped) = (None, None);
+            self.drafter = Some(drafter);
+        }
+        self.drafting = kept.max(self.drafting.filter(|k| dropped.is_none_or(|d| *k < d)));
+        self.dropped = dropped.or(self
+            .dropped
+            .filter(|d| self.drafting.is_none_or(|k| *d > k)));
     }
 }
 
@@ -1298,5 +1679,246 @@ mod rank_context_tests {
         for key in ["context", "drafters", "draft-vocab", "ram"] {
             assert!(crate::recommend::RUNTIME_KEYS.contains(&key), "{key}");
         }
+    }
+}
+
+#[cfg(test)]
+mod drafter_tests {
+    use super::tests::{base, far, result};
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    /// The 27B UD-IQ3_XXS on the RTX 4080 as measured on 2026-12-24: Ares'
+    /// plan with and without the MTP block, the VRAM of a wider step, and
+    /// what it does where the drafter or the context has no room.
+    fn load(n: usize, base: &Config, options: BTreeMap<String, Value>) -> Candidate {
+        let context = context_of(base, &options).unwrap();
+        let rows = options
+            .get("ubatch-size")
+            .and_then(Value::as_u64)
+            .unwrap_or(512);
+        let room = 13_892.0;
+        let step = (rows as f64 - 512.0) * 191.0 / 512.0;
+        let plain = 13_404.0 + (context as f64 - 93_184.0) * 0.0332 + step;
+        let drafted = 13_435.0 + (context as f64 - 77_824.0) * 0.0343 + step;
+        let asked = candidate_drafts(base, &options);
+        if plain > room {
+            let held = context - ((plain - room) / 0.0332) as u64;
+            let error = format!(
+                "--context {context}: the devices hold about {held} tokens of context for 1 sequence with this plan"
+            );
+            return result(n, options, false, Some(&error));
+        }
+        let kept = asked && drafted <= room;
+        let mut c = result(n, options, true, None);
+        c.measured = Some(crate::memory::MeasuredLoad {
+            context: Some(context),
+            mtp: Some(kept),
+            planned: Some(((if kept { drafted } else { plain }) * MIB as f64) as u64),
+            kv_per_1000: Some((33.2 * MIB as f64) as u64),
+            ..Default::default()
+        });
+        c.drafts_accepted = kept.then_some(0.6);
+        c.decode_tps = Some(if kept { 120.0 } else { 44.5 });
+        c.runs = vec![BenchRun {
+            kind: "cold".into(),
+            decode_tps: c.decode_tps,
+            prompt_tps: Some(1650.0),
+            ..BenchRun::default()
+        }];
+        c.drafter_dropped = left_drafter_out(asked, &c);
+        c
+    }
+
+    fn candidate_drafts(base: &Config, overrides: &BTreeMap<String, Value>) -> bool {
+        let mut options = base.options.clone();
+        options.extend(overrides.clone());
+        asks_for_drafter(&options, true, false)
+    }
+
+    fn run(objective: Objective, base: &Config, estimate: u64, loads: usize) -> Vec<Candidate> {
+        let start = Start {
+            estimate_context: Some(estimate),
+            trained: 262_144,
+            has_mtp: true,
+            ..Start::default()
+        };
+        let mut search = Search::new(objective, base.clone(), start, loads, far());
+        let mut done = Vec::new();
+        while let Some((options, _)) = search.next(&done) {
+            done.push(load(done.len() + 1, base, options));
+        }
+        done
+    }
+
+    fn contexts(base: &Config, done: &[Candidate]) -> Vec<u64> {
+        done.iter()
+            .filter(|c| c.options.keys().all(|k| k == "context"))
+            .map(|c| context_of(base, &c.options).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_balanced_search_finds_the_longest_context_that_keeps_the_drafter() {
+        let base = base(77_824, true);
+        let done = run(Objective::Balanced, &base, 93_184, 8);
+        assert_eq!(
+            contexts(&base, &done),
+            [77_824, 93_184, 84_992, 89_088, 91_136]
+        );
+        assert!(done[1].drafter_dropped && !done[4].drafter_dropped);
+        // The probe without the drafter showed that speed already.
+        assert!(done.iter().all(|c| !c.options.contains_key("drafters")));
+        // The wider step takes the drafter's room at 91,136: once more where
+        // it has room again, and no step wider still.
+        assert_eq!(done.len(), 7, "{done:#?}");
+        assert!(done[5].drafter_dropped);
+        assert_eq!(done[6].options["ubatch-size"], 1_024);
+        assert!(!done[6].drafter_dropped, "{:?}", done[6].options);
+        assert!(context_of(&base, &done[6].options).unwrap() > 80_000);
+
+        let (rows, why) = rank(&base, &done, Objective::Balanced);
+        assert_eq!(rows[0].context, Some(91_136), "{why}");
+        assert!(
+            why.contains("Ares left the drafter out at 93184 tokens (writing 44.5 tok/s)"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_configuration_that_lost_its_drafter_is_searched_shorter() {
+        let base = base(102_400, true);
+        let done = run(Objective::Balanced, &base, 102_400, 12);
+        assert!(done[0].drafter_dropped);
+        let kept = done.iter().filter(|c| !c.drafter_dropped);
+        let longest = kept
+            .filter_map(|c| context_of(&base, &c.options))
+            .max()
+            .unwrap();
+        assert!((88_000..=91_157).contains(&longest), "{longest}");
+        let (rows, why) = rank(&base, &done, Objective::Balanced);
+        assert_eq!(rows[0].context, Some(longest), "{why}");
+    }
+
+    #[test]
+    fn the_longest_context_is_still_found_and_the_drafters_named() {
+        let base = base(77_824, true);
+        let done = run(Objective::Context, &base, 93_184, 12);
+        let (rows, why) = rank(&base, &done, Objective::Context);
+        assert!(rows[0].context.unwrap() >= 105_000, "{why}");
+        assert!(rows[0].drafter_dropped);
+        assert!(why.contains("The longest that kept it: #"), "{why}");
+        assert!(why.contains("91136 tokens (writing 120.0 tok/s)"), "{why}");
+    }
+
+    #[test]
+    fn a_drafter_that_gives_little_does_not_hold_the_context_back() {
+        let start = Start {
+            estimate_context: Some(93_184),
+            trained: 262_144,
+            has_mtp: true,
+            ..Start::default()
+        };
+        let base = base(77_824, true);
+        let mut search = Search::new(Objective::Balanced, base.clone(), start, 12, far());
+        let mut done = Vec::new();
+        while let Some((options, _)) = search.next(&done) {
+            let mut c = load(done.len() + 1, &base, options);
+            c.decode_tps = c
+                .decode_tps
+                .map(|_| if c.drafter_dropped { 44.5 } else { 46.0 });
+            done.push(c);
+        }
+        assert!(
+            contexts(&base, &done).into_iter().max().unwrap() > 100_000,
+            "{:?}",
+            contexts(&base, &done)
+        );
+    }
+
+    #[test]
+    fn a_drafter_is_missed_only_when_asked_for() {
+        let mut c = result(1, BTreeMap::new(), true, None);
+        // No line about it in the log: nothing is said.
+        assert!(!left_drafter_out(true, &c));
+        c.measured = Some(crate::memory::MeasuredLoad {
+            mtp: Some(false),
+            ..Default::default()
+        });
+        assert!(left_drafter_out(true, &c));
+        assert!(!left_drafter_out(false, &c));
+        c.measured.as_mut().unwrap().dflash = true;
+        assert!(!left_drafter_out(true, &c));
+
+        let options = |v: Value| BTreeMap::from([("drafters".to_string(), v)]);
+        assert!(asks_for_drafter(&BTreeMap::new(), true, false));
+        assert!(!asks_for_drafter(&BTreeMap::new(), true, true));
+        assert!(!asks_for_drafter(&options(json!(["none"])), true, false));
+        assert!(asks_for_drafter(&options(json!(["mtp"])), true, true));
+    }
+
+    #[test]
+    fn luck_with_the_text_does_not_pick_the_context() {
+        // Seen on the 27B: cold runs of the same settings from 95 to 170.
+        let drafted = |n: usize, context: u64, speeds: [f64; 3]| {
+            let mut c = result(
+                n,
+                [("context".to_string(), json!(context))].into(),
+                true,
+                None,
+            );
+            c.drafts_accepted = Some(0.6);
+            c.runs = speeds
+                .iter()
+                .map(|s| BenchRun {
+                    kind: "cold".into(),
+                    decode_tps: Some(*s),
+                    prompt_tps: Some(1660.0),
+                    ..BenchRun::default()
+                })
+                .collect();
+            c
+        };
+        let short = drafted(1, 77_824, [140.0, 150.0, 145.0]);
+        let long = drafted(2, 90_112, [95.0, 110.0, 142.0]);
+        let list = [short.clone(), long];
+        let (rows, why) = rank(&base(77_824, true), &list, Objective::Balanced);
+        assert_eq!(rows[0].n, 2, "{why}");
+        assert_eq!(rows[0].decode_tps, Some(110.0), "its own speed is shown");
+        assert!(why.contains("count as equal"), "{why}");
+        // Timed once each, as the wizard does (seen on 2026-12-24).
+        let mut once = [
+            drafted(1, 81_920, [109.6; 3]),
+            drafted(2, 83_968, [105.0; 3]),
+        ];
+        for (c, prompt) in once.iter_mut().zip([1681.0, 1645.7]) {
+            c.runs.truncate(1);
+            c.runs[0].prompt_tps = Some(prompt);
+        }
+        let (rows, why) = rank(&base(77_824, true), &once, Objective::Balanced);
+        assert_eq!(rows[0].n, 2, "{why}");
+        // Runs that do not overlap are a real difference.
+        let slow = drafted(2, 90_112, [60.0, 62.0, 61.0]);
+        let (rows, why) = rank(&base(77_824, true), &[short, slow], Objective::Balanced);
+        assert_eq!(rows[0].n, 1, "{why}");
+        assert!(!why.contains("count as equal"), "{why}");
+    }
+
+    #[test]
+    fn a_profile_keeps_where_the_drafter_had_room() {
+        let mut p = Profile::default();
+        p.note_drafter("mtp".into(), Some(77_824), Some(93_184));
+        p.note_drafter("mtp".into(), Some(90_112), None);
+        assert_eq!((p.drafting, p.dropped), (Some(90_112), Some(93_184)));
+        // The card has less to give now.
+        p.note_drafter("mtp".into(), Some(81_920), Some(88_064));
+        assert_eq!((p.drafting, p.dropped), (Some(81_920), Some(88_064)));
+        // It ran longer after all.
+        p.note_drafter("mtp".into(), Some(92_160), None);
+        assert_eq!((p.drafting, p.dropped), (Some(92_160), None));
+        // Another drafter takes other VRAM.
+        p.note_drafter("mtp+draft-vocab".into(), None, Some(95_232));
+        assert_eq!((p.drafting, p.dropped), (None, Some(95_232)));
     }
 }

@@ -2112,6 +2112,86 @@ async fn undoing_an_apply_goes_back_to_the_build_that_ran_it() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// Ares loads a context that leaves its drafter no room without the drafter
+/// and without an error: a search notices, finds the longest context that
+/// keeps it, and the measured profile remembers both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_finds_the_longest_context_that_keeps_the_drafter() {
+    let (store, home) = applied_store();
+    store
+        .update(|data| {
+            let options = &mut data.configs[0].options;
+            options.insert("context".into(), serde_json::json!(65536));
+            options.insert("drafters".into(), serde_json::json!(["mtp"]));
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    let started: serde_json::Value = client
+        .post(format!("{base}/_easy/api/v1/tuning/jobs"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(
+            &serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
+                                 "search": true, "objective": "balanced", "runs": "cold",
+                                 "repeats": 1, "fill": 0.02, "max_loads": 6 }),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job = tuning_job(&client, &base, started["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "done", "{job}");
+    // The fake keeps the drafter up to 50,000 tokens.
+    let tried: Vec<(u64, bool)> = job["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(5)
+        .map(|c| {
+            (
+                c["options"]["context"].as_u64().unwrap_or(65536),
+                c["drafter_dropped"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tried,
+        [
+            (65536, true),
+            (57344, true),
+            (49152, false),
+            (53248, true),
+            (51200, true)
+        ],
+        "{job}"
+    );
+    assert_eq!(job["winner"], 3, "{job}");
+    let verdict = job["verdict"].as_str().unwrap();
+    assert!(
+        verdict.contains("Ares left the drafter out at 51200 tokens"),
+        "{verdict}"
+    );
+    let profiles: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/profiles"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let profile = &profiles["profiles"][0];
+    assert_eq!(profile["drafter"], "mtp", "{profile}");
+    assert_eq!(profile["drafting"], 49152, "{profile}");
+    assert_eq!(profile["dropped"], 51200, "{profile}");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_search_ranks_and_a_result_becomes_a_new_configuration() {
     let (store, home) = applied_store();

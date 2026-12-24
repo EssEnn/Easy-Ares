@@ -457,7 +457,8 @@ GPU and process peaks every 2 s, and stops it. Runs are saved to
 
 With `search`, a job asks `Search::next` for each candidate after the last
 result: the base, then the context boundary (the estimate first, then
-Ares' own "hold about N tokens" figure), then the drafter on and off, or
+Ares' own "hold about N tokens" figure), the longest context that keeps the
+drafter when Ares left it out of a longer one, then the drafter on and off, or
 Flash-Next's RAM budget. At the end `rank` orders what loaded for the
 objective and names the winner; the longest context that loaded and Ares'
 figure go into the measured profiles (`state/tuning-profiles.json`), which

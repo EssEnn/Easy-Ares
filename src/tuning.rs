@@ -150,6 +150,10 @@ pub struct Candidate {
     pub decode_tps: Option<f64>,
     pub prompt_tps: Option<f64>,
     pub drafts_accepted: Option<f64>,
+    /// Ares ran it without the drafter it asked for, which had no room
+    /// beside the context. Ares reports no error then.
+    #[serde(default)]
+    pub drafter_dropped: bool,
     /// The timed replies: cold, then warm when asked for.
     #[serde(default)]
     pub runs: Vec<BenchRun>,
@@ -584,6 +588,11 @@ async fn run(
         _ => None,
     };
     let planned = candidates.len();
+    let (has_mtp, moe) = match &planner {
+        Some(planner) => planner.drafts_with(),
+        None if failure.is_none() => drafts_with(state, &base).await,
+        None => (false, false),
+    };
     if failure.is_none() {
         let mut index = 0;
         loop {
@@ -615,6 +624,10 @@ async fn run(
             let config = candidate_config(&base, &overrides);
             let result = probe(state, &mut job, index, &config, &mut cancel, load_timeout).await;
             let candidate = &mut job.candidates[index];
+            candidate.drafter_dropped = crate::search::left_drafter_out(
+                crate::search::asks_for_drafter(&config.options, has_mtp, moe),
+                candidate,
+            );
             match result {
                 Ok(()) => candidate.status = "done".into(),
                 Err(error) if *cancel.borrow() => {
@@ -1714,6 +1727,19 @@ async fn search_start(state: &AppState, base: &Config) -> crate::search::Start {
     }
 }
 
+/// Whether the base's model has an MTP block, and is a mixture.
+async fn drafts_with(state: &AppState, base: &Config) -> (bool, bool) {
+    let data = state.store.snapshot();
+    let dir =
+        (!data.ares.working_dir.trim().is_empty()).then(|| PathBuf::from(&data.ares.working_dir));
+    let model = crate::util::expand_path(&base.model, dir.as_deref());
+    tokio::task::spawn_blocking(move || crate::memory::model_facts(&model).ok())
+        .await
+        .ok()
+        .flatten()
+        .map_or((false, false), |f| (f.mtp_bytes > 0, f.is_moe()))
+}
+
 /// The measured-profile key for a configuration on this machine: model,
 /// K/V format, parallel requests and VRAM limit.
 pub fn profile_key_for(state: &AppState, hardware: &str, config: &Config) -> String {
@@ -1766,6 +1792,25 @@ fn save_profile(state: &AppState, job: &Job, base: &Config) {
     let mut profile = state.profiles.get(&key).unwrap_or_default();
     if let Some(loaded) = loaded {
         profile.loaded = Some(profile.loaded.map_or(loaded, |l| l.max(loaded)));
+    }
+    // Where the drafter still had room, which Ares' own figure does not say:
+    // that is for the model without it.
+    let of_drafter = |dropped: bool| {
+        job.candidates
+            .iter()
+            .filter(move |c| c.status == "done" && c.drafter_dropped == dropped)
+            .filter(move |c| {
+                let model_drafts = |m: &MeasuredLoad| m.mtp == Some(true) || m.dflash;
+                dropped
+                    || c.drafts_accepted.is_some()
+                    || c.measured.as_ref().is_some_and(model_drafts)
+            })
+            .filter(context_only)
+            .filter_map(|c| crate::search::context_of(base, &c.options))
+    };
+    let (kept, dropped) = (of_drafter(false).max(), of_drafter(true).min());
+    if kept.is_some() || dropped.is_some() {
+        profile.note_drafter(crate::search::drafter_key(&base.options), kept, dropped);
     }
     if held.is_some() {
         // Ares' newest figure replaces an older one.

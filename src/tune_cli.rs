@@ -206,6 +206,9 @@ pub fn candidate_line(c: &Value) -> String {
     {
         parts.push(format!("{context} tokens"));
     }
+    if c.get("drafter_dropped").and_then(Value::as_bool) == Some(true) {
+        parts.push("Ares left the drafter out".into());
+    }
     if let Some(load) = number("load_seconds") {
         parts.push(format!("loaded in {load:.0} s"));
     }
@@ -226,6 +229,14 @@ mod tests {
         assert_eq!(
             candidate_line(&done),
             "#3 ubatch-size 1024: writing 104.1 tok/s, reading 1500 tok/s, 90112 tokens, loaded in 21 s"
+        );
+        let dropped = json!({
+            "n": 2, "status": "done", "options": { "context": 93184 },
+            "decode_tps": 44.6, "drafter_dropped": true
+        });
+        assert_eq!(
+            candidate_line(&dropped),
+            "#2 context 93184: writing 44.6 tok/s, 93184 tokens, Ares left the drafter out"
         );
         let failed = json!({
             "n": 2, "status": "failed",

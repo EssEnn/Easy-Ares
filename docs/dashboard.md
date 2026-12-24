@@ -489,7 +489,11 @@ two modes:
   It starts with your settings as saved, then looks for the longest context
   that loads (from the estimate, narrowed with the room Ares reports when a
   context does not fit), then tries the drafter on and off; for Flash-Next
-  it tries the RAM budget that holds every expert. Last it tries a larger
+  it tries the RAM budget that holds every expert. Ares loads a context that
+  leaves the drafter no room without the drafter and without an error, and
+  then writes much slower: the table marks such a result **Ares left the
+  drafter out**, and the search looks for the longest context that keeps it.
+  Last it tries a larger
   micro-batch, which reads prompts faster (on the 27B for some context). Pick a **Goal**:
   **Balanced** (writing speed counts most, then reading speed, context and
   steadiness), **Longest context** or **Fastest** (keeps your context).
@@ -669,7 +673,8 @@ build does not change what runs until you switch.
 Under **Settings → Tuning**, **What test loads measured** lists what test
 loads and **Find the best settings** found per model: the K/V format,
 parallel requests and VRAM limit they ran with, the longest context that
-fits and the writing speed, with when and which job. Recommendations for
+fits (and the longest that kept the drafter) and the writing speed, with
+when and which job. Recommendations for
 this machine and Ares build use these instead of the estimate; one marked
 **other machine or build** is not used here. **Forget** drops one that no
 longer holds, for example after the desktop started taking more VRAM.
