@@ -116,12 +116,19 @@ async function api(path, options = {}) {
     opts.headers['X-Easy-Ares-Request'] = '1';
   }
   if (state.token) opts.headers.Authorization = `Bearer ${state.token}`;
-  const response = await fetch(path, opts);
+  // `unanswered`: nothing was refused; the same call may work a moment later.
+  const unanswered = (message) => Object.assign(new Error(message), { unanswered: true });
+  let response;
+  try {
+    response = await fetch(path, opts);
+  } catch {
+    throw unanswered('Easy-Ares does not answer.');
+  }
   if (response.status === 401) {
     showTokenModal();
-    throw new Error('Admin token required');
+    throw unanswered('Admin token required');
   }
-  const text = await response.text();
+  const text = await response.text().catch(() => { throw unanswered('Easy-Ares does not answer.'); });
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { error: text }; }
   if (!response.ok) {
@@ -6294,6 +6301,9 @@ async function wizardAdvance() {
   } catch (error) {
     // Easy-Ares was restarted and no longer knows the apply: again.
     if (error.status === 404 && run.phase === 'applying') delete run.operation;
+    // No answer at all (the page is reloading, Easy-Ares restarts, the network
+    // is away): what runs carries on, so ask again.
+    else if (error.unanswered) wizLive.message = 'Easy-Ares does not answer; trying again…';
     else if (wiz.run === run) wizardFail(error.message);
   } finally {
     saveWizard();
@@ -6335,8 +6345,15 @@ async function wizardSave(run) {
     if (wiz.created.includes(run.id) && (state.configs || []).some((c) => c.id === run.id)) {
       await api(`/_easy/api/v1/configs/${id}`, { method: 'PUT', body });
     } else {
-      await api('/_easy/api/v1/configs', { method: 'POST', body });
+      // Noted before it is asked for: the answer may be lost with the page.
       wiz.created.push(run.id);
+      saveWizard();
+      try {
+        await api('/_easy/api/v1/configs', { method: 'POST', body });
+      } catch (error) {
+        if (!error.unanswered) wiz.created = wiz.created.filter((x) => x !== run.id);
+        throw error;
+      }
     }
   }
   run.phase = 'applying';
@@ -6346,6 +6363,14 @@ async function wizardSave(run) {
 // if Ares has no room for this one.
 async function wizardLoad(run) {
   if (!run.operation) {
+    // Asked for before a reload: that apply, if it still runs.
+    if (run.asking) {
+      const { operations } = await api('/_easy/api/v1/operations');
+      const mine = (operations || []).find((o) => o.config_id === run.id && o.status === 'running');
+      if (mine) { run.operation = mine.id; return; }
+    }
+    run.asking = true;
+    saveWizard();
     const { operation_id: operation } = await api('/_easy/api/v1/apply', { method: 'POST', body: { config_id: run.id, fit: true } });
     run.operation = operation;
     return;
@@ -6358,7 +6383,7 @@ async function wizardLoad(run) {
     await loadConfigs().catch(() => {});
     refreshAll();
   } else if (op.status === 'failed') {
-    wizardFail('The model did not load.', op.error || '');
+    wizardFail('Ares does not run this model yet.', op.error || '');
   }
 }
 

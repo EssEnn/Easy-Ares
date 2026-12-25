@@ -633,7 +633,7 @@ async fn failed_first_apply_leaves_no_preset_behind() {
         .await
         .expect_err("apply with a missing model must fail");
     assert!(
-        format!("{error:#}").contains("no previous preset to restore"),
+        format!("{error:#}").contains("no earlier preset to go back to"),
         "unexpected error: {error:#}"
     );
     assert!(

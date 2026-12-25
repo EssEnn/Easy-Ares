@@ -268,7 +268,9 @@ impl Supervisor {
                         // First apply: there is nothing to roll back to. Remove
                         // the rejected preset so a later start cannot pick it up.
                         let _ = std::fs::remove_file(&paths.preset);
-                        Err(error.context("no previous preset to restore; Ares is stopped"))
+                        Err(anyhow::anyhow!(
+                            "{error:#}; there is no earlier preset to go back to, so Ares is stopped"
+                        ))
                     }
                 }
             }
