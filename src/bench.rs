@@ -764,7 +764,14 @@ where
     }
     let started = Instant::now();
     loop {
-        let Some(processes) = read().await else {
+        // nvidia-smi never answers when the driver hangs.
+        let left = limit.saturating_sub(started.elapsed()).max(poll * 5);
+        let Ok(answer) = tokio::time::timeout(left, read()).await else {
+            return Err(format!(
+                "nvidia-smi does not answer, so whether {what} still holds GPU memory is not known"
+            ));
+        };
+        let Some(processes) = answer else {
             return Ok(());
         };
         let ours: Vec<u64> = processes
@@ -868,6 +875,10 @@ mod tests {
             wait_until_off_gpu(&[42], "Ares", Duration::ZERO, poll, none).await,
             Ok(())
         );
+        // A driver that hangs: nvidia-smi never answers.
+        let hung = std::future::pending::<Option<Vec<(u32, u64)>>>;
+        let wait = wait_until_off_gpu(&[42], "Ares", Duration::ZERO, poll, hung).await;
+        assert!(wait.unwrap_err().contains("does not answer"));
     }
 
     #[test]
