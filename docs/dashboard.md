@@ -51,6 +51,8 @@ is one button for the whole first run:
    Easy-Ares looks where LM Studio, Hugging Face, llama.cpp and the browser
    keep them. **Model folders** (open when nothing was found) adds,
    removes or browses folders; **Look again** scans them.
+   ![The setup page](assets/setup.jpg)
+
 2. **Set up and start** does everything else:
    - installs Ares, if it is not there, as Settings → Ares does;
    - saves the configuration, a favorite, with the [recommended
@@ -628,8 +630,6 @@ while you read, **Refresh** reloads the last 1000 lines and **Clear** empties
 the view.
 
 ## Themes and smaller screens
-
-![Configurations in the light theme](assets/configurations-light.jpg)
 
 The dashboard follows your system's light or dark setting until you choose
 one with **◐** or **Settings → Appearance → Theme**; that choice is kept in

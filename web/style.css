@@ -699,7 +699,8 @@ body:not(.mode-advanced) #config-fields:not(.filtering) #options-root > .option-
 .wizard-foot { position: sticky; bottom: 0; display: grid; gap: 10px; margin: 0 -28px -28px; padding: 14px 28px 20px; background: var(--surface); border-top: 1px solid var(--border); border-radius: 0 0 16px 16px; z-index: 2; }
 .wizard-foot .wizard-actions { margin: 0; padding: 0; border: 0; }
 .wizard-model .mono { overflow-wrap: anywhere; }
-.wizard-elsewhere { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 0; }
+.wizard-body .wizard-elsewhere { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0 0; }
+.wizard-other { margin-top: 12px; }
 .wizard-folder-box > summary { cursor: pointer; color: var(--muted); }
 .wizard-folder-box[open] { display: grid; gap: 10px; }
 .wizard-presets .tier { min-height: 128px; }

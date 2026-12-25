@@ -100,6 +100,8 @@ context, and has picked one. Press **Set up and start**. Easy-Ares then
 - starts Ares and loads the model, with a shorter context if there turns out
   to be less room than expected.
 
+![The setup page: the models found, which fit, and the one button](docs/assets/setup.jpg)
+
 When the model is loaded, it shows the address and the model name for your
 chat app. That is all.
 

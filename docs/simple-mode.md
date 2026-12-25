@@ -237,13 +237,14 @@ when it is missing: no toolchain is needed.
 | 4 | Auto configuration cards; the Basic editor with Save & apply | Done |
 | 5 | Overview and Settings per mode | Done |
 | 6 | Ares from releases; source builds removed | Done; the file picker still to be checked against the first real release |
-| 7 | Documentation and screenshots | Text done; the screenshots in `docs/assets/` still show the old dashboard |
+| 7 | Documentation and screenshots | Text done; the setup page, Overview and editor retaken 2026-12-25 |
 
 Still open:
 
 - **Check against the first Ares release**: the asset names and the archive
   layout (section 7.3).
-- **Retake the screenshots** in `docs/assets/` for each mode.
+- **Retake the remaining screenshots** in `docs/assets/` (Settings, builds and
+  the editor's details).
 
 ## 9. Testing
 

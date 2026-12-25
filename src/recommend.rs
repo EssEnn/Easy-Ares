@@ -416,12 +416,13 @@ pub fn recommend_facts(
     // Qwen4-35B-A3B (a mixture with its MTP block in the model file): on
     // Ares e67c0cd about 3 loads in 8 with the drafter failed while the step
     // price was measured, and on one card it gave little. Off until that is
-    // fixed (the owner, 2026-12-06).
+    // fixed (the owner, 2026-12-06). On Ares b85c4346 all of 8 loads worked,
+    // with 16 % faster writing (docs/research/defaults-against-tuning.md).
     let drafting = if moe && inputs.companions.mtp_block.is_some() {
         plan.set(
             "drafters",
             json!(["none"]),
-            "Off: the MTP drafter of Qwen4 mixtures has a known issue in Ares (some loads fail), and on one card it made writing little faster and reading slower.".into(),
+            "Off: the MTP drafter of Qwen4 mixtures has a known issue in Ares (some loads failed). Where it loads, replies come about 15 % faster.".into(),
         );
         false
     } else if inputs.companions.mtp_block.is_some() {
