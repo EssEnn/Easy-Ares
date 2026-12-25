@@ -124,6 +124,77 @@ impl Limit {
             Limit::Room(n) | Limit::Dropped(n) => n,
         }
     }
+
+    fn said(self) -> String {
+        match self {
+            Limit::Dropped(n) => format!("Ares left the drafter out at {} tokens", tokens(n)),
+            Limit::Room(n) => format!("Ares has room for at most {} tokens", tokens(n)),
+        }
+    }
+}
+
+impl MeasuredRoom {
+    /// The longest context that may run. A limit close above what fitted adds
+    /// nothing: then the context that is known to run counts.
+    fn longest(&self) -> Option<u64> {
+        let limit = self.limit?.tokens();
+        Some(match self.fits {
+            Some(n) if limit <= n + crate::search::NARROWED => n,
+            _ => limit,
+        })
+    }
+}
+
+/// `n` tokens less the usual 512 MiB to spare, in whole 1,024.
+fn with_spare(n: u64, per_1000: u64, facts: &ModelFacts) -> u64 {
+    let spare = (512 * MIB).checked_div(per_1000.max(1) / 1000).unwrap_or(0);
+    (n.saturating_sub(spare).min(facts.trained_context) / 1024) * 1024
+}
+
+/// The measured limit that leaves less than a useful context beside the
+/// drafter `options` ask for, when there is one.
+fn drafter_without_room(
+    profile: &crate::search::Profile,
+    options: &BTreeMap<String, Value>,
+    estimate: &memory::Estimate,
+    facts: &ModelFacts,
+) -> Option<Limit> {
+    let room = measured_room(profile, true, options);
+    let per_1000 = estimate.context.as_ref().map_or(0, |c| c.per_1000_tokens);
+    let most = with_spare(room.longest()?, per_1000, facts);
+    room.limit.filter(|_| most < MIN_USEFUL_CONTEXT)
+}
+
+/// The context for a model whose drafter is left out for want of room, and
+/// what was measured of it; None where the estimate (`estimated`, with its
+/// VRAM to spare) counts. Ares' own figure of the room is a limit. Without
+/// one, the longest context that loaded is no limit, but the estimate was
+/// wrong about the drafter already, so nothing longer is promised.
+fn room_without_drafter(
+    profile: &crate::search::Profile,
+    estimated: u64,
+    per_1000: u64,
+    facts: &ModelFacts,
+) -> (u64, Option<String>) {
+    if let (Some(_), Some(room)) = (profile.held, profile.room()) {
+        let at = with_spare(room, per_1000, facts);
+        let said = format!(
+            "Ares has room for {} tokens without the drafter; {} leaves 512 MiB to spare",
+            tokens(room),
+            tokens(at)
+        );
+        return (at, Some(said));
+    }
+    match profile.loaded.map(|n| n / 1024 * 1024) {
+        Some(n) if (MIN_USEFUL_CONTEXT..estimated).contains(&n) => (
+            n,
+            Some(format!(
+                "Ares loaded {} tokens without the drafter, the longest tried",
+                tokens(n)
+            )),
+        ),
+        _ => (estimated, None),
+    }
 }
 
 /// With a drafter only loads that ran with the same one say what fits: Ares
@@ -748,6 +819,35 @@ pub fn recommend_facts(
                 e = estimate_with(&trial);
             }
         }
+        // Test loads showed that the drafter leaves less than a useful
+        // context, whatever the estimate says: without it then.
+        let drafts = crate::search::asks_for_drafter(&trial, facts.mtp_bytes > 0, false);
+        let no_room = inputs
+            .profile
+            .filter(|_| drafts)
+            .and_then(|profile| drafter_without_room(profile, &trial, &e, facts));
+        if let Some(limit) = no_room {
+            for key in ["drafters", "draft-vocab"] {
+                trial.remove(key);
+                plan.options.remove(key);
+                plan.reasons.remove(key);
+            }
+            let why = format!(
+                "{}, which with 512 MiB to spare is less than {} tokens beside it, so it is left out (test load job {}).",
+                limit.said(),
+                tokens(MIN_USEFUL_CONTEXT),
+                inputs.profile.map_or("", |p| p.job.as_str())
+            );
+            if facts.mtp_bytes > 0 {
+                // Unset, Ares would draft with the block in the model file.
+                trial.insert("drafters".into(), json!(["none"]));
+                plan.set("drafters", json!(["none"]), format!("Off: {why}"));
+            } else {
+                omitted.insert("drafters".into(), why);
+            }
+            drafter_context = None;
+            e = estimate_with(&trial);
+        }
         let per_1000 = e.context.as_ref().map_or(0, |c| c.per_1000_tokens);
         let fixed = e
             .vram
@@ -768,19 +868,26 @@ pub fn recommend_facts(
         );
         // What test loads measured on this machine beats the estimate: the
         // room Ares reported, less the same 512 MiB to spare.
-        let drafts = crate::search::asks_for_drafter(&trial, facts.mtp_bytes > 0, false);
-        if let Some(profile) = inputs.profile {
+        if no_room.is_some()
+            && let Some(profile) = inputs.profile
+        {
+            // The estimate was wrong about the drafter, so it does not go
+            // past what loaded without it, unless that is too short to use.
+            let (at, said) = room_without_drafter(profile, context, per_1000, facts);
+            if let Some(said) = said {
+                context = at;
+                reason = format!(
+                    "Measured on this machine: {said} (test load job {}).",
+                    profile.job
+                );
+                measured_context = true;
+            }
+        } else if let Some(profile) = inputs.profile {
             let room = measured_room(profile, drafts, &trial);
-            let spare = (512 * MIB).checked_div(per_1000.max(1) / 1000).unwrap_or(0);
-            let safe = |n: u64| (n.saturating_sub(spare).min(facts.trained_context) / 1024) * 1024;
-            // The estimate stands between what fitted and what did not. A
-            // limit close above what fitted adds nothing: then the context
-            // that is known to run counts.
+            let safe = |n: u64| with_spare(n, per_1000, facts);
+            // The estimate stands between what fitted and what did not.
             let fits = room.fits.map(safe);
-            let most = room.limit.map(|limit| match room.fits {
-                Some(n) if limit.tokens() <= n + crate::search::NARROWED => safe(n),
-                _ => safe(limit.tokens()),
-            });
+            let most = room.longest().map(safe);
             let at = context.max(fits.unwrap_or(0)).min(most.unwrap_or(u64::MAX));
             let ran = room.fits.filter(|_| fits == Some(at));
             if at >= 4096 && (ran.is_some() || at != context) {
@@ -788,12 +895,7 @@ pub fn recommend_facts(
                     (Some(n), _) if drafts => {
                         format!("Ares has room for {} tokens beside the drafter", tokens(n))
                     }
-                    (None, Some(Limit::Dropped(n))) => {
-                        format!("Ares left the drafter out at {} tokens", tokens(n))
-                    }
-                    (None, Some(Limit::Room(n))) => {
-                        format!("Ares has room for at most {} tokens", tokens(n))
-                    }
+                    (None, Some(limit)) => limit.said(),
                     _ => format!(
                         "Ares has room for {} tokens with these settings",
                         tokens(ran.unwrap_or(at))
@@ -1101,6 +1203,41 @@ mod tests {
         let mut other = Profile::default();
         other.note_drafter("/m/other.gguf".into(), Some(20_480), Some(24_576));
         assert_eq!(context(&plan(&other)), context(&estimated));
+    }
+
+    #[test]
+    fn a_drafter_measured_to_leave_too_little_context_is_left_out() {
+        use crate::search::{Profile, drafter_key};
+        let estimated = plan_for(16 * 1024, None);
+        let context = |r: &Recommendation| r.options["context"].as_u64().unwrap();
+        let plan = |p: &Profile| plan_with(16 * 1024, None, None, Some(p));
+        let key = drafter_key(&estimated.options);
+        for dropped in [18_432, 21_504] {
+            // Only that load: nothing longer is known to fit.
+            let mut lost = Profile {
+                loaded: Some(dropped),
+                job: "tune-1".into(),
+                ..Profile::default()
+            };
+            lost.note_drafter(key.clone(), None, Some(dropped));
+            let r = plan(&lost);
+            assert_eq!(r.options["drafters"], json!(["none"]), "{:?}", r.options);
+            assert!(r.reasons["drafters"].contains("left the drafter out at"));
+            assert_eq!(context(&r), dropped);
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+            assert_eq!(r.confidence, "measured");
+            // Ares named the room without it: that, with VRAM to spare.
+            lost.held = Some(60_416);
+            let r = plan(&lost);
+            assert_eq!(r.options["drafters"], json!(["none"]));
+            assert!((40_000..=46_000).contains(&context(&r)), "{:?}", r.options);
+        }
+        // A limit that leaves a useful context keeps the drafter.
+        let mut lost = Profile::default();
+        lost.note_drafter(key, None, Some(32_768));
+        let r = plan(&lost);
+        assert_eq!(r.options["drafters"], json!(["mtp"]));
+        assert!((MIN_USEFUL_CONTEXT..32_768).contains(&context(&r)));
     }
 
     #[test]

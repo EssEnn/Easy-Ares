@@ -3130,6 +3130,7 @@ struct TunedConfigRequest {
     name: Option<String>,
     /// Per cent of the context to leave free (0 to 50), so a result that
     /// loaded with no VRAM to spare still loads when the desktop takes more.
+    /// Left out: what the result needs (`search::default_margin`).
     #[serde(default)]
     context_margin: Option<f64>,
 }
@@ -3227,7 +3228,8 @@ struct UseTunedRequest {
     /// The candidate to use; the job's winner when left out.
     #[serde(default)]
     candidate: Option<usize>,
-    /// Per cent of the context to leave free (0 to 50).
+    /// Per cent of the context to leave free (0 to 50); left out, what the
+    /// result needs (`search::default_margin`).
     #[serde(default)]
     context_margin: Option<f64>,
 }
@@ -3254,11 +3256,13 @@ async fn use_tuned_settings(
             ),
         );
     };
-    let (mut config, changed, margin) =
-        match with_tuned_settings(current, &candidate, request.context_margin) {
-            Ok(result) => result,
-            Err(response) => return response,
-        };
+    let margin = request
+        .context_margin
+        .or_else(|| crate::search::default_margin(&job, &candidate, true));
+    let (mut config, changed, margin) = match with_tuned_settings(current, &candidate, margin) {
+        Ok(result) => result,
+        Err(response) => return response,
+    };
     config.tuned = Some(crate::store::TunedFrom {
         job: job.id.clone(),
         candidate: n,
@@ -3319,11 +3323,14 @@ async fn create_tuned_config(
             &format!("a configuration '{id}' exists already"),
         );
     }
-    let (mut config, changed, margin) =
-        match with_tuned_settings(base.clone(), &candidate, request.context_margin) {
-            Ok(result) => result,
-            Err(response) => return response,
-        };
+    let margin = request
+        .context_margin
+        .or_else(|| crate::search::default_margin(&job, &candidate, false));
+    let (mut config, changed, margin) = match with_tuned_settings(base.clone(), &candidate, margin)
+    {
+        Ok(result) => result,
+        Err(response) => return response,
+    };
     config.id = id.clone();
     config.name = request
         .name

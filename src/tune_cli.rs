@@ -135,6 +135,14 @@ pub async fn run(target: Target, args: TuneArgs) -> Result<()> {
             .post(&format!("/tuning/jobs/{id}/configs"), body)
             .await
             .map_err(|e| anyhow!(e))?;
+        if let Some(margin) = config
+            .pointer("/tuned/context_margin")
+            .and_then(Value::as_f64)
+        {
+            println!(
+                "{margin} % of the context is left free, so it still loads, and keeps its drafter, when other programs take more VRAM (--margin 0 for none)."
+            );
+        }
         println!(
             "Made the configuration '{}'. It is not applied or a favorite: apply it in the dashboard, or with the MCP apply tool.",
             config.get("id").and_then(Value::as_str).unwrap_or("?")

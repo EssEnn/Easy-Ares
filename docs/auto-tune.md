@@ -1001,7 +1001,8 @@ Ctrl+C and asks before stopping Ares unless given `--yes`.
   speculation" though a drafter was asked for). The search then halves
   between the longest context that kept the drafter and the shortest that
   did not, to within 2,048 tokens and with at most 4 loads; when the saved
-  context itself lost it, it first tries the estimate or an eighth less.
+  context itself lost it, it first tries the estimate, or without a usable
+  one an eighth less (at least 8,192 tokens less, but never under 8,192).
   For Balanced that context is the one the variants run at, and no longer
   one is tried, unless the drafter writes less than 10 % faster. Longest
   context still looks for the longest that loads first, and the verdict
@@ -1037,13 +1038,23 @@ Ctrl+C and asks before stopping Ares unless given `--yes`.
   other (each range widened by 15 %, since one timing shows no spread) are
   scored with those runs together, so the longer context wins: how much of a text the drafter guesses
   moves the speed far more than context does (95 to 227 tok/s seen with the
-  same settings, against 1 % between contexts without a drafter). `winner`
-  and `verdict` say which and why.
+  same settings, against 1 % between contexts without a drafter). A drafted
+  candidate with another setting changed (a micro-batch) is measured against
+  the context probe at its own context, which ran the same text, and that
+  difference counts from the speed the probes share; a micro-batch at a
+  context of its own takes the shared speed when its runs come close.
+  Without timings (`benchmark: false`) a candidate that lost the drafter
+  ranks after those that kept it, except for `context`. `winner` and
+  `verdict` say which and why.
 - **Tuned configuration.** From any candidate that loaded (the winner by
   default): the job's base as it was, with only that candidate's settings
   changed; id `<base>-tuned`, not a favorite, no aliases, not loaded at
   startup, not applied; `tuned` records the job, candidate, objective and
-  what changed. The base is never changed.
+  what changed. The base is never changed. A result with no VRAM to spare
+  leaves 5 % of its context free unless the request names a margin
+  (`search::default_margin`): any of a `context` job, and in a `balanced`
+  job where a context lost the drafter, one that changed the context and
+  kept it. The dashboard, the CLI and MCP all follow this.
 - **Measured profile** (`state/tuning-profiles.json`), keyed by machine
   fingerprint (which includes the Ares build), model, K/V format, parallel
   requests and VRAM limit: the longest context that loaded and Ares' own
@@ -1055,7 +1066,10 @@ Ctrl+C and asks before stopping Ares unless given `--yes`.
   for the drafter measured. A recommendation with that drafter keeps the
   estimate between the two, and uses `drafting` itself where they are within
   2,048 tokens. Ares' own figure of the room (`held`) is a limit with a
-  drafter too, also when no context kept it.
+  drafter too, also when no context kept it. When these limits leave less
+  than 8,192 tokens beside the drafter, with 512 MiB to spare, the drafter
+  is left out and the plan says so: the context is then Ares' own figure
+  less the 512 MiB, or without one no more than the longest that loaded.
 - Refined after tuning nine quants (2026-11-30,
   [research/auto-tune-results.md](research/auto-tune-results.md)): halving
   when Ares' figure comes out below what already loaded; waiting for the GPU

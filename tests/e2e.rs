@@ -2295,7 +2295,10 @@ async fn a_search_ranks_and_a_result_becomes_a_new_configuration() {
         .config("test-model-tuned")
         .expect("the tuned configuration");
     let original = data.config("test-model").unwrap();
-    assert_eq!(tuned.options["context"], 16384);
+    // The longest context has no VRAM to spare: without a margin in the
+    // request the server leaves 5 % of it free.
+    assert_eq!(tuned.options["context"], 15360);
+    assert_eq!(tuned.tuned.as_ref().unwrap().context_margin, Some(5.0));
     assert_eq!(
         tuned.options["temperature"], 0.7,
         "sampling stays the base's"
@@ -2345,9 +2348,13 @@ async fn a_search_ranks_and_a_result_becomes_a_new_configuration() {
         "{}",
         saved.text().await.unwrap()
     );
-    let used = post(format!("tuning/jobs/{id}/use"), serde_json::json!({}))
-        .await
-        .unwrap();
+    // A margin of 0 is the user's choice: none is left.
+    let used = post(
+        format!("tuning/jobs/{id}/use"),
+        serde_json::json!({ "context_margin": 0 }),
+    )
+    .await
+    .unwrap();
     assert!(used.status().is_success(), "{}", used.text().await.unwrap());
     let data = store.snapshot();
     let in_place = data.config("test-model").unwrap();

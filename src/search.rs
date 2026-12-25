@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::store::Config;
-use crate::tuning::{BenchRun, Candidate};
+use crate::tuning::{BenchRun, Candidate, Job};
 
 /// What a search optimises.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -483,18 +484,20 @@ impl Search {
             ),
             Some(_) => return None,
             None => {
-                let estimate = self
-                    .start
-                    .estimate_context
-                    .map(round_down)
-                    .filter(|e| *e < dropped && !self.tried.contains(e));
+                if dropped <= MIN_USEFUL_CONTEXT {
+                    return None;
+                }
+                let estimate = self.start.estimate_context.map(round_down).filter(|e| {
+                    (MIN_USEFUL_CONTEXT..dropped).contains(e) && !self.tried.contains(e)
+                });
                 match estimate {
                     Some(at) => (
                         at,
                         "Ares left the drafter out; the longest context the estimate says keeps it",
                     ),
                     None => (
-                        round_down(dropped.saturating_sub((dropped / 8).max(8192))),
+                        round_down(dropped.saturating_sub((dropped / 8).max(8192)))
+                            .max(MIN_USEFUL_CONTEXT),
                         "Ares left the drafter out; a shorter context, to give it room",
                     ),
                 }
@@ -802,11 +805,18 @@ pub struct Rank {
 const DRAFT_SPREAD: f64 = 0.15;
 
 /// What a drafted candidate is scored with.
-#[derive(PartialEq)]
 struct Shared {
     decode: f64,
     prompt: Option<f64>,
     steadiness: f64,
+}
+
+/// Drafted candidates whose cold runs all overlap each other, and the speeds
+/// in all their ranges.
+struct Pool {
+    low: f64,
+    high: f64,
+    shared: Rc<Shared>,
 }
 
 /// What each drafted candidate is scored with: writing and reading speed and
@@ -817,35 +827,18 @@ struct Shared {
 /// same settings vary far more (95 to 227 tok/s seen) than context changes
 /// them (1 % without a drafter). Candidates that differ only in context and
 /// whose runs come close are therefore scored with their runs together; else
-/// luck with the text would pick the context.
-fn shared_speeds(candidates: &[Candidate]) -> BTreeMap<usize, std::rc::Rc<Shared>> {
+/// luck with the text would pick the context. A candidate with another
+/// setting changed is measured against those (`beside_context_probes`).
+fn shared_speeds(base: &Config, candidates: &[Candidate]) -> BTreeMap<usize, Rc<Shared>> {
     let mut groups: BTreeMap<String, Vec<ColdRuns>> = BTreeMap::new();
     for c in candidates {
-        let speeds: Vec<f64> = c
-            .runs
-            .iter()
-            .filter(|r| r.kind == "cold")
-            .filter_map(|r| r.decode_tps)
-            .collect();
-        if c.status != "done" || c.drafts_accepted.is_none() || speeds.is_empty() {
-            continue;
+        if let Some(runs) = ColdRuns::of(c) {
+            groups.entry(other_settings(c)).or_default().push(runs);
         }
-        let mut rest = c.options.clone();
-        rest.remove("context");
-        groups
-            .entry(serde_json::to_string(&rest).unwrap_or_default())
-            .or_default()
-            .push(ColdRuns {
-                n: c.n,
-                low: speeds.iter().cloned().fold(f64::MAX, f64::min) * (1.0 - DRAFT_SPREAD),
-                high: speeds.iter().cloned().fold(f64::MIN, f64::max) * (1.0 + DRAFT_SPREAD),
-                prompt: median_run("cold", &c.runs).and_then(|r| r.prompt_tps),
-                steadiness: steadiness(&c.runs),
-                speeds,
-            });
     }
     let mut shared = BTreeMap::new();
-    for mut group in groups.into_values() {
+    let mut probes: Vec<Pool> = Vec::new();
+    for (settings, mut group) in groups {
         group.sort_by(|a, b| a.low.total_cmp(&b.low));
         // Candidates whose ranges all overlap each other: a chain of small
         // steps must not make the ends of it equal.
@@ -860,18 +853,108 @@ fn shared_speeds(candidates: &[Candidate]) -> BTreeMap<usize, std::rc::Rc<Shared
             let same = &group[from..to];
             let speed = median(same.iter().flat_map(|g| g.speeds.clone()).collect());
             let steady = same.iter().map(|g| g.steadiness).sum::<f64>() / same.len() as f64;
-            if let Some(decode) = speed.filter(|_| same.len() > 1) {
-                let together = std::rc::Rc::new(Shared {
+            if let Some(decode) = speed {
+                let together = Rc::new(Shared {
                     decode,
                     prompt: median(same.iter().filter_map(|g| g.prompt).collect()),
                     steadiness: steady,
                 });
-                shared.extend(same.iter().map(|g| (g.n, together.clone())));
+                if same.len() > 1 {
+                    shared.extend(same.iter().map(|g| (g.n, together.clone())));
+                }
+                if settings == CONTEXT_ONLY {
+                    probes.push(Pool {
+                        low: same[same.len() - 1].low,
+                        high,
+                        shared: together,
+                    });
+                }
             }
             from = to;
         }
     }
+    let beside: Vec<(usize, Rc<Shared>)> = candidates
+        .iter()
+        .filter(|c| !shared.contains_key(&c.n))
+        .filter_map(|c| {
+            let scored = beside_context_probes(base, c, candidates, &shared, &probes)?;
+            Some((c.n, Rc::new(scored)))
+        })
+        .collect();
+    shared.extend(beside);
     shared
+}
+
+/// What a drafted candidate with more than its context changed is scored
+/// with, so that it is not compared by its own luck with the text to context
+/// probes scored together. The probe at the same context was timed on the
+/// same text: the difference to it is real, and counts from what that probe
+/// is scored with. A micro-batch alone at its context (measured again where
+/// it had room) has no such probe; it does not change the writing speed
+/// beyond that luck, so it takes the speed of the probes its runs come close
+/// to. None: its own runs count.
+fn beside_context_probes(
+    base: &Config,
+    candidate: &Candidate,
+    candidates: &[Candidate],
+    shared: &BTreeMap<usize, Rc<Shared>>,
+    probes: &[Pool],
+) -> Option<Shared> {
+    let settings = other_settings(candidate);
+    if settings == CONTEXT_ONLY {
+        return None;
+    }
+    let own = ColdRuns::of(candidate)?;
+    let speed = median(own.speeds.clone())?;
+    let at = context_run(base, candidate);
+    let twin = candidates
+        .iter()
+        .filter(|c| other_settings(c) == CONTEXT_ONLY && context_run(base, c) == at)
+        .find_map(ColdRuns::of);
+    if let Some(twin) = twin {
+        let together = shared.get(&twin.n)?;
+        let twin_speed = median(twin.speeds).filter(|s| *s > 0.0)?;
+        let prompt = match (own.prompt, twin.prompt, together.prompt) {
+            (Some(own), Some(twin), Some(together)) if twin > 0.0 => Some(together * own / twin),
+            _ => own.prompt,
+        };
+        return Some(Shared {
+            decode: together.decode * speed / twin_speed,
+            prompt,
+            steadiness: (together.steadiness + own.steadiness - twin.steadiness).clamp(0.0, 1.0),
+        });
+    }
+    let step_only = candidate
+        .options
+        .keys()
+        .all(|k| k == "context" || k == "ubatch-size");
+    let off = |p: &Pool| (p.shared.decode - speed).abs();
+    probes
+        .iter()
+        .filter(|p| step_only && own.low <= p.high && p.low <= own.high)
+        .min_by(|a, b| off(a).total_cmp(&off(b)))
+        .map(|p| Shared {
+            decode: p.shared.decode,
+            prompt: own.prompt,
+            steadiness: p.shared.steadiness,
+        })
+}
+
+/// `other_settings` of a candidate that changes nothing but the context.
+const CONTEXT_ONLY: &str = "{}";
+
+/// What a candidate changes besides the context.
+fn other_settings(candidate: &Candidate) -> String {
+    let mut rest = candidate.options.clone();
+    rest.remove("context");
+    serde_json::to_string(&rest).unwrap_or_default()
+}
+
+/// The context a candidate ran with: where the configuration leaves it
+/// unset, what Ares chose, from its plan.
+fn context_run(base: &Config, candidate: &Candidate) -> Option<u64> {
+    context_of(base, &candidate.options)
+        .or_else(|| candidate.measured.as_ref().and_then(|m| m.context))
 }
 
 /// The cold runs of one drafted candidate.
@@ -882,6 +965,29 @@ struct ColdRuns {
     prompt: Option<f64>,
     steadiness: f64,
     speeds: Vec<f64>,
+}
+
+impl ColdRuns {
+    /// None for a candidate that did not load, was not timed or did not draft.
+    fn of(c: &Candidate) -> Option<Self> {
+        let speeds: Vec<f64> = c
+            .runs
+            .iter()
+            .filter(|r| r.kind == "cold")
+            .filter_map(|r| r.decode_tps)
+            .collect();
+        if c.status != "done" || c.drafts_accepted.is_none() || speeds.is_empty() {
+            return None;
+        }
+        Some(Self {
+            n: c.n,
+            low: speeds.iter().cloned().fold(f64::MAX, f64::min) * (1.0 - DRAFT_SPREAD),
+            high: speeds.iter().cloned().fold(f64::MIN, f64::max) * (1.0 + DRAFT_SPREAD),
+            prompt: median_run("cold", &c.runs).and_then(|r| r.prompt_tps),
+            steadiness: steadiness(&c.runs),
+            speeds,
+        })
+    }
 }
 
 /// What the ranking says of contexts Ares ran without the drafter.
@@ -913,7 +1019,10 @@ fn drafter_note(rows: &[Rank], candidates: &[Candidate], objective: Objective) -
         .max_by_key(|r| r.context);
     if let Some(kept) = kept
         && (objective == Objective::Context || rows[0].drafter_dropped)
-        && kept.decode_tps > first.decode_tps
+        && kept
+            .decode_tps
+            .zip(first.decode_tps)
+            .is_none_or(|(with, without)| with > without)
     {
         note.push_str(&format!(
             " The longest that kept it: #{}, {} tokens{}.",
@@ -935,9 +1044,7 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
             Rank {
                 n: c.n,
                 score: 0.0,
-                // Unset in the configuration: what Ares chose, from its plan.
-                context: context_of(base, &c.options)
-                    .or_else(|| c.measured.as_ref().and_then(|m| m.context)),
+                context: context_run(base, c),
                 decode_tps: cold.as_ref().and_then(|r| r.decode_tps),
                 prompt_tps: cold.as_ref().and_then(|r| r.prompt_tps),
                 steadiness: steadiness(&c.runs),
@@ -961,7 +1068,7 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
         return (rows, "Nothing loaded, so nothing is ranked.".into());
     }
     let top = |get: &dyn Fn(&Rank) -> f64| rows.iter().map(get).fold(0.0_f64, f64::max).max(1e-9);
-    let shared = shared_speeds(candidates);
+    let shared = shared_speeds(base, candidates);
     let decode_of = |r: &Rank| {
         shared
             .get(&r.n)
@@ -992,7 +1099,18 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
             Objective::Speed => decode + 0.01 * prompt,
         };
     }
-    rows.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap().then(a.n.cmp(&b.n)));
+    // Without timings nothing shows how much slower Ares writes without the
+    // drafter, so a context that lost it comes after those that kept it, as
+    // the search assumes too (`drafter_pays`). The goal of the longest
+    // context takes it all the same.
+    let untimed = rows.iter().all(|r| r.decode_tps.is_none());
+    let after = |r: &Rank| untimed && objective != Objective::Context && r.drafter_dropped;
+    rows.sort_by(|a, b| {
+        after(a)
+            .cmp(&after(b))
+            .then(b.score.partial_cmp(&a.score).unwrap())
+            .then(a.n.cmp(&b.n))
+    });
     let best = &rows[0];
     let speed = |r: &Rank| {
         r.decode_tps
@@ -1036,8 +1154,8 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
             context(second)
         ));
         if objective == Objective::Balanced
-            && shared.contains_key(&best.n)
-            && shared.get(&best.n) == shared.get(&second.n)
+            && let (Some(a), Some(b)) = (shared.get(&best.n), shared.get(&second.n))
+            && Rc::ptr_eq(a, b)
         {
             why.push_str(" Their writing speeds differ by the text the drafter guessed, not by the context, so they count as equal.");
         }
@@ -1045,6 +1163,34 @@ pub fn rank(base: &Config, candidates: &[Candidate], objective: Objective) -> (V
     why.push_str(&drafter_note(&rows, candidates, objective).unwrap_or_default());
     (rows, why)
 }
+
+/// The per cent of its context a result leaves free when it is kept and
+/// nobody said how much. The longest context that loads has no VRAM to spare;
+/// nor has the longest that keeps the drafter, which Ares drops without an
+/// error when another program takes a little more. `in_place`: written into
+/// the tuned configuration, whose own context stays when the result did not
+/// change it. The dashboard shows the same (`tunedMargin` in `web/app.js`).
+pub fn default_margin(job: &Job, candidate: &Candidate, in_place: bool) -> Option<f64> {
+    let changed = candidate.options.contains_key("context");
+    let known = changed
+        || job
+            .base
+            .as_ref()
+            .is_some_and(|base| context_run(base, candidate).is_some());
+    let lost = job
+        .candidates
+        .iter()
+        .any(|c| c.status == "done" && c.drafter_dropped);
+    let tight = match job.objective {
+        Objective::Context => known && (changed || !in_place),
+        Objective::Balanced => changed && lost && !candidate.drafter_dropped,
+        Objective::Speed => false,
+    };
+    tight.then_some(TIGHT_MARGIN)
+}
+
+/// `default_margin` of a result with no VRAM to spare, in per cent.
+const TIGHT_MARGIN: f64 = 5.0;
 
 // ---------------------------------------------------------------------------
 // Measured profiles
@@ -1935,6 +2081,133 @@ mod drafter_tests {
         let (rows, why) = rank(&base(77_824, true), &chain, Objective::Balanced);
         assert_eq!(rows[0].n, 2, "130 and 100 count as equal: {why}");
         assert!(rows[0].score > rows[3].score + 0.1, "{rows:?}");
+    }
+
+    /// A candidate at `context` timed once, drafting.
+    fn timed(n: usize, context: u64, rows: Option<u64>, decode: f64, prompt: f64) -> Candidate {
+        let mut options = BTreeMap::from([("context".to_string(), json!(context))]);
+        if let Some(rows) = rows {
+            options.insert("ubatch-size".into(), json!(rows));
+        }
+        let mut c = result(n, options, true, None);
+        c.drafts_accepted = Some(0.6);
+        c.decode_tps = Some(decode);
+        c.runs = vec![BenchRun {
+            kind: "cold".into(),
+            decode_tps: Some(decode),
+            prompt_tps: Some(prompt),
+            ..BenchRun::default()
+        }];
+        c
+    }
+
+    #[test]
+    fn a_wider_step_is_compared_on_the_text_it_was_timed_with() {
+        let winner = |probes: [f64; 2], step: Candidate| {
+            let list = [
+                timed(1, 77_824, None, probes[0], 1650.0),
+                timed(2, 91_136, None, probes[1], 1650.0),
+                step,
+            ];
+            let (rows, why) = rank(&base(77_824, true), &list, Objective::Balanced);
+            (rows[0].n, why)
+        };
+        // 91,136 had the text with fewer accepted drafts; on that text the
+        // wider step writes as fast and reads faster.
+        let step = |decode| timed(3, 91_136, Some(1_024), decode, 1800.0);
+        let (n, why) = winner([130.0, 100.0], step(101.0));
+        assert_eq!(n, 3, "{why}");
+        assert!(!why.contains("count as equal"), "{why}");
+        // The luck reversed: a step that writes slower gains nothing by it.
+        let (n, why) = winner([100.0, 130.0], step(116.0));
+        assert_eq!(n, 2, "{why}");
+        // Measured again at a context of its own, there is no such text: it
+        // counts as fast as the probes it comes close to.
+        let (n, why) = winner([130.0, 100.0], timed(3, 90_112, Some(1_024), 101.0, 1800.0));
+        assert_eq!(n, 3, "{why}");
+        // Far slower than all of them is a real difference.
+        let (n, why) = winner([130.0, 100.0], timed(3, 90_112, Some(1_024), 50.0, 1800.0));
+        assert_eq!(n, 2, "{why}");
+    }
+
+    #[test]
+    fn without_timings_a_context_that_keeps_the_drafter_wins() {
+        let base = base(77_824, true);
+        let untimed = |objective| {
+            let mut done = run(objective, &base, 93_184, 12);
+            for c in &mut done {
+                c.decode_tps = None;
+                c.runs.clear();
+            }
+            done
+        };
+        let done = untimed(Objective::Balanced);
+        let (rows, why) = rank(&base, &done, Objective::Balanced);
+        assert!(!rows[0].drafter_dropped, "{why}");
+        assert_eq!(rows[0].context, Some(91_136), "{why}");
+        // The longest context is still that, and names the drafter's.
+        let done = untimed(Objective::Context);
+        let (rows, why) = rank(&base, &done, Objective::Context);
+        assert!(rows[0].drafter_dropped, "{why}");
+        assert!(why.contains("The longest that kept it: #"), "{why}");
+    }
+
+    #[test]
+    fn a_short_context_that_lost_the_drafter_is_searched_down_to_a_useful_one() {
+        // No estimate, or one too short to use.
+        for estimate_context in [None, Some(6_144)] {
+            let start = Start {
+                estimate_context,
+                trained: 262_144,
+                has_mtp: true,
+                ..Start::default()
+            };
+            let base = base(15_360, true);
+            let mut search = Search::new(Objective::Balanced, base.clone(), start, 12, far());
+            let mut done = Vec::new();
+            while let Some((options, _)) = search.next(&done) {
+                let context = context_of(&base, &options).unwrap();
+                let mut c = result(done.len() + 1, options, true, None);
+                c.drafter_dropped = context > 11_000;
+                done.push(c);
+            }
+            let tried = contexts(&base, &done);
+            assert_eq!(tried[..2], [15_360, 8_192], "{tried:?}");
+            // Within 2,048 tokens of 11,264, which lost it.
+            assert_eq!(search.drafting, Some(9_216), "{tried:?}");
+        }
+    }
+
+    #[test]
+    fn a_result_with_no_room_to_spare_leaves_a_margin() {
+        let base = base(77_824, true);
+        let job = |objective| Job {
+            objective,
+            base: Some(base.clone()),
+            candidates: run(Objective::Balanced, &base, 93_184, 8),
+            ..Job::default()
+        };
+        let balanced = job(Objective::Balanced);
+        let [saved, dropped, .., kept] = &balanced.candidates[..5] else {
+            panic!("{:?}", balanced.candidates);
+        };
+        assert!(dropped.drafter_dropped && !kept.drafter_dropped);
+        // The longest that keeps the drafter; not the context as saved, nor
+        // one without the drafter anyway.
+        assert_eq!(default_margin(&balanced, kept, false), Some(5.0));
+        assert_eq!(default_margin(&balanced, kept, true), Some(5.0));
+        assert_eq!(default_margin(&balanced, saved, false), None);
+        assert_eq!(default_margin(&balanced, dropped, false), None);
+        // Nothing lost it: no limit was found.
+        let mut roomy = job(Objective::Balanced);
+        roomy.candidates.retain(|c| !c.drafter_dropped);
+        assert_eq!(default_margin(&roomy, kept, false), None);
+        // The longest context always, but a configuration's own stays.
+        let longest = job(Objective::Context);
+        assert_eq!(default_margin(&longest, dropped, true), Some(5.0));
+        assert_eq!(default_margin(&longest, saved, false), Some(5.0));
+        assert_eq!(default_margin(&longest, saved, true), None);
+        assert_eq!(default_margin(&job(Objective::Speed), kept, false), None);
     }
 
     #[test]

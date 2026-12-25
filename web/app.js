@@ -3969,7 +3969,8 @@ async function cancelTuning() {
 // The share of the context, in per cent, a result leaves free when it is
 // kept. The longest context that loads has no VRAM to spare; nor has the
 // longest that keeps the drafter, which Ares drops without an error when
-// another program takes a little more.
+// another program takes a little more. The server does the same when no margin
+// is sent (`default_margin` in src/search.rs); keep the two alike.
 function tunedMargin(job) {
   if (job.objective === 'context') return 5;
   const candidates = job.candidates || [];
