@@ -565,6 +565,8 @@ pub fn recommend_facts(
     let mut fixed_and_budget: Option<(u64, u64)> = None;
     // Why nothing loads, when the estimate says so (a mixture).
     let mut too_large: Option<String> = None;
+    // Said when no useful context fits.
+    let mut no_room: Option<String> = None;
     if hw.gpus.is_empty() {
         omitted.insert(
             "context".into(),
@@ -784,7 +786,7 @@ pub fn recommend_facts(
                 ),
             );
         } else {
-            rec.warnings.push(match (too_large.take(), fixed_and_budget) {
+            let why = match (too_large.take(), fixed_and_budget) {
                 (Some(why), _) => why,
                 (None, Some((fixed, budget))) => format!(
                     "This model is too large for this card: before any context it takes about {} of the {} Ares may plan, so with the context in {kv} less than {} tokens fit with 512 MiB to spare. Use a smaller quantization, or raise the VRAM limit in Settings.",
@@ -796,7 +798,9 @@ pub fn recommend_facts(
                     "This model is too large for this card: less than {} tokens of context fit in {kv}.",
                     tokens(MIN_USEFUL_CONTEXT)
                 ),
-            });
+            };
+            rec.warnings.push(why.clone());
+            no_room = Some(why);
         }
     }
 
@@ -836,6 +840,14 @@ pub fn recommend_facts(
         context: e.context.as_ref().map_or(0, |c| c.used),
         experts_on_ssd: e.experts.as_ref().map_or(0, |x| x.on_ssd),
     };
+    // Without a context the estimate is of the few tokens Ares would take, and
+    // may well say they fit.
+    if let Some(why) = no_room
+        && rec.estimates.status != "over"
+    {
+        rec.estimates.status = "over".into();
+        rec.estimates.headline = why;
+    }
     if e.source == "measured" {
         rec.confidence = "measured".into();
     }
@@ -973,6 +985,24 @@ mod tests {
         };
         let model = Path::new("/m/Qwen3.8-27B-UD-IQ3_XXS.gguf");
         recommend_facts(model, &qwen27b(), &inputs, Recommendation::default())
+    }
+
+    #[test]
+    fn a_model_with_too_little_room_for_a_context_is_over() {
+        // Somewhere below the smallest card that holds a useful context lie
+        // cards where the model alone still fits: none of them may read as
+        // fitting.
+        let mut without = 0;
+        for vram_mib in (8 * 1024..=16 * 1024).step_by(128) {
+            let plan = plan_for(vram_mib, None);
+            let over = plan.estimates.status == "over";
+            assert_eq!(over, !plan.options.contains_key("context"), "{vram_mib}");
+            if over {
+                without += 1;
+                assert!(!plan.estimates.headline.is_empty(), "{vram_mib}");
+            }
+        }
+        assert!(without > 0);
     }
 
     #[test]
