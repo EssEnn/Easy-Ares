@@ -106,7 +106,7 @@ It answers `--version` and exits, and `--help` with the help of Ares
 server. Like Ares, it exits with code 2 when a section names a model file
 that does not exist. A section with `fake-unhealthy = true` makes `/health`
 return 503, which exercises the startup timeout, and `fake-crash-after = <ms>`
-makes it exit with code 1 that long after it starts.
+makes it exit with code 1 that long after it first says it is healthy.
 
 A copy of the fake with `FAKE-ARES-VARIANT:no-<a>,<b>` appended is another
 Ares build (its own hash) whose `--help` lacks `--<a>` and `--<b>`; the e2e

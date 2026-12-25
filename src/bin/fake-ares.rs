@@ -38,6 +38,8 @@ struct Model {
 #[derive(Clone)]
 struct App {
     unhealthy: bool,
+    /// Told at each healthy answer of `/health`.
+    healthy: Arc<tokio::sync::Notify>,
     models: Arc<RwLock<Vec<Model>>>,
     requests: Arc<AtomicU64>,
     prompt_tokens: Arc<AtomicU64>,
@@ -257,13 +259,17 @@ async fn main() {
     let unhealthy = models
         .iter()
         .any(|m| m.options.get("fake-unhealthy").is_some_and(|v| v == "true"));
+    let healthy = Arc::new(tokio::sync::Notify::new());
     // `fake-crash-after = <ms>` makes the process exit with code 1 that long
-    // after it starts, which exercises the crash-restart path.
+    // after it first says it is healthy (counted from the start, a slow
+    // machine could see it crash before it was up), which exercises the crash-restart path.
     if let Some(ms) = models
         .iter()
         .find_map(|m| m.options.get("fake-crash-after")?.parse::<u64>().ok())
     {
+        let healthy = healthy.clone();
         tokio::spawn(async move {
+            healthy.notified().await;
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             eprintln!("fake-ares: crashing on purpose");
             std::process::exit(1);
@@ -301,6 +307,7 @@ async fn main() {
     }
     let app = App {
         unhealthy,
+        healthy,
         models: Arc::new(RwLock::new(models)),
         requests: Arc::new(AtomicU64::new(42)),
         prompt_tokens: Arc::new(AtomicU64::new(12_345)),
@@ -444,6 +451,7 @@ async fn health(State(app): State<App>) -> Response {
         )
             .into_response();
     }
+    app.healthy.notify_one();
     Json(json!({ "status": "ok" })).into_response()
 }
 
