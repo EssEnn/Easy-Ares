@@ -214,6 +214,12 @@ fn moe_ubatch(model: &Path) -> &'static [u64] {
     }
 }
 
+/// The smallest card a mixture drafts on with the MTP block in its file
+/// (Qwen4-35B-A3B). The block's experts take slots from the model's: on 8 GB
+/// that costs what drafting gains, on 6 GB more
+/// (`docs/research/defaults-against-tuning.md`).
+const MOE_MTP_VRAM: u64 = 10 * GIB;
+
 /// A mixture's K and V of one token in `kv`, which lie in RAM.
 pub(crate) fn moe_kv_per_token(facts: &ModelFacts, kv: &str) -> f64 {
     let (k, v) = kv.split_once(',').unwrap_or((kv, kv));
@@ -413,16 +419,16 @@ pub fn recommend_facts(
     // Drafters: the MTP block in the model file, or a file of the block made
     // for this model (companions.rs checks it as Ares does).
     let block_file = matching(model, &inputs.companions.drafters, "mtp");
-    // Qwen4-35B-A3B (a mixture with its MTP block in the model file): on
-    // Ares e67c0cd about 3 loads in 8 with the drafter failed while the step
-    // price was measured, and on one card it gave little. Off until that is
-    // fixed (the owner, 2026-12-06). On Ares b85c4346 all of 8 loads worked,
-    // with 16 % faster writing (docs/research/defaults-against-tuning.md).
-    let drafting = if moe && inputs.companions.mtp_block.is_some() {
+    let drafting = if moe
+        && inputs.companions.mtp_block.is_some()
+        && (1..MOE_MTP_VRAM).contains(&vram)
+    {
+        // Said, not left out: by default Ares spends a minute or more of the
+        // first load measuring whether the block pays.
         plan.set(
             "drafters",
             json!(["none"]),
-            "Off: the MTP drafter of Qwen4 mixtures has a known issue in Ares (some loads failed). Where it loads, replies come about 15 % faster.".into(),
+            "Off on a card this small: the MTP drafter takes VRAM from the experts, and replies come no faster with it.".into(),
         );
         false
     } else if inputs.companions.mtp_block.is_some() {
@@ -614,10 +620,11 @@ pub fn recommend_facts(
         match sized {
             Ok((context, ram_bound)) => {
                 if plan.options.contains_key("drafters") && !trial.contains_key("drafters") {
-                    plan.options.remove("drafters");
-                    plan.reasons.remove("drafters");
-                    omitted.insert(
-                        "drafters".into(),
+                    // Said, not left out: Ares drafts with a block in the
+                    // model file by default.
+                    plan.set(
+                        "drafters",
+                        json!(["none"]),
                         "With the MTP block this model does not load on this card at any useful context; without it, it does.".into(),
                     );
                 }
@@ -1402,16 +1409,23 @@ mod tests {
     }
 
     #[test]
-    fn a_mixture_with_its_own_mtp_block_drafts_nothing() {
-        // As Qwen4-35B-A3B: the block in the model file is left off.
+    fn a_mixture_drafts_with_its_own_mtp_block_where_that_pays() {
+        // As Qwen4-35B-A3B, whose model file holds the block.
         let packed = Companions {
             mtp_block: Some(companions::MtpBlock { bytes: 351_008_768 }),
             ..Default::default()
         };
-        let plan = flash_plan_with(15, 64, &packed);
-        assert_eq!(plan.options["drafters"], json!(["none"]));
-        assert!(plan.reasons["drafters"].contains("known issue"));
-        assert!(!plan.options.contains_key("draft-vocab"));
+        for free in [11, 15] {
+            let plan = flash_plan_with(free, 64, &packed);
+            assert_eq!(plan.options["drafters"], json!(["mtp"]), "{free}");
+            assert_eq!(plan.options["context"], json!(131_072), "{free}");
+        }
+        // Off by name: left unset, Ares would weigh the block at the load.
+        for free in [6, 8] {
+            let plan = flash_plan_with(free, 64, &packed);
+            assert_eq!(plan.options["drafters"], json!(["none"]), "{free}");
+            assert!(plan.reasons["drafters"].contains("no faster"));
+        }
     }
 
     #[test]

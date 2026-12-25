@@ -76,12 +76,30 @@ So the 27B's 166 tok/s was the text, not the settings. The one case where the
 smaller micro-batch may pay is an 8 GB card (+15 % writing, −5 % reading),
 measured only by the search.
 
+## MTP on Qwen4
+
+The table above has it off: the owner had it off because 3 of 8 loads with it
+failed on Ares `e67c0cd`. On `b85c4346` every load worked (16 of 16), so it is
+on since 2026-12-25. The five questions above, two loads each, at the
+recommended settings:
+
+| Card | Model | Writes, off / MTP | Reads, off / MTP |
+|---|---|---|---|
+| 16 GB | IQ3_XXS | 150 / 173 (+16 %) | 4,899 / 4,787 |
+| 16 GB | Q6_K_XL | 89 / 96 (+8 %) | 4,679 / 4,615 |
+| 12 GB | IQ3_XXS | 136 / 150 (+11 %) | 4,800 / 4,709 |
+| 8 GB | IQ3_XXS | 85 / 84 | 4,632 / 4,530 |
+| 6 GB | IQ3_XXS | 68 / 64 (−6 %) | 1,657 / 1,606 |
+
+The block's experts take slots in VRAM from the model's, which a small card
+misses more than drafting gains: under 10 GiB the recommendation says `none`
+(`MOE_MTP_VRAM` in `src/recommend.rs`). It says so by name, since Ares, left to
+decide, spends 50 to 150 s of the first load measuring whether the block pays.
+
 ## What is worth knowing
 
-- **MTP on Qwen4 is the one real gain left**: +16 % on equal text. It is off
-  by the owner's decision, because loads with it failed 3 in 8 times on Ares
-  `e67c0cd`. On `b85c4346` **8 of 8 fresh loads worked**, at 168 to 186 tok/s.
-  The rule is in `src/recommend.rs` (the drafter of a mixture).
+- **MTP on Qwen4 was the one real gain left**, and the setup turns it on since
+  (above).
 - **What Easy-Ares picks matters most for loading.** Ares' own settings took
   one to four minutes to load in six of the rows above, where the recommended
   ones took 11 to 31 s, and did not load the IQ3_XXS at 1M tokens.

@@ -17,7 +17,6 @@
 - It **never picks the K/V format**: q8 or what the user set. Fewer bits are
   only suggested. The same holds for the indexer keys' format (`keys`).
 - More context wins over about 10 % more speed.
-- Qwen4 mixtures (`qwen4exp`) draft with nothing for now (`drafters none`).
 - Every change can be undone: drafts, saves, deletes and applies.
 
 ## 2. What it reads
@@ -55,7 +54,7 @@ context as fits, with the other settings sized for it.
 |---|---|
 | `context` | the most that fits with 512 MiB of VRAM to spare, in steps of 1,024 tokens. Mixtures: the longest whose K and V fit the RAM budget beside the experts. None, with a warning, when less than 8,192 tokens fit |
 | `kv` | `q8` |
-| `drafters`, `draft-vocab` | a DFlash drafter made for the model, else its MTP block, with Ares' vocabulary for it; left out when it leaves less than 8,192 tokens of context |
+| `drafters`, `draft-vocab` | a DFlash drafter made for the model, else its MTP block, with Ares' vocabulary for it; left out when it leaves less than 8,192 tokens of context. Qwen4 mixtures draft with the MTP block in their file on cards from 10 GiB; on smaller ones it gains nothing, so `none` |
 | `ram` | mixtures only: what the experts need, within what is free less the sixteenth of RAM Ares itself keeps free |
 | `ubatch-size` | mixtures on CUDA: 2,048, else 1,024, when it costs neither context nor the drafter. Left to Ares for dense models and on Vulkan |
 | `mmproj`, `mmproj-weights`, `image-max-tokens` | the projector in the model's folder; in RAM up to 16 GiB cards, in VRAM from 24 GiB; 1,024 tokens an image on 16 GiB, more on larger cards |
