@@ -3,7 +3,9 @@
 > Measured 2026-11-30 on the development machine (RTX 4080 16 GB, 62.6 GiB
 > RAM, NVMe SSD) made to look smaller, with the real Ares `0a8ffef` and a test
 > instance of Easy-Ares. The larger machine's results are in
-> [auto-tune-results.md](auto-tune-results.md).
+> [auto-tune-results.md](auto-tune-results.md). The
+> auto-tuner was removed on 2026-12-25; see
+> [defaults-against-tuning.md](defaults-against-tuning.md).
 
 ## How a smaller machine was made
 

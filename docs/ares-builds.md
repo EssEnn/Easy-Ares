@@ -318,13 +318,10 @@ the existing "When Ares changes" checklist in `docs/ares-compatibility.md`.
   `ARES_LIBCUDA` for the driver library); the help text's closing paragraph
   lists them, and the parser records them so they are not flagged.
 
-### 7.6 Relationship to auto-tune
+### 7.6 Relationship to recommendations
 
-`docs/auto-tune.md` section 7.4 requires a capability probe before
-recommending any flag. This feature provides it. Auto-tune and safe defaults
-consume the capability record; they do not run their own `--help` parsing.
-Auto-tune fingerprints and the measured profile cache should use the build id
-instead of the bare Ares commit.
+The recommended settings ([recommendations.md](recommendations.md)) consume
+the capability record; they do not run their own `--help` parsing.
 
 ## 8. Config compatibility
 
@@ -371,8 +368,8 @@ qwen38-27b against b3f1c2d4e5f6
 ```
 
 The user accepts or rejects each line. An accepted migration is a normal
-config edit: it creates a revision (the revision/undo system from
-`docs/auto-tune.md` section 11) and can be undone. Migration never runs
+config edit: it creates a revision (the revision/undo system of
+`docs/recommendations.md` section 7) and can be undone. Migration never runs
 automatically, and never changes sampling or chat options except by an
 explicit rename.
 
@@ -445,7 +442,7 @@ store: if no build is active yet, Easy-Ares runs the source path as today.
    the active config.
 
 The applied snapshot (`applied` in the store) gains the build id, so undo of
-the last apply (`docs/auto-tune.md` section 11.4) also restores the build.
+the last apply (`docs/recommendations.md` section 7) also restores the build.
 
 ### 9.5 Retention
 
@@ -715,7 +712,6 @@ Ares `c8eaf75` already reports these, and Easy-Ares does not read them yet:
     the refusal to `ModelError::Invalid`). Seen on `0a8ffef` with
     Flash-Next on a machine made to look like 16 GB of RAM
     ([auto-tune-small-machines.md](research/auto-tune-small-machines.md)).
-    Auto-tune treats both as "this context does not fit".
 18. **Releases** (prometheion/ares#314). Easy-Ares installs Ares only from
     its releases ([updates.md](updates.md)); the file picker is to be
     checked against the first one. The ask: tagged releases with a Linux
@@ -781,8 +777,6 @@ Acceptance:
   Ares is stopped
 - `build_args` refuses unsupported server flags (the `--vram` case)
 
-This phase should land **before auto-tune Phase 1**, which depends on it.
-
 ### Phase B — Build store and switching
 
 **Status: done (2026-11-29).** `src/builds.rs`, the routes under
@@ -833,7 +827,7 @@ Acceptance:
 - a config using a removed option is flagged before any switch
 - an accepted migration is undoable
 
-Depends on the revision system from auto-tune Phase 2 for undo.
+Depends on the revision system for undo.
 
 **Done (2026-12-03), as built:**
 
@@ -876,8 +870,7 @@ Each configuration has an `ares_build`: a kept build id, or empty to follow
 the build chosen in Settings → Ares builds. A configuration created without
 one takes the build Ares runs at that moment, so it stays on the build it
 was made on; the editor's **Ares build** field offers the kept, enabled
-builds and **Follow Settings**. Copies and tuned configurations keep their
-source's build.
+builds and **Follow Settings**. Copies keep their source's build.
 
 - **Which build runs.** One Ares process, one build: the active
   configuration's. With none active, the Settings build when a configuration
@@ -897,7 +890,6 @@ source's build.
   and only the preset changes.
 - **Retention.** A build a configuration runs on is never pruned, and
   deleting it is refused (409) until those configurations choose another.
-- **Tuning** runs candidates on the base configuration's build.
 - Configurations saved before this phase follow Settings; nothing moves
   until a build is chosen for them.
 

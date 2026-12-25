@@ -71,7 +71,7 @@ cargo test --all-features
 The same file also tests the apply rollback paths: Ares rejecting the new
 preset, a startup timeout, and a failed first apply with nothing to restore.
 It also checks that an unchanged apply still installs a missing preset file.
-Other tests cover builds without some options, tuning jobs, the build store
+Other tests cover builds without some options, the setup, the build store
 and switching, a build per configuration, undo, recommendations and the MCP
 server; `AGENTS.md` lists what each exercises.
 
@@ -106,7 +106,7 @@ It answers `--version` and exits, and `--help` with the help of Ares
 server. Like Ares, it exits with code 2 when a section names a model file
 that does not exist. A section with `fake-unhealthy = true` makes `/health`
 return 503, which exercises the startup timeout, and `fake-crash-after = <ms>`
-makes it exit with code 1 that long after it starts.
+makes it exit with code 1 that long after it first says it is healthy.
 
 A copy of the fake with `FAKE-ARES-VARIANT:no-<a>,<b>` appended is another
 Ares build (its own hash) whose `--help` lacks `--<a>` and `--<b>`; the e2e
@@ -137,12 +137,12 @@ started, like a build that fails at startup.
 
 [roadmap.md](roadmap.md) lists the remaining work in order.
 [handoff.md](handoff.md) has the hands-on test setup with the real Ares.
-Before changing tuning, read:
+Before changing the recommended settings, read:
 
-- [auto-tune.md](auto-tune.md) — specification and phased plan; section 17
-  says what exists and what is left
+- [recommendations.md](recommendations.md) — what is recommended, the
+  owner's decisions, and what the setup does when the estimate is wrong
 - [research/memory-measurements.md](research/memory-measurements.md) — how
-  the real loads were measured, the method a tuning job automates
+  the real loads were measured
 - [handoff.md](handoff.md) — current state, known issues and file map
 
 The locked rules are also in `AGENTS.md`. Do not add Python probes or a Node

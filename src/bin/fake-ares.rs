@@ -32,12 +32,16 @@ struct Model {
     context_length: u64,
     options: BTreeMap<String, String>,
     loaded: bool,
+    /// When a load was last asked for.
+    asked_at: Option<std::time::Instant>,
     model_path: Option<String>,
 }
 
 #[derive(Clone)]
 struct App {
     unhealthy: bool,
+    /// Told at each healthy answer of `/health`.
+    healthy: Arc<tokio::sync::Notify>,
     models: Arc<RwLock<Vec<Model>>>,
     requests: Arc<AtomicU64>,
     prompt_tokens: Arc<AtomicU64>,
@@ -257,13 +261,17 @@ async fn main() {
     let unhealthy = models
         .iter()
         .any(|m| m.options.get("fake-unhealthy").is_some_and(|v| v == "true"));
+    let healthy = Arc::new(tokio::sync::Notify::new());
     // `fake-crash-after = <ms>` makes the process exit with code 1 that long
-    // after it starts, which exercises the crash-restart path.
+    // after it first says it is healthy (counted from the start, a slow
+    // machine could see it crash before it was up), which exercises the crash-restart path.
     if let Some(ms) = models
         .iter()
         .find_map(|m| m.options.get("fake-crash-after")?.parse::<u64>().ok())
     {
+        let healthy = healthy.clone();
         tokio::spawn(async move {
+            healthy.notified().await;
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             eprintln!("fake-ares: crashing on purpose");
             std::process::exit(1);
@@ -276,10 +284,20 @@ async fn main() {
             context_length: 32768,
             options: BTreeMap::new(),
             loaded: true,
+            asked_at: None,
             model_path: None,
         });
     } else if let Some(first) = models.first_mut() {
-        first.loaded = true;
+        // The model that takes Ares down waits to be asked for.
+        first.loaded = first.options.get("parallel").is_none_or(|n| n != "31");
+    }
+    if models.iter().any(never_ends) {
+        // Like Ares, which finishes its answers before it stops.
+        tokio::spawn(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut stop = signal(SignalKind::terminate()).expect("SIGTERM handler");
+            while stop.recv().await.is_some() {}
+        });
     }
     for model in &models {
         eprintln!(
@@ -292,6 +310,7 @@ async fn main() {
     }
     let app = App {
         unhealthy,
+        healthy,
         models: Arc::new(RwLock::new(models)),
         requests: Arc::new(AtomicU64::new(42)),
         prompt_tokens: Arc::new(AtomicU64::new(12_345)),
@@ -319,6 +338,11 @@ async fn main() {
         .with_graceful_shutdown(shutdown())
         .await
         .expect("serve fake-ares");
+}
+
+/// `parallel = 30`: an answer that never ends, which holds SIGTERM up.
+fn never_ends(model: &Model) -> bool {
+    model.options.get("parallel").is_some_and(|n| n == "30")
 }
 
 /// The longest context the fake keeps a model drafter beside; like Ares it
@@ -388,6 +412,7 @@ fn read_preset(path: &str) -> Vec<Model> {
                 context_length: 32768,
                 options: BTreeMap::new(),
                 loaded: false,
+                asked_at: None,
                 model_path: None,
             });
         } else if let Some((key, value)) = line.split_once('=') {
@@ -430,6 +455,7 @@ async fn health(State(app): State<App>) -> Response {
         )
             .into_response();
     }
+    app.healthy.notify_one();
     Json(json!({ "status": "ok" })).into_response()
 }
 
@@ -446,8 +472,17 @@ async fn list_models(State(app): State<App>) -> Json<Value> {
                 "context_length": model.context_length,
                 "aliases": model.aliases,
                 // A context over 1M tokens fails to load, like a real model that
-                // does not fit; the tuning tests use it for a failed candidate.
-                "status": if model.context_length > 1_048_576 {
+                // does not fit; the setup and test-run tests use it.
+                // A model of 32 requests at a time is too large in any context.
+                "status": if model.options.get("parallel").is_some_and(|n| n == "32") {
+                    json!({ "value": "failed", "reason": "the model failed to load: the devices have no room for sequence state next to the model (by estimate: a plan may take 3.40 GiB of device 0 and the model takes 6.91 GiB); name fewer sequences" })
+                } else if model.options.get("parallel").is_some_and(|n| n == "28") {
+                    // One of 28 has no room for any context, and no figure.
+                    json!({ "value": "failed", "reason": format!("--context {}: no room for this much context", model.context_length) })
+                } else if model.options.get("parallel").is_some_and(|n| n == "29") && model.loaded {
+                    // One of 29 never gets done loading.
+                    json!({ "value": "loading" })
+                } else if model.context_length > 1_048_576 {
                     json!({ "value": "failed", "reason": format!("--context {}: the devices hold about 1048576 tokens of context for 1 sequence with this plan", model.context_length) })
                 } else {
                     json!({ "value": if model.loaded { "loaded" } else { "unloaded" } })
@@ -508,7 +543,12 @@ async fn load(State(app): State<App>, Json(body): Json<Value>) -> Json<Value> {
     let mut models = app.models.write().await;
     for model in models.iter_mut() {
         if model.id == id || model.aliases.iter().any(|a| a == id) {
+            // A model of 31 requests at a time takes Ares down with it.
+            if model.options.get("parallel").is_some_and(|n| n == "31") {
+                std::process::exit(9);
+            }
             model.loaded = true;
+            model.asked_at = Some(std::time::Instant::now());
         }
     }
     Json(json!({ "success": true }))
@@ -522,6 +562,14 @@ async fn unload(State(app): State<App>, Json(body): Json<Value>) -> Json<Value> 
     let mut models = app.models.write().await;
     for model in models.iter_mut() {
         if model.id == id || model.aliases.iter().any(|a| a == id) {
+            // Like Ares b85c4346, which answers an unload that comes within
+            // moments of the load, and forgets it.
+            if model
+                .asked_at
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(100))
+            {
+                continue;
+            }
             model.loaded = false;
         }
     }
@@ -529,6 +577,9 @@ async fn unload(State(app): State<App>, Json(body): Json<Value>) -> Json<Value> 
 }
 
 async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    if app.models.read().await.iter().any(never_ends) {
+        std::future::pending::<()>().await;
+    }
     // A prompt seen before with cache_prompt comes from the prompt cache.
     let text = prompt_text(&body);
     let prompt_n = token_count(&text);

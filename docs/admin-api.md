@@ -307,7 +307,7 @@ Returns the preset file currently on disk.
 ### `POST /apply`
 
 ```json
-{ "config_id": "qwen27-fast", "force": false }
+{ "config_id": "qwen27-fast", "force": false, "fit": false }
 ```
 
 Returns `202 Accepted`:
@@ -325,6 +325,21 @@ The operation runs asynchronously:
 5. otherwise stop Ares, install the preset, start it and wait for health
 6. on failure, restore the previous preset and restart
 7. on success, record the applied snapshot
+
+Ares then loads the model on its own time: `done` means Ares runs, not that
+the model is loaded. With `"fit": true` (it needs `config_id`) the operation
+goes on until the model is loaded. When Ares has no room for the context, or
+leaves the drafter out to make room for a context Easy-Ares recommended, the
+context is shortened, saved as a revision (`shortened to fit`) and applied
+again, up to five loads and never below 8,192 tokens. When no shorter context
+brings the drafter back, the longest that loaded is applied once more
+(`context put back`). `message` says what it
+is doing and at the end what changed; the operation is `failed` with Ares'
+reason when the model does not load, and the context is then what it was
+before. Only one setup runs at a time: a second `fit` answers `409`.
+Unloading its model, loading or activating another configuration, an apply
+without `fit`, undoing an apply or switching the build ends it. See
+[recommendations.md](recommendations.md) §5.
 
 ### `GET /operations`
 
@@ -359,8 +374,9 @@ needs at least 16 characters and no spaces (400 otherwise). `api_key` is one
 key or several separated by commas, none with a space (Ares refuses one; a
 stored key with a space, saved before this was checked, does not stop other
 settings from saving, but Ares does not start and an apply is refused, with
-a message saying to set a new key). `tuning` (`heat_guard`, `max_gpu_temp`
-from 50 to 100 °C) is optional; left out, it stays as it is. So is
+a message saying to set a new key). `tests` (the
+heat safeguard of test runs: `heat_guard`, `max_gpu_temp` from 50 to
+100 °C) is optional; left out, it stays as it is. So is
 `ui.mode` (`auto`, `basic` or `advanced`, 400 otherwise; `PUT
 /settings/mode` saves it alone). The response includes
 `ares_restart_required`, `easy_ares_restart_required` and, when changed,
@@ -510,11 +526,14 @@ may be a disk not mounted yet) and reported:
     { "path": "~/models", "absolute": "/home/me/models", "exists": true, "models": 3 },
     { "path": "/mnt/models", "absolute": "/mnt/models", "exists": false, "models": 0 }
   ],
-  "models": [ ... ]
+  "models": [ ... ],
+  "elsewhere": [{ "path": "~/.lmstudio/models", "models": 2 }]
 }
 ```
 
-`folders[].models` counts the models Ares runs under that folder; `models`
+`elsewhere` names the usual folders of other programs (LM Studio, Hugging
+Face, llama.cpp, `~/Downloads`), not among these, that hold models Ares
+runs. `folders[].models` counts the models Ares runs under that folder; `models`
 is as `GET /models/scan` returns it.
 
 ### `GET /models/companions?model=/models/model.gguf`
@@ -622,8 +641,6 @@ or `<home>/builds` with `--home` or `EASY_ARES_HOME`). See
 | `DELETE` | `/ares/builds/{id}?force=true` | deletes the stored copy; 409 for the running build, and 409 with `needed_by` for a build a saved configuration last worked on unless `force` |
 | `POST` | `/ares/builds/{id}/activate` | an operation (`switch-build`) that restarts Ares on that build. Body (optional): `{"keep": [config ids]}` sets those configurations to the build they run on now (a revision each, action `kept on build`) before the switch. Options the build lacks in the configurations moving to it are refused before Ares is stopped, naming each. A build that fails to start is not rolled back; the error names the build to switch back to. |
 | `GET` | `/ares/builds/{id}/compat` | every configuration's compatibility with the build: `build`, `build_name`, `blocked` (configurations a switch would move that it cannot run), `configs` (the fields of `/configs/{id}/compat` plus `name` and `moves`) |
-| `GET` | `/profiles` | what test loads measured: `machine` (this machine's fingerprint) and `profiles` (newest first: `key`, `machine`, `this_machine`, `model`, `model_name`, `kv`, `parallel`, `vram_limit`, `loaded`, `held`, `room`, `drafter`, `drafting` (the longest context that ran with that drafter), `dropped` (the shortest Ares loaded without it), `decode_tps`, `at`, `job`); recommendations use the ones of this machine and build |
-| `DELETE` | `/profiles?key=` | forgets one profile, so recommendations go back to the estimate; 404 when there is none |
 | `GET` | `/configs/{id}/compat?build=` | `config`, `build`, `build_name`, `status` (`verified`, `compatible`, `needs-migration`, `incompatible`, `failed`), `missing` (options the build lacks), `migrations` (`key`, `kind` `renamed`/`removed`, `to`, `value`, `since_commit`, `note`), `notes` (options whose meaning changed), `failure` (Ares' reason); the build defaults to the one the configuration runs on |
 | `POST` | `/configs/{id}/migrate` | `{"build", "accept": [keys]}` applies those migrations as a revision (action `migrated`); returns `migrated`, `config`, `compat`. 400 when nothing accepted applies |
 
@@ -679,15 +696,14 @@ Ares is not touched.
 
 ```json
 {
-  "objective": "balanced",
   "options": { "context": 82944, "kv": "q8", "parallel": 1, "drafters": ["mtp"], "...": "..." },
   "reasons": { "context": "The most context that fits with 512 MiB to spare: ..." },
   "omitted": { "drafters": "No Flash-Next MTP block file ... was found" },
-  "estimates": { "status": "fits", "headline": "...", "vram_used": 14600260018, "vram_budget": 15172894720, "context": 82944 },
+  "estimates": { "status": "fits", "headline": "...", "vram_used": 14600260018, "vram_budget": 15172894720, "context": 82944, "experts_on_ssd": 0 },
   "confidence": "measured",
   "warnings": [],
   "hardware": "96e8fbc15e94",
-  "keep": { "objective": "balanced", "confidence": "measured", "options": {}, "reasons": {} }
+  "keep": { "confidence": "measured", "options": {}, "reasons": {} }
 }
 ```
 
@@ -699,9 +715,14 @@ for a mixture, and `kv` only as the default q8); never sampling, chat or
 when it costs neither context nor the drafter; on the Vulkan backend
 (Settings) it is left to Ares and named in `omitted`, because Ares refuses
 more than 8 rows for a mixture there. The request may
-carry `kv`, the K/V format set on the configuration: it is kept as the
+carry `parallel` (requests at a time, 1 without it) and `longest` (the
+longest context wanted; without it all that fits, or 131,072 tokens of a
+mixture): the settings are sized for them, with as much of `longest` as
+fits. It may also carry `kv`, the K/V format set on the configuration: it is kept as the
 user's choice (left out of `options`, without a note) and the context is sized for it. Fewer
 K/V bits are never chosen, because they change how the model answers;
+`estimates.experts_on_ssd` above 0 (bytes) means a mixture larger than the
+VRAM and RAM together: it runs, slowly.
 `suggestions` says what they would hold. Options the installed build does not take
 are moved to `omitted`. `keep` is what a configuration stores as
 `recommended` (see Configurations) so the dashboard can mark its fields.
@@ -737,93 +758,6 @@ Kept in the state folder (`config-history.jsonl`, `trash.json`,
 Configuration saves take an optional `action` (edit, reset, recommended) for
 the history label.
 
-## Tuning jobs
-
-A job loads candidate runtime settings of one configuration on a real Ares,
-one after another, measures each and puts Ares back. See
-[auto-tune.md](auto-tune.md) section 17, Phase 3.
-
-| Method | Path | Purpose |
-|---|---|---|
-| `POST` | `/tuning/jobs` | starts a job (202 `{"job_id"}`); 400 for a refused request, 409 while one runs |
-| `GET` | `/tuning/jobs` | `jobs` (newest first) and `running` |
-| `GET` | `/tuning/jobs/{id}` | one job |
-| `POST` | `/tuning/jobs/{id}/cancel` | stops after the current step and puts Ares back |
-| `POST` | `/tuning/jobs/{id}/configs` | a new configuration from a candidate that loaded (`{"candidate": n, "id", "name", "context_margin": per cent}`, all optional; the winner by default; `context_margin`, 0 to 50, shortens the context by that share, rounded down to 1,024 tokens and recorded in `tuned.context_margin`; left out, 5 for a result of a `context` job, or of a `balanced` job where a context lost the drafter and this one changed the context and kept it, else none; 0 for none): the job's base with only that candidate's settings changed, not a favorite, no aliases, not applied; `tuned` records where it came from. 409 for a candidate that did not load or an id that exists |
-| `POST` | `/tuning/jobs/{id}/use` | "Use these settings": a candidate that loaded (`{"candidate": n, "context_margin": per cent}`, both optional; the winner by default; the same default margin, but none when the result did not change the context) written into the configuration the job tuned, as it is saved now: only the candidate's settings change, `tuned` records where they came from, the save is a revision with action `tuned` that `POST /configs/{id}/undo` reverses. Not applied. 409 while the job runs or for a candidate that did not load, 404 when the job or the configuration is gone |
-
-Request:
-
-```json
-{
-  "base_config_id": "qwen38-27b",
-  "candidates": [{ "context": 65536 }, { "context": 98304, "kv": "q6" }],
-  "benchmark": true,
-  "fill": 0.25,
-  "runs": "cold_warm",
-  "search": false,
-  "objective": "balanced",
-  "max_loads": 12,
-  "repeats": 1,
-  "allow_downtime": true,
-  "load_timeout_seconds": 900
-}
-```
-
-`allow_downtime` must be `true`. Candidates are option overrides (`null`
-removes one), at most 16, limited to runtime settings (`context`,
-`parallel`, `drafters`, `draft-vocab`, `mmproj`, `mmproj-weights`,
-`image-max-tokens`, `cache`, `cache-size`, `ram`, `queue`, `max-tokens`,
-`batch-size`, `ubatch-size`). No
-candidates: the configuration as saved.
-With `search: true` (and no `candidates`) Easy-Ares chooses the candidates:
-the base as saved, the longest context that loads (dense models, unless
-`objective` is `speed`), the drafter on and off, and Flash-Next's RAM
-budget; see [auto-tune.md](auto-tune.md) Phase 4. `objective` is `balanced`
-(default), `context` or `speed`; `max_loads` 2 to 16 (default 12);
-`repeats` 1 to 5 (default 3 for a search, else 1); `time_budget_seconds`
-(default 1800).
-
-`kv` and `keys` are refused: the K/V format and the indexer keys' format
-change how the model answers, so they stay as the configuration sets them.
-When a candidate does not fit, the job's `suggestions` say what fewer K/V
-bits would hold, from Ares' own figure.
-
-With `benchmark`, each loaded candidate gets a short untimed warm-up reply,
-then a prompt that fills `fill` of its context (0.01 to 0.9, default 0.25;
-at most what one request may hold when the context is shared by parallel
-requests), counted with Ares' `/tokenize`, answered with 128 tokens. `runs`
-`cold` reads that prompt with nothing from the prompt cache; `cold_warm`
-(the default) then sends the conversation's next turn (that prompt, the
-reply and a new question), so the prompt comes from the prompt cache. The
-prompt cache of a tuning run is in the job's own folder, never the
-configuration's.
-
-A job has `status` (`running`, `done`, `failed`, `cancelled`, `stopped` by
-the heat safeguard, `interrupted`), `stage`, `build`, `ares_was_running`,
-`restore`, `error`, `suggestions`, `search`, `objective`, `repeats`, `base`
-(the base configuration as it was), `ranking` (best first: `n`, `score`,
-`context`, `decode_tps`, `prompt_tps`, `steadiness`, `drafter_dropped`), `winner`, `verdict`
-(why it won) and `created` (configurations made from it), and per candidate `status` (`pending`,
-`starting`, `loading`, `benchmarking`, `done`, `failed`, `cancelled`,
-`stopped`, `skipped`), `load_seconds`,
-`measured` (Ares' load plan, as in `/memory/measured`), `runs` (per run:
-`kind` cold or warm, `prompt_tokens`, `cached_tokens`, `replayed_tokens`
-(cached tokens Ares computed again to rebuild the model's running state),
-`prompt_seconds` to
-the first token, `prompt_tps` for the tokens read, `decode_tps`, `generated`,
-`drafts_accepted`), `median` (the middle value per kind over the repeats),
-`purpose` (why a search tried it), `decode_tps`, `prompt_tps` and
-`drafts_accepted` of the cold median, `drafter_dropped` (Ares ran it without
-the drafter it asked for, which had no room beside the context), `error` and `log_tail`. Every change is sent
-as a `tuning` SSE event, and `GET /status` has `tuning` while one runs.
-
-While a job runs, the public API answers `503` with `Retry-After: 60`, and
-apply, start, stop, restart, load, activate, switch build and undo apply
-answer 409.
-
-Measured profiles are kept in `state/tuning-profiles.json` and used by `POST /configs/recommend` (its `confidence` is then `measured`); `GET /profiles` lists them.
-
 ## Test runs
 
 A run loads chosen configurations one after another on a real Ares, runs
@@ -831,7 +765,7 @@ the tests asked for and keeps everything; see [tests.md](tests.md).
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/tests` | starts a run (202 `{"run_id"}`); 400 for a refused request, 409 while a run or tuning job holds Ares |
+| `POST` | `/tests` | starts a run (202 `{"run_id"}`); 400 for a refused request, 409 while a run holds Ares |
 | `GET` | `/tests` | `runs` (summaries, newest first), `running`, and `standard`: the standard plan |
 | `GET` | `/tests/{id}` | one run in full |
 | `PATCH` | `/tests/{id}` | `{"name", "notes"}`, either optional |
@@ -880,7 +814,8 @@ context does not hold is tested once at the longest prompt it holds.
 (`reasoning_budget_tokens`), cut to leave 8,192 tokens for the file; 0
 sends none. A `tests` object leaves out every test it does not name. While a
 run goes, `GET /status` has `testing: {id, name, stage}`, the public API
-answers 503 and the routes that start Ares answer 409, as for a tuning job.
+answers 503 (code `testing`, `Retry-After: 60`) and the routes that start
+Ares answer 409.
 
 ## MCP server
 

@@ -429,14 +429,18 @@ impl<'a> Reader<'a> {
 pub fn quant_from_name(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy().to_ascii_uppercase();
     const TOKENS: &[&str] = &[
-        "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ4_NL",
-        "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "Q4_0", "Q4_1", "Q5_0", "Q5_1",
-        "Q8_0", "MXFP4", "NVFP4", "BF16", "F16", "F32", "TQ1_0", "TQ2_0", "Q1_0", "Q2_0",
+        "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "IQ3_XS", "IQ3_S",
+        "IQ3_M", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "Q4_0",
+        "Q4_1", "Q5_0", "Q5_1", "Q8_0", "MXFP4", "NVFP4", "BF16", "F16", "F32", "TQ1_0", "TQ2_0",
+        "Q1_0", "Q2_0",
     ];
-    TOKENS
+    let token = TOKENS.iter().find(|t| name.contains(**t))?;
+    // The size of a K quant is part of its name: Q4_K_M, Q6_K_XL.
+    let rest = &name[name.find(token)? + token.len()..];
+    let size = ["_XXL", "_XL", "_S", "_M", "_L"]
         .iter()
-        .find(|t| name.contains(**t))
-        .map(|s| s.to_string())
+        .find(|size| token.ends_with("_K") && rest.starts_with(**size));
+    Some(format!("{token}{}", size.unwrap_or(&"")))
 }
 
 pub fn file_type_name(file_type: u32) -> Option<&'static str> {
@@ -465,10 +469,12 @@ pub fn file_type_name(file_type: u32) -> Option<&'static str> {
         24 => "IQ1_S",
         25 => "IQ4_NL",
         26 => "IQ3_S",
-        27 => "IQ2_S",
-        28 => "IQ4_XS",
-        29 => "IQ1_M",
-        30 => "BF16",
+        27 => "IQ3_M",
+        28 => "IQ2_S",
+        29 => "IQ2_M",
+        30 => "IQ4_XS",
+        31 => "IQ1_M",
+        32 => "BF16",
         _ => return None,
     })
 }
@@ -504,9 +510,59 @@ fn own_mtp_file(path: &Path, arch: Option<&str>) -> bool {
 }
 
 /// Scan the configured directories for GGUF files.
+/// Folders where other programs keep GGUF files: LM Studio, Hugging Face's
+/// downloads, llama.cpp's, and the browser's.
+const USUAL_FOLDERS: &[&str] = &[
+    "~/models",
+    "~/.lmstudio/models",
+    "~/.cache/lm-studio/models",
+    "~/.cache/huggingface/hub",
+    "~/.cache/llama.cpp",
+    "~/Downloads",
+];
+
+/// The usual folders, outside the model folders of `settings`, that hold
+/// models Ares runs, with how many.
+pub fn elsewhere(settings: &ModelSettings) -> Vec<(String, usize)> {
+    let real = |dir: &str| std::fs::canonicalize(expand_path(dir, None)).ok();
+    let known: Vec<PathBuf> = settings
+        .directories
+        .iter()
+        .filter_map(|d| real(d))
+        .collect();
+    USUAL_FOLDERS
+        .iter()
+        .filter(|dir| {
+            real(dir).is_some_and(|path| !known.iter().any(|folder| path.starts_with(folder)))
+        })
+        .filter_map(|dir| {
+            let only = ModelSettings {
+                directories: vec![(*dir).to_owned()],
+                ..settings.clone()
+            };
+            let runs = scan(&only).iter().filter(|m| m.ares_runs).count();
+            (runs > 0).then(|| ((*dir).to_owned(), runs))
+        })
+        .collect()
+}
+
 pub fn scan(settings: &ModelSettings) -> Vec<ScannedModel> {
     // Sets: model folders may lie inside each other, and a file counts once.
     let mut groups: HashMap<String, BTreeSet<PathBuf>> = HashMap::new();
+    let mut add = |path: &Path| {
+        let key = if settings.group_split_files {
+            split_parts(path)
+                .map(|(prefix, _, total)| split_key(path, &prefix, total))
+                .unwrap_or_else(|| path.to_string_lossy().into_owned())
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        groups.entry(key).or_default().insert(path.to_path_buf());
+    };
+    // Links to files, as Hugging Face's downloads are: each file once, and by
+    // its own path when that is in a model folder too.
+    let mut files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut links: Vec<PathBuf> = Vec::new();
     for dir in &settings.directories {
         let dir = expand_path(dir, None);
         if !dir.is_dir() {
@@ -516,21 +572,26 @@ pub fn scan(settings: &ModelSettings) -> Vec<ScannedModel> {
             .max_depth(settings.scan_depth.max(1))
             .follow_links(settings.follow_symlinks);
         for entry in walker.into_iter().filter_map(std::result::Result::ok) {
-            if !entry.file_type().is_file() {
-                continue;
-            }
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("gguf") {
                 continue;
             }
-            let key = if settings.group_split_files {
-                split_parts(path)
-                    .map(|(prefix, _, total)| split_key(path, &prefix, total))
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned())
-            } else {
-                path.to_string_lossy().into_owned()
-            };
-            groups.entry(key).or_default().insert(path.to_path_buf());
+            if entry.path_is_symlink() {
+                links.push(path.to_path_buf());
+            } else if entry.file_type().is_file() {
+                files.insert(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+                add(path);
+            }
+        }
+    }
+    links.sort();
+    for path in links {
+        // A broken link, or one to a folder, is no model.
+        if let Ok(target) = std::fs::canonicalize(&path)
+            && target.is_file()
+            && files.insert(target)
+        {
+            add(&path);
         }
     }
 
@@ -644,6 +705,68 @@ mod tests {
     fn reads_split_names() {
         let path = Path::new("/models/Qwen-00002-of-00004.gguf");
         assert_eq!(split_parts(path), Some(("Qwen".to_string(), 2, 4)));
+    }
+
+    #[test]
+    fn a_quant_is_read_from_the_file_name_whole() {
+        let quant = |name: &str| quant_from_name(Path::new(name));
+        assert_eq!(
+            quant("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf").unwrap(),
+            "Q6_K_XL"
+        );
+        assert_eq!(quant("dflash-Muse-Q4_K_M.gguf").unwrap(), "Q4_K_M");
+        assert_eq!(quant("Muse-UD-IQ3_M.gguf").unwrap(), "IQ3_M");
+        assert_eq!(quant("model-Q2_K.gguf").unwrap(), "Q2_K");
+        assert_eq!(quant("Qwen3.8-27B-UD-IQ3_XXS.gguf").unwrap(), "IQ3_XXS");
+        assert_eq!(quant("model.gguf"), None);
+        assert_eq!(file_type_name(27), Some("IQ3_M"));
+    }
+
+    #[test]
+    fn linked_files_are_found_once() {
+        use std::os::unix::fs::symlink;
+        let root =
+            std::env::temp_dir().join(format!("easy-ares-links-{}", crate::util::random_token()));
+        // As Hugging Face's downloads: the file is a blob without a name.
+        let snapshot = |n: &str| root.join(format!("models--a--b/snapshots/{n}"));
+        for folder in [
+            root.join("blobs"),
+            root.join("own"),
+            snapshot("1"),
+            snapshot("2"),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(root.join("blobs/abc"), [0u8; 50]).unwrap();
+        symlink(root.join("blobs/abc"), snapshot("1").join("M-Q4_0.gguf")).unwrap();
+        symlink(root.join("blobs/abc"), snapshot("2").join("M-Q4_0.gguf")).unwrap();
+        symlink(root.join("blobs/gone"), snapshot("2").join("Gone.gguf")).unwrap();
+        std::fs::write(root.join("own/Real-Q4_0.gguf"), [0u8; 70]).unwrap();
+        symlink(
+            root.join("own/Real-Q4_0.gguf"),
+            root.join("own/A-link.gguf"),
+        )
+        .unwrap();
+        let settings = ModelSettings {
+            directories: vec![root.to_string_lossy().into_owned()],
+            ..ModelSettings::default()
+        };
+        let mut found: Vec<(String, u64)> = scan(&settings)
+            .into_iter()
+            .map(|m| {
+                let path = Path::new(&m.path).strip_prefix(&root).unwrap();
+                (path.display().to_string(), m.size_bytes)
+            })
+            .collect();
+        found.sort();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            found,
+            [
+                ("models--a--b/snapshots/1/M-Q4_0.gguf".to_owned(), 50),
+                ("own/Real-Q4_0.gguf".to_owned(), 70),
+            ]
+        );
     }
 
     #[test]

@@ -35,7 +35,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 
 | Path | Responsibility |
 |---|---|
-| `src/main.rs` | CLI (`serve`, `desktop`, `doctor`, `token`, `mcp`, `model-info`, `systemd-unit`, `tune`), listener, shutdown |
+| `src/main.rs` | CLI (`serve`, `desktop`, `doctor`, `token`, `mcp`, `model-info`, `systemd-unit`), listener, shutdown |
 | `src/lib.rs` | Axum router composition |
 | `src/server.rs` | Running Easy-Ares: listener, Ares at launch, orderly stop (`serve` and the desktop app) |
 | `src/desktop.rs` | Feature `desktop`: the window (wry/tao, WebKitGTK) on the dashboard and the tray icon (ksni) |
@@ -48,11 +48,10 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/capabilities.rs` | Ares build identity (SHA-256, version) and the options it accepts, from `ares --help-json` (`ares --help` for older builds) |
 | `src/compat.rs` | A configuration's status on a build (verified … failed) and migrations for renamed or removed options |
 | `src/builds.rs` | Stored Ares builds: the copy Ares runs, proven builds, retention, switching |
-| `src/tuning.rs` | Tuning jobs: load candidates on a real Ares, measure, put Ares back |
+| `src/setup.rs` | One-button setup: apply, wait until the model is loaded, shorten a context Ares has no room for |
+| `src/bench.rs` | A test Ares for one configuration, the benchmark, and who holds Ares meanwhile (`Maintenance`) |
 | `src/testbench.rs` | Test runs: chosen configurations measured on a real Ares (speed, several at once, recall, answers), kept in `state/tests/` and compared |
 | `src/service.rs` | `easy-ares systemd-unit`: a systemd user unit for this binary |
-| `src/tune_cli.rs` | `easy-ares tune`: a tuning job from the command line, through the running Easy-Ares |
-| `src/search.rs` | Auto-tune search: next candidate, medians, ranking, measured profiles |
 | `src/hardware.rs` | GPUs, CPU, RAM, storage and the Ares build for recommendations; hardware fingerprint |
 | `src/recommend.rs` | Safe runtime settings per model and machine, with reasons; never sampling or chat |
 | `src/companions.rs` | The drafters and image projectors a model can use, checked as Ares checks them, for the menus and recommendations |
@@ -77,12 +76,12 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `docs/desktop.md` | The desktop app: decisions, design, AppImage, next steps |
 | `docs/updates.md` | Ares updates: Easy-Ares owns Ares (no program path), installed from its releases, next steps |
 | `docs/simple-mode.md` | Dashboard modes (Auto, Basic, Advanced), the configuration wizard, Ares from releases: decisions and design |
-| `docs/auto-tune.md` | Auto-tune: safe defaults, undo, tuning jobs, search and profiles (done) |
+| `docs/recommendations.md` | Recommended settings, what the setup does when they do not fit, undo |
 | `docs/tests.md` | Test runs: the tests, the standard plan, storage and comparison |
 | `docs/ares-builds.md` | Ares builds: identity, capabilities, the build store, config compatibility and a build per configuration (done) |
 | `docs/memory.md` | The memory estimate: what is counted, measured and shown |
 | `docs/mcp.md` | `easy-ares mcp`: setup, tools and limits |
-| `docs/research/` | Measurements on real Ares behind the estimate, recommendations and auto-tune |
+| `docs/research/` | Measurements on real Ares behind the estimate and recommendations |
 | `docs/roadmap.md` | Status and the remaining work, in order |
 | `docs/handoff.md` | Current state and known issues for the next agent |
 | `docs/` | Architecture, configuration, API, compatibility, development |
@@ -220,13 +219,20 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - an Ares build without some options (a copy of the fake with a marker
   appended): the dashboard marks them, save and apply refuse them before Ares
   is stopped, a start with an unsupported server flag is refused
+- the setup (`POST /apply` with `fit`): done only once the model is loaded, a
+  context Ares has no room for shortened as an undoable revision, a context
+  Easy-Ares picked shortened to keep the drafter, or put back when no shorter
+  one brings it back, the user's own kept, a
+  model too large in any context, and one that takes Ares down twice; a
+  failed one puts the context back, a crash without automatic restart ends
+  it, a second one is refused, and an unload, undoing an apply or switching the
+  build ends it
 - test runs: two configurations (one that does not fit), all four tests, a
-  size left out for the context, 503 and a refused tuning job while it
-  runs, the run kept on disk, a standard run of one test, compare and CSV,
+  size left out for the context, 503 and a refused restart while it runs, the run kept on disk, a standard run of one test, compare and CSV,
   rename and delete, and the coding challenge (two attempts, its room
   cut to the context, verdicts refused and saved, the mean score)
-- tuning jobs: a good and a failing candidate, 503 and refused restarts
-  while a job runs, cancel, and Ares put back afterwards
+- closing Easy-Ares in a test run: the test Ares is ended though it still
+  writes an answer, and the supervised one is not started again
 - the build store: Ares runs from a stored copy, a new build is stored and
   used only after a switch, a build that fails to start stays selected (no
   rollback) and switching back restarts Ares
@@ -261,27 +267,25 @@ Update the relevant file when behavior changes:
 If a change makes an older statement false, delete it rather than adding a
 contradictory note.
 
-## Auto-tune (done)
+## Recommended settings and the setup
 
-`docs/auto-tune.md` is the agreed specification; all four phases are
-done (`src/recommend.rs`, `src/history.rs`, `src/tuning.rs`,
-`src/search.rs`). What is left is listed in its section 17. A tuning job never writes the applied preset; keep it that way. Locked decisions:
+`docs/recommendations.md` is the specification. Locked decisions:
 
-- default objective `balanced`
-- tuning may stop Ares; downtime is accepted
-- tuning never overwrites a config by itself: its result is a new config, or
-  written into the tuned one only when the user presses Use these settings
-  (`POST /tuning/jobs/{id}/use`, a revision Undo reverses)
-- any known config can be a tuning base or a copy source
-- tune only runtime/memory/performance, never sampling/chat behavior
-- never tune or pick the K/V format: q8 or what the user set; fewer bits are
-  only suggested. The same holds for the indexer keys' format (`keys`)
+- there is no auto-tuner (owner, 2026-12-25): the recommendation is what the
+  setup uses. Measurements that beat it improve `src/recommend.rs`
+- recommend only runtime/memory/performance, never sampling/chat behavior
+- never pick the K/V format: q8 or what the user set; fewer bits are only
+  suggested. The same holds for the indexer keys' format (`keys`)
+- the setup says a model is ready only when Ares has it `loaded`; Ares
+  answers `/models/load` when the loading starts
+- a context is shortened only when Ares has no room for it, or, when
+  Easy-Ares picked it, to keep the drafter; always as a revision
 - new configs autofill hardware-safe defaults, and sampling from the model's
   first built-in template (`src/sampling.rs`)
 - reset and undo are required at draft, saved-revision, delete and apply levels
 
 Do not add Python for probing, benchmarking or scripting. The fake Ares and
-future tuning fixtures stay in Rust.
+future fixtures stay in Rust.
 
 ## Commits
 

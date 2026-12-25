@@ -25,9 +25,11 @@ pub struct AppState {
     pub builds: Arc<crate::builds::Builds>,
     /// Ares releases: the check and the download.
     pub releases: Arc<crate::releases::Releases>,
-    pub tuning: Arc<crate::tuning::Tuning>,
+    /// Whether a test run holds Ares.
+    pub maintenance: Arc<crate::bench::Maintenance>,
     pub tests: Arc<crate::testbench::TestBench>,
-    pub profiles: Arc<crate::search::Profiles>,
+    /// The one-button setup under way.
+    pub setup: Arc<crate::setup::Current>,
     pub operations: Arc<RwLock<HashMap<String, Operation>>>,
     pub started_at: u64,
     pub active_requests: Arc<AtomicU64>,
@@ -73,10 +75,9 @@ impl AppState {
             &store.paths.state_dir,
             events.clone(),
         ));
-        let tuning = Arc::new(crate::tuning::Tuning::open(&store.paths.state_dir));
-        supervisor.respect_claims(tuning.claim_flag());
+        let maintenance = Arc::new(crate::bench::Maintenance::default());
+        supervisor.respect_claims(maintenance.claim_flag());
         let tests = Arc::new(crate::testbench::TestBench::open(&store.paths.state_dir));
-        let profiles = Arc::new(crate::search::Profiles::open(&store.paths.state_dir));
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             store,
@@ -87,9 +88,9 @@ impl AppState {
             history,
             builds,
             releases,
-            tuning,
+            maintenance,
             tests,
-            profiles,
+            setup: Arc::default(),
             operations: Arc::new(RwLock::new(HashMap::new())),
             started_at: now_secs(),
             active_requests: Arc::new(AtomicU64::new(0)),
@@ -103,7 +104,8 @@ impl AppState {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        // Kept also when nobody listens yet: `send` would drop it.
+        self.shutdown_tx.send_replace(true);
     }
 
     pub fn start_operation(&self, kind: &str, config_id: Option<String>) -> String {

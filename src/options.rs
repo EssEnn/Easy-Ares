@@ -319,7 +319,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         List,
         "Ares decides",
         "Draft models that guess ahead so replies are generated faster.",
-        "mtp uses the MTP block built into the model file; dflash uses the model's own DFlash2 drafter, which Ares downloads; a file name uses a separate drafter (MTP or DFlash2); none turns drafting off. Separate several with commas. A cheap n-gram drafter always runs alongside them. By default the 27B uses its MTP block if it has one, and Flash-Next and Qwen4-35B-A3B draft only with a drafter named here."
+        "mtp uses the MTP block built into the model file; dflash uses the model's own DFlash2 drafter, which Ares downloads; a file name uses a separate drafter (MTP or DFlash2); none turns drafting off. Separate several with commas. A cheap n-gram drafter always runs alongside them. By default Ares uses the MTP block made for the model; for Flash-Next and Qwen4-35B-A3B it first measures whether that pays, which makes the first load a minute or more longer."
     ),
     opt!(
         "draft-vocab",

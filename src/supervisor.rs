@@ -62,7 +62,7 @@ struct SupervisorInner {
     log_tx: broadcast::Sender<LogLine>,
     events: EventBus,
     restart_tx: mpsc::Sender<()>,
-    /// Set while a tuning job or test run has Ares (`Tuning::claim`).
+    /// Set while a test run has Ares (`bench::Maintenance`).
     claimed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -92,13 +92,13 @@ impl Supervisor {
         supervisor
     }
 
-    /// Makes the supervisor start no Ares while `claimed` is set: a tuning
-    /// job or test run has Ares then, and runs one of its own.
+    /// Makes the supervisor start no Ares while `claimed` is set: a test
+    /// run has Ares then, and runs one of its own.
     pub fn respect_claims(&self, claimed: Arc<std::sync::atomic::AtomicBool>) {
         let _ = self.inner.claimed.set(claimed);
     }
 
-    /// Whether a tuning job or test run has Ares now.
+    /// Whether a test run has Ares now.
     fn claimed(&self) -> bool {
         self.inner
             .claimed
@@ -108,7 +108,7 @@ impl Supervisor {
 
     fn refuse_while_claimed(&self) -> Result<()> {
         if self.claimed() {
-            anyhow::bail!("a tuning job or test run is using Ares; wait for it or cancel it first");
+            anyhow::bail!("a test run is using Ares; wait for it or cancel it first");
         }
         Ok(())
     }
@@ -185,8 +185,22 @@ impl Supervisor {
         let _guard = self.inner.op.lock().await;
         self.refuse_while_claimed()?;
         self.reset_crashes();
-        self.stop_locked().await?;
+        self.stop_for_restart().await?;
         self.start_locked().await
+    }
+
+    /// Stops Ares and waits until it gave its GPU memory back, which can take
+    /// a while after it exits: the Ares started next plans with what is free.
+    async fn stop_for_restart(&self) -> Result<()> {
+        let pid = self.state().pid;
+        self.stop_locked().await?;
+        if let Some(pid) = pid
+            && let Err(message) =
+                crate::bench::wait_off_gpu(&[pid], "the stopped Ares", RELEASE_WAIT).await
+        {
+            self.append_log("easy-ares", message);
+        }
+        Ok(())
     }
 
     /// Stop Ares, install a new preset and start it again. The order matters:
@@ -218,7 +232,7 @@ impl Supervisor {
 
         // 1. Stop first. Nothing has been written yet, so a failed stop leaves
         //    the running Ares and its preset untouched.
-        self.stop_locked().await?;
+        self.stop_for_restart().await?;
 
         // 2. Keep the previous preset before replacing it, so a crash between
         //    the two writes cannot lose the only good copy.
@@ -254,7 +268,9 @@ impl Supervisor {
                         // First apply: there is nothing to roll back to. Remove
                         // the rejected preset so a later start cannot pick it up.
                         let _ = std::fs::remove_file(&paths.preset);
-                        Err(error.context("no previous preset to restore; Ares is stopped"))
+                        Err(anyhow::anyhow!(
+                            "{error:#}; there is no earlier preset to go back to, so Ares is stopped"
+                        ))
                     }
                 }
             }
@@ -683,7 +699,7 @@ impl Supervisor {
 
 /// The Ares command with the environment Easy-Ares gives it, its output
 /// piped, in a session of its own that dies with Easy-Ares. Used for the
-/// supervised Ares and for tuning runs.
+/// supervised Ares and for test runs.
 pub(crate) fn ares_command(
     binary: &std::path::Path,
     args: &[String],
@@ -780,6 +796,9 @@ const STABLE_RUN_SECS: u64 = 300;
 /// How long `ares --check-preset` may run before the apply goes on without
 /// it. It reads each model file's metadata, about a second for a 30B model.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The longest a restart waits for a stopped Ares to free the GPU.
+const RELEASE_WAIT: Duration = Duration::from_secs(60);
 
 /// The number of unexpected exits in a row after one more, given how long the
 /// run that just ended lasted and whether it had become healthy.

@@ -41,8 +41,8 @@ Everything Easy-Ares needs for Ares is under its data folder
 | `builds/<id>/ares` | Stored builds, read-only copies; Ares runs only from these |
 | `builds/index.json` | The build Ares runs, the one before, each configuration's last good build |
 
-- **Nothing installed** (a new install): Ares cannot start. Apply, start, a
-  tuning job and a test run say `Ares is not installed yet: install it in
+- **Nothing installed** (a new install): Ares cannot start. Apply, start
+  and a test run say `Ares is not installed yet: install it in
   Settings → Ares`. The dashboard's setup banner links to the Setup page;
   `easy-ares doctor` and `GET /doctor` report the same.
 - **Builds stored before releases** (built from source) stay and keep

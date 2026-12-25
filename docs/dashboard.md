@@ -21,7 +21,7 @@ MCP can still change everything ([simple-mode.md](simple-mode.md)).
 |---|---|
 | **Auto** (the default) | No settings: Easy-Ares picks them for this machine. Each configuration is a card; **New configuration** and **Change settings** open the wizard |
 | **Basic** | The editor with the settings people change: context length, parallel requests, context precision, default reply limit, thinking, sampling templates, images and speculative decoding, and the memory fit. **Save & apply** saves and restarts Ares in one step. Settings adds the memory limits, start options and the admin token |
-| **Advanced** | Everything this page describes: every Ares option, drafts, history, trash, test loads and auto-tune, Ares builds, the Tests page |
+| **Advanced** | Everything this page describes: every Ares option, drafts, history, trash, Ares builds, the Tests page |
 
 The sections below describe Advanced; what Auto and Basic hide is listed in
 [simple-mode.md](simple-mode.md) §4. The screenshots show the dashboard
@@ -38,52 +38,52 @@ for the admin token (`easy-ares token` prints it).
 
 With no configuration yet, the dashboard opens the **setup wizard**
 (`/welcome`, also on the Setup page and in the "Setup needed" banner). It
-covers the whole first run in four steps, shown along the top:
+is one button for the whole first run:
 
-1. **Ares.** **Download Ares** installs the newest official release made
-   for this machine, as Settings → Ares does, with a progress bar: the
-   download, unpacking, storing. **Carry on while it downloads** goes on to
-   the next steps; a bar along the top keeps showing the download.
-2. **Models.** The model folders, one per line, with **Browse…** (a
-   read-only folder picker; it is off when Settings turns folder browsing
-   off) and **Remove**. **Scan the folders** saves them as Settings → Model
-   discovery does, then lists each folder (or "not found"), the models
-   Ares runs, marked **compatible**, and under a fold the models it does not
-   run, with their architecture.
-3. **Set up.** Three presets, each marked whether it fits this machine,
-   with the VRAM and RAM it takes, from the memory estimate:
-   - **Quick chat**: 128K context, 1 request at a time, tuned for speed.
-   - **Agentic**: 256K context, 2 requests at a time, tuned for speed.
-   - **Power user**: up to 1M context, 4 requests at a time: as much as
-     fits, tuned for the longest context.
+1. **The model.** Easy-Ares looks through the model folders and lists the
+   models Ares runs, each marked with the context that **fits** this
+   computer, **slow here** (a mixture of experts larger than the VRAM and
+   RAM together, which reads experts from the SSD as it writes) or **too
+   large here**. The one **suggested** is the largest file that fits with at
+   least 32K of context and is not slow, preferring a model without a
+   configuration. Models Ares does not run are under a fold, with their
+   architecture. When your folders have none,
+   Easy-Ares looks where LM Studio, Hugging Face, llama.cpp and the browser
+   keep them. **Model folders** (open when nothing was found) adds,
+   removes or browses folders; **Look again** scans them.
+   ![The setup page](assets/setup.jpg)
 
-   A model trained for less gets its own length. The fourth choice,
-   **Custom**, asks for your own **Context length**, **Parallel requests**
-   and **Context precision** (the quantization of the K/V cache), starting
-   from the preset you were on; its tuning keeps the context you ask for.
-   With a preset, Auto shows only the **Name** below the choices; Basic and
-   Advanced always show the settings, which you can change: **Name**,
-   **Model ID** (the name clients use), **Context length**, **Parallel
-   requests**, **Context precision** (q8 unless you choose), **Default
-   reply limit**, **Thinking** and the **Tuning goal**. Changing the context
-   or the parallel requests of a preset makes it Custom, with the goal **Fastest**
-   unless you chose another. The VRAM and RAM
-   bars under the settings follow your changes, with a line from each colour
-   to what it is and how much it takes; the RAM leaves out the
-   prompt cache, which only uses what is free. Everything else is the [recommended
-   settings](#recommended-settings) and the model's first [sampling
-   template](#sampling-templates), as for a new configuration.
-4. **Tune and start.** **Auto-tune and set up** saves the settings as
-   `<id>-untuned` ("before tuning"), runs a [search](#test-loads-and-auto-tune)
-   of up to eight loads with one timed reply each (about a minute per load:
-   3 or 4 loads for a mixture of experts such as Flash-Next, up to eight for
-   a larger dense model), makes the best result
-   the configuration `<id>` (a favorite) and applies it. **Set up without
-   tuning** saves `<id>` as a favorite and applies it at once. If Ares is
-   still downloading, both wait for it. When nothing loads, or Ares does not
-   start, the wizard says why and offers to change the settings, try again
-   or set up without tuning. At the end it shows the API address, the model
-   ID and a `curl` line to try.
+2. **Set up and start** does everything else:
+   - installs Ares, if it is not there, as Settings → Ares does;
+   - saves the configuration, a favorite, with the [recommended
+     settings](#recommended-settings) for up to 128K of context and the
+     model's first [sampling template](#sampling-templates);
+   - starts Ares and loads the model. If Ares has no room for the context,
+     or leaves the drafter out to make room, the context is shortened and
+     the load tried again, up to five loads. The last page says so, and
+     Undo in the configuration's history brings the longer one back.
+3. **Ready** appears only once Ares reports the model loaded, with the API
+   address, the model name and a `curl` line. If something fails, it says
+   what, and offers to change the settings, take another model or try again.
+
+**Change settings first** opens the settings before starting:
+
+- **Quick chat**: up to 128K context, 1 request at a time.
+- **Agentic**: up to 256K context, 2 requests at a time.
+- **Power user**: up to 1M context, 4 requests at a time.
+- **Custom**: your own **Context length**, **Parallel requests** and
+  **Context precision** (the quantization of the K/V cache), starting from
+  the use you were on.
+
+The first three take as much of their context as fits, with the other
+settings sized for it; each shows that context and the VRAM and RAM it
+takes. Auto shows only the **Name** below them, and the three settings of
+Custom; Basic and Advanced always show the settings: **Model ID** (the name
+clients use), the three of Custom, **Default reply limit** and **Thinking**.
+Changing the context, parallel requests or context precision makes it
+Custom. The VRAM and RAM bars follow your changes, with a line from each
+colour to what it is and how much it takes; the RAM leaves out the prompt
+cache, which only uses what is free.
 
 The wizard remembers its step in the browser, so a reload or a closed
 window picks it up again. **Skip setup** goes to the dashboard and the
@@ -95,28 +95,22 @@ the same by hand.
    runs. Easy-Ares runs only the Ares it installed itself, never one
    installed elsewhere on the machine.
 2. **Settings → Model discovery.** List the folders that hold your GGUF files.
-3. **Configurations → New configuration.** The same wizard, without the
-   Ares step: choose the model, how you will use it, and tune and start it.
+3. **Configurations → New configuration.** The same wizard.
 
 ### The configuration wizard
 
 **New configuration** (every mode) and **Change settings** (on a card in
 Auto) open the wizard at `/configs/new` and `/configs/<id>/setup`:
 
-- **Model**: the model folders and the models Ares runs.
-- **Set up**: the three presets; in Basic and Advanced also the settings
-  under them, in Auto only the name.
-- **Tune and start**: **Auto-tune and set up** or **Set up without
-  tuning**, as above. In Advanced, **Open in the editor** saves the
-  configuration as a draft (not applied, not a favorite) and opens it in the
-  editor with every setting.
-- **Change settings** keeps the model, the ID and every other option of the
-  configuration; one saved without a context gets the context recommended
-  for this machine. **Save and apply** saves your settings and restarts Ares
-  with them; **Auto-tune** saves them, tunes, and when a result beats them
-  offers **Use these settings** or **Keep mine** before starting Ares.
-- **Cancel** goes back to Configurations. A tuning run or an apply carries
-  on if you leave; the wizard shows it again when you come back.
+- **New configuration** is the setup above. In Advanced, **Open in the
+  editor** on its settings page saves the configuration as a draft (not
+  applied, not a favorite) and opens it in the editor with every setting.
+- **Change settings** opens on Custom with the configuration's own values.
+  It keeps the model, the ID and every other option; one saved without a
+  context gets the context recommended for this machine. **Save and
+  restart** saves your settings and restarts Ares with them.
+- **Cancel** goes back to Configurations. An apply carries on if you leave;
+  the wizard shows it again when you come back.
 
 ## Overview
 
@@ -175,8 +169,8 @@ prompt cache, the time to its first token (its wait plus reading what was not
 cached), writing speed, tokens generated (and how many were thinking) and
 drafts accepted. A request Ares refused or that failed is listed as **failed** with its HTTP status and Ares' reason, such as `503 model_load_failed` when the model could not be loaded. Ares logs only counts and timings here, never the text.
 Token counts (a client's `count_tokens`, `/tokenize`) are not listed.
-While a test run or tuning job runs, a banner says so: clients get 503 until
-it ends, and both request cards show the job's own test requests (**Recent
+While a test run goes, a banner says so: clients get 503 until
+it ends, and both request cards show the run's own test requests (**Recent
 test requests**).
 
 The **1 min / 5 min / 30 min** switch beside the title sets how much history
@@ -204,7 +198,8 @@ its **Apply & restart** applies them.
   whose name, description or Ares flag matches, for example `penalty` or
   `--kv`. Matching advanced settings are shown too.
 - In **Auto** this page is a card per configuration instead: its model,
-  context and parallel requests, whether it fits, and **Use now**,
+  context and parallel requests, whether it fits, and **Use now** (starts Ares with it and waits until the
+  model is loaded),
   **☆ Favorite**, **Change settings** (the wizard) and **Delete** (which
   restarts Ares without an applied configuration, or stops Ares when it
   was the last one; Easy-Ares then does not start Ares at launch until a
@@ -293,7 +288,7 @@ cards:
 - Pressing one fills in its values; **Undo** puts the previous ones back,
   and nothing is saved until you press **Save draft**.
 - A new configuration starts from the first template (Thinking for both).
-- Templates set sampling and thinking only, and tuning never changes them.
+- Templates set sampling and thinking only.
   Models without known recommendations show no templates.
 - Flash-Next also takes a reasoning effort (xhigh, the default, medium or
   low): set **Reasoning effort** in the **Thinking** settings. The
@@ -384,8 +379,7 @@ The switches stand for a few advanced settings each, and set them:
 In Advanced, the bottom of the page also has **Shared
 server settings**, the server-wide values that every configuration uses
 (change them in Settings), **What Ares receives**, a preview of the preset
-section and command line for the saved version, **History**, **Test loads
-and auto-tune**, **Trash** and **Earlier applies**. Basic hides them.
+section and command line for the saved version, **History**, **Trash** and **Earlier applies**. Basic hides them.
 
 ### Memory fit
 
@@ -452,101 +446,6 @@ estimate. How the numbers are worked out is in [memory.md](memory.md).
   it when that build is still kept; your saved configurations
   stay as they are.
 
-### Auto-tune again
-
-**Auto-tune again** (beside Activate, for a saved configuration) tunes it
-anew, for when something changed: a new Ares build, a driver update, other
-programs taking more VRAM. Save your changes first; it measures the saved
-version. A dialog asks for the goal (the one it was last tuned for, else
-Balanced) and says that Ares stops serving while it runs. It runs the same
-search as **Find the best settings** below, with up to 8 loads and one timed
-reply each, and shows each load under the configuration's name, with
-**Stop**.
-
-When it ends:
-
-- If your saved settings are still the best, it says so and nothing changes.
-- Otherwise it shows the best result against yours as saved, and offers:
-  - **Use these settings**: the tuned settings are written into this
-    configuration as a saved draft (History lists it as *auto-tuned
-    settings*). **Undo** puts the previous version back; **Apply &
-    restart** makes Ares use it. Clients keep the same model name.
-  - **Keep as a new configuration**: this configuration stays as it is and
-    a new one, `<id>-tuned`, gets the tuned settings (not a favorite, not
-    applied).
-
-For the Longest context goal, 5 % of a context the search chose is left
-free, so it still loads on a day the desktop takes more VRAM.
-
-### Test loads and auto-tune
-
-![A balanced search on the 27B: the saved context did not fit that day, Ares' figure did, and the drafter pays](assets/autotune.jpg)
-
-**Test loads and auto-tune** (below History) loads the saved configuration
-on Ares with other settings and measures each: how long it took to load,
-how much VRAM Ares took, and how fast a reply was read and written. It has
-two modes:
-
-- **Find the best settings** (auto-tune): Easy-Ares chooses what to try.
-  It starts with your settings as saved, then looks for the longest context
-  that loads (from the estimate, narrowed with the room Ares reports when a
-  context does not fit), then tries the drafter on and off; for Flash-Next
-  it tries the RAM budget that holds every expert. Ares loads a context that
-  leaves the drafter no room without the drafter and without an error, and
-  then writes much slower: the table marks such a result **Ares left the
-  drafter out**, and the search looks for the longest context that keeps it.
-  Last it tries a larger
-  micro-batch, which reads prompts faster (on the 27B for some context). Pick a **Goal**:
-  **Balanced** (writing speed counts most, then reading speed, context and
-  steadiness), **Longest context** or **Fastest** (keeps your context).
-  The number of parallel requests always stays as you set it; the Tests
-  page measures several requests at once.
-  **Most loads** limits how many settings it loads (12 by default, each a
-  minute or two).
-- **Try my list**: fill in **Context lengths** (comma-separated, at most
-  16). Leave it empty to test the configuration as saved.
-
-Both modes:
-
-- The K/V format and sampling are never varied: they stay as the
-  configuration sets them. When a context does not fit, a note says what
-  fewer K/V bits would hold.
-- **Repeats** times each load more than once (3 by default when finding
-  the best settings) and the table shows the middle value.
-- **Measure speed** sends a prompt that fills **Prompt fill** of the
-  context (25 % by default) and a 128-token reply. **Cold** reads the whole
-  prompt; **Cold and warm** then sends the next turn of that conversation,
-  as a chat would, so the prompt comes from the prompt cache. The table
-  shows the time to the first token of each, the reading rate, the share
-  the cache gave (and any tokens Ares had to compute again) and the
-  writing speed. Test prompts never go into your prompt cache.
-- When it finishes, the results are ranked for the goal: the best is
-  marked **best**, and a line says why it won and what came next.
-- **New configuration** on a result makes a new configuration from it:
-  your configuration with only that result's settings changed (sampling,
-  chat and everything else stay yours). It is not a favorite and not
-  applied; pick it in the **Configuration** list and press **Apply &
-  restart** to use it. Your configuration is not changed.
-- **A new configuration leaves … of the context free**: none, 5 % or 10 %
-  (5 % is chosen for a Longest context run, and for a Balanced run that found
-  the longest context that keeps the drafter). Such a result has no VRAM to
-  spare: on a day the desktop takes more it can fail to load, or Ares leaves
-  the drafter out and it writes much slower (on
-  the RTX 4080 the room for the 27B moved from 100,480 to 89,984 tokens in a
-  day); the margin shortens the new configuration's context by that share,
-  rounded down to 1,024 tokens.
-- What was measured is kept: the next **Recommended settings** for this
-  model on this machine uses the room Ares reported instead of the
-  estimate, and says **measured**.
-- Ares stops serving while the test runs: clients get "503, try again"
-  and a banner on every page says so, with **Cancel**. Afterwards Ares is
-  started again with your applied configurations.
-- A setting that does not load is marked **failed** with Ares' reason, and
-  the test goes on with the next.
-- With the **heat safeguard** on (Settings → Tuning), a test stops when the
-  GPU reaches the temperature set there (85 °C by default) and puts Ares
-  back; the results say which GPU reached what.
-
 ### Saving and applying
 
 Ares reads its configurations only when it starts. **Save draft** keeps your
@@ -602,10 +501,8 @@ effect.
 | **Ares process** | Start with Easy-Ares, load the active model; in Advanced also timeouts and crash restarts | Basic, Advanced |
 | **Easy-Ares address and access** | **Who can connect** (this computer or your network) and the API key; in Basic also admin access, the admin token and the folder browser; in Advanced also the public address | every mode |
 | **Model discovery** | Model folders with **Browse…**; in Advanced also search depth, symbolic links, split models | every mode |
-| **Tuning** | The heat safeguard for test loads (on or off, and the highest GPU temperature), and what test loads measured | Advanced |
+| **Test runs** | The heat safeguard of the Tests page (on or off, and the highest GPU temperature) | Advanced |
 | **Appearance** | Theme; in Advanced also default theme, density, chart history, animations | every mode |
-
-![Settings → Tuning](assets/settings-tuning.jpg)
 
 **Save settings** writes them to disk. When a change needs Ares to restart,
 the dashboard asks before restarting it.
@@ -672,17 +569,6 @@ build does not change what runs until you switch.
   to run on and each configuration's last good build are kept; older ones
   are deleted.
 
-### What test loads measured
-
-Under **Settings → Tuning**, **What test loads measured** lists what test
-loads and **Find the best settings** found per model: the K/V format,
-parallel requests and VRAM limit they ran with, the longest context that
-fits (and the longest that kept the drafter) and the writing speed, with
-when and which job. Recommendations for
-this machine and Ares build use these instead of the estimate; one marked
-**other machine or build** is not used here. **Forget** drops one that no
-longer holds, for example after the desktop started taking more VRAM.
-
 ## Tests
 
 **Tests** (Advanced only) measures configurations and keeps the results to compare later
@@ -744,8 +630,6 @@ while you read, **Refresh** reloads the last 1000 lines and **Clear** empties
 the view.
 
 ## Themes and smaller screens
-
-![Configurations in the light theme](assets/configurations-light.jpg)
 
 The dashboard follows your system's light or dark setting until you choose
 one with **◐** or **Settings → Appearance → Theme**; that choice is kept in

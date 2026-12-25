@@ -3,6 +3,8 @@
 > Measured 2026-11-30 on the development machine with Easy-Ares'
 > **Find the best settings** (Phase 4), the real Ares `0a8ffef`, and a test
 > instance of Easy-Ares; the owner's install was stopped meanwhile.
+> The auto-tuner was removed on 2026-12-25; see
+> [defaults-against-tuning.md](defaults-against-tuning.md).
 
 Machine: RTX 4080 16 GB with a 14.8 GiB VRAM limit, 62.6 GiB RAM, NVMe SSD.
 Every run: the recommended settings for a new configuration plus the

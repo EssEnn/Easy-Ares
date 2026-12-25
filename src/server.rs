@@ -84,9 +84,14 @@ where
             Ok(())
         }
     };
-    // Ares and a release download are stopped however the server ended: Ares
-    // runs in its own process group and would outlive Easy-Ares.
-    tokio::join!(state.releases.shutdown(), state.supervisor.shutdown());
+    // Ares, a test run and a release download are stopped however the server
+    // ended: Ares runs in its own process group and would outlive Easy-Ares.
+    state.shutdown();
+    tokio::join!(
+        state.releases.shutdown(),
+        state.tests.shutdown(&state),
+        state.supervisor.shutdown()
+    );
     served
 }
 

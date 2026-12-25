@@ -126,6 +126,28 @@ impl AresClient {
         serde_json::from_str(&text).context("reading Ares /props")
     }
 
+    /// What Ares does with `model` now (`loading`, `loaded`, `failed`,
+    /// `unloaded`), and why it failed. None while Ares does not answer or
+    /// does not know the model.
+    pub async fn model_status(&self, model: &str) -> Option<(String, Option<String>)> {
+        let models = self.models().await.ok()?;
+        let entry = models
+            .get("data")?
+            .as_array()?
+            .iter()
+            .find(|m| m.get("id").and_then(Value::as_str) == Some(model))?;
+        let status = entry.get("status")?;
+        Some((
+            status.get("value")?.as_str()?.to_owned(),
+            status
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ))
+    }
+
+    /// Asks for `model` to be loaded. Ares answers once it has begun, not
+    /// once the model is there: `model_status` says how it went.
     pub async fn load(&self, model: &str) -> Result<()> {
         let response = self
             .post("/models/load")
@@ -237,7 +259,7 @@ impl AresClient {
             .context("Ares /tokenize answered without tokens")
     }
 
-    /// A client for an Ares on another address, such as a tuning run.
+    /// A client for an Ares on another address, such as a test run.
     pub fn at(&self, address: &str) -> Self {
         Self {
             http: self.http.clone(),
@@ -310,7 +332,20 @@ async fn probe(
     if !working_dir.trim().is_empty() {
         command.current_dir(working_dir);
     }
-    let output = match tokio::time::timeout(timeout, command.output()).await {
+    // A program just written is "busy" while a child another thread forked
+    // meanwhile still holds the file open for writing, until that child runs
+    // its own program: milliseconds.
+    let run = async {
+        loop {
+            match command.output().await {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                result => return result,
+            }
+        }
+    };
+    let output = match tokio::time::timeout(timeout, run).await {
         Ok(result) => result.with_context(|| format!("running {} {arg}", resolved.display()))?,
         Err(_) => anyhow::bail!(
             "{} {arg} did not finish within {} s and was stopped; is this an Ares binary?",
@@ -371,6 +406,26 @@ fn merge(body: &mut Value, extra: &Value) {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_program_still_held_open_for_writing_is_run_once_it_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("ares");
+        std::fs::write(&program, "#!/bin/sh\necho ares 1.0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&program)
+            .unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(held);
+        });
+        let version = validate_binary(&program.to_string_lossy(), "")
+            .await
+            .unwrap();
+        assert_eq!(version.version, "1.0");
+    }
 
     /// A binary that ignores `--help` and keeps running must be killed at the
     /// deadline, not left behind.

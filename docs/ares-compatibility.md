@@ -226,7 +226,7 @@ the process state. It does not block startup on a mismatch. Use `doctor` and
 A real example from development: an Ares build at commit `29c277e`
 rejected `--vram` with `error: unknown option '--vram'`, while `0a8ffef`
 accepted it. Easy-Ares now refuses such a start itself, naming the flag and
-the build. Hardware defaults and tuning use the capability record, not their
+the build. Hardware defaults use the capability record, not their
 own `--help` parsing.
 
 Build identity, per-build options and the build store (Phases A and B) are

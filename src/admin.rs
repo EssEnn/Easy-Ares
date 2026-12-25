@@ -50,7 +50,6 @@ pub fn router() -> Router<AppState> {
         .route("/applied/history", get(applied_history))
         .route("/applied/{id}/restore", post(restore_applied))
         .route("/hardware", get(get_hardware))
-        .route("/profiles", get(list_profiles).delete(forget_profile))
         .route("/hardware/refresh", post(refresh_hardware))
         .route("/configs/{id}/estimate", get(estimate_saved))
         .route("/memory/measured", get(measured_loads))
@@ -83,11 +82,6 @@ pub fn router() -> Router<AppState> {
         .route("/ares/releases/check", post(check_releases))
         .route("/ares/releases/download", post(download_release))
         .route("/ares/releases/cancel", post(cancel_release))
-        .route("/tuning/jobs", get(list_tuning_jobs).post(start_tuning_job))
-        .route("/tuning/jobs/{id}", get(get_tuning_job))
-        .route("/tuning/jobs/{id}/cancel", post(cancel_tuning_job))
-        .route("/tuning/jobs/{id}/configs", post(create_tuned_config))
-        .route("/tuning/jobs/{id}/use", post(use_tuned_settings))
         .route("/tests", get(list_test_runs).post(start_test_run))
         .route("/tests/compare", get(compare_test_runs))
         .route(
@@ -246,7 +240,6 @@ async fn status(State(state): State<AppState>) -> Response {
         "process": state.supervisor.state(),
         "active": data.active,
         "pending": data.pending(),
-        "tuning": state.tuning.running().map(|j| json!({ "id": j.id, "stage": j.stage, "base_config_id": j.base_config_id })),
         "testing": state.tests.running().map(|r| json!({ "id": r.id, "name": r.name, "stage": r.stage })),
         "configs": data.configs.len(),
         "favorites": data.configs.iter().filter(|c| c.favorite).count(),
@@ -377,7 +370,6 @@ fn config_json(data: &crate::store::FileData, config: &Config) -> Value {
         "ares_build": config.ares_build,
         "options": config.options,
         "recommended": config.recommended,
-        "tuned": config.tuned,
         "created_at": config.created_at,
         "updated_at": config.updated_at,
         "applied": data.applied_contains(&config.id),
@@ -417,8 +409,6 @@ struct ConfigInput {
     options: std::collections::BTreeMap<String, Value>,
     #[serde(default)]
     recommended: Option<crate::recommend::Recommended>,
-    #[serde(default)]
-    tuned: Option<crate::store::TunedFrom>,
     /// How the history labels this save: edit (default), reset, recommended.
     #[serde(default)]
     action: Option<String>,
@@ -443,7 +433,6 @@ impl ConfigInput {
             ares_build: self.ares_build.unwrap_or(default_build),
             options: self.options,
             recommended: self.recommended,
-            tuned: self.tuned,
             created_at: created_at.unwrap_or(now),
             updated_at: now,
         }
@@ -912,7 +901,7 @@ async fn activate_config(
     Path(id): Path<String>,
     Json(request): Json<ActivateRequest>,
 ) -> Response {
-    if let Some(busy) = tuning_busy(&state) {
+    if let Some(busy) = testing_busy(&state) {
         return busy;
     }
     let data = state.store.snapshot();
@@ -925,6 +914,9 @@ async fn activate_config(
             "this config is not in the running preset; press Apply & restart first",
         );
     }
+    state
+        .setup
+        .end(&format!("'{id}' was activated"), |other| other != id);
     let old_active = data.active.clone();
     let exclusive = !config.exclusive_vram.trim().is_empty();
     if let Err(error) = state.store.update(|data| {
@@ -987,7 +979,7 @@ async fn activate_config(
 }
 
 async fn load_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if let Some(busy) = tuning_busy(&state) {
+    if let Some(busy) = testing_busy(&state) {
         return busy;
     }
     let data = state.store.snapshot();
@@ -997,6 +989,9 @@ async fn load_config(State(state): State<AppState>, Path(id): Path<String>) -> R
     if let Some(other) = on_other_build(&state, &data, &id) {
         return json_error(StatusCode::CONFLICT, &other);
     }
+    state
+        .setup
+        .end(&format!("'{id}' was loaded"), |other| other != id);
     if state.supervisor.state().pid.is_none()
         && let Err(error) = state.supervisor.start().await
     {
@@ -1021,12 +1016,16 @@ async fn load_config(State(state): State<AppState>, Path(id): Path<String>) -> R
 /// Unloading frees memory but keeps the active configuration: active is the
 /// one chosen to serve first, and it loads again at its next request.
 async fn unload_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if let Some(response) = tuning_busy(&state) {
+    if let Some(response) = testing_busy(&state) {
         return response;
     }
+    // Else the setup would load it again.
+    let ended = state.setup.unload(&id);
     let client = AresClient::from_settings(&state.store.snapshot());
     match client.unload(&id).await {
         Ok(()) => Json(json!({ "success": true })).into_response(),
+        // Ares is still starting: the setup unloads the model as it ends.
+        Err(_) if ended => Json(json!({ "success": true })).into_response(),
         Err(error) => json_error(StatusCode::BAD_GATEWAY, &error.to_string()),
     }
 }
@@ -1080,17 +1079,57 @@ struct ApplyRequest {
     config_id: Option<String>,
     #[serde(default)]
     force: bool,
+    /// Wait until the model of `config_id` is loaded, with its context
+    /// shortened where Ares has no room for it (`setup`): the operation is
+    /// done only then.
+    #[serde(default)]
+    fit: bool,
+}
+
+/// Applies `id` as the active configuration, for `setup`.
+pub(crate) async fn apply_config(state: &AppState, id: &str) -> anyhow::Result<String> {
+    let request = ApplyRequest {
+        config_id: Some(id.to_owned()),
+        ..ApplyRequest::default()
+    };
+    do_apply(state, request).await
 }
 
 async fn apply(State(state): State<AppState>, Json(request): Json<ApplyRequest>) -> Response {
-    if let Some(busy) = tuning_busy(&state) {
+    if let Some(busy) = testing_busy(&state) {
         return busy;
     }
+    // One setup at a time: two would take each other's model out of Ares.
+    let claim = match (&request.config_id, request.fit) {
+        (None, true) => {
+            return json_error(StatusCode::BAD_REQUEST, "fit needs the config_id to load");
+        }
+        (Some(id), true) => match state.setup.claim(id) {
+            Ok(claim) => Some(claim),
+            Err(running) => {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    &format!(
+                        "'{running}' is being set up; wait until it is done, or unload it to end that"
+                    ),
+                );
+            }
+        },
+        (_, false) => {
+            state.setup.end("another apply was started", |_| true);
+            None
+        }
+    };
     let operation = state.start_operation("apply", request.config_id.clone());
     let state2 = state.clone();
     let operation2 = operation.clone();
     tokio::spawn(async move {
-        let result = do_apply(&state2, request).await;
+        // A setup drops its claim before the operation reads as ended: the
+        // next one may start then.
+        let result = match (&request.config_id, claim) {
+            (Some(id), Some(claim)) => crate::setup::run(&state2, &operation2, id, claim).await,
+            _ => do_apply(&state2, request).await,
+        };
         match result {
             Ok(message) => state2.update_operation(&operation2, "done", &message, None),
             Err(error) => state2.update_operation(
@@ -1116,7 +1155,7 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
     for config in &data.configs {
         config.validate(&data, true).map_err(|error| {
             let hint = if error.to_string().contains("does not exist") {
-                ". If the file moved, Configurations → Update paths finds it in the model folders"
+                ". If the file moved, Configurations → Update paths finds it in the model folders; otherwise choose the file again or delete this configuration"
             } else {
                 ""
             };
@@ -1270,7 +1309,7 @@ struct SettingsPayload {
     models: ModelSettings,
     /// Left out: kept as it is.
     #[serde(default)]
-    tuning: Option<crate::store::TuningSettings>,
+    tests: Option<crate::store::TestSettings>,
 }
 
 /// The `ui` section of `PUT /settings`. The mode may be left out: it has its
@@ -1315,7 +1354,7 @@ fn settings_view(data: &crate::store::FileData) -> Value {
         "ui": data.ui,
         "ares": data.ares,
         "models": data.models,
-        "tuning": data.tuning,
+        "tests": data.tests,
         "pending": data.pending(),
         "applied_at": data.applied.as_ref().map(|a| a.at),
     })
@@ -1397,12 +1436,12 @@ async fn put_settings(
             );
         }
     }
-    if let Some(tuning) = &payload.tuning
-        && !(50..=100).contains(&tuning.max_gpu_temp)
+    if let Some(tests) = &payload.tests
+        && !(50..=100).contains(&tests.max_gpu_temp)
     {
         return json_error(
             StatusCode::BAD_REQUEST,
-            "max_gpu_temp is the GPU temperature that stops a tuning job, from 50 to 100 °C",
+            "max_gpu_temp is the GPU temperature that stops a test run, from 50 to 100 °C",
         );
     }
     let old = state.store.snapshot();
@@ -1476,8 +1515,8 @@ async fn put_settings(
         data.ares = payload.ares.clone();
         data.ares.releases = releases;
         data.models = payload.models.clone();
-        if let Some(tuning) = &payload.tuning {
-            data.tuning = tuning.clone();
+        if let Some(tests) = &payload.tests {
+            data.tests = tests.clone();
         }
         Ok(())
     }) {
@@ -1777,12 +1816,17 @@ async fn put_model_directories(
                 })
             })
             .collect();
-        (models, folders)
+        let elsewhere: Vec<Value> = crate::gguf::elsewhere(&settings)
+            .into_iter()
+            .map(|(path, models)| json!({ "path": path, "models": models }))
+            .collect();
+        (models, folders, elsewhere)
     })
     .await;
     match scanned {
-        Ok((models, folders)) => {
-            Json(json!({ "folders": folders, "models": models })).into_response()
+        Ok((models, folders, elsewhere)) => {
+            Json(json!({ "folders": folders, "models": models, "elsewhere": elsewhere }))
+                .into_response()
         }
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
@@ -1919,7 +1963,7 @@ fn list_folder(path: &std::path::Path, hidden: bool) -> std::io::Result<(Vec<Val
 // Ares lifecycle
 
 async fn start_ares(State(state): State<AppState>) -> Response {
-    if let Some(busy) = tuning_busy(&state) {
+    if let Some(busy) = testing_busy(&state) {
         return busy;
     }
     match state.supervisor.start().await {
@@ -1931,7 +1975,7 @@ async fn start_ares(State(state): State<AppState>) -> Response {
 }
 
 async fn stop_ares(State(state): State<AppState>) -> Response {
-    if let Some(busy) = tuning_busy(&state) {
+    if let Some(busy) = testing_busy(&state) {
         return busy;
     }
     match state.supervisor.stop().await {
@@ -1943,7 +1987,7 @@ async fn stop_ares(State(state): State<AppState>) -> Response {
 }
 
 async fn restart_ares(State(state): State<AppState>) -> Response {
-    if let Some(busy) = tuning_busy(&state) {
+    if let Some(busy) = testing_busy(&state) {
         return busy;
     }
     match state.supervisor.restart().await {
@@ -2080,7 +2124,7 @@ async fn measured_loads(State(state): State<AppState>) -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// History, undo and trash (docs/auto-tune.md section 11)
+// History, undo and trash
 
 /// Records a saved configuration in its history. A failure to keep history
 /// never fails the save itself.
@@ -2252,12 +2296,13 @@ async fn applied_history(State(state): State<AppState>) -> Response {
 /// (stop, install, start, roll back on failure). The saved configurations
 /// are left as they are; they show as not applied when they differ.
 async fn restore_applied(State(state): State<AppState>, Path(id): Path<u64>) -> Response {
-    if let Some(busy) = tuning_busy(&state) {
+    if let Some(busy) = testing_busy(&state) {
         return busy;
     }
     let Some(snapshot) = state.history.apply_snapshot(id) else {
         return json_error(StatusCode::NOT_FOUND, "no such earlier apply");
     };
+    state.setup.end("an earlier apply was restored", |_| true);
     let operation = state.start_operation("undo-apply", snapshot.active.clone());
     let state2 = state.clone();
     let operation2 = operation.clone();
@@ -2372,71 +2417,6 @@ pub(crate) async fn read_hardware(state: &AppState) -> crate::hardware::Hardware
     .await
 }
 
-/// What test loads measured, per model, machine and Ares build, K/V format,
-/// parallel requests and VRAM limit; recommendations read the ones of this
-/// machine and build.
-async fn list_profiles(State(state): State<AppState>) -> Response {
-    let hardware = read_hardware(&state).await;
-    let profiles: Vec<Value> = state
-        .profiles
-        .list()
-        .into_iter()
-        .map(|(key, profile)| {
-            // hardware|model|kv|parallel|vram limit; the model path is the
-            // only part that may hold "|", so split from both ends.
-            let mut head = key.splitn(2, '|');
-            let machine = head.next().unwrap_or_default().to_owned();
-            let rest = head.next().unwrap_or_default();
-            let mut tail = rest.rsplitn(4, '|');
-            let vram = tail.next().unwrap_or_default().to_owned();
-            let parallel = tail.next().and_then(|p| p.parse::<u64>().ok());
-            let kv = tail.next().unwrap_or_default().to_owned();
-            let model = tail.next().unwrap_or_default().to_owned();
-            let name = std::path::Path::new(&model)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| model.clone());
-            json!({
-                "key": key,
-                "machine": machine,
-                "this_machine": machine == hardware.fingerprint,
-                "model": model,
-                "model_name": name,
-                "kv": kv,
-                "parallel": parallel,
-                "vram_limit": vram,
-                "loaded": profile.loaded,
-                "held": profile.held,
-                "room": profile.room(),
-                "drafter": profile.drafter,
-                "drafting": profile.drafting,
-                "dropped": profile.dropped,
-                "decode_tps": profile.decode_tps,
-                "at": profile.at,
-                "job": profile.job,
-            })
-        })
-        .collect();
-    Json(json!({ "profiles": profiles, "machine": hardware.fingerprint })).into_response()
-}
-
-#[derive(Debug, Deserialize)]
-struct ProfileQuery {
-    key: String,
-}
-
-/// Forgets one measured profile, so recommendations go back to the estimate.
-async fn forget_profile(
-    State(state): State<AppState>,
-    Query(query): Query<ProfileQuery>,
-) -> Response {
-    if state.profiles.remove(&query.key) {
-        Json(json!({ "success": true })).into_response()
-    } else {
-        json_error(StatusCode::NOT_FOUND, "no such profile")
-    }
-}
-
 async fn get_hardware(State(state): State<AppState>) -> Response {
     Json(read_hardware(&state).await).into_response()
 }
@@ -2452,6 +2432,12 @@ struct RecommendRequest {
     /// The K/V format set on the configuration, kept as the user's choice.
     #[serde(default)]
     kv: Option<String>,
+    /// Requests at a time (1), and the longest context wanted: the settings
+    /// are sized for them.
+    #[serde(default)]
+    parallel: Option<u64>,
+    #[serde(default)]
+    longest: Option<u64>,
 }
 
 /// Ares' draft-vocabulary files, in the release (or source tree) the active
@@ -2493,26 +2479,6 @@ async fn recommend_config(
     let server_ram_limit = crate::memory::parse_size(&data.ares.server.ram_limit);
     let models = data.models.clone();
     let cache_dir = shared_cache_dir(&data);
-    // What test loads measured for this model on this machine, with one
-    // request at a time and this K/V format, under the VRAM limit.
-    let profile = {
-        let mut probe = Config {
-            model: request.model.clone(),
-            ..Config::default()
-        };
-        probe.options.insert(
-            "kv".into(),
-            json!(
-                request
-                    .kv
-                    .clone()
-                    .filter(|k| !k.trim().is_empty())
-                    .unwrap_or_else(|| "q8".into())
-            ),
-        );
-        let key = crate::tuning::profile_key_for(&state, &hardware.fingerprint, &probe);
-        state.profiles.get(&key)
-    };
     let backend = data.ares.server.backend.clone();
     let vocab = draft_vocab_dir(&state);
     let result = tokio::task::spawn_blocking(move || {
@@ -2535,7 +2501,10 @@ async fn recommend_config(
             cache_dir,
             draft_vocab_dir: vocab,
             kv: request.kv.clone().filter(|k| !k.trim().is_empty()),
-            profile: profile.as_ref(),
+            parallel: request.parallel.unwrap_or(1).clamp(1, 64),
+            longest: request
+                .longest
+                .map(|n| n.max(crate::recommend::MIN_USEFUL_CONTEXT)),
             backend: &backend,
         };
         let recommendation = crate::recommend::recommend(&model, &inputs);
@@ -2891,9 +2860,12 @@ async fn activate_build(
     body: Option<Json<ActivateBuildRequest>>,
 ) -> Response {
     let keep = body.map(|Json(b)| b.keep).unwrap_or_default();
-    if let Some(busy) = tuning_busy(&state) {
+    if let Some(busy) = testing_busy(&state) {
         return busy;
     }
+    state
+        .setup
+        .end("Ares is switched to another build", |_| true);
     let operation = state.start_operation("switch-build", None);
     let state2 = state.clone();
     let operation2 = operation.clone();
@@ -3040,58 +3012,16 @@ async fn do_switch_build(
 }
 
 // ---------------------------------------------------------------------------
-// Tuning jobs (docs/auto-tune.md section 12, Phase 3)
+// Test runs hold Ares
 
-/// While a tuning job has Ares, nothing else may start or restart it.
-fn tuning_busy(state: &AppState) -> Option<Response> {
-    state.tuning.busy().then(|| {
+/// While a test run has Ares, nothing else may start or restart it.
+fn testing_busy(state: &AppState) -> Option<Response> {
+    state.maintenance.busy().then(|| {
         json_error(
             StatusCode::CONFLICT,
-            "a tuning job or test run is using Ares; wait for it or cancel it first",
+            "a test run is using Ares; wait for it or cancel it first",
         )
     })
-}
-
-async fn start_tuning_job(
-    State(state): State<AppState>,
-    Json(request): Json<crate::tuning::JobRequest>,
-) -> Response {
-    match crate::tuning::start(&state, request).await {
-        Ok(id) => (StatusCode::ACCEPTED, Json(json!({ "job_id": id }))).into_response(),
-        Err(error) => {
-            let message = format!("{error:#}");
-            let code = if message.contains("already running") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            json_error(code, &message)
-        }
-    }
-}
-
-async fn list_tuning_jobs(State(state): State<AppState>) -> Response {
-    Json(json!({
-        "jobs": state.tuning.jobs(),
-        "running": state.tuning.running().map(|j| j.id),
-    }))
-    .into_response()
-}
-
-async fn get_tuning_job(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match state.tuning.job(&id) {
-        Some(job) => Json(job).into_response(),
-        None => json_error(StatusCode::NOT_FOUND, "tuning job not found"),
-    }
-}
-
-async fn cancel_tuning_job(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if state.tuning.cancel(&id) {
-        Json(json!({ "success": true, "note": "the job stops after the current step and puts Ares back" }))
-            .into_response()
-    } else {
-        json_error(StatusCode::CONFLICT, "that job is not running")
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3117,247 +3047,6 @@ async fn sampling_templates(
             .await
             .unwrap_or_default();
     Json(json!({ "templates": templates })).into_response()
-}
-
-#[derive(Deserialize, Default)]
-struct TunedConfigRequest {
-    /// The candidate to make it from; the job's winner when left out.
-    #[serde(default)]
-    candidate: Option<usize>,
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    /// Per cent of the context to leave free (0 to 50), so a result that
-    /// loaded with no VRAM to spare still loads when the desktop takes more.
-    /// Left out: what the result needs (`search::default_margin`).
-    #[serde(default)]
-    context_margin: Option<f64>,
-}
-
-/// A finished job's candidate that loaded: the one asked for, else the
-/// job's winner.
-#[allow(clippy::result_large_err)]
-fn tuning_result(
-    state: &AppState,
-    job_id: &str,
-    candidate: Option<usize>,
-) -> Result<(crate::tuning::Job, usize, crate::tuning::Candidate), Response> {
-    let Some(job) = state.tuning.job(job_id) else {
-        return Err(json_error(StatusCode::NOT_FOUND, "tuning job not found"));
-    };
-    if job.status == "running" {
-        return Err(json_error(
-            StatusCode::CONFLICT,
-            "the tuning job is still running; wait for its result",
-        ));
-    }
-    let Some(n) = candidate.or(job.winner) else {
-        return Err(json_error(
-            StatusCode::CONFLICT,
-            "nothing in this job loaded, so there is no result to use",
-        ));
-    };
-    let Some(candidate) = job.candidates.iter().find(|c| c.n == n).cloned() else {
-        return Err(json_error(
-            StatusCode::NOT_FOUND,
-            &format!("candidate {n} is not in this job"),
-        ));
-    };
-    if candidate.status != "done" {
-        return Err(json_error(
-            StatusCode::CONFLICT,
-            &format!("candidate {n} did not load; only a result that loaded can be used"),
-        ));
-    }
-    Ok((job, n, candidate))
-}
-
-/// A configuration with a tuning result, what changed and the margin kept.
-type Tuned = (
-    Config,
-    std::collections::BTreeMap<String, Value>,
-    Option<f64>,
-);
-
-/// `config` with a candidate's runtime settings, and `margin` per cent of
-/// its context left free; with what changed against `config` and the margin
-/// kept. Nothing else of `config` changes.
-#[allow(clippy::result_large_err)]
-fn with_tuned_settings(
-    mut config: Config,
-    candidate: &crate::tuning::Candidate,
-    margin: Option<f64>,
-) -> Result<Tuned, Response> {
-    for (key, value) in &candidate.options {
-        if value.is_null() {
-            config.options.remove(key);
-        } else {
-            config.options.insert(key.clone(), value.clone());
-        }
-    }
-    let mut changed = candidate.options.clone();
-    let margin = margin.filter(|m| *m > 0.0);
-    if let Some(margin) = margin {
-        if margin > 50.0 {
-            return Err(json_error(
-                StatusCode::BAD_REQUEST,
-                "context_margin is 0 to 50 per cent",
-            ));
-        }
-        let context = config
-            .options
-            .get("context")
-            .and_then(Value::as_u64)
-            .or_else(|| candidate.measured.as_ref().and_then(|m| m.context));
-        let Some(context) = context else {
-            return Err(json_error(
-                StatusCode::BAD_REQUEST,
-                "this result has no known context to leave a margin from",
-            ));
-        };
-        let kept = crate::store::context_with_margin(context, margin);
-        config.options.insert("context".into(), json!(kept));
-        changed.insert("context".into(), json!(kept));
-    }
-    Ok((config, changed, margin))
-}
-
-#[derive(Deserialize, Default)]
-struct UseTunedRequest {
-    /// The candidate to use; the job's winner when left out.
-    #[serde(default)]
-    candidate: Option<usize>,
-    /// Per cent of the context to leave free (0 to 50); left out, what the
-    /// result needs (`search::default_margin`).
-    #[serde(default)]
-    context_margin: Option<f64>,
-}
-
-/// "Use these settings": a tuning result written into the configuration the
-/// job tuned, as it is saved now, as a revision the history can undo. Only
-/// the candidate's runtime settings change; the user asks for this, tuning
-/// never does it by itself. Not applied: Apply & restart does that.
-async fn use_tuned_settings(
-    State(state): State<AppState>,
-    Path(job_id): Path<String>,
-    Json(request): Json<UseTunedRequest>,
-) -> Response {
-    let (job, n, candidate) = match tuning_result(&state, &job_id, request.candidate) {
-        Ok(result) => result,
-        Err(response) => return response,
-    };
-    let Some(current) = state.store.snapshot().config(&job.base_config_id).cloned() else {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            &format!(
-                "configuration '{}' was deleted; keep the result as a new configuration instead",
-                job.base_config_id
-            ),
-        );
-    };
-    let margin = request
-        .context_margin
-        .or_else(|| crate::search::default_margin(&job, &candidate, true));
-    let (mut config, changed, margin) = match with_tuned_settings(current, &candidate, margin) {
-        Ok(result) => result,
-        Err(response) => return response,
-    };
-    config.tuned = Some(crate::store::TunedFrom {
-        job: job.id.clone(),
-        candidate: n,
-        base_config_id: job.base_config_id.clone(),
-        objective: job.objective.label().into(),
-        at: now_secs(),
-        changed,
-        context_margin: margin,
-    });
-    put_config(&state, config, "tuned")
-}
-
-/// A new configuration from a tuning result: the job's base as it was, with
-/// only the candidate's runtime settings changed. Sampling, chat and every
-/// other setting stay the base's. Never a favorite, never applied; the base
-/// is not changed.
-async fn create_tuned_config(
-    State(state): State<AppState>,
-    Path(job_id): Path<String>,
-    Json(request): Json<TunedConfigRequest>,
-) -> Response {
-    let (job, n, candidate) = match tuning_result(&state, &job_id, request.candidate) {
-        Ok(result) => result,
-        Err(response) => return response,
-    };
-    let data = state.store.snapshot();
-    let Some(base) = job
-        .base
-        .clone()
-        .or_else(|| data.config(&job.base_config_id).cloned())
-    else {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            "the job's base configuration is gone",
-        );
-    };
-    let id = match request
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(id) => id.to_owned(),
-        None => {
-            let stem = format!("{}-tuned", base.id);
-            let mut id = stem.clone();
-            let mut k = 2;
-            while data.config(&id).is_some() {
-                id = format!("{stem}-{k}");
-                k += 1;
-            }
-            id
-        }
-    };
-    if data.config(&id).is_some() {
-        return json_error(
-            StatusCode::CONFLICT,
-            &format!("a configuration '{id}' exists already"),
-        );
-    }
-    let margin = request
-        .context_margin
-        .or_else(|| crate::search::default_margin(&job, &candidate, false));
-    let (mut config, changed, margin) = match with_tuned_settings(base.clone(), &candidate, margin)
-    {
-        Ok(result) => result,
-        Err(response) => return response,
-    };
-    config.id = id.clone();
-    config.name = request
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("{} — tuned ({})", base.name, job.objective.label()));
-    config.favorite = false;
-    config.load_on_startup = false;
-    config.aliases = Vec::new();
-    config.recommended = None;
-    config.tuned = Some(crate::store::TunedFrom {
-        job: job.id.clone(),
-        candidate: n,
-        base_config_id: base.id.clone(),
-        objective: job.objective.label().into(),
-        at: now_secs(),
-        changed,
-        context_margin: margin,
-    });
-    config.created_at = now_secs();
-    let response = put_config(&state, config, "tuned");
-    if response.status().is_success() {
-        state.tuning.note_created(&state, &job.id, &id);
-    }
-    response
 }
 
 // ---------------------------------------------------------------------------

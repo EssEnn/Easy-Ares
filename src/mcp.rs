@@ -346,7 +346,12 @@ fn tools() -> &'static [ToolSpec] {
             effect: Read,
             input: || {
                 object(
-                    json!({ "model": { "type": "string", "description": "The model file (any part of a split model)." } }),
+                    json!({
+                        "model": { "type": "string", "description": "The model file (any part of a split model)." },
+                        "parallel": { "type": "integer", "minimum": 1, "maximum": 64, "default": 1, "description": "Requests at a time the settings are sized for." },
+                        "longest": { "type": "integer", "minimum": 8192, "description": "The longest context wanted, in tokens; as much of it as fits is given. Without it: all that fits, or 131,072 tokens of a mixture." },
+                        "kv": { "type": "string", "description": "The K/V format the user chose; q8 without it." },
+                    }),
                     &["model"],
                 )
             },
@@ -468,7 +473,7 @@ fn tools() -> &'static [ToolSpec] {
         ToolSpec {
             name: "update_settings",
             title: "Update settings",
-            description: "Change server-wide settings in the ui, ares, models and tuning sections; nested objects are merged. tuning.max_gpu_temp (50 to 100 °C) is the GPU temperature that stops a tuning job; turning the heat safeguard (tuning.heat_guard) off is dashboard-only. Access, security and executable settings (the server section, where Ares releases come from, working directory, extra arguments, environment, listen address, allowed hosts, CORS and prompt logging) are refused here and must be changed in the dashboard.",
+            description: "Change server-wide settings in the ui, ares, models and tests sections; nested objects are merged. tests.max_gpu_temp (50 to 100 °C) is the GPU temperature that stops a test run; turning the heat safeguard (tests.heat_guard) off is dashboard-only. Access, security and executable settings (the server section, where Ares releases come from, working directory, extra arguments, environment, listen address, allowed hosts, CORS and prompt logging) are refused here and must be changed in the dashboard.",
             effect: Write,
             input: || {
                 object(
@@ -476,6 +481,7 @@ fn tools() -> &'static [ToolSpec] {
                         "ui": { "type": "object" },
                         "ares": { "type": "object" },
                         "models": { "type": "object" },
+                        "tests": { "type": "object" },
                     }),
                     &[],
                 )
@@ -491,6 +497,7 @@ fn tools() -> &'static [ToolSpec] {
                     json!({
                         "config_id": { "type": "string", "description": "Make this configuration active." },
                         "force": { "type": "boolean", "default": false, "description": "Restart even if the preset is unchanged." },
+                        "fit": { "type": "boolean", "default": false, "description": "With config_id: finish only once its model is loaded, shortening its context (an undoable revision) while Ares has no room for it. Without it, done means Ares runs, not that the model is loaded." },
                         "wait": { "type": "boolean", "default": true },
                         "timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 3600, "default": DEFAULT_APPLY_WAIT_SECONDS },
                     }),
@@ -580,13 +587,6 @@ fn tools() -> &'static [ToolSpec] {
             },
         },
         ToolSpec {
-            name: "measured_profiles",
-            title: "Measured profiles",
-            description: "What test loads measured per model, machine and Ares build, K/V format, parallel requests and VRAM limit: the longest context that loaded (room), Ares' own figure from a load that did not (held), writing speed, when and which job. `this_machine` marks the ones recommendations here use instead of the estimate.",
-            effect: Read,
-            input: no_input,
-        },
-        ToolSpec {
             name: "build_compat",
             title: "Build compatibility",
             description: "Whether a build can run each configuration: verified (it loaded there), compatible (the build takes every option it uses), needs-migration (options it uses were renamed or removed; migrate_config fixes it), incompatible (an option the build lacks with no known fix), or failed (it failed to load there, with Ares' reason). `moves` marks the configurations a switch to the build would move; `blocked` counts those it cannot run.",
@@ -623,72 +623,6 @@ fn tools() -> &'static [ToolSpec] {
                 object(
                     json!({ "model": { "type": "string", "description": "The model file path, as in a configuration." } }),
                     &["model"],
-                )
-            },
-        },
-        ToolSpec {
-            name: "start_tuning",
-            title: "Start a tuning job",
-            description: "Load candidate runtime settings of a configuration on a real Ares, one after another, and measure each: load time, what Ares planned and took, the time to the first token reading a prompt that fills part of the context (cold, and warm from the prompt cache), and the writing speed. Stops Ares while it runs (clients get 503) and puts it back afterwards; set allow_downtime to true to confirm. Candidates are option overrides (null removes one) and may only change runtime settings such as context, parallel, drafters, ram or cache-size, never the K/V format (kv), which changes how the model answers. A candidate that does not fit gets a suggestion of what fewer K/V bits would hold, for the user to decide. Returns the job id at once; follow it with tuning_job.",
-            effect: Destructive,
-            input: || {
-                object(
-                    json!({
-                        "base_config_id": { "type": "string", "description": "The configuration to tune." },
-                        "candidates": { "type": "array", "items": { "type": "object" }, "description": "Up to 12 option overrides, e.g. [{\"context\": 65536}, {\"context\": 98304, \"parallel\": 2}]. Never kv: the K/V format changes how the model answers and stays as the configuration sets it. Empty: the configuration as it is." },
-                        "benchmark": { "type": "boolean", "description": "Time replies on each candidate (default true): a prompt filling part of the context, then a 128-token reply." },
-                        "fill": { "type": "number", "description": "Share of each candidate's context the test prompt fills, 0.01 to 0.9 (default 0.25)." },
-                        "runs": { "type": "string", "enum": ["cold", "cold_warm"], "description": "cold: the prompt read in full; cold_warm (default): then the same prompt again from the prompt cache." },
-                        "search": { "type": "boolean", "description": "Let Easy-Ares choose the candidates instead of candidates: the longest context that loads (from the estimate, narrowed with the room Ares reports), then the drafter on and off; for Flash-Next the RAM budget. Never the K/V format or sampling." },
-                        "objective": { "type": "string", "enum": ["balanced", "context", "speed"], "description": "What the ranking (and a search) optimises: balanced (default; writing speed most, then reading, context, steadiness), context (longest), speed (fastest writing)." },
-                        "max_loads": { "type": "integer", "description": "Most loads of a search, 2 to 16 (default 12)." },
-                        "repeats": { "type": "integer", "description": "Times each candidate is timed, 1 to 5; medians are kept (default 3 for a search, else 1)." },
-                        "allow_downtime": { "type": "boolean", "description": "Must be true: Ares is stopped while the job runs." },
-                        "load_timeout_seconds": { "type": "integer", "description": "Longest wait for one load (default 900)." }
-                    }),
-                    &["base_config_id", "allow_downtime"],
-                )
-            },
-        },
-        ToolSpec {
-            name: "tuning_job",
-            title: "Tuning job",
-            description: "One tuning job with each candidate's status, load time, measured memory, speed and error, or with no id the list of jobs and the one running.",
-            effect: Read,
-            input: || {
-                object(
-                    json!({ "id": { "type": "string", "description": "A job id from start_tuning; leave out for the list." } }),
-                    &[],
-                )
-            },
-        },
-        ToolSpec {
-            name: "create_tuned_config",
-            title: "New configuration from a tuning result",
-            description: "Make a new configuration from a candidate of a finished tuning job (its winner when candidate is left out): a copy of the job's base with only that candidate's runtime settings changed. Sampling and chat stay the base's; it is not a favorite and not applied, and the base is not changed. Apply it with apply once you want Ares to serve it.",
-            effect: Write,
-            input: || {
-                object(
-                    json!({
-                        "job": { "type": "string", "description": "The tuning job id." },
-                        "candidate": { "type": "integer", "description": "The candidate number; the job's winner when left out." },
-                        "id": { "type": "string", "description": "The new configuration's id; <base>-tuned by default." },
-                        "name": { "type": "string", "description": "Its display name." },
-                        "context_margin": { "type": "number", "description": "Per cent of the context to leave free (0 to 50), so a result that loaded with no VRAM to spare still loads, and keeps its drafter, when other programs take more. Left out: 5 for a longest-context result and for a balanced one from a job where a longer context lost the drafter, else none; 0 for none." }
-                    }),
-                    &["job"],
-                )
-            },
-        },
-        ToolSpec {
-            name: "cancel_tuning",
-            title: "Cancel a tuning job",
-            description: "Stop a running tuning job after its current step; Ares is put back as it was.",
-            effect: Write,
-            input: || {
-                object(
-                    json!({ "id": { "type": "string", "description": "The running job's id." } }),
-                    &["id"],
                 )
             },
         },
@@ -879,7 +813,7 @@ const PROTECTED_SETTINGS: &[&str] = &[
     // Where Easy-Ares gets the Ares it runs: changed in the dashboard only.
     "/ares/releases",
     // A safety limit on the hardware: switched in the dashboard only.
-    "/tuning/heat_guard",
+    "/tests/heat_guard",
     "/ares/working_dir",
     "/ares/extra_args",
     "/ares/env",
@@ -1001,9 +935,13 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .filter(|m| !m.trim().is_empty())
                     .ok_or("'model' is required")?;
-                client
-                    .post("/configs/recommend", json!({ "model": model }))
-                    .await
+                let mut body = json!({ "model": model });
+                for key in ["parallel", "longest", "kv"] {
+                    if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
+                        body[key] = value.clone();
+                    }
+                }
+                client.post("/configs/recommend", body).await
             }
             "check_options" => client.get("/options/check").await,
             "scan_models" => client.get("/models/scan").await,
@@ -1087,7 +1025,6 @@ impl McpServer {
             "applied_history" => client.get("/applied/history").await,
             "undo_apply" => self.undo_apply(args).await,
             "list_builds" => client.get("/ares/builds").await,
-            "measured_profiles" => client.get("/profiles").await,
             "sampling_templates" => match args.get("model").and_then(Value::as_str) {
                 Some(model) if !model.trim().is_empty() => {
                     client
@@ -1098,28 +1035,6 @@ impl McpServer {
                         .await
                 }
                 _ => Err("model must be a model file path".into()),
-            },
-            "start_tuning" => {
-                client
-                    .post("/tuning/jobs", Value::Object(args.clone()))
-                    .await
-            }
-            "tuning_job" => match args.get("id").and_then(Value::as_str) {
-                Some(id) if crate::util::valid_id(id) => {
-                    client.get(&format!("/tuning/jobs/{id}")).await
-                }
-                Some(_) => Err("id must be a job id from start_tuning".into()),
-                None => client.get("/tuning/jobs").await,
-            },
-            "create_tuned_config" => match args.get("job").and_then(Value::as_str) {
-                Some(job) if crate::util::valid_id(job) => {
-                    let mut body = args.clone();
-                    body.remove("job");
-                    client
-                        .post(&format!("/tuning/jobs/{job}/configs"), Value::Object(body))
-                        .await
-                }
-                _ => Err("job must be a tuning job id".into()),
             },
             "start_test_run" => client.post("/tests", Value::Object(args.clone())).await,
             "test_run" => match args.get("id").and_then(Value::as_str) {
@@ -1146,14 +1061,6 @@ impl McpServer {
                     client.post(&format!("/tests/{id}/cancel"), json!({})).await
                 }
                 _ => Err("id must be the running run's id".into()),
-            },
-            "cancel_tuning" => match args.get("id").and_then(Value::as_str) {
-                Some(id) if crate::util::valid_id(id) => {
-                    client
-                        .post(&format!("/tuning/jobs/{id}/cancel"), json!({}))
-                        .await
-                }
-                _ => Err("id must be the running job's id".into()),
             },
             "switch_build" => self.switch_build(args).await,
             "build_compat" => match args.get("id").and_then(Value::as_str) {
@@ -1350,7 +1257,7 @@ impl McpServer {
         }
         let before = self.client.get("/settings").await?;
         let mut after = before.clone();
-        for section in ["ui", "ares", "models", "tuning"] {
+        for section in ["ui", "ares", "models", "tests"] {
             match args.get(section) {
                 None | Some(Value::Null) => {}
                 Some(patch @ Value::Object(_)) => merge(&mut after[section], patch),
@@ -1377,7 +1284,7 @@ impl McpServer {
             "ui": after["ui"],
             "ares": after["ares"],
             "models": after["models"],
-            "tuning": after["tuning"],
+            "tests": after["tests"],
         });
         self.client.put("/settings", body).await
     }
@@ -1471,7 +1378,10 @@ impl McpServer {
     }
 
     async fn apply(&self, args: &Map<String, Value>) -> ToolResult {
-        let mut body = json!({ "force": bool_arg(args, "force")?.unwrap_or(false) });
+        let mut body = json!({
+            "force": bool_arg(args, "force")?.unwrap_or(false),
+            "fit": bool_arg(args, "fit")?.unwrap_or(false),
+        });
         if let Some(config_id) =
             optional_id(args.get("config_id").and_then(Value::as_str), "config_id")?
         {

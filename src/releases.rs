@@ -414,7 +414,7 @@ impl Releases {
                 .with_context(|| format!("{} has no release {tag}", settings.repository))?,
             None => releases
                 .first()
-                .with_context(|| format!("{} has published no release yet", settings.repository))?,
+                .with_context(|| format!("{} has published no release yet, and Easy-Ares installs only published ones. Try again later, or name another repository under Settings, Ares", settings.repository))?,
         };
         let data = state.store.snapshot();
         let hardware = crate::admin::read_hardware(state).await;

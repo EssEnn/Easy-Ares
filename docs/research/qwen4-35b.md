@@ -64,7 +64,8 @@ left 5,120 slots (52 % of the experts). Ares held 27.5 GiB of RAM after the
 - **The MTP block is worth little on one card.** It wrote 10 to 20 % faster
   on 16K and 22K prompts at 90K, within the spread at 128K, and read 5 to
   10 % slower every time; its experts take about 500 slots. Ares leaves it
-  off for this model by default.
+  off for this model by default. On `b85c4346` it is worth more, and the setup
+  turns it on ([defaults-against-tuning.md](defaults-against-tuning.md)).
 - **Thinking, effort and images** answered correctly: `reasoning_effort`
   `low`, `high`, `xhigh`, `none` and `off` are taken, `minimal` is refused
   by name, and `medium` is the template's default.
@@ -146,7 +147,8 @@ runs per candidate, the median kept. Four loads in 320 s.
   with it on and its first load failed while Ares measured the price of a
   step ("no outcome for the window of slot 0"). Loaded by hand, 3 of 8
   fresh loads with `drafters mtp` failed and none of 5 without. The owner
-  knows of an issue with MTP on Qwen4: the recommendation leaves it off.
+  knew of an issue with MTP on Qwen4. It has not come back on `b85c4346`,
+  and the recommendation drafts with the block again since 2026-12-25.
 
 ## On the integrated GPU
 

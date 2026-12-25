@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod ares;
+pub mod bench;
 pub mod builds;
 pub mod capabilities;
 pub mod companions;
@@ -21,16 +22,14 @@ pub mod releases;
 pub mod relocate;
 pub mod requests;
 pub mod sampling;
-pub mod search;
 pub mod server;
 pub mod service;
+pub mod setup;
 pub mod state;
 pub mod stats;
 pub mod store;
 pub mod supervisor;
 pub mod testbench;
-pub mod tune_cli;
-pub mod tuning;
 pub mod util;
 pub mod web;
 
