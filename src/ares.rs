@@ -332,7 +332,20 @@ async fn probe(
     if !working_dir.trim().is_empty() {
         command.current_dir(working_dir);
     }
-    let output = match tokio::time::timeout(timeout, command.output()).await {
+    // A program just written is "busy" while a child another thread forked
+    // meanwhile still holds the file open for writing, until that child runs
+    // its own program: milliseconds.
+    let run = async {
+        loop {
+            match command.output().await {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                result => return result,
+            }
+        }
+    };
+    let output = match tokio::time::timeout(timeout, run).await {
         Ok(result) => result.with_context(|| format!("running {} {arg}", resolved.display()))?,
         Err(_) => anyhow::bail!(
             "{} {arg} did not finish within {} s and was stopped; is this an Ares binary?",
@@ -393,6 +406,26 @@ fn merge(body: &mut Value, extra: &Value) {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_program_still_held_open_for_writing_is_run_once_it_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("ares");
+        std::fs::write(&program, "#!/bin/sh\necho ares 1.0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&program)
+            .unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(held);
+        });
+        let version = validate_binary(&program.to_string_lossy(), "")
+            .await
+            .unwrap();
+        assert_eq!(version.version, "1.0");
+    }
 
     /// A binary that ignores `--help` and keeps running must be killed at the
     /// deadline, not left behind.
