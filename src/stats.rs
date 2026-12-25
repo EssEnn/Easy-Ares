@@ -501,6 +501,11 @@ impl Stats {
         *self.side.write().unwrap() = Some(side);
     }
 
+    /// The process of the test Ares, while one runs.
+    pub fn side_pid(&self) -> Option<u32> {
+        self.side.read().unwrap().as_ref().map(|s| s.pid)
+    }
+
     pub fn clear_side(&self, pid: u32) {
         let mut side = self.side.write().unwrap();
         if side.as_ref().is_some_and(|s| s.pid == pid) {

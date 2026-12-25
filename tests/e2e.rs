@@ -2385,6 +2385,63 @@ async fn an_update_without_an_idle_time_keeps_the_saved_one() {
     server.abort();
 }
 
+/// Ares asked to stop finishes its answer first, which can take many minutes:
+/// Easy-Ares closing in a test run must not leave it behind, nor start the
+/// supervised Ares again.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_easy_ares_ends_a_test_run_and_its_ares() {
+    let (store, home) = applied_store();
+    store
+        .update(|data| {
+            data.configs[0].options.insert("parallel".into(), 30.into());
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    state.supervisor.start().await.expect("start fake Ares");
+    let started: serde_json::Value = http_client()
+        .post(format!("{base}/_easy/api/v1/tests"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({
+            "config_ids": ["test-model"], "allow_downtime": true, "kind": "custom",
+            "questions": ["Say hi."],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = started["run_id"].as_str().expect("run id").to_owned();
+    let mut pid = None;
+    for _ in 0..300 {
+        pid = state.stats.side_pid();
+        let run = state.tests.run(&id).unwrap();
+        if pid.is_some() && run.results[0].status == "testing" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pid = pid.expect("the test Ares runs");
+
+    let closing = std::time::Instant::now();
+    state.shutdown();
+    tokio::join!(state.tests.shutdown(&state), state.supervisor.shutdown());
+    assert!(closing.elapsed() < Duration::from_secs(15));
+    let run = state.tests.run(&id).unwrap();
+    assert_eq!(run.status, "cancelled", "{:?}", run.error);
+    assert!(run.restore.unwrap().contains("was closed"));
+    assert!(state.supervisor.state().pid.is_none(), "Ares stays stopped");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "the test Ares is gone"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// Waits for a test run to finish and returns it.
 async fn test_run(client: &reqwest::Client, base: &str, id: &str) -> serde_json::Value {
     for _ in 0..600 {

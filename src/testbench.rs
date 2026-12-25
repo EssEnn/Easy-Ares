@@ -57,6 +57,8 @@ pub const CHALLENGE_PROMPT: &str = "Create a single, self-contained HTML file th
 /// The elements the user ticks as working.
 pub const CHALLENGE_ELEMENTS: &[&str] = &["ramps", "seesaw", "string", "trapdoor", "finale"];
 const LOG_TAIL_KEPT: usize = 40;
+/// The longest a run may take to end when Easy-Ares closes.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
 /// Reply text kept per answer or recall reply, in characters.
 const REPLY_KEPT: usize = 6000;
 /// A challenge attempt's thinking kept, in bytes: all of a 256K-token reply.
@@ -728,6 +730,27 @@ impl TestBench {
         list
     }
 
+    /// Ends the run under way because Easy-Ares closes. Its Ares is killed:
+    /// asked to stop, it first finishes the answer it is writing, which can
+    /// take minutes, and would outlive Easy-Ares with the GPU in its hands.
+    pub async fn shutdown(&self, state: &AppState) {
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_WAIT;
+        let mut killed = None;
+        while let Some(run) = self.running() {
+            self.cancel(&run.id);
+            let pid = state.stats.side_pid();
+            if let Some(pid) = pid.filter(|_| pid != killed) {
+                let _ = crate::supervisor::signal(pid, libc::SIGKILL);
+                killed = Some(pid);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!("test run {} did not end in time", run.id);
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
     pub fn cancel(&self, id: &str) -> bool {
         match self.cancel.lock().unwrap().as_ref() {
             Some((running, tx)) if running == id => tx.send(true).is_ok(),
@@ -991,7 +1014,9 @@ async fn execute(state: &AppState, mut run: Run, mut cancel: watch::Receiver<boo
     run.stage = "putting Ares back".into();
     state.tests.put(state, &run);
     state.maintenance.release();
-    run.restore = Some(if run.ares_was_running {
+    run.restore = Some(if *state.shutdown_receiver().borrow() {
+        "Easy-Ares was closed during the run".into()
+    } else if run.ares_was_running {
         match state.supervisor.start().await {
             Ok(()) => "Ares runs the applied configurations again".into(),
             Err(error) => {

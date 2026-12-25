@@ -49,7 +49,8 @@ fails to load is recorded as failed, with its error and log tail, and the
 run goes on to the next one. **Cancel** stops after the current step and
 keeps what was measured. The heat safeguard of Settings → Test runs stops
 a run when a GPU gets too hot, and puts Ares back. A run that was going when Easy-Ares stopped
-is marked `interrupted` at the next start.
+is marked `interrupted` at the next start. Closing Easy-Ares ends the run
+(`cancelled`) and its Ares at once, in the middle of an answer too.
 
 ## The tests
 

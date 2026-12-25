@@ -282,6 +282,14 @@ async fn main() {
         // The model that takes Ares down waits to be asked for.
         first.loaded = first.options.get("parallel").is_none_or(|n| n != "31");
     }
+    if models.iter().any(never_ends) {
+        // Like Ares, which finishes its answers before it stops.
+        tokio::spawn(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut stop = signal(SignalKind::terminate()).expect("SIGTERM handler");
+            while stop.recv().await.is_some() {}
+        });
+    }
     for model in &models {
         eprintln!(
             "fake-ares: model {} ({} tokens)",
@@ -320,6 +328,11 @@ async fn main() {
         .with_graceful_shutdown(shutdown())
         .await
         .expect("serve fake-ares");
+}
+
+/// `parallel = 30`: an answer that never ends, which holds SIGTERM up.
+fn never_ends(model: &Model) -> bool {
+    model.options.get("parallel").is_some_and(|n| n == "30")
 }
 
 /// The longest context the fake keeps a model drafter beside; like Ares it
@@ -537,6 +550,9 @@ async fn unload(State(app): State<App>, Json(body): Json<Value>) -> Json<Value> 
 }
 
 async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    if app.models.read().await.iter().any(never_ends) {
+        std::future::pending::<()>().await;
+    }
     // A prompt seen before with cache_prompt comes from the prompt cache.
     let text = prompt_text(&body);
     let prompt_n = token_count(&text);

@@ -101,7 +101,8 @@ impl AppState {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        // Kept also when nobody listens yet: `send` would drop it.
+        self.shutdown_tx.send_replace(true);
     }
 
     pub fn start_operation(&self, kind: &str, config_id: Option<String>) -> String {
