@@ -9,7 +9,8 @@ models to any OpenAI or Anthropic client on one address.
 
 > **Status: pre-release.** Easy-Ares installs Ares from its official
 > releases; the two projects are developed against each other, so expect
-> changes.
+> changes. As of December 2026 Ares has not published its first release, so
+> a new Easy-Ares has none to install yet.
 
 ![Easy-Ares Overview: what Ares is serving, speed, and GPU and RAM use](docs/assets/dashboard.jpg)
 
@@ -20,12 +21,12 @@ models to any OpenAI or Anthropic client on one address.
 - Linux.
 - An NVIDIA RTX 30 or RTX 40 card. Other GPUs only run some models through
   Vulkan; see Ares' own docs.
-- Rust 1.95 or newer: <https://rustup.rs>.
 - An NVIDIA driver for CUDA 13, or Vulkan. Easy-Ares downloads Ares itself;
   no toolchain is needed for it.
 - For the desktop app only: WebKitGTK 4.1 (`webkit2gtk-4.1`; most desktops
   have it). The server needs nothing graphical.
 - A model as a GGUF file, such as `Qwen3.8-27B-UD-Q4_K_S.gguf`.
+- To build Easy-Ares from source: Rust 1.95 or newer, <https://rustup.rs>.
 
 ### 2. Start Easy-Ares: desktop app or server
 
@@ -88,83 +89,33 @@ ssh -L 8080:127.0.0.1:8080 you@the-server     # then open http://127.0.0.1:8080 
 or open it to the network: see **Use it from another machine** under
 [Day to day](#day-to-day). Every step below works the same in both.
 
-### 3. The setup wizard
+### 3. Press Set up and start
 
-The first time you open the dashboard, with no configuration yet, it opens
-the **setup wizard**; it is also on the **Setup** page. It is one button:
+The first time, the dashboard opens on **Run a model on this computer**. It
+lists the models it found, says which fit this computer and with how much
+context, and has picked one. Press **Set up and start**. Easy-Ares then
 
-1. It lists the models it found in your model folders (`~/models` at first;
-   open **Model folders** to choose others), says which fit this computer
-   and with how much context, and picks one.
-2. **Set up and start** does the rest: it installs Ares if it is missing,
-   saves the settings made for this computer, starts Ares and loads the
-   model. If Ares turns out to have less room than expected, the context is
-   shortened until the model loads.
-3. When the model is loaded it shows the address and model name for your
-   chat app.
+- installs Ares, if it is missing;
+- saves settings made for this computer and this model;
+- starts Ares and loads the model, with a shorter context if there turns out
+  to be less room than expected.
 
-Want to choose more? **Change settings first** asks how you will use it:
-**Quick chat** (up to 128K context, one request at a time), **Agentic**
-(up to 256K, two at a time), **Power user** (up to 1M, four at a time), or
-**Custom**, with your own context length, parallel requests and context
-precision (the quantization of the K/V cache). Each shows the context that
-fits and the VRAM and RAM it takes.
+When the model is loaded, it shows the address and the model name for your
+chat app. That is all.
 
-**Skip setup** leaves the wizard for the dashboard; the steps below do the
-same by hand.
+It looks for models in `~/models`, and when there are none, where LM Studio,
+Hugging Face, llama.cpp and your browser keep them; open **Model folders** to
+choose another place. **Change settings first** asks how you will use the
+model: **Quick chat** (up to 128K context, one request at a time),
+**Agentic** (up to 256K, two at a time), **Power user** (up to 1M, four at a
+time), or **Custom**, with your own context length, parallel requests and
+context precision (the quantization of the K/V cache). Each shows the
+context that fits and the VRAM and RAM it takes.
 
-### 4. Install Ares
+### 4. Use it
 
-On the **Setup** page (or Settings → **Ares**) press **Install Ares**.
-Easy-Ares downloads the official release made for this machine, checks it
-and keeps the program. Later, **Check for updates** shows a newer release
-and **Update** installs it and asks before Ares restarts on it. See
-[docs/updates.md](docs/updates.md).
-
-Easy-Ares runs only the Ares it installed itself and keeps it in its own
-data folder; it never runs or changes an Ares installed elsewhere on the
-machine.
-
-### Dashboard modes
-
-**Settings → Dashboard mode** sets how much the dashboard shows: **Auto**
-(the default) sets everything for this machine and makes and changes
-configurations with the wizard; **Basic** also lets you set the context,
-parallel requests, thinking, sampling, images, drafting, context precision
-and reply limit; **Advanced** shows every Ares option, Ares builds and the
-Tests page. The command line and MCP can change everything in
-any mode. See [docs/dashboard.md](docs/dashboard.md#dashboard-modes).
-
-### 5. Tell it where your models are
-
-In the dashboard, open **Settings**:
-
-1. **Ares**: built in step 4, nothing to set.
-2. **Model discovery**: add the folders that hold your GGUF files.
-3. **Memory limits** (optional): left empty, Ares may use 92% of each GPU's
-   memory; set a lower **VRAM limit** to keep more for your desktop or other
-   programs.
-4. Press **Save settings**.
-
-### 6. Make your first configuration
-
-A configuration is one model with its settings, under a name clients use.
-
-1. Open **Configurations** and press **New configuration**. The wizard asks
-   which model, picks settings for this machine (sampling from the model's
-   recommended settings) and starts Ares with it. It is a favorite, so clients see it.
-2. To change it later: in Auto, **Change settings** on its card runs the
-   wizard again; in Basic and Advanced, edit it, check that the **Memory
-   fit** panel says **Fits**, and press **Save & apply** (Basic) or **Apply
-   & restart** (Advanced). If Ares fails to start, Easy-Ares puts the
-   previous setup back and shows why.
-
-![Configuration editor with the live memory fit](docs/assets/configurations.jpg)
-
-### 7. Use it
-
-Clients talk to Easy-Ares, not to Ares. Use the configuration's id (or one
-of its aliases) as the model name.
+Clients talk to Easy-Ares, not to Ares. The model name is the one
+the setup showed (the configuration's id, or one of its aliases).
 
 ```sh
 curl http://127.0.0.1:8080/v1/models
@@ -184,10 +135,42 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   claude --model qwen27
   ```
 
-If you have several configurations, name the one you want in the request;
-Ares loads it when needed.
+For another model, press **New configuration** under **Configurations**: the
+same button again. With several, name the one you want in the request; Ares
+loads it when needed.
 
-### 8. Optional: measure and compare
+### Changing things
+
+**Change settings** on a configuration's card opens the same choices again,
+and **Use now** starts that configuration. Everything can be undone.
+
+**Settings → Dashboard mode** sets how much the dashboard shows: **Auto**
+(the default) sets everything for this machine and makes and changes
+configurations with the wizard; **Basic** also lets you set the context,
+parallel requests, thinking, sampling, images, drafting, context precision
+and reply limit; **Advanced** shows every Ares option, Ares builds and the
+Tests page. The command line and MCP can change everything in
+any mode. See [docs/dashboard.md](docs/dashboard.md#dashboard-modes).
+
+![Configuration editor with the live memory fit](docs/assets/configurations.jpg)
+
+### By hand
+
+**Skip setup** leaves the wizard; the same steps are then:
+
+1. **Settings → Ares → Install Ares** downloads the official release made for
+   this machine, checks it and keeps the program. Easy-Ares runs only the
+   Ares it installed itself; it never runs or changes one installed
+   elsewhere. See [docs/updates.md](docs/updates.md).
+2. **Settings → Model discovery**: the folders that hold your GGUF files.
+   Under **Memory limits** (Basic and Advanced) a lower **VRAM limit** keeps
+   more for your desktop; left empty, Ares may use 92% of each GPU's memory.
+3. **Configurations → New configuration**, then in Basic or Advanced edit it,
+   check that **Memory fit** says **Fits**, and press **Save & apply** (Basic)
+   or **Apply & restart** (Advanced). If Ares fails to start, Easy-Ares puts
+   the previous setup back and shows why.
+
+### Optional: measure and compare
 
 In Advanced mode, open **Tests**, tick the configurations to compare and the tests you need
 (speed at prompt sizes from 1K to 1M tokens, several requests at once,
@@ -198,7 +181,7 @@ configuration as it was, its Ares build and the machine, so you can compare
 runs side by side later. Ares stops serving while a run goes and is put
 back afterwards. See [docs/tests.md](docs/tests.md).
 
-### 10. Optional: let an AI agent manage it
+### Optional: let an AI agent manage it
 
 `easy-ares mcp` is an MCP server, so an agent can check status, edit
 configurations and apply them. For Claude Code:
@@ -233,8 +216,8 @@ Other clients and the list of tools: [docs/mcp.md](docs/mcp.md).
   and **Favorite** apply without a restart.
 - **Undo:** undo and redo while editing, the last 20 saved versions of each
   configuration, a 30-day trash, and undo of the last 5 applies.
-- **Update Ares:** **Check for updates** and **Update** as in step 4. Nothing changes until
-  you choose: **Settings → Ares** shows the new release with **Switch to
+- **Update Ares:** **Settings → Ares → Check for updates**, then **Update**. Nothing
+  changes until you choose: it shows the new release with **Switch to
   it**, and keeps the old one to switch back to. A configuration can also be
   kept on a build of its own (its **Ares build** field).
 - **Something is wrong:** run `./target/release/easy-ares doctor`; it checks

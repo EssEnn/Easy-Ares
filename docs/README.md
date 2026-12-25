@@ -1,7 +1,7 @@
 # Easy-Ares documentation
 
 **To install and use Easy-Ares, follow [Get started](../README.md#get-started)
-in the README.** It goes from opening the app to a first answer in a few steps.
+in the README.** It goes from opening the app to a first answer in four steps.
 This page lists the rest of the documentation.
 
 | Document | Read it for |
