@@ -21,9 +21,9 @@ replies written on top of the read prompt, from the prompt cache.
 1. Everything that can be refused is refused before Ares is touched. That
    covers a configuration that does not exist or is not valid, an option
    its Ares build does not take, downtime not confirmed (`allow_downtime`),
-   and a tuning job or another test run already holding Ares.
+   and another test run already holding Ares.
 2. Easy-Ares stops Ares. Clients get `503` with `Retry-After: 60`, and the
-   routes that start Ares answer 409, as during a tuning job.
+   routes that start Ares answer 409.
 3. For each configuration, in the order chosen, it starts an Ares of its
    own on a free port, from that configuration's build, with a one-model
    preset in `state/tests/<run>/` and a prompt cache of its own. It waits
@@ -47,8 +47,8 @@ and the running test: speeds, context in use, GPU) follow the test Ares
 while it runs. A configuration that
 fails to load is recorded as failed, with its error and log tail, and the
 run goes on to the next one. **Cancel** stops after the current step and
-keeps what was measured. The heat safeguard of Settings → Tuning stops a
-run as it stops a tuning job. A run that was going when Easy-Ares stopped
+keeps what was measured. The heat safeguard of Settings → Test runs stops
+a run when a GPU gets too hot, and puts Ares back. A run that was going when Easy-Ares stopped
 is marked `interrupted` at the next start.
 
 ## The tests
@@ -187,7 +187,7 @@ You can still choose which tests a standard run does.
 - the recall sizes, depths and reply room, the questions, and the
   challenge's attempts, room, thinking and thinking budget;
 - the sampling: **fixed** (values you set), **each configuration's own**
-  (what you would get when chatting), or **greedy**, as auto-tune uses.
+  (what you would get when chatting), or **greedy**.
 
 Writing speed with a drafter depends on sampling, so a comparison of runs
 that sampled differently says so.

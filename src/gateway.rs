@@ -219,11 +219,11 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
     {
         return error;
     }
-    if state.tuning.busy() {
+    if state.maintenance.busy() {
         let mut response = openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "tuning",
-            "Easy-Ares is tuning or testing a model configuration; Ares is back when it finishes",
+            "testing",
+            "Easy-Ares is testing a model configuration; Ares is back when it finishes",
         );
         response.headers_mut().insert(
             axum::http::header::RETRY_AFTER,
@@ -608,7 +608,7 @@ mod retry_tests {
         // Ares 192928b's bodies (2026-12-03).
         let room = r#"{"error":{"message":"the model 'qwen38-27b' could not be loaded: --context 90112: the devices hold about 0 tokens of context for 1 sequence with this plan","type":"server_error","code":"model_load_failed"}}"#;
         let never = r#"{"error":{"message":"the model 'qwen3.8-27b-omnimerge-v6' could not be loaded: the model cannot be set up: metadata key 'qwen35.attention.recurrent_layers' is not a key of the qwen35 architecture that this implementation knows","code":"model_load_failed"}}"#;
-        let busy = r#"{"error":{"message":"Easy-Ares is tuning","code":"tuning"}}"#;
+        let busy = r#"{"error":{"message":"Easy-Ares is testing","code":"testing"}}"#;
         assert!(is_room_refusal(room));
         assert!(!is_room_refusal(never));
         assert!(!is_room_refusal(busy));

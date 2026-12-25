@@ -429,14 +429,18 @@ impl<'a> Reader<'a> {
 pub fn quant_from_name(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy().to_ascii_uppercase();
     const TOKENS: &[&str] = &[
-        "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ4_NL",
-        "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "Q4_0", "Q4_1", "Q5_0", "Q5_1",
-        "Q8_0", "MXFP4", "NVFP4", "BF16", "F16", "F32", "TQ1_0", "TQ2_0", "Q1_0", "Q2_0",
+        "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "IQ3_XS", "IQ3_S",
+        "IQ3_M", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "Q4_0",
+        "Q4_1", "Q5_0", "Q5_1", "Q8_0", "MXFP4", "NVFP4", "BF16", "F16", "F32", "TQ1_0", "TQ2_0",
+        "Q1_0", "Q2_0",
     ];
-    TOKENS
+    let token = TOKENS.iter().find(|t| name.contains(**t))?;
+    // The size of a K quant is part of its name: Q4_K_M, Q6_K_XL.
+    let rest = &name[name.find(token)? + token.len()..];
+    let size = ["_XXL", "_XL", "_S", "_M", "_L"]
         .iter()
-        .find(|t| name.contains(**t))
-        .map(|s| s.to_string())
+        .find(|size| token.ends_with("_K") && rest.starts_with(**size));
+    Some(format!("{token}{}", size.unwrap_or(&"")))
 }
 
 pub fn file_type_name(file_type: u32) -> Option<&'static str> {
@@ -465,10 +469,12 @@ pub fn file_type_name(file_type: u32) -> Option<&'static str> {
         24 => "IQ1_S",
         25 => "IQ4_NL",
         26 => "IQ3_S",
-        27 => "IQ2_S",
-        28 => "IQ4_XS",
-        29 => "IQ1_M",
-        30 => "BF16",
+        27 => "IQ3_M",
+        28 => "IQ2_S",
+        29 => "IQ2_M",
+        30 => "IQ4_XS",
+        31 => "IQ1_M",
+        32 => "BF16",
         _ => return None,
     })
 }
@@ -644,6 +650,21 @@ mod tests {
     fn reads_split_names() {
         let path = Path::new("/models/Qwen-00002-of-00004.gguf");
         assert_eq!(split_parts(path), Some(("Qwen".to_string(), 2, 4)));
+    }
+
+    #[test]
+    fn a_quant_is_read_from_the_file_name_whole() {
+        let quant = |name: &str| quant_from_name(Path::new(name));
+        assert_eq!(
+            quant("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf").unwrap(),
+            "Q6_K_XL"
+        );
+        assert_eq!(quant("dflash-Muse-Q4_K_M.gguf").unwrap(), "Q4_K_M");
+        assert_eq!(quant("Muse-UD-IQ3_M.gguf").unwrap(), "IQ3_M");
+        assert_eq!(quant("model-Q2_K.gguf").unwrap(), "Q2_K");
+        assert_eq!(quant("Qwen3.8-27B-UD-IQ3_XXS.gguf").unwrap(), "IQ3_XXS");
+        assert_eq!(quant("model.gguf"), None);
+        assert_eq!(file_type_name(27), Some("IQ3_M"));
     }
 
     #[test]

@@ -79,7 +79,7 @@ them.
 | `list_options` `{scope, include_advanced, group, key}` | `GET /options` | read |
 | `estimate_memory` `{id, model, options, exclusive_vram}` | `POST /configs/estimate` | read |
 | `hardware` `{refresh}` | `GET /hardware`, `POST /hardware/refresh` | read |
-| `recommend_config` `{model}` | `POST /configs/recommend` | read |
+| `recommend_config` `{model, parallel, longest, kv}` | `POST /configs/recommend` | read |
 | `check_options` | `GET /options/check` | read |
 | `scan_models` | `GET /models/scan` | read |
 | `preview_preset` | `GET /preset/preview` | read |
@@ -92,7 +92,7 @@ them.
 | `activate_config` `{id, unload_others}` | `POST /configs/{id}/activate` | loads a model |
 | `load_config` / `unload_config` `{id}` | `POST /configs/{id}/load`, `/unload` | loads or frees a model |
 | `update_settings` `{ui, ares, models}` | `GET` + `PUT /settings` | settings |
-| `apply` `{config_id, force, wait, timeout_seconds}` | `POST /apply` + `GET /operations/{id}` | destructive |
+| `apply` `{config_id, force, fit, wait, timeout_seconds}` | `POST /apply` + `GET /operations/{id}` | destructive |
 | `delete_config` `{id}` | `DELETE /configs/{id}` (to the trash) | destructive |
 | `config_history` `{id}` | `GET /configs/{id}/history` | read |
 | `undo_config` `{id, revision}` | `POST /configs/{id}/undo` or `.../revisions/{revision}/restore` | draft |
@@ -105,13 +105,8 @@ them.
 | `list_builds` | `GET /ares/builds` | read |
 | `switch_build` `{id, keep?}` | `POST /ares/builds/{id}/activate` + `GET /operations/{id}` | destructive |
 | `build_compat` `{id}` | `GET /ares/builds/{id}/compat` | read |
-| `measured_profiles` | `GET /profiles` | read |
 | `migrate_config` `{id, build?, accept}` | `POST /configs/{id}/migrate` | write |
 | `sampling_templates` `{model}` | `GET /sampling/templates` | read |
-| `start_tuning` `{base_config_id, candidates or search, objective (balanced, context, speed), max_loads, repeats, benchmark, fill, runs, allow_downtime, load_timeout_seconds}` | `POST /tuning/jobs` | destructive |
-| `tuning_job` `{id}` | `GET /tuning/jobs/{id}`, or `/tuning/jobs` without an id | read |
-| `create_tuned_config` `{job, candidate, id, name, context_margin}` | `POST /tuning/jobs/{id}/configs` | write |
-| `cancel_tuning` `{id}` | `POST /tuning/jobs/{id}/cancel` | write |
 | `start_test_run` `{config_ids, allow_downtime, kind (standard, custom), tests {speed, concurrent, recall, answers, challenge}, challenge_attempts, challenge_tokens, challenge_thinking_tokens, name, notes, prompt_sizes, reply_tokens, repeats, long_repeats, warm, grow, recall_sizes, recall_depths, questions, sampling, load_timeout_seconds}` | `POST /tests` | destructive |
 | `test_run` `{id}` | `GET /tests/{id}`, or `/tests` without an id | read |
 | `compare_test_runs` `{runs}` | `GET /tests/compare` | read |
@@ -142,8 +137,8 @@ Details:
   `ares.server.cors_origins`: they decide who can reach Ares directly
 - `ares.log.text` and `ares.log.file`: prompt logging stays off unless the
   user turns it on
-- `tuning.heat_guard`: the heat safeguard of tuning jobs (its limit,
-  `tuning.max_gpu_temp`, may be changed)
+- `tests.heat_guard`: the heat safeguard of test runs (its limit,
+  `tests.max_gpu_temp`, may be changed)
 
 These stay dashboard-only. There is no tool to rotate the admin token or to
 browse the filesystem. An agent can switch Ares between stored builds and the

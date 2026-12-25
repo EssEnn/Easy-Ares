@@ -2,7 +2,7 @@
 //! each way of using it, such as thinking or instruct (non-thinking) mode.
 //!
 //! A template sets sampling and thinking options of a configuration. It is
-//! never applied by tuning (sampling is not tuned); a new configuration
+//! never part of a recommendation; a new configuration
 //! starts from the model's first template, and the editor offers the others.
 //! Templates are matched to a model by the name in its GGUF metadata, or by
 //! its file name.

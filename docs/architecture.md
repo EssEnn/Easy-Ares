@@ -75,8 +75,8 @@ two Easy-Ares instances from writing the same store.
 current configurations with the applied snapshot by save time
 (`updated_at`). A save that is the same for Ares as the applied version takes
 the applied copy's time (`FileData::saved_at`), so it is not pending: one
-that changes only what Ares never sees (name, favorite, the recommendation and
-tuning records; `Config::same_for_ares`), an undo, an edit typed back, a
+that changes only what Ares never sees (name, favorite, the
+recommendation; `Config::same_for_ares`), an undo, an edit typed back, a
 configuration kept on its build.
 
 ### Preset renderer (`src/preset.rs`)
@@ -339,9 +339,9 @@ The same loop feeds three more parts:
   and then nothing more. It reports no queue and does not admit requests
   in order, so Easy-Ares matches these lines to the counting calls it
   makes or passes on (`Requests::count_call`, from the gateway and the
-  tuning client): a "taken" line read while one is open, or up to 2 s after
+  test bench): a "taken" line read while one is open, or up to 2 s after
   it was answered, is left out of the list. A real request matched wrongly
-  comes back with its next line. While a test run or tuning job runs, the
+  comes back with its next line. While a test run goes, the
   snapshot carries that Ares' requests instead, and the Overview says so.
 
 ### Moved model files (`src/relocate.rs`)
@@ -354,8 +354,8 @@ an undoable revision.
 
 ### Command line
 
-`easy-ares tune` (`src/tune_cli.rs`) and `easy-ares mcp` are clients of
-the admin API of a running Easy-Ares; `easy-ares systemd-unit`
+`easy-ares mcp` is a client of the admin API of a running Easy-Ares;
+`easy-ares systemd-unit`
 (`src/service.rs`) prints a systemd user unit for the binary.
 
 ### Server and desktop app (`src/server.rs`, `src/desktop.rs`)
@@ -390,7 +390,7 @@ The dashboard has four pages:
   choices; Basic shows only the `basic!` options, plus any the installed
   Ares does not take), and the memory fit panel
 - The configuration wizard (`/configs/new`, `/configs/<id>/setup`): model,
-  presets, tune and start; the same steps the setup wizard ends with
+  settings and start; the same steps as the setup wizard
 - Settings: the dashboard mode, Ares (releases: check, install, update) and
   builds, shared Ares settings, UI settings
 - Logs: live Ares and Easy-Ares output
@@ -398,7 +398,7 @@ The dashboard has four pages:
 The setup wizard (`/welcome`) is a page without the sidebar that opens by
 itself while there is no configuration: it chains the admin API the other
 pages use (release download, `PUT /models/directories`, recommend, estimate,
-a tuning search, tuned configuration, apply) and keeps only its step and
+create, apply with `fit`) and keeps only its step and
 form in `localStorage`, so it resumes after a reload. Each phase of its
 last step checks what exists before making it, so repeating one makes
 nothing twice.
@@ -428,47 +428,37 @@ Ares is experimental. The repository is arranged so upstream changes are local:
 The option catalog drives the dashboard, so adding a normal option does not
 require a second copy in JavaScript.
 
-## Tuning jobs (`src/tuning.rs`)
+## The one-button setup (`src/setup.rs`)
 
-A job stops the supervised Ares and sets a maintenance flag (the gateway
-answers 503; admin routes that start Ares answer 409). Per candidate it
-starts its own Ares from the base configuration's build on a free port with a
-one-model preset in `state/tuning/<job>/`, feeds its log to a
-`LoadRecorder`, waits for the model on that Ares' `/v1/models`, times two
-short replies and stops it by pid. The applied preset is never written, so
-restoring is starting the supervised Ares again. Jobs are saved to
-`state/tuning/<job>.json` after every step and sent as `tuning` events.
+`POST /apply` with `{"config_id", "fit": true}` is an apply that ends only
+when the model is loaded. `setup::run` applies the configuration through the
+same staged apply, asks Ares to load it and watches its status in Ares'
+`/v1/models`: `/models/load` answers when the loading starts, not when it
+ends. When Ares has no room for the context, or drops the drafter to make
+room for a context Easy-Ares picked, the context is shortened, saved as a
+revision and applied again. The operation's `message` says what it is doing
+and, at the end, what changed. See [recommendations.md](recommendations.md)
+§5.
 
-The part that starts an Ares of its own for one configuration, waits for
-the load and stops it is `TestAres`, shared with test runs.
+## Test Ares and benchmark (`src/bench.rs`)
+
+`TestAres` starts an Ares of its own for one configuration: from that
+configuration's build, on a free port, with a one-model preset and a
+`LoadRecorder` on its log. It waits for the load and stops it by pid.
+`Maintenance::claim` stops anything else from starting Ares meanwhile (the
+gateway answers 503; admin routes that start Ares answer 409). The applied
+preset is never written, so restoring is starting the supervised Ares again.
 
 ## Test runs (`src/testbench.rs`)
 
-A run takes Ares the way a tuning job does: `Tuning::claim` sets the same
-maintenance flag, so only one of the two holds Ares at a time. It loads each
+A run stops the supervised Ares and claims `Maintenance`. It loads each
 chosen configuration on a `TestAres` from that configuration's build, runs
-the tests asked for (speed and several-at-once reuse the tuning benchmark;
+the tests asked for (speed and several-at-once use the benchmark in `src/bench.rs`;
 recall and answers send their own chats through `AresClient::chat`), samples
 GPU and process peaks every 2 s, and stops it. Runs are saved to
 `state/tests/<run>.json` after every step and sent as `tests` events.
 `compare` turns runs into rows, the settings that differ and warnings. See
 [tests.md](tests.md).
-
-## Auto-tune search (`src/search.rs`)
-
-With `search`, a job asks `Search::next` for each candidate after the last
-result: the base, then the context boundary (the estimate first, then
-Ares' own "hold about N tokens" figure), the longest context that keeps the
-drafter when Ares left it out of a longer one, then the drafter on and off, or
-Flash-Next's RAM budget. At the end `rank` orders what loaded for the
-objective and names the winner; the longest context that loaded and Ares'
-figure go into the measured profiles (`state/tuning-profiles.json`), which
-`POST /configs/recommend` reads for the same machine, model, K/V format,
-parallel requests and VRAM limit. `POST /tuning/jobs/{id}/configs` copies
-the job's base with one candidate's settings into a new configuration.
-
-It does not tune sampling or chat behavior, and it never enables
-`expert-prune`.
 
 ## Config compatibility across builds
 

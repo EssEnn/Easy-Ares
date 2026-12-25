@@ -2,7 +2,7 @@
 
 Real loads on the development machine, run on 2026-11-29 to calibrate the
 memory estimate (`src/memory.rs`) and as input for the auto-tuner
-(`docs/auto-tune.md`). Every number comes from Ares' own load log, `nvidia-smi`
+of that time (removed 2026-12-25). Every number comes from Ares' own load log, `nvidia-smi`
 or `/proc/<pid>/status`.
 
 **Machine:** RTX 4080 (16 GiB, 15.62 GiB usable by CUDA, display attached),

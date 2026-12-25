@@ -1,5 +1,5 @@
-//! Safe runtime settings for a model on this machine (`docs/auto-tune.md`
-//! section 9): which K/V format, how much context, drafters, images, prompt
+//! Safe runtime settings for a model on this machine
+//! (`docs/recommendations.md`): which K/V format, how much context, drafters, images, prompt
 //! cache and RAM, each with the reason it was chosen. The memory side comes
 //! from `memory::estimate`, so a recommendation and the memory panel agree.
 //!
@@ -17,13 +17,13 @@ use crate::capabilities::Build;
 use crate::companions::{self, Candidate, Companions};
 use crate::hardware::Hardware;
 use crate::memory::{self, DraftForm, Environment, ModelFacts};
-use crate::search::MIN_USEFUL_CONTEXT;
+
+/// A context shorter than this is too little to use: nothing is recommended
+/// then, with the reason.
+pub const MIN_USEFUL_CONTEXT: u64 = 8192;
 
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
-
-/// The objective the owner chose as the default (`docs/auto-tune.md` §2).
-pub const OBJECTIVE: &str = "balanced";
 
 /// The runtime options a recommendation may set. Everything else (sampling,
 /// chat, thinking, identity) is left as it is.
@@ -51,7 +51,6 @@ pub const RUNTIME_KEYS: &[&str] = &[
 #[serde(default)]
 pub struct Recommended {
     pub at: u64,
-    pub objective: String,
     pub confidence: String,
     pub hardware: String,
     pub options: BTreeMap<String, Value>,
@@ -72,7 +71,6 @@ pub struct Estimates {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Recommendation {
     pub model: String,
-    pub objective: String,
     pub options: BTreeMap<String, Value>,
     pub reasons: BTreeMap<String, String>,
     /// Options left out, and why (the build lacks them, nothing to point at).
@@ -92,136 +90,11 @@ impl Recommendation {
     pub fn keep(&self) -> Recommended {
         Recommended {
             at: crate::util::now_secs(),
-            objective: self.objective.clone(),
             confidence: self.confidence.clone(),
             hardware: self.hardware.clone(),
             options: self.options.clone(),
             reasons: self.reasons.clone(),
         }
-    }
-}
-
-/// What test loads say of the context, in tokens before the usual VRAM to
-/// spare: the longest that ran with these settings, and the shortest known to
-/// be too long.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct MeasuredRoom {
-    fits: Option<u64>,
-    limit: Option<Limit>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Limit {
-    /// The room Ares named, or the longest context that loaded.
-    Room(u64),
-    /// Ares loaded this context without the drafter.
-    Dropped(u64),
-}
-
-impl Limit {
-    fn tokens(self) -> u64 {
-        match self {
-            Limit::Room(n) | Limit::Dropped(n) => n,
-        }
-    }
-
-    fn said(self) -> String {
-        match self {
-            Limit::Dropped(n) => format!("Ares left the drafter out at {} tokens", tokens(n)),
-            Limit::Room(n) => format!("Ares has room for at most {} tokens", tokens(n)),
-        }
-    }
-}
-
-impl MeasuredRoom {
-    /// The longest context that may run. A limit close above what fitted adds
-    /// nothing: then the context that is known to run counts.
-    fn longest(&self) -> Option<u64> {
-        let limit = self.limit?.tokens();
-        Some(match self.fits {
-            Some(n) if limit <= n + crate::search::NARROWED => n,
-            _ => limit,
-        })
-    }
-}
-
-/// `n` tokens less the usual 512 MiB to spare, in whole 1,024.
-fn with_spare(n: u64, per_1000: u64, facts: &ModelFacts) -> u64 {
-    let spare = (512 * MIB).checked_div(per_1000.max(1) / 1000).unwrap_or(0);
-    (n.saturating_sub(spare).min(facts.trained_context) / 1024) * 1024
-}
-
-/// The measured limit that leaves less than a useful context beside the
-/// drafter `options` ask for, when there is one.
-fn drafter_without_room(
-    profile: &crate::search::Profile,
-    options: &BTreeMap<String, Value>,
-    estimate: &memory::Estimate,
-    facts: &ModelFacts,
-) -> Option<Limit> {
-    let room = measured_room(profile, true, options);
-    let per_1000 = estimate.context.as_ref().map_or(0, |c| c.per_1000_tokens);
-    let most = with_spare(room.longest()?, per_1000, facts);
-    room.limit.filter(|_| most < MIN_USEFUL_CONTEXT)
-}
-
-/// The context for a model whose drafter is left out for want of room, and
-/// what was measured of it; None where the estimate (`estimated`, with its
-/// VRAM to spare) counts. Ares' own figure of the room is a limit. Without
-/// one, the longest context that loaded is no limit, but the estimate was
-/// wrong about the drafter already, so nothing longer is promised.
-fn room_without_drafter(
-    profile: &crate::search::Profile,
-    estimated: u64,
-    per_1000: u64,
-    facts: &ModelFacts,
-) -> (u64, Option<String>) {
-    if let (Some(_), Some(room)) = (profile.held, profile.room()) {
-        let at = with_spare(room, per_1000, facts);
-        let said = format!(
-            "Ares has room for {} tokens without the drafter; {} leaves 512 MiB to spare",
-            tokens(room),
-            tokens(at)
-        );
-        return (at, Some(said));
-    }
-    match profile.loaded.map(|n| n / 1024 * 1024) {
-        Some(n) if (MIN_USEFUL_CONTEXT..estimated).contains(&n) => (
-            n,
-            Some(format!(
-                "Ares loaded {} tokens without the drafter, the longest tried",
-                tokens(n)
-            )),
-        ),
-        _ => (estimated, None),
-    }
-}
-
-/// With a drafter only loads that ran with the same one say what fits: Ares
-/// loads a longer context without the drafter, much slower. Its own figure of
-/// the room is for the model without a drafter, so with one it is only a
-/// limit.
-fn measured_room(
-    profile: &crate::search::Profile,
-    drafts: bool,
-    options: &BTreeMap<String, Value>,
-) -> MeasuredRoom {
-    if !drafts {
-        let room = profile.room();
-        return MeasuredRoom {
-            fits: room,
-            limit: room.map(Limit::Room),
-        };
-    }
-    let same = profile.drafter.as_deref() == Some(crate::search::drafter_key(options).as_str());
-    let dropped = profile.dropped.filter(|_| same).map(Limit::Dropped);
-    let held = profile.held.and(profile.room()).map(Limit::Room);
-    MeasuredRoom {
-        fits: profile.drafting.filter(|_| same),
-        limit: [dropped, held]
-            .into_iter()
-            .flatten()
-            .min_by_key(|l| l.tokens()),
     }
 }
 
@@ -242,9 +115,11 @@ pub struct Inputs<'a> {
     /// The K/V format set on the configuration: the user's choice, kept.
     /// None: q8.
     pub kv: Option<String>,
-    /// What test loads measured of this model on this machine (same K/V
-    /// format, parallel requests and VRAM limit).
-    pub profile: Option<&'a crate::search::Profile>,
+    /// The most requests at a time: the user's choice, 1 without one.
+    pub parallel: u64,
+    /// The longest context wanted. None: all that fits in VRAM, or 131,072
+    /// tokens of a mixture, whose context takes RAM from its experts.
+    pub longest: Option<u64>,
     /// Settings' `--backend`: `cuda`, `vulkan`, or empty for Ares to choose.
     pub backend: &'a str,
 }
@@ -283,8 +158,14 @@ pub(crate) fn tokens(n: u64) -> String {
 /// held back ran 19 tok/s, 50G ran 21.5).
 /// `ares_ram` is what the running Ares holds of its own: it gives that back
 /// when it unloads a model to load this one, so it counts as free.
-fn moe_ram(facts: &ModelFacts, hw: &Hardware, ares_ram: u64, kv: &str) -> (u64, String) {
-    let context = facts.trained_context.min(MOE_LONGEST_CONTEXT);
+fn moe_ram(
+    facts: &ModelFacts,
+    hw: &Hardware,
+    ares_ram: u64,
+    kv: &str,
+    longest: u64,
+) -> (u64, String) {
+    let context = facts.trained_context.min(longest);
     let kv_bytes = (context as f64 * moe_kv_per_token(facts, kv)) as u64;
     let need = (facts.expert_bytes + kv_bytes + 3 * GIB).div_ceil(GIB) * GIB;
     let reserve = hw.ram.total / 16;
@@ -313,7 +194,8 @@ fn moe_ram(facts: &ModelFacts, hw: &Hardware, ares_ram: u64, kv: &str) -> (u64, 
     }
 }
 
-/// The longest context the recommendation gives a mixture.
+/// The longest context the recommendation gives a mixture that was not asked
+/// for another: more only takes RAM from the experts.
 const MOE_LONGEST_CONTEXT: u64 = 131_072;
 
 /// The micro-batch sizes a mixture is given on CUDA, the first that keeps
@@ -356,7 +238,7 @@ fn safe_context(estimate: &memory::Estimate) -> Option<u64> {
     Some((fit.saturating_sub(margin).min(c.trained) / 1024) * 1024)
 }
 
-/// A mixture's context: the longest up to 131,072 tokens whose K and V fit
+/// A mixture's context: the longest up to `longest` tokens whose K and V fit
 /// in the RAM budget with 512 MiB to spare, then halved while the estimate
 /// says it does not load (the indexer keys of every page are in VRAM), down
 /// to the shortest useful one; then the same without the drafter, which is
@@ -364,10 +246,11 @@ fn safe_context(estimate: &memory::Estimate) -> Option<u64> {
 /// whether RAM set it, or why nothing loads.
 fn moe_context(
     facts: &ModelFacts,
+    longest: u64,
     trial: &mut BTreeMap<String, Value>,
     estimate: &dyn Fn(&BTreeMap<String, Value>) -> memory::Estimate,
 ) -> Result<(u64, bool), String> {
-    let longest = facts.trained_context.min(MOE_LONGEST_CONTEXT) / 1024 * 1024;
+    let longest = facts.trained_context.min(longest) / 1024 * 1024;
     let mut why = String::new();
     let had_drafter = trial.contains_key("drafters");
     for drafter in [true, false] {
@@ -424,7 +307,6 @@ pub fn recommend(model: &Path, inputs: &Inputs) -> Recommendation {
     let hw = inputs.hardware;
     let mut rec = Recommendation {
         model: model.to_string_lossy().into_owned(),
-        objective: OBJECTIVE.into(),
         confidence: "estimated".into(),
         hardware: hw.fingerprint.clone(),
         warnings: hw.warnings.clone(),
@@ -498,14 +380,18 @@ pub fn recommend_facts(
         ));
     }
     let moe = facts.is_moe();
+    let moe_longest = inputs.longest.unwrap_or(MOE_LONGEST_CONTEXT);
+    let parallel = inputs.parallel.max(1);
     let vram = hw.vram_total();
     let mut plan = Plan::default();
     let mut omitted: BTreeMap<String, String> = BTreeMap::new();
 
     plan.set(
         "parallel",
-        json!(1),
-        if moe {
+        json!(parallel),
+        if parallel > 1 {
+            format!("{parallel} requests at a time, as asked for. They share the context.")
+        } else if moe {
             let state = facts.recurrent_layers * facts.recurrent_bytes_per_layer;
             let expert = facts.expert_bytes / (facts.expert_count * facts.moe_layers).max(1);
             format!(
@@ -647,7 +533,7 @@ pub fn recommend_facts(
 
     if moe {
         let kv = inputs.kv.as_deref().unwrap_or("q8");
-        let (ram, reason) = moe_ram(facts, hw, inputs.env.host.ares_ram, kv);
+        let (ram, reason) = moe_ram(facts, hw, inputs.env.host.ares_ram, kv, moe_longest);
         plan.set("ram", json!(format!("{}G", ram / GIB)), reason);
     }
     plan.set(
@@ -661,10 +547,9 @@ pub fn recommend_facts(
     let estimate_with = |options: &BTreeMap<String, Value>| {
         memory::estimate_facts(model, facts, options, inputs.base, inputs.env)
     };
-    // The K/V format changes how the model answers, so it is never tuned:
-    // the one set on the configuration (the user's choice), else q8.
+    // The K/V format changes how the model answers, so it is never
+    // chosen for them: the one set on the configuration (the user's choice), else q8.
     let kv: &str = inputs.kv.as_deref().unwrap_or("q8");
-    let mut measured_context = false;
     let mut chosen: Option<(&str, u64, String)> = None;
     // What the model takes before context, and what Ares may plan, from the
     // last format tried: for the warning when nothing fits.
@@ -685,7 +570,7 @@ pub fn recommend_facts(
     } else if moe {
         let mut trial = plan.options.clone();
         trial.insert("kv".into(), json!(kv));
-        let mut sized = moe_context(facts, &mut trial, &estimate_with);
+        let mut sized = moe_context(facts, moe_longest, &mut trial, &estimate_with);
         // A larger micro-batch reads prompts faster; its step buffers come
         // from the expert slots in VRAM. Taken only where it costs neither
         // context nor the drafter. Ares on Vulkan takes 8 rows at most for
@@ -697,7 +582,9 @@ pub fn recommend_facts(
                 let mut wider = plan.options.clone();
                 wider.insert("kv".into(), json!(kv));
                 wider.insert("ubatch-size".into(), json!(rows));
-                let Ok((at, ram_bound)) = moe_context(facts, &mut wider, &estimate_with) else {
+                let Ok((at, ram_bound)) =
+                    moe_context(facts, moe_longest, &mut wider, &estimate_with)
+                else {
                     continue;
                 };
                 if at >= context && wider.contains_key("drafters") == trial.contains_key("drafters")
@@ -736,7 +623,7 @@ pub fn recommend_facts(
                         "The most context whose K and V fit in the RAM budget beside the experts the tier always keeps, with 512 MiB to spare: {} tokens.",
                         tokens(context)
                     )
-                } else if context < facts.trained_context.min(131_072) {
+                } else if context < facts.trained_context.min(moe_longest) {
                     format!(
                         "The longest context that loads on this card: the indexer keys of every page are in VRAM, beside the dense layers and the expert slots a step needs; {} tokens.",
                         tokens(context)
@@ -819,35 +706,6 @@ pub fn recommend_facts(
                 e = estimate_with(&trial);
             }
         }
-        // Test loads showed that the drafter leaves less than a useful
-        // context, whatever the estimate says: without it then.
-        let drafts = crate::search::asks_for_drafter(&trial, facts.mtp_bytes > 0, false);
-        let no_room = inputs
-            .profile
-            .filter(|_| drafts)
-            .and_then(|profile| drafter_without_room(profile, &trial, &e, facts));
-        if let Some(limit) = no_room {
-            for key in ["drafters", "draft-vocab"] {
-                trial.remove(key);
-                plan.options.remove(key);
-                plan.reasons.remove(key);
-            }
-            let why = format!(
-                "{}, which with 512 MiB to spare is less than {} tokens beside it, so it is left out (test load job {}).",
-                limit.said(),
-                tokens(MIN_USEFUL_CONTEXT),
-                inputs.profile.map_or("", |p| p.job.as_str())
-            );
-            if facts.mtp_bytes > 0 {
-                // Unset, Ares would draft with the block in the model file.
-                trial.insert("drafters".into(), json!(["none"]));
-                plan.set("drafters", json!(["none"]), format!("Off: {why}"));
-            } else {
-                omitted.insert("drafters".into(), why);
-            }
-            drafter_context = None;
-            e = estimate_with(&trial);
-        }
         let per_1000 = e.context.as_ref().map_or(0, |c| c.per_1000_tokens);
         let fixed = e
             .vram
@@ -855,7 +713,8 @@ pub fn recommend_facts(
             .map_or(0, |v| v.used)
             .saturating_sub(per_1000 * e.context.as_ref().map_or(0, |c| c.used) / 1000);
         fixed_and_budget = e.vram.as_ref().and_then(|v| v.budget).map(|b| (fixed, b));
-        let mut context = drafter_context.or_else(|| safe_context(&e)).unwrap_or(0);
+        let fits = drafter_context.or_else(|| safe_context(&e)).unwrap_or(0);
+        let context = inputs.longest.map_or(fits, |most| fits.min(most));
         let mut reason = format!(
             "The most context that fits with 512 MiB to spare: {} of model and buffers plus {} per 1000 tokens in {kv}{}.",
             gib(fixed),
@@ -866,49 +725,11 @@ pub fn recommend_facts(
                 .map(|b| format!(", under the {} Ares may plan", gib(b)))
                 .unwrap_or_default()
         );
-        // What test loads measured on this machine beats the estimate: the
-        // room Ares reported, less the same 512 MiB to spare.
-        if no_room.is_some()
-            && let Some(profile) = inputs.profile
-        {
-            // The estimate was wrong about the drafter, so it does not go
-            // past what loaded without it, unless that is too short to use.
-            let (at, said) = room_without_drafter(profile, context, per_1000, facts);
-            if let Some(said) = said {
-                context = at;
-                reason = format!(
-                    "Measured on this machine: {said} (test load job {}).",
-                    profile.job
-                );
-                measured_context = true;
-            }
-        } else if let Some(profile) = inputs.profile {
-            let room = measured_room(profile, drafts, &trial);
-            let safe = |n: u64| with_spare(n, per_1000, facts);
-            // The estimate stands between what fitted and what did not.
-            let fits = room.fits.map(safe);
-            let most = room.longest().map(safe);
-            let at = context.max(fits.unwrap_or(0)).min(most.unwrap_or(u64::MAX));
-            let ran = room.fits.filter(|_| fits == Some(at));
-            if at >= 4096 && (ran.is_some() || at != context) {
-                let said = match (ran, room.limit) {
-                    (Some(n), _) if drafts => {
-                        format!("Ares has room for {} tokens beside the drafter", tokens(n))
-                    }
-                    (None, Some(limit)) => limit.said(),
-                    _ => format!(
-                        "Ares has room for {} tokens with these settings",
-                        tokens(ran.unwrap_or(at))
-                    ),
-                };
-                context = at;
-                reason = format!(
-                    "Measured on this machine: {said} (test load job {}); {} leaves 512 MiB to spare.",
-                    profile.job,
-                    tokens(at)
-                );
-                measured_context = true;
-            }
+        if context < fits {
+            reason = format!(
+                "As long as asked for; about {} tokens would fit.",
+                tokens(fits)
+            );
         }
         chosen = Some((kv, context, reason));
         // Fewer bits would hold more context, but they change how the model
@@ -1004,7 +825,7 @@ pub fn recommend_facts(
         ram_budget: e.ram.as_ref().and_then(|r| r.budget),
         context: e.context.as_ref().map_or(0, |c| c.used),
     };
-    if e.source == "measured" || measured_context {
+    if e.source == "measured" {
         rec.confidence = "measured".into();
     }
     rec.options = plan.options;
@@ -1074,14 +895,15 @@ mod tests {
     }
 
     fn plan_with_kv(vram_mib: u64, build: Option<&Build>, kv: Option<&str>) -> Recommendation {
-        plan_with(vram_mib, build, kv, None)
+        plan_for_use(vram_mib, build, kv, (1, None))
     }
 
-    fn plan_with(
+    /// `parallel` and `longest`: what the user wants it for.
+    fn plan_for_use(
         vram_mib: u64,
         build: Option<&Build>,
         kv: Option<&str>,
-        profile: Option<&crate::search::Profile>,
+        (parallel, longest): (u64, Option<u64>),
     ) -> Recommendation {
         let reading = memory::GpuReading {
             index: 0,
@@ -1134,7 +956,8 @@ mod tests {
             cache_dir: "~/.cache/ares-prompts".into(),
             draft_vocab_dir: None,
             kv: kv.map(str::to_owned),
-            profile,
+            parallel,
+            longest,
             backend: "",
         };
         let model = Path::new("/m/Qwen3.8-27B-UD-IQ3_XXS.gguf");
@@ -1142,102 +965,28 @@ mod tests {
     }
 
     #[test]
-    fn a_measured_context_counts_only_with_the_drafter_it_was_measured_with() {
-        use crate::search::{Profile, drafter_key};
-        let estimated = plan_for(16 * 1024, None);
-        let context = |r: &Recommendation| r.options["context"].as_u64().unwrap();
-        let plan = |p: &Profile| plan_with(16 * 1024, None, None, Some(p));
-        assert!(crate::search::asks_for_drafter(
-            &estimated.options,
-            true,
-            false
-        ));
-        // Seen on the 27B: 107,520 loaded, but without the drafter. The room
-        // Ares names is for that, so it does not count for a drafter.
-        let mut p = Profile {
-            loaded: Some(107_520),
-            held: Some(108_032),
-            job: "tune-1".into(),
-            ..Profile::default()
-        };
-        assert_eq!(context(&plan(&p)), context(&estimated));
-        // The longest that kept it does, less the spare 512 MiB.
-        let key = drafter_key(&estimated.options);
-        p.note_drafter(key.clone(), Some(91_136), Some(93_184));
-        let measured = plan(&p);
-        assert!(
-            (74_000..=78_000).contains(&context(&measured)),
-            "{:?}",
-            measured.options
-        );
-        assert!(measured.reasons["context"].contains("beside the drafter"));
-        // Far apart, what kept it and what lost it only bound the estimate.
-        let mut wide = Profile::default();
-        wide.note_drafter(key.clone(), Some(32_768), Some(262_144));
-        assert_eq!(context(&plan(&wide)), context(&estimated));
-        let mut wide = Profile::default();
-        wide.note_drafter(key.clone(), Some(24_576), Some(65_536));
-        let capped = plan(&wide);
-        assert!(
-            (47_000..=51_200).contains(&context(&capped)),
-            "{:?}",
-            capped.options
-        );
-        assert!(capped.reasons["context"].contains("left the drafter out at"));
-        // Nothing kept it: a context that lost it, or Ares' own figure of the
-        // room, still is too long.
-        let mut lost = Profile::default();
-        lost.note_drafter(key.clone(), None, Some(65_536));
-        assert_eq!(context(&plan(&lost)), context(&capped));
-        let held = Profile {
-            held: Some(65_536),
-            ..Profile::default()
-        };
-        assert_eq!(context(&plan(&held)), context(&capped));
-        assert!(plan(&held).reasons["context"].contains("at most"));
-        // One short context that kept it says nothing of the limit.
-        let mut short = Profile::default();
-        short.note_drafter(key, Some(16_384), None);
-        assert_eq!(context(&plan(&short)), context(&estimated));
-        // Nor does another drafter.
-        let mut other = Profile::default();
-        other.note_drafter("/m/other.gguf".into(), Some(20_480), Some(24_576));
-        assert_eq!(context(&plan(&other)), context(&estimated));
-    }
+    fn settings_are_sized_for_the_use_asked_for() {
+        let all = plan_for(16 * 1024, None);
+        let context = |plan: &Recommendation| plan.options["context"].as_u64().unwrap();
+        // No longer than wanted, and the reply limit goes with it.
+        let short = plan_for_use(16 * 1024, None, None, (1, Some(32_768)));
+        assert_eq!(context(&short), 32_768);
+        assert_eq!(short.options["max-tokens"], json!(8192));
+        assert!(short.reasons["context"].contains("As long as asked for"));
+        // More than fits: what fits.
+        let long = plan_for_use(16 * 1024, None, None, (1, Some(1_048_576)));
+        assert_eq!(context(&long), context(&all));
+        // Each request more takes state, out of the context.
+        let four = plan_for_use(16 * 1024, None, None, (4, Some(1_048_576)));
+        assert_eq!(four.options["parallel"], json!(4));
+        assert!(context(&four) < context(&all));
+        assert_eq!(four.estimates.status, "fits");
 
-    #[test]
-    fn a_drafter_measured_to_leave_too_little_context_is_left_out() {
-        use crate::search::{Profile, drafter_key};
-        let estimated = plan_for(16 * 1024, None);
-        let context = |r: &Recommendation| r.options["context"].as_u64().unwrap();
-        let plan = |p: &Profile| plan_with(16 * 1024, None, None, Some(p));
-        let key = drafter_key(&estimated.options);
-        for dropped in [18_432, 21_504] {
-            // Only that load: nothing longer is known to fit.
-            let mut lost = Profile {
-                loaded: Some(dropped),
-                job: "tune-1".into(),
-                ..Profile::default()
-            };
-            lost.note_drafter(key.clone(), None, Some(dropped));
-            let r = plan(&lost);
-            assert_eq!(r.options["drafters"], json!(["none"]), "{:?}", r.options);
-            assert!(r.reasons["drafters"].contains("left the drafter out at"));
-            assert_eq!(context(&r), dropped);
-            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-            assert_eq!(r.confidence, "measured");
-            // Ares named the room without it: that, with VRAM to spare.
-            lost.held = Some(60_416);
-            let r = plan(&lost);
-            assert_eq!(r.options["drafters"], json!(["none"]));
-            assert!((40_000..=46_000).contains(&context(&r)), "{:?}", r.options);
-        }
-        // A limit that leaves a useful context keeps the drafter.
-        let mut lost = Profile::default();
-        lost.note_drafter(key, None, Some(32_768));
-        let r = plan(&lost);
-        assert_eq!(r.options["drafters"], json!(["mtp"]));
-        assert!((MIN_USEFUL_CONTEXT..32_768).contains(&context(&r)));
+        // A mixture stays at 131,072 unless more is wanted.
+        let none = Companions::default();
+        let mixture = flash_plan_for_use(15, 64, &none, "", (2, Some(262_144)));
+        assert!(context(&mixture) > 131_072, "{}", context(&mixture));
+        assert_ne!(mixture.estimates.status, "over");
     }
 
     #[test]
@@ -1351,10 +1100,19 @@ mod tests {
         };
         // 41 GiB free, less the 4 GiB Ares keeps free on 64 GiB; and 10 GiB more
         // when another model gives back what it holds.
-        assert_eq!(moe_ram(&facts, &hw, 0, "q8").0, 37 * GIB);
-        assert_eq!(moe_ram(&facts, &hw, 10 * GIB, "q8").0, 47 * GIB);
+        assert_eq!(
+            moe_ram(&facts, &hw, 0, "q8", MOE_LONGEST_CONTEXT).0,
+            37 * GIB
+        );
+        assert_eq!(
+            moe_ram(&facts, &hw, 10 * GIB, "q8", MOE_LONGEST_CONTEXT).0,
+            47 * GIB
+        );
         // Enough for every expert: exactly what they need.
-        assert_eq!(moe_ram(&facts, &hw, 30 * GIB, "q8").0, 60 * GIB);
+        assert_eq!(
+            moe_ram(&facts, &hw, 30 * GIB, "q8", MOE_LONGEST_CONTEXT).0,
+            60 * GIB
+        );
     }
 
     #[test]
@@ -1410,6 +1168,16 @@ mod tests {
         companions: &Companions,
         backend: &str,
     ) -> Recommendation {
+        flash_plan_for_use(free_gib, ram_gib, companions, backend, (1, None))
+    }
+
+    fn flash_plan_for_use(
+        free_gib: u64,
+        ram_gib: u64,
+        companions: &Companions,
+        backend: &str,
+        (parallel, longest): (u64, Option<u64>),
+    ) -> Recommendation {
         let total = 16 * 1024 * MIB;
         let reading = memory::GpuReading {
             index: 0,
@@ -1462,7 +1230,8 @@ mod tests {
             cache_dir: "~/.cache/ares-prompts".into(),
             draft_vocab_dir: None,
             kv: None,
-            profile: None,
+            parallel,
+            longest,
             backend,
         };
         let model = Path::new("/m/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf");
@@ -1573,7 +1342,8 @@ mod tests {
             cache_dir: "~/.cache/ares-prompts".into(),
             draft_vocab_dir: None,
             kv: None,
-            profile: None,
+            parallel: 1,
+            longest: None,
             backend: "",
         };
         let model = dir.path().join("Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf");

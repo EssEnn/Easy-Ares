@@ -71,8 +71,8 @@ scan_depth = 4
 follow_symlinks = false
 group_split_files = true
 
-[tuning]
-heat_guard = true                 # stop a tuning job when a GPU reaches the limit
+[tests]
+heat_guard = true                 # stop a test run when a GPU reaches the limit
 max_gpu_temp = 85                 # °C, 50 to 100
 
 [[configs]]
@@ -285,22 +285,6 @@ kv = "q8"
 context = "The most context that fits with 512 MiB to spare: ..."
 ```
 
-## Tuned configurations
-
-A configuration made from a tuning result keeps where it came from, as
-metadata never rendered into the Ares preset:
-
-```toml
-[configs.tuned]
-job = "tune-d3761deb34e1ebe3"
-candidate = 3
-base_config_id = "qwen38-27b"
-objective = "balanced"
-at = 1795992855
-
-[configs.tuned.changed]
-context = 100352
-```
-
-The Ares values are in `[configs.options]` as for any configuration and stay
-editable. Measured tuning results are kept in `state/tuning-profiles.json`.
+A file from an earlier Easy-Ares still loads: its `[tuning]` section is read
+as `[tests]`, and the `[configs.tuned]` record of a configuration made by
+the auto-tuner is ignored.

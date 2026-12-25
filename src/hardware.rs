@@ -1,4 +1,4 @@
-//! What this machine has, for recommendations (`docs/auto-tune.md` section 7):
+//! What this machine has, for recommendations (`docs/recommendations.md`):
 //! GPUs from `nvidia-smi`, CPU features and RAM from `/proc`, free space and
 //! drive type for a folder, and the installed Ares build. Every probe is
 //! best effort: a part that cannot be read is `None` or empty, never an

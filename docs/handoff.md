@@ -1,6 +1,6 @@
 # Handoff
 
-> Updated 2026-12-17 for the next agent or developer picking up Easy-Ares.
+> Updated 2026-12-25 for the next agent or developer picking up Easy-Ares.
 > `git log` names the latest commit; CI (format, clippy, tests, release
 > build) passes on `main`.
 
@@ -23,8 +23,8 @@ public port, runs Ares as a child process from a kept copy of its build,
 renders Ares presets from named configurations, applies them with rollback,
 proxies the OpenAI/Anthropic APIs, serves a dashboard, an admin API and an
 MCP server, estimates memory per configuration, recommends settings for the
-machine, keeps undo history, and tunes configurations by loading them on the
-real Ares.
+machine, sets a model up with one button, keeps undo history, and measures
+configurations on the real Ares.
 
 All of it is built and on `main`; see the table in
 [roadmap.md](roadmap.md), which lists what is left in order.
@@ -40,10 +40,12 @@ From [AGENTS.md](../AGENTS.md) and the owner, in short:
   `src/options.rs`.
 - Configurations are self-contained; only favorites appear in `/v1/models`.
 - Never write a preset under a running Ares; use the staged apply.
-- Tuning and recommendations never change sampling, chat or the **K/V
+- Recommendations never change sampling, chat or the **K/V
   format** (it is q8 or what the user set; fewer bits are only suggested).
-  Tuning never overwrites a configuration by itself; Use these settings
-  writes a result into it on request, as an undoable revision.
+- There is no auto-tuner: it was removed on 2026-12-25 because it changed
+  little on any machine measured
+  ([research/defaults-against-tuning.md](research/defaults-against-tuning.md)).
+  Improve the recommendation instead.
 - A failed Ares build switch is not rolled back (the owner's choice).
 - Easy-Ares runs only the Ares releases it installed itself
   ([updates.md](updates.md)): no program path, nothing on `PATH`, no other
@@ -56,7 +58,7 @@ From [AGENTS.md](../AGENTS.md) and the owner, in short:
 - Commit, push and restart the owner's running Easy-Ares only when the owner
   says so.
 
-Locked decisions: [auto-tune.md](auto-tune.md) §2 and
+Locked decisions: [recommendations.md](recommendations.md) §1 and
 [ares-builds.md](ares-builds.md) §3.
 
 ## Build and run
@@ -75,9 +77,9 @@ cargo build --release
 ./target/release/easy-ares --home /tmp/easy-ares-dev   # isolated data folder
 ```
 
-A fresh data folder opens the setup wizard (`/welcome`: build Ares, model
-folders, a preset, auto-tune and start); the README quick start also has the
-same steps by hand.
+A fresh data folder opens the setup wizard (`/welcome`: one button that
+installs Ares, sets up the suggested model and loads it); the README quick
+start also has the same steps by hand.
 
 ## Checks before every commit
 
@@ -95,7 +97,7 @@ only used for that check here, never as a build step).
 
 | Area | File |
 |---|---|
-| CLI (`desktop`, `serve`, `doctor`, `token`, `mcp`, `model-info`, `systemd-unit`, `tune`) | `src/main.rs` |
+| CLI (`desktop`, `serve`, `doctor`, `token`, `mcp`, `model-info`, `systemd-unit`) | `src/main.rs` |
 | Running Easy-Ares (listener, Ares at launch, orderly stop), shared by `serve` and the desktop app | `src/server.rs` |
 | Desktop window and tray (feature `desktop`) | `src/desktop.rs` |
 | Ares from its releases: list, pick the file, check, unpack, store | `src/releases.rs` |
@@ -123,13 +125,12 @@ only used for that check here, never as a build step).
 | Config compatibility per build, migrations | `src/compat.rs` |
 | Idle unload | `src/idle.rs` |
 | Recent requests from Ares' log | `src/requests.rs` |
-| `easy-ares tune` | `src/tune_cli.rs` |
 | `easy-ares systemd-unit` | `src/service.rs` |
 | Sampling templates | `src/sampling.rs` |
 | Revisions, trash, earlier applies | `src/history.rs` |
-| Tuning jobs, benchmark, heat safeguard | `src/tuning.rs` |
+| One-button setup: apply, wait for the load, shorten the context | `src/setup.rs` |
+| Test Ares, benchmark, who holds Ares | `src/bench.rs` |
 | Test runs: speed, several at once, recall, answers; kept and compared | `src/testbench.rs` |
-| Auto-tune search, ranking, measured profiles | `src/search.rs` |
 | Dashboard | `web/index.html`, `web/app.js`, `web/style.css` (embedded by `src/web.rs`) |
 | Fake Ares for tests | `src/bin/fake-ares.rs` |
 | End-to-end tests | `tests/e2e.rs` |
@@ -146,10 +147,12 @@ The flows that matter most:
 - **Activate**: `admin::activate_config` → `follow_active_build` restarts
   Ares through `supervisor::apply` when the configuration is on another
   build, else loads it.
-- **Tuning job**: `tuning::start` (refuse what can be refused) → `run` (stop
-  Ares, maintenance 503, per candidate `probe` on its own Ares and port,
-  `benchmark`, `search::Search::next` for a search) → rank, profile, start
-  Ares again. The applied preset is never written.
+- **Setup**: `POST /apply` with `fit` → `setup::run`: apply, load, wait
+  until Ares says `loaded` → no room, or the drafter left out: shorten the
+  context as a revision and apply again.
+- **Test run**: `testbench` stops Ares, claims `Maintenance` (503), and
+  measures each configuration on a `bench::TestAres` → start Ares again. The
+  applied preset is never written.
 
 ## Testing
 
@@ -306,15 +309,16 @@ This is the owner's setup; do not build any of it into the application.
 - **Writing speed depends on the text** (drafts are accepted more on some
   replies); compare with 3 replies or more. The test bench asks for long
   replies and no longer forces them past their end (`ignore_eos`), where
-  models repeat themselves; auto-tune still does.
+  models repeat themselves.
 - **The 27B keeps a recurrent state**: Ares resumes a cached prompt only at
   a checkpoint (end of a prompt, a message boundary, or every 8,192 tokens
   inside a message). A prompt changed inside a message replays from the last
-  one; the tuning warm run is a conversation's next turn for that reason.
+  one; the test bench's warm run is a conversation's next turn for that
+  reason.
 - **The Flash-Next estimate** is from Ares' placement rules, checked against
   eight loads (marked *rough*), until a load with the same K/V format,
   parallel requests, drafter and step rows calibrates its expert slots
-  (marked *measured*). Flash-Next logs no "taken" summary, so tuning jobs
+  (marked *measured*). Flash-Next logs no "taken" summary, so test runs
   show no VRAM taken for it.
 
 ## Documentation map
@@ -330,7 +334,7 @@ This is the owner's setup; do not build any of it into the application.
 | [admin-api.md](admin-api.md) | Every admin route |
 | [mcp.md](mcp.md) | The MCP server and its tools |
 | [memory.md](memory.md) | How the memory estimate works |
-| [auto-tune.md](auto-tune.md) | Auto-tune design, decisions and what was built |
+| [recommendations.md](recommendations.md) | Recommended settings, what the setup does when they do not fit, undo |
 | [tests.md](tests.md) | Test runs: the tests, the standard plan, storage and comparison |
 | [ares-builds.md](ares-builds.md) | Ares build design, decisions, Phases A to D |
 | [desktop.md](desktop.md) | The desktop app, Ares from GitHub, the AppImage |
@@ -338,6 +342,7 @@ This is the owner's setup; do not build any of it into the application.
 | [ares-compatibility.md](ares-compatibility.md) | What Easy-Ares relies on in Ares |
 | [development.md](development.md) | Build, test and debug workflow |
 | [research/memory-measurements.md](research/memory-measurements.md) | The real loads behind the estimate |
+| [research/defaults-against-tuning.md](research/defaults-against-tuning.md) | Recommended, Ares' own and auto-tuned settings on 6–16 GB cards with 24–64 GB RAM |
 | [research/auto-tune-results.md](research/auto-tune-results.md) | What auto-tune found for nine quants on the development machine |
 | [research/auto-tune-small-machines.md](research/auto-tune-small-machines.md) | Auto-tune on 6–12 GB cards and 16–32 GB RAM; batch and micro-batch measured |
 | [research/llama-cpp-comparison.md](research/llama-cpp-comparison.md) | The 27B on Ares and llama.cpp; Ares `192928b` against `0a8ffef`, with and without the drafter |

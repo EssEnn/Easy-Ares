@@ -24,12 +24,12 @@ Do not change these without the owner.
 | Basic, by hand | Context length and parallel requests; thinking and the sampling templates; the Images and Speculative decoding switches; context precision (K/V format) and the default reply limit |
 | Auto, by hand | Configurations are made and changed through the wizard; its **Custom** choice asks for context length, parallel requests and context precision, nothing else per option (owner, 2026-12-24) |
 | Wizards | The first-run setup wizard stays, and every new configuration is made through a wizard, in every mode |
-| Tests | The Tests page, test loads and the auto-tune tables are shown only in Advanced |
+| Tests | The Tests page is shown only in Advanced |
+| Setup | One button does everything; the settings are optional. The auto-tuner is removed (owner, 2026-12-25) |
 | Ares | **Releases only.** Easy-Ares downloads the official release for this machine; building Ares from source (git and cargo) is removed |
 
-The earlier locked decisions still hold: [auto-tune.md](auto-tune.md) §2
-(tuning never overwrites a configuration by itself, never changes sampling,
-chat or the K/V format) and [ares-builds.md](ares-builds.md) §3 (a failed
+The earlier locked decisions still hold: [recommendations.md](recommendations.md) §1
+(recommendations never change sampling, chat or the K/V format) and [ares-builds.md](ares-builds.md) §3 (a failed
 build switch is not rolled back).
 
 ## 3. The mode setting
@@ -71,7 +71,7 @@ build switch is not rolled back).
 | This computer (GPU memory by owner, load, temperature) | ✓ | ✓ | ✓ |
 | GPU busy and VRAM chart, PCIe and SSD chart | – | – | ✓ |
 | Last 10 requests, Recent requests | – | ✓ | ✓ |
-| Test run and tuning banners | ✓ | ✓ | ✓ |
+| Test run banner | ✓ | ✓ | ✓ |
 
 ### Configurations
 
@@ -79,9 +79,9 @@ build switch is not rolled back).
 |---|---|---|---|
 | **New configuration** → the configuration wizard | ✓ | ✓ | ✓ |
 | A card per configuration: name, model, size, context and parallel, fits, active, favorite, applied | ✓ | – | – |
-| Card buttons: Use now (activate), ☆ Favorite, Change settings (the wizard again, where Auto-tune is), Delete (it restarts Ares without an applied configuration) | ✓ | – | – |
+| Card buttons: Use now (activate), ☆ Favorite, Change settings (the wizard again), Delete (it restarts Ares without an applied configuration) | ✓ | – | – |
 | Model and Configuration menus, the editor | – | ✓ | ✓ |
-| Editor head: Duplicate, Delete, Favorite, Activate, Auto-tune again | – | ✓ | ✓ |
+| Editor head: Duplicate, Delete, Favorite, Activate | – | ✓ | ✓ |
 | **Save & apply** (one button: saves and restarts Ares) | – | ✓ | – |
 | **Save draft** and **Apply & restart** apart | – | – | ✓ |
 | The "not applied" badge and banner (only when changes came from elsewhere, such as MCP, in Auto and Basic) | ✓ | ✓ | ✓ |
@@ -95,7 +95,7 @@ build switch is not rolled back).
 | Starting points (Chat / Coding / Long documents) | – | ✓ | ✓ |
 | Every other option, config id, aliases, load on startup, idle unload, exclusive VRAM, Ares build, Compatibility | – | – | ✓ |
 | Filter settings, This machine, Recommended settings, Reset runtime to recommended, the recommended / changed markers | – | – | ✓ |
-| Shared server settings, What Ares receives, History, Test loads and auto-tune, Trash, Earlier applies | – | – | ✓ |
+| Shared server settings, What Ares receives, History, Trash, Earlier applies | – | – | ✓ |
 | Files moved banner | ✓ | ✓ | ✓ |
 
 ### Settings
@@ -116,7 +116,7 @@ build switch is not rolled back).
 | Release channel (repository, pre-releases) | – | – | ✓ |
 | Running Ares: working folder, extra arguments, environment | – | – | ✓ |
 | Ares network, Logging | – | – | ✓ |
-| Tuning: heat safeguard, What test loads measured | – | – | ✓ |
+| Test runs: heat safeguard | – | – | ✓ |
 | Appearance: theme | ✓ | ✓ | ✓ |
 | Appearance: default theme, density, chart history, motion | – | – | ✓ |
 
@@ -127,42 +127,32 @@ network the admin token is always required, as now; the switch says so.
 
 ## 5. The configuration wizard
 
-The first-run wizard's configuration steps become a wizard of their own,
-used by **New configuration** in every mode and by **Change settings** in
-Auto.
+One button, used by the first run, by **New configuration** in every mode
+and, for the settings only, by **Change settings** in Auto. What it shows
+is in [dashboard.md](dashboard.md#first-run).
 
-- Routes: `/configs/new` and `/configs/<id>/setup`.
-- First run (`/welcome`): **Ares** (download it), **Models** (the folders),
-  then the configuration wizard's steps.
-- Steps:
-  1. **Model.** The model folders (with Browse) and the models Ares runs,
-     with their size; the others under a fold. Not in Change settings.
-  2. **Use.** Quick chat (128K, 1 at a time, fastest), Agentic (256K, 2 at
-     a time, fastest), Power user (up to 1M, 4 at a time, longest context),
-     each marked whether it fits, with the VRAM and RAM it takes. Custom
-     (owner, 2026-12-24) asks for the context length, the parallel requests
-     and the context precision (K/V format) in every mode, and is tuned for
-     speed at that context. The estimate of both memories follows the
-     settings. Change settings opens on Custom with the configuration's own
-     values and that goal. Basic and Advanced show the Basic
-     settings under them (name, model ID, context, parallel, context
-     precision, reply limit, thinking, tuning goal); Auto shows only the
-     name.
-  3. **Tune and start.** **Auto-tune and set up** (the default) or **Set up
-     without tuning**, as the first-run wizard does now. In Advanced a
-     third choice, **Open in the editor**, saves the draft and opens it.
-- **Change settings** on an existing configuration: the same steps from
-  Use, the model and ID fixed, every other option of the configuration kept.
-  **Save and apply** writes the user's settings as a revision (History in
-  Advanced can restore the one before) and restarts Ares with them.
-  **Auto-tune** writes the user's settings the same way, then tunes the
-  configuration; when a result beats them it is shown against them and
-  written only when the user presses **Use these settings** (`POST
-  /tuning/jobs/{id}/use`), else **Keep mine** leaves them: tuning never
-  writes a configuration by itself. Either way Ares is then started with
-  it. Sampling and chat settings stay as they are.
-- A run (tuning, an apply) carries on if the page is left; opening any
-  wizard page shows it until it ends.
+- Routes: `/welcome`, `/configs/new` and `/configs/<id>/setup`.
+- **Model** (the first page): the models found, each checked with a
+  recommendation for Quick chat; the largest file that fits with at least
+  32,768 tokens is chosen. **Set up and start** needs nothing else.
+- **Settings** (optional): Quick chat, Agentic and Power user are
+  `POST /configs/recommend` with their `parallel` and `longest`, so each
+  gives as much of its context as fits and always fits itself. Custom
+  (owner, 2026-12-24) asks for the context length, the parallel requests and
+  the context precision (K/V format) in every mode; the other settings are
+  sized for them. Basic and Advanced show the Basic settings under them;
+  Auto shows only the name. In Advanced, **Open in the editor** saves the
+  draft and opens it.
+- **Start**: installs Ares when it is missing (pressing the button asks for
+  it), saves the configuration as a favorite, and applies it with `fit`
+  ([recommendations.md](recommendations.md) §5). The page says **ready**
+  only when Ares has the model loaded, never when the loading has merely
+  started.
+- **Change settings** keeps the model, the ID and every option it does not
+  show, saves a revision (History in Advanced can restore the one before)
+  and applies it the same way.
+- An apply carries on if the page is left; opening any wizard page shows it
+  until it ends.
 
 ## 6. The option catalog
 
@@ -234,8 +224,8 @@ release (prometheion/ares#314); the picker is checked against it then.
 | `POST /ares/releases/cancel` | Stops a download |
 
 **Update** in Settings (every mode) is check, download, then switch,
-asking before Ares restarts. The first-run wizard's first step is
-**Download Ares**: no toolchain is needed.
+asking before Ares restarts. The first-run wizard's button downloads Ares
+when it is missing: no toolchain is needed.
 
 ## 8. Phases
 
@@ -254,10 +244,6 @@ Still open:
 - **Check against the first Ares release**: the asset names and the archive
   layout (section 7.3).
 - **Retake the screenshots** in `docs/assets/` for each mode.
-- **Try the whole wizard on a real load** (Set up, Auto-tune, Change
-  settings with Use these settings / Keep mine): checked in a browser up to
-  the point where Ares would load a model, and by the end-to-end tests
-  through the API it calls.
 
 ## 9. Testing
 

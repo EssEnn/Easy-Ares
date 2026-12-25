@@ -126,6 +126,28 @@ impl AresClient {
         serde_json::from_str(&text).context("reading Ares /props")
     }
 
+    /// What Ares does with `model` now (`loading`, `loaded`, `failed`,
+    /// `unloaded`), and why it failed. None while Ares does not answer or
+    /// does not know the model.
+    pub async fn model_status(&self, model: &str) -> Option<(String, Option<String>)> {
+        let models = self.models().await.ok()?;
+        let entry = models
+            .get("data")?
+            .as_array()?
+            .iter()
+            .find(|m| m.get("id").and_then(Value::as_str) == Some(model))?;
+        let status = entry.get("status")?;
+        Some((
+            status.get("value")?.as_str()?.to_owned(),
+            status
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ))
+    }
+
+    /// Asks for `model` to be loaded. Ares answers once it has begun, not
+    /// once the model is there: `model_status` says how it went.
     pub async fn load(&self, model: &str) -> Result<()> {
         let response = self
             .post("/models/load")
@@ -237,7 +259,7 @@ impl AresClient {
             .context("Ares /tokenize answered without tokens")
     }
 
-    /// A client for an Ares on another address, such as a tuning run.
+    /// A client for an Ares on another address, such as a test run.
     pub fn at(&self, address: &str) -> Self {
         Self {
             http: self.http.clone(),

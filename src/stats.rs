@@ -103,7 +103,7 @@ pub struct Snapshot {
     pub warnings: Vec<String>,
     /// The newest requests and how many wait or run, from Ares' log.
     pub requests: crate::requests::Summary,
-    /// Set while a test run or tuning job holds Ares: the figures are its
+    /// Set while a test run holds Ares: the figures are its
     /// test Ares'.
     pub testing: Option<String>,
 }
@@ -134,13 +134,13 @@ pub struct Stats {
     pub requests: Arc<crate::requests::Requests>,
 }
 
-/// An Ares started for a test run or tuning job, on a port of its own. While
+/// An Ares started for a test run, on a port of its own. While
 /// one runs, the overview's live stats come from it instead.
 #[derive(Clone)]
 pub struct SideAres {
     pub client: AresClient,
     pub pid: u32,
-    /// What it is for, shown on the overview: "test run" or "tuning job".
+    /// What it is for, shown on the overview: "test run".
     pub purpose: String,
     /// Its requests, from its own log: the stats show these while it runs
     /// (Ares answers `/metrics` only between steps, so a long prompt read is

@@ -92,23 +92,25 @@ pub struct FileData {
     pub ui: UiSettings,
     pub ares: AresSettings,
     pub models: ModelSettings,
-    pub tuning: TuningSettings,
+    /// Named `tuning` until the auto-tuner was removed.
+    #[serde(alias = "tuning")]
+    pub tests: TestSettings,
     pub configs: Vec<Config>,
     pub applied: Option<Applied>,
     pub active: Option<String>,
 }
 
-/// Safety limits for tuning jobs.
+/// Safety limits for test runs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct TuningSettings {
-    /// Stop a tuning job when a GPU reaches `max_gpu_temp`.
+pub struct TestSettings {
+    /// Stop a test run when a GPU reaches `max_gpu_temp`.
     pub heat_guard: bool,
     /// Degrees Celsius.
     pub max_gpu_temp: u32,
 }
 
-impl Default for TuningSettings {
+impl Default for TestSettings {
     fn default() -> Self {
         Self {
             heat_guard: true,
@@ -125,7 +127,7 @@ impl Default for FileData {
             ui: UiSettings::default(),
             ares: AresSettings::default(),
             models: ModelSettings::default(),
-            tuning: TuningSettings::default(),
+            tests: TestSettings::default(),
             configs: Vec::new(),
             applied: None,
             active: None,
@@ -349,10 +351,6 @@ pub struct Config {
     /// them. Metadata only: never rendered into the preset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommended: Option<crate::recommend::Recommended>,
-    /// Where a tuned configuration came from: the job, the candidate and its
-    /// base. Metadata only: never rendered into the preset.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tuned: Option<TunedFrom>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -371,7 +369,6 @@ impl Default for Config {
             ares_build: String::new(),
             options: BTreeMap::new(),
             recommended: None,
-            tuned: None,
             created_at: now_secs(),
             updated_at: now_secs(),
         }
@@ -556,15 +553,13 @@ impl Config {
     }
 
     /// The same for Ares as `other`: only what the dashboard alone shows may
-    /// differ (name, favorite, the recommendation and tuning records,
-    /// timestamps). Ares never sees these, so they need no apply.
+    /// differ (name, favorite, the recommendation record, timestamps). Ares never sees these, so they need no apply.
     pub fn same_for_ares(&self, other: &Config) -> bool {
         let strip = |c: &Config| {
             let mut c = c.clone();
             c.name.clear();
             c.favorite = false;
             c.recommended = None;
-            c.tuned = None;
             c.created_at = 0;
             c.updated_at = 0;
             serde_json::to_value(c).unwrap_or_default()
@@ -1015,6 +1010,23 @@ mod tests {
         assert!(UI_MODES.contains(&"basic"));
     }
 
+    #[test]
+    fn settings_from_before_the_auto_tuner_went_still_load() {
+        let old: FileData = toml::from_str(
+            "[tuning]\nheat_guard = false\nmax_gpu_temp = 80\n\n\
+             [[configs]]\nid = \"a-tuned\"\nname = \"A\"\nmodel = \"/m/a.gguf\"\n\
+             [configs.tuned]\njob = \"tune-1\"\ncandidate = 3\nbase_config_id = \"a\"\n\
+             objective = \"balanced\"\nat = 1795992855\n\
+             [configs.tuned.changed]\ncontext = 100352\n",
+        )
+        .unwrap();
+        assert!(!old.tests.heat_guard);
+        assert_eq!(old.tests.max_gpu_temp, 80);
+        assert_eq!(old.configs[0].id, "a-tuned");
+        let text = toml::to_string(&old).unwrap();
+        assert!(text.contains("[tests]") && !text.contains("[tuning]"));
+    }
+
     fn temp_paths() -> Paths {
         let dir = std::env::temp_dir().join(format!("easy-ares-test-{}", random_token()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1083,11 +1095,10 @@ mod tests {
         same.updated_at = 99;
         assert_eq!(data.saved_at(&same), 5);
 
-        // So does a change Ares never sees: name, favorite, tuning record.
+        // So does a change Ares never sees: name, favorite.
         let mut renamed = applied.clone();
         renamed.name = "Renamed".into();
         renamed.favorite = true;
-        renamed.tuned = Some(TunedFrom::default());
         assert_eq!(data.saved_at(&renamed), 5);
         assert!(!renamed.same_as(&applied), "history still keeps the rename");
 
@@ -1107,44 +1118,9 @@ mod tests {
     }
 }
 
-/// What a tuned configuration was made from.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct TunedFrom {
-    pub job: String,
-    pub candidate: usize,
-    pub base_config_id: String,
-    pub objective: String,
-    pub at: u64,
-    /// The settings the job changed against the base.
-    pub changed: BTreeMap<String, Value>,
-    /// The share of the context left unused, in per cent, so the
-    /// configuration still loads when other programs take more VRAM.
-    #[serde(default)]
-    pub context_margin: Option<f64>,
-}
-
-/// The context with `margin` per cent left free: rounded down to 1,024
-/// tokens, never below 8,192 (or the context itself when that is less).
-pub fn context_with_margin(context: u64, margin: f64) -> u64 {
-    let margin = margin.clamp(0.0, 50.0);
-    let kept = (context as f64 * (1.0 - margin / 100.0)) as u64 / 1024 * 1024;
-    kept.max(8192.min(context))
-}
-
 #[cfg(test)]
 mod drafter_tests {
     use super::*;
-
-    #[test]
-    fn a_context_margin_rounds_down_and_keeps_a_useful_context() {
-        assert_eq!(context_with_margin(100_480, 5.0), 95_232);
-        assert_eq!(context_with_margin(100_480, 10.0), 90_112);
-        assert_eq!(context_with_margin(8_192, 10.0), 8_192);
-        assert_eq!(context_with_margin(4_096, 10.0), 4_096);
-        assert_eq!(context_with_margin(90_112, 0.0), 90_112);
-        assert_eq!(context_with_margin(90_112, 80.0), 45_056, "at most half");
-    }
 
     /// A GGUF header with only `general.architecture`.
     fn gguf_with_arch(path: &Path, arch: &str) {

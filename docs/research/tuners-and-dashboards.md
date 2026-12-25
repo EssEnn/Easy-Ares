@@ -1,7 +1,7 @@
 # How other local-inference apps tune, estimate and show memory
 
 Research for the memory estimate, the dashboard redesign and the auto-tuner
-(`docs/auto-tune.md`). Read 2026-11-29 from the installed copies of Strata
+of that time (removed 2026-12-25). Read 2026-11-29 from the installed copies of Strata
 (`~/Strata`, github.com/Niko1221/Strata) and qwfnfer v0.3.0
 (`~/.local/share/qwfnfer`, github.com/Apolog1ze-Dev/QwFN), and from LM
 Studio's documentation. Nothing here was run: starting those engines would
@@ -98,7 +98,7 @@ tier and every flag in use.
 | A few named starting points instead of raw numbers | qwfnfer tiers, LM Studio presets | Proposed: Chat / Coding / Long-context starting points for new configs |
 | Everyday vs advanced | LM Studio modes, qwfnfer *Advanced settings*, Strata register | Already: everyday settings shown, advanced hidden unless set |
 | Search the settings | Strata | Proposed: a filter box in the config editor |
-| Tuning as a job with plain choices, saved results, undo, staleness | Strata, qwfnfer | Feeds `docs/auto-tune.md` phase 2 |
+| Tuning as a job with plain choices, saved results, undo, staleness | Strata, qwfnfer | Built, then removed: it changed little |
 | Recent requests with cache reuse | Strata, qwfnfer | Proposed for the Overview |
 
 Sources: [LM Studio CLI load](https://lmstudio.ai/docs/cli/load),

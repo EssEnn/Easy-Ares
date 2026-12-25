@@ -1,4 +1,4 @@
-//! Undo for saved state (`docs/auto-tune.md` section 11): a revision of a
+//! Undo for saved state (`docs/architecture.md`): a revision of a
 //! configuration at every save, a trash for deleted ones, and the preset of
 //! each earlier apply. Kept in the state folder, apart from the settings
 //! file, and bounded: 20 revisions per configuration, 30 days in the trash,

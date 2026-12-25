@@ -5,9 +5,9 @@
 //! the build, and every measurement. Runs are kept in
 //! `<state>/tests/<run>.json`, and any of them can be compared.
 //!
-//! Like a tuning job, a run stops the supervised Ares (clients get 503),
-//! never touches the applied preset, and puts Ares back afterwards. Only one
-//! of the two holds Ares at a time (`Tuning::claim`).
+//! A run stops the supervised Ares (clients get 503), never touches the
+//! applied preset, and puts Ares back afterwards. One run holds Ares at a
+//! time (`bench::Maintenance`).
 //!
 //! The tests:
 //! - speed: per prompt size, the prompt read once (cold), the warm next turn,
@@ -37,10 +37,10 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::ares::AresClient;
+use crate::bench::{BenchRun, Concurrent, Together};
 use crate::memory::MeasuredLoad;
 use crate::state::AppState;
 use crate::store::Config;
-use crate::tuning::{BenchPlan, BenchRun, Concurrent, Runs};
 use crate::util::now_secs;
 
 /// The standard test's version. Change it whenever the standard plan, its
@@ -334,7 +334,7 @@ impl Plan {
             questions: STANDARD_QUESTIONS.iter().map(|q| (*q).to_owned()).collect(),
             answer_tokens: 1024,
             sampling: Sampling::default(),
-            load_timeout_seconds: crate::tuning::DEFAULT_LOAD_TIMEOUT,
+            load_timeout_seconds: crate::bench::DEFAULT_LOAD_TIMEOUT,
             challenge_version: CHALLENGE_VERSION.into(),
             challenge_attempts: 1,
             challenge_tokens: None,
@@ -669,7 +669,9 @@ pub struct TestBench {
 impl TestBench {
     pub fn open(state_dir: &Path) -> Self {
         let dir = state_dir.join("tests");
-        crate::tuning::remove_left_keys(&dir);
+        crate::bench::remove_left_keys(&dir);
+        // Tuning jobs of earlier versions, which kept theirs the same way.
+        crate::bench::remove_left_keys(&state_dir.join("tuning"));
         let mut runs = BTreeMap::new();
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -815,8 +817,8 @@ pub async fn start(state: &AppState, request: RunRequest) -> Result<String> {
         anyhow::bail!("at most {MAX_CONFIGS} configurations per run");
     }
     let plan = Plan::from_request(&request)?;
-    if state.tuning.busy() {
-        anyhow::bail!("a tuning job or test run is already running");
+    if state.maintenance.busy() {
+        anyhow::bail!("a test run is already running");
     }
     let data = state.store.snapshot();
     let mut seen = BTreeSet::new();
@@ -896,7 +898,7 @@ pub async fn start(state: &AppState, request: RunRequest) -> Result<String> {
                 quant: crate::gguf::quant_from_name(Path::new(&c.model)),
                 config: c.clone(),
                 status: "pending".into(),
-                parallel: crate::tuning::config_number(c, "parallel")
+                parallel: crate::bench::config_number(c, "parallel")
                     .unwrap_or(1)
                     .max(1),
                 ..ConfigResult::default()
@@ -906,8 +908,8 @@ pub async fn start(state: &AppState, request: RunRequest) -> Result<String> {
         ares_was_running: process.desired || process.pid.is_some(),
         ..Run::default()
     };
-    if !state.tuning.claim() {
-        anyhow::bail!("a tuning job or test run is already running");
+    if !state.maintenance.claim() {
+        anyhow::bail!("a test run is already running");
     }
     let (tx, rx) = watch::channel(false);
     *state.tests.cancel.lock().unwrap() = Some((id.clone(), tx));
@@ -936,7 +938,7 @@ async fn execute(state: &AppState, mut run: Run, mut cancel: watch::Receiver<boo
     run.stage = "stopping Ares".into();
     state.tests.put(state, &run);
     let mut failure: Option<String> = None;
-    if let Err(error) = crate::tuning::stop_supervised(state).await {
+    if let Err(error) = crate::bench::stop_supervised(state).await {
         failure = Some(error);
     }
     let too_hot: Arc<Mutex<Option<String>>> = Arc::default();
@@ -988,7 +990,7 @@ async fn execute(state: &AppState, mut run: Run, mut cancel: watch::Receiver<boo
     // Put Ares back as it was: the applied preset was never touched.
     run.stage = "putting Ares back".into();
     state.tests.put(state, &run);
-    state.tuning.release();
+    state.maintenance.release();
     run.restore = Some(if run.ares_was_running {
         match state.supervisor.start().await {
             Ok(()) => "Ares runs the applied configurations again".into(),
@@ -1039,7 +1041,7 @@ async fn test_config(
     let config = run.results[index].config.clone();
     let dir = state.tests.dir.join(&run.id);
     let cache = dir.join(format!("cache-{}", index + 1));
-    let mut ares = crate::tuning::TestAres::start(state, &config, &dir, &cache).await?;
+    let mut ares = crate::bench::TestAres::start(state, &config, &dir, &cache).await?;
     {
         let entry = &mut run.results[index];
         entry.preset = ares.preset.clone();
@@ -1074,7 +1076,7 @@ async fn test_config(
             let entry = &mut run.results[index];
             entry.load_seconds = Some(seconds);
             entry.measured = ares.measured.clone();
-            entry.context = crate::tuning::config_number(&config, "context")
+            entry.context = crate::bench::config_number(&config, "context")
                 .or_else(|| ares.measured.as_ref().and_then(|m| m.context));
             let (vram, ram) = usage_now(ares.pid()).await;
             entry.vram_after_load = vram;
@@ -1100,7 +1102,7 @@ async fn test_config(
 
 /// Every 2 s: the GPUs' highest temperature, power, VRAM and use, and the
 /// RAM the test Ares holds; cancels the run when a GPU reaches the heat
-/// limit of Settings → Tuning.
+/// limit of Settings → Test runs.
 fn spawn_watch(
     state: &AppState,
     run_id: &str,
@@ -1109,7 +1111,7 @@ fn spawn_watch(
     peaks: Arc<Mutex<Peaks>>,
     too_hot: Arc<Mutex<Option<String>>>,
 ) {
-    let limits = state.store.snapshot().tuning;
+    let limits = state.store.snapshot().tests;
     let tests = state.tests.clone();
     let id = run_id.to_owned();
     tokio::spawn(async move {
@@ -1153,7 +1155,7 @@ fn spawn_watch(
                     .find(|g| g.temperature.is_some_and(|t| t >= limit))
                 {
                     *too_hot.lock().unwrap() = Some(format!(
-                        "stopped by the heat safeguard: GPU {} ({}) reached {:.0} °C, the limit in Settings → Tuning is {limit:.0} °C",
+                        "stopped by the heat safeguard: GPU {} ({}) reached {:.0} °C, the limit in Settings → Test runs is {limit:.0} °C",
                         gpu.index,
                         gpu.name,
                         gpu.temperature.unwrap_or(limit)
@@ -1224,7 +1226,7 @@ async fn run_tests(
     client
         .benchmark(
             &id,
-            &crate::tuning::user_turn("Say hello."),
+            &crate::bench::user_turn("Say hello."),
             16,
             false,
             &sampling,
@@ -1258,19 +1260,13 @@ async fn run_tests(
                 .max(64);
             run.results[index].stage = format!("{parallel} requests at once");
             state.tests.put(state, run);
-            let bench = BenchPlan {
-                context: Some(context),
+            let bench = Together {
                 parallel,
-                fill: 0.25,
-                prompt_tokens: Some(tokens),
                 reply_tokens: plan.reply_tokens,
                 sampling: sampling.clone(),
-                runs: Runs::Cold,
-                repeats: 1,
                 tag: format!("{tag}-together"),
-                warm_up: false,
             };
-            match crate::tuning::concurrent(client, &id, &bench, tokens).await {
+            match crate::bench::concurrent(client, &id, &bench, tokens).await {
                 Ok(result) => {
                     run.results[index].concurrent = Some(result);
                     run.results[index].concurrent_tokens = Some(tokens);
@@ -1304,7 +1300,7 @@ async fn run_tests(
                     plan.recall_reply_tokens
                 ));
             }
-            let text = match crate::tuning::build_prompt(
+            let text = match crate::bench::build_prompt(
                 client,
                 &id,
                 &format!("{tag}-recall-{target}"),
@@ -1539,8 +1535,8 @@ async fn speed_size(
     cancel: &watch::Receiver<bool>,
     size: &mut SizeResult,
 ) -> Result<()> {
-    use crate::tuning::{bench_run, next_turn, user_turn};
-    let (text, _) = crate::tuning::build_prompt(client, id, tag, tokens)
+    use crate::bench::{bench_run, next_turn, user_turn};
+    let (text, _) = crate::bench::build_prompt(client, id, tag, tokens)
         .await
         .context("building the test prompt")?;
     let ask = |n: u32| SPEED_QUESTIONS[n as usize % SPEED_QUESTIONS.len()];
@@ -1642,8 +1638,8 @@ fn summarize_size(size: &mut SizeResult, read: Option<f64>) {
             ..BenchRun::default()
         };
         median.push(BenchRun {
-            decode_tps: crate::search::median(values(|r| r.decode_tps)),
-            drafts_accepted: crate::search::median(values(|r| r.drafts_accepted)),
+            decode_tps: crate::bench::median(values(|r| r.decode_tps)),
+            drafts_accepted: crate::bench::median(values(|r| r.drafts_accepted)),
             ..base.clone()
         });
         for (list, high) in [(&mut low, false), (&mut high, true)] {
@@ -1660,7 +1656,7 @@ fn summarize_size(size: &mut SizeResult, read: Option<f64>) {
         .filter(|r| r.kind == "warm")
         .cloned()
         .collect();
-    median.extend(crate::search::median_run("warm", &warm));
+    median.extend(crate::bench::median_run("warm", &warm));
     low.extend(spread(&warm, false));
     high.extend(spread(&warm, true));
     size.median = median;
@@ -1881,7 +1877,7 @@ async fn recall(
     );
     let mut body = json!({
         "model": id,
-        "messages": crate::tuning::user_turn(&prompt),
+        "messages": crate::bench::user_turn(&prompt),
         "max_tokens": reply_tokens,
         "cache_prompt": true,
     });
@@ -1904,7 +1900,7 @@ async fn recall(
                 .pointer("/choices/0/finish_reason")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let run = crate::tuning::bench_run("recall", &reply);
+            let run = crate::bench::bench_run("recall", &reply);
             result.prompt_tokens = run.prompt_tokens;
             result.cached_tokens = run.cached_tokens;
             result.generated = run.generated;
@@ -1925,7 +1921,7 @@ async fn ask(
 ) -> Answer {
     let mut body = json!({
         "model": id,
-        "messages": crate::tuning::user_turn(question),
+        "messages": crate::bench::user_turn(question),
         "max_tokens": max_tokens,
         "cache_prompt": false,
     });
@@ -1945,7 +1941,7 @@ async fn ask(
                 .pointer("/choices/0/finish_reason")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let run = crate::tuning::bench_run("answer", &reply);
+            let run = crate::bench::bench_run("answer", &reply);
             answer.generated = run.generated;
             answer.decode_tps = run.decode_tps;
             answer.prompt_seconds = run.prompt_seconds;
@@ -2110,7 +2106,7 @@ async fn challenge(
 ) -> ChallengeResult {
     let mut body = json!({
         "model": id,
-        "messages": crate::tuning::user_turn(CHALLENGE_PROMPT),
+        "messages": crate::bench::user_turn(CHALLENGE_PROMPT),
         "max_tokens": room,
         "cache_prompt": false,
     });
@@ -2144,7 +2140,7 @@ async fn challenge(
                 .pointer("/choices/0/finish_reason")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let run = crate::tuning::bench_run("challenge", &reply);
+            let run = crate::bench::bench_run("challenge", &reply);
             result.generated = run.generated;
             result.decode_tps = run.decode_tps;
             result.prompt_seconds = run.prompt_seconds;

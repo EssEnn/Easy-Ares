@@ -446,9 +446,8 @@ async fn the_supervisor_starts_no_ares_while_a_job_has_it() {
     let (store, home) = fake_store(true);
     let good = read(&store.paths.preset);
     let state = AppState::new(store.clone());
-    // A test run or tuning job has Ares: an apply, start or restart that
-    // passed the route's check a moment before must not start a second one.
-    let claim = state.tuning.claim_flag();
+    // A test run has Ares: an apply, start or restart that passed the route's check a moment before must not start a second one.
+    let claim = state.maintenance.claim_flag();
     claim.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(state.supervisor.start().await.is_err());
     assert!(state.supervisor.restart().await.is_err());
@@ -965,7 +964,6 @@ async fn recommendations_read_only_and_are_kept_as_metadata() {
             .contains("Cannot read the model file"),
         "{rec}"
     );
-    assert_eq!(rec["objective"], "balanced");
     let (error, _) = mcp_tool(&mcp, "recommend_config", serde_json::json!({})).await;
     assert!(error, "a model is required");
     assert_eq!(
@@ -1644,10 +1642,13 @@ async fn apply_all(client: &reqwest::Client, base: &str) -> serde_json::Value {
         .json()
         .await
         .unwrap();
-    let op = started["operation_id"].as_str().unwrap().to_owned();
-    for _ in 0..200 {
+    wait_operation(client, base, started["operation_id"].as_str().unwrap()).await
+}
+
+async fn wait_operation(client: &reqwest::Client, base: &str, id: &str) -> serde_json::Value {
+    for _ in 0..600 {
         let operation: serde_json::Value = client
-            .get(format!("{base}/_easy/api/v1/operations/{op}"))
+            .get(format!("{base}/_easy/api/v1/operations/{id}"))
             .send()
             .await
             .unwrap()
@@ -1659,7 +1660,7 @@ async fn apply_all(client: &reqwest::Client, base: &str) -> serde_json::Value {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("the apply did not finish");
+    panic!("operation {id} did not finish");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1778,27 +1779,6 @@ async fn a_configuration_runs_on_its_own_build() {
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// Waits for a tuning job to finish and returns it. A search of six loads takes
-/// 30 s in a debug build (each load checks the build's SHA-256), more beside
-/// other tests.
-async fn tuning_job(client: &reqwest::Client, base: &str, id: &str) -> serde_json::Value {
-    for _ in 0..1200 {
-        let job: serde_json::Value = client
-            .get(format!("{base}/_easy/api/v1/tuning/jobs/{id}"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if job["status"] != "running" {
-            return job;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("tuning job {id} did not finish");
-}
-
 fn applied_store() -> (Arc<Store>, std::path::PathBuf) {
     let (store, home) = fake_store(true);
     store
@@ -1812,253 +1792,6 @@ fn applied_store() -> (Arc<Store>, std::path::PathBuf) {
         })
         .unwrap();
     (store, home)
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn tuning_probes_candidates_and_puts_ares_back() {
-    let (store, home) = applied_store();
-    let state = AppState::new(store.clone());
-    let (base, server) = serve_easy_ares(state.clone()).await;
-    let client = http_client();
-    state.supervisor.start().await.expect("start fake Ares");
-    let before = state.supervisor.state().pid;
-    let post = |path: &str, body: serde_json::Value| {
-        client
-            .post(format!("{base}/_easy/api/v1/{path}"))
-            .header("X-Easy-Ares-Request", "1")
-            .json(&body)
-            .send()
-    };
-
-    // Downtime must be confirmed, and only runtime settings may change.
-    let refused = post(
-        "tuning/jobs",
-        serde_json::json!({ "base_config_id": "test-model" }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(refused.status(), 400);
-    let refused = post(
-        "tuning/jobs",
-        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
-                            "candidates": [{ "temperature": 0.2 }] }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(refused.status(), 400);
-    assert!(refused.text().await.unwrap().contains("'temperature'"));
-    // Nor the K/V format: it changes how the model answers.
-    let refused = post(
-        "tuning/jobs",
-        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
-                            "candidates": [{ "kv": "q6" }] }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(refused.status(), 400);
-    assert!(refused.text().await.unwrap().contains("K/V format"));
-    // Nor the indexer keys' format, for the same reason.
-    let refused = post(
-        "tuning/jobs",
-        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
-                            "candidates": [{ "keys": "f16" }] }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(refused.status(), 400);
-    assert!(
-        refused
-            .text()
-            .await
-            .unwrap()
-            .contains("indexer keys' format")
-    );
-    let refused = post(
-        "tuning/jobs",
-        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true, "fill": 0.95 }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(refused.status(), 400);
-
-    // One candidate that loads and one that does not fit.
-    let started: serde_json::Value = post(
-        "tuning/jobs",
-        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
-                            "candidates": [{ "context": 8192 }, { "context": 2000000 }] }),
-    )
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    let id = started["job_id"].as_str().unwrap().to_owned();
-
-    // While it runs, clients get 503 and Ares cannot be restarted.
-    let busy = client
-        .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({ "model": "test-model", "messages": [] }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(busy.status(), 503);
-    assert_eq!(busy.headers()["retry-after"], "60");
-    assert_eq!(
-        post("ares/restart", serde_json::json!({}))
-            .await
-            .unwrap()
-            .status(),
-        409
-    );
-    let second = post(
-        "tuning/jobs",
-        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(second.status(), 409);
-
-    let job = tuning_job(&client, &base, &id).await;
-    assert_eq!(job["status"], "done", "{job}");
-    let good = &job["candidates"][0];
-    assert_eq!(good["status"], "done", "{good}");
-    assert!(good["load_seconds"].as_f64().is_some());
-    assert_eq!(good["decode_tps"], 40.0);
-    // The test prompt fills a quarter of the 8192-token context; the cold
-    // run reads all of it, the warm run gets it from the prompt cache.
-    let runs = good["runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 2, "{good}");
-    assert_eq!(runs[0]["kind"], "cold");
-    assert_eq!(runs[0]["cached_tokens"], 0, "{good}");
-    let tokens = runs[0]["prompt_tokens"].as_u64().unwrap();
-    assert!(
-        (1980..=2110).contains(&tokens),
-        "prompt of {tokens} tokens: {good}"
-    );
-    assert_eq!(runs[1]["kind"], "warm");
-    assert!(
-        runs[1]["cached_tokens"].as_u64().unwrap() > tokens / 2,
-        "{good}"
-    );
-    assert!(runs[1]["prompt_seconds"].as_f64() < runs[0]["prompt_seconds"].as_f64());
-    assert_eq!(good["measured"]["context"], 8192, "{good}");
-    let bad = &job["candidates"][1];
-    assert_eq!(bad["status"], "failed", "{bad}");
-    assert!(
-        bad["error"]
-            .as_str()
-            .unwrap()
-            .contains("hold about 1048576 tokens"),
-        "{bad}"
-    );
-    assert!(job["restore"].as_str().unwrap().contains("again"), "{job}");
-
-    // Ares is back with the applied preset, and clients are served again.
-    assert!(state.supervisor.state().pid.is_some());
-    assert_ne!(state.supervisor.state().pid, before);
-    let served = client
-        .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({ "model": "test-model", "messages": [] }))
-        .send()
-        .await
-        .unwrap();
-    assert!(served.status().is_success());
-    assert!(!state.tuning.busy());
-    assert!(
-        !home.join("state/tuning").join(&id).exists(),
-        "temporary preset left behind"
-    );
-    assert!(
-        home.join("state/tuning")
-            .join(format!("{id}.json"))
-            .exists()
-    );
-
-    // Cold runs only, at a tenth of the context.
-    let started: serde_json::Value = post(
-        "tuning/jobs",
-        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
-                            "candidates": [{ "context": 8192 }], "runs": "cold", "fill": 0.1 }),
-    )
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    let job = tuning_job(&client, &base, started["job_id"].as_str().unwrap()).await;
-    let runs = job["candidates"][0]["runs"].as_array().unwrap().clone();
-    assert_eq!(runs.len(), 1, "{job}");
-    let tokens = runs[0]["prompt_tokens"].as_u64().unwrap();
-    assert!(
-        (790..=845).contains(&tokens),
-        "prompt of {tokens} tokens: {job}"
-    );
-
-    // The heat safeguard: a GPU at the limit stops the job and Ares is put
-    // back; switched off in Settings, the same job runs to the end.
-    state
-        .tuning
-        .set_temperature_reader(Arc::new(|| vec![("GPU 0 (test)".to_string(), 90.0)]));
-    let hot_job = || async {
-        let started: serde_json::Value = post(
-            "tuning/jobs",
-            serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
-                                "candidates": [{ "context": 8192 }], "runs": "cold" }),
-        )
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-        tuning_job(&client, &base, started["job_id"].as_str().unwrap()).await
-    };
-    let job = hot_job().await;
-    assert_eq!(job["status"], "stopped", "{job}");
-    let error = job["error"].as_str().unwrap();
-    assert!(
-        error.contains("heat safeguard") && error.contains("90 °C") && error.contains("85 °C"),
-        "{error}"
-    );
-    assert!(state.supervisor.state().pid.is_some(), "Ares was put back");
-    store
-        .update(|data| {
-            data.tuning.heat_guard = false;
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(hot_job().await["status"], "done");
-    store
-        .update(|data| {
-            data.tuning.heat_guard = true;
-            Ok(())
-        })
-        .unwrap();
-    state.tuning.set_temperature_reader(Arc::new(Vec::new));
-
-    // A cancelled job stops and puts Ares back too.
-    let started: serde_json::Value = post(
-        "tuning/jobs",
-        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
-                            "candidates": [{ "context": 8192 }, { "context": 16384 }, { "context": 4096 }] }),
-    )
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    let id = started["job_id"].as_str().unwrap().to_owned();
-    let cancelled = post(&format!("tuning/jobs/{id}/cancel"), serde_json::json!({}))
-        .await
-        .unwrap();
-    assert!(cancelled.status().is_success());
-    let job = tuning_job(&client, &base, &id).await;
-    assert_eq!(job["status"], "cancelled", "{job}");
-    assert_eq!(job["candidates"][2]["status"], "skipped", "{job}");
-    assert!(state.supervisor.state().pid.is_some());
-
-    state.supervisor.stop().await.unwrap();
-    server.abort();
-    let _ = std::fs::remove_dir_all(home);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2114,282 +1847,170 @@ async fn undoing_an_apply_goes_back_to_the_build_that_ran_it() {
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// Ares loads a context that leaves its drafter no room without the drafter
-/// and without an error: a search notices, finds the longest context that
-/// keeps it, and the measured profile remembers both.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_search_finds_the_longest_context_that_keeps_the_drafter() {
-    let (store, home) = applied_store();
-    // Only a model file with an MTP block has a drafter to lose.
-    gguf_with_mtp_block(&home.join("model.gguf"));
-    store
-        .update(|data| {
-            let options = &mut data.configs[0].options;
-            options.insert("context".into(), serde_json::json!(65536));
-            options.insert("drafters".into(), serde_json::json!(["mtp"]));
-            Ok(())
-        })
+/// Applies `test-model` as the setup does: the operation ends once the model
+/// is loaded.
+async fn set_up(client: &reqwest::Client, base: &str) -> serde_json::Value {
+    let started: serde_json::Value = client
+        .post(format!("{base}/_easy/api/v1/apply"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "config_id": "test-model", "fit": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
+    wait_operation(client, base, started["operation_id"].as_str().unwrap()).await
+}
+
+/// One click: the setup is done only once the model is loaded, and a context
+/// Ares has no room for is shortened to what it says it holds, as a revision
+/// that can be undone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_shortens_a_context_ares_has_no_room_for() {
+    let (store, home) = fake_store(true);
+    let set = |context: u64| {
+        store
+            .update(|data| {
+                let options = &mut data.configs[0].options;
+                options.insert("context".into(), context.into());
+                options.insert("max-tokens".into(), 600_000.into());
+                Ok(())
+            })
+            .unwrap();
+    };
+    set(2_000_000);
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
     let client = http_client();
-    let started: serde_json::Value = client
-        .post(format!("{base}/_easy/api/v1/tuning/jobs"))
-        .header("X-Easy-Ares-Request", "1")
-        .json(
-            &serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
-                                 "search": true, "objective": "balanced", "runs": "cold",
-                                 "repeats": 1, "fill": 0.02, "max_loads": 6 }),
-        )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let job = tuning_job(&client, &base, started["job_id"].as_str().unwrap()).await;
-    assert_eq!(job["status"], "done", "{job}");
-    // The fake keeps the drafter up to 50,000 tokens.
-    let tried: Vec<(u64, bool)> = job["candidates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .take(5)
-        .map(|c| {
-            (
-                c["options"]["context"].as_u64().unwrap_or(65536),
-                c["drafter_dropped"].as_bool().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        tried,
-        [
-            (65536, true),
-            (57344, true),
-            (49152, false),
-            (53248, true),
-            (51200, true)
-        ],
-        "{job}"
-    );
-    assert_eq!(job["winner"], 3, "{job}");
-    let verdict = job["verdict"].as_str().unwrap();
-    assert!(
-        verdict.contains("Ares left the drafter out at 51200 tokens"),
-        "{verdict}"
-    );
-    let profiles: serde_json::Value = client
-        .get(format!("{base}/_easy/api/v1/profiles"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let profile = &profiles["profiles"][0];
-    assert_eq!(profile["drafter"], "mtp", "{profile}");
-    assert_eq!(profile["drafting"], 49152, "{profile}");
-    assert_eq!(profile["dropped"], 51200, "{profile}");
 
+    let done = set_up(&client, &base).await;
+    assert_eq!(done["status"], "done", "{done}");
+    // The fake holds 1,048,576 tokens: a twentieth less.
+    let message = done["message"].as_str().unwrap();
+    assert!(
+        message.contains("995,328 tokens instead of 2,000,000"),
+        "{message}"
+    );
+    let data = store.snapshot();
+    let config = data.config("test-model").unwrap();
+    assert_eq!(config.options["context"], 995_328);
+    assert_eq!(config.options["max-tokens"], 248_832, "a quarter of it");
+    assert!(!data.pending(), "Ares runs what is saved");
+    let models: serde_json::Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models["data"][0]["status"]["value"], "loaded", "{models}");
+
+    // Undo has the context asked for again.
+    let undone = client
+        .post(format!("{base}/_easy/api/v1/configs/test-model/undo"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(undone.status().is_success());
+    assert_eq!(
+        store.snapshot().config("test-model").unwrap().options["context"],
+        2_000_000
+    );
+
+    // One that fits is left alone.
+    set(65_536);
+    let done = set_up(&client, &base).await;
+    assert_eq!(done["message"], "The model is loaded.", "{done}");
+
+    // A model too large in any context fails at once, saying what to do,
+    // with its settings as they were.
+    store
+        .update(|data| {
+            data.configs[0].options.insert("parallel".into(), 32.into());
+            Ok(())
+        })
+        .unwrap();
+    let failed = set_up(&client, &base).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let error = failed["error"].as_str().unwrap();
+    assert!(error.contains("smaller quantization"), "{error}");
+    assert!(error.contains("a plan may take 3.40 GiB"), "{error}");
+    assert_eq!(
+        store.snapshot().config("test-model").unwrap().options["context"],
+        65_536
+    );
+
+    // `fit` needs the configuration it is for.
+    let refused = client
+        .post(format!("{base}/_easy/api/v1/apply"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "fit": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+
+    state.supervisor.stop().await.unwrap();
     server.abort();
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// Ares leaves the drafter out, without an error, when the context takes its
+/// room (the fake: above 50,000 tokens), and then writes much slower. A
+/// context Easy-Ares picked gives way; the user's own does not, and they are
+/// told.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_search_ranks_and_a_result_becomes_a_new_configuration() {
-    let (store, home) = applied_store();
-    store
-        .update(|data| {
-            let c = &mut data.configs[0];
-            c.options.insert("context".into(), serde_json::json!(8192));
-            c.options
-                .insert("temperature".into(), serde_json::json!(0.7));
-            c.aliases = vec!["chat".into()];
-            Ok(())
-        })
-        .unwrap();
+async fn a_setup_keeps_the_drafter_beside_its_own_context() {
+    let (store, home) = fake_store(true);
+    gguf_with_mtp_block(&home.join("model.gguf"));
+    let set = |recommended: u64| {
+        store
+            .update(|data| {
+                let config = &mut data.configs[0];
+                config.options.insert("context".into(), 65_536.into());
+                config
+                    .options
+                    .insert("drafters".into(), serde_json::json!(["mtp"]));
+                config.recommended = Some(easy_ares::recommend::Recommended {
+                    options: [("context".to_owned(), recommended.into())].into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+    };
     let state = AppState::new(store.clone());
     let (base, server) = serve_easy_ares(state.clone()).await;
     let client = http_client();
-    state.supervisor.start().await.expect("start fake Ares");
-    let post = |path: String, body: serde_json::Value| {
-        client
-            .post(format!("{base}/_easy/api/v1/{path}"))
-            .header("X-Easy-Ares-Request", "1")
-            .json(&body)
-            .send()
-    };
+    let context = || store.snapshot().config("test-model").unwrap().options["context"].clone();
 
-    // A search: Easy-Ares chooses; on this fake model (no metadata) only the
-    // baseline is there to try, and it is ranked and named the winner.
-    let started: serde_json::Value = post(
-        "tuning/jobs".into(),
-        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
-                            "search": true, "objective": "balanced", "runs": "cold",
-                            "repeats": 2, "fill": 0.1 }),
-    )
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    let job = tuning_job(&client, &base, started["job_id"].as_str().unwrap()).await;
-    assert_eq!(job["status"], "done", "{job}");
-    assert_eq!(job["search"], true);
+    set(65_536);
+    let done = set_up(&client, &base).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(context(), 43_008, "{done}");
     assert!(
-        job["candidates"][0]["purpose"]
+        done["message"]
             .as_str()
             .unwrap()
-            .contains("as saved"),
-        "{job}"
-    );
-    assert_eq!(
-        job["candidates"][0]["runs"].as_array().unwrap().len(),
-        2,
-        "two repeats"
-    );
-    assert_eq!(job["candidates"][0]["median"][0]["kind"], "cold");
-    assert_eq!(job["winner"], 1, "{job}");
-    assert!(job["verdict"].as_str().unwrap().contains("#1"));
-
-    // A list with a context that loads and one that does not: ranked, and the
-    // measured room is kept as a profile.
-    let started: serde_json::Value = post(
-        "tuning/jobs".into(),
-        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
-                            "objective": "context", "runs": "cold", "fill": 0.1,
-                            "candidates": [{ "context": 16384 }, { "context": 2000000 }] }),
-    )
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    let id = started["job_id"].as_str().unwrap().to_owned();
-    let job = tuning_job(&client, &base, &id).await;
-    assert_eq!(job["winner"], 1, "{job}");
-    assert_eq!(
-        job["ranking"].as_array().unwrap().len(),
-        1,
-        "a failed load is not ranked"
-    );
-    let profiles = std::fs::read_to_string(home.join("state/tuning-profiles.json")).unwrap();
-    assert!(
-        profiles.contains("\"loaded\": 16384") && profiles.contains("\"held\": 1048576"),
-        "{profiles}"
+            .contains("leaves the drafter out"),
+        "{done}"
     );
 
-    // The winner becomes a new configuration: the base with only the tuned
-    // setting changed, never a favorite, no aliases, the base untouched.
-    let created = post(format!("tuning/jobs/{id}/configs"), serde_json::json!({}))
-        .await
-        .unwrap();
+    set(32_768);
+    let done = set_up(&client, &base).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(context(), 65_536, "the user's own context stays");
     assert!(
-        created.status().is_success(),
-        "{}",
-        created.text().await.unwrap()
+        done["message"]
+            .as_str()
+            .unwrap()
+            .contains("A shorter context brings it back"),
+        "{done}"
     );
-    let data = store.snapshot();
-    let tuned = data
-        .config("test-model-tuned")
-        .expect("the tuned configuration");
-    let original = data.config("test-model").unwrap();
-    // The longest context has no VRAM to spare: without a margin in the
-    // request the server leaves 5 % of it free.
-    assert_eq!(tuned.options["context"], 15360);
-    assert_eq!(tuned.tuned.as_ref().unwrap().context_margin, Some(5.0));
-    assert_eq!(
-        tuned.options["temperature"], 0.7,
-        "sampling stays the base's"
-    );
-    assert_eq!(original.options["context"], 8192, "the base is not changed");
-    assert!(!tuned.favorite && tuned.aliases.is_empty());
-    let from = tuned.tuned.as_ref().unwrap();
-    assert_eq!((from.job.as_str(), from.candidate), (id.as_str(), 1));
-    // A candidate that did not load cannot become one.
-    let refused = post(
-        format!("tuning/jobs/{id}/configs"),
-        serde_json::json!({ "candidate": 2 }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(refused.status(), 409);
-    let job = tuning_job(&client, &base, &id).await;
-    assert_eq!(job["created"], serde_json::json!(["test-model-tuned"]));
-    // A margin leaves part of the context free: 10 % of 16,384, rounded
-    // down to 1,024 tokens.
-    let created = post(
-        format!("tuning/jobs/{id}/configs"),
-        serde_json::json!({ "candidate": 1, "context_margin": 10 }),
-    )
-    .await
-    .unwrap();
-    assert!(created.status().is_success());
-    let data = store.snapshot();
-    let roomy = data.config("test-model-tuned-2").expect("a second one");
-    assert_eq!(roomy.options["context"], 14336);
-    assert_eq!(roomy.tuned.as_ref().unwrap().context_margin, Some(10.0));
-
-    // "Use these settings": the result written into the configuration the
-    // job tuned, as saved now, as a revision that can be undone. Only the
-    // tuned setting changes; an edit made since the job is kept.
-    let mut renamed = serde_json::to_value(store.snapshot().config("test-model").unwrap()).unwrap();
-    renamed["name"] = "Renamed since".into();
-    let saved = client
-        .put(format!("{base}/_easy/api/v1/configs/test-model"))
-        .header("X-Easy-Ares-Request", "1")
-        .json(&renamed)
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        saved.status().is_success(),
-        "{}",
-        saved.text().await.unwrap()
-    );
-    // A margin of 0 is the user's choice: none is left.
-    let used = post(
-        format!("tuning/jobs/{id}/use"),
-        serde_json::json!({ "context_margin": 0 }),
-    )
-    .await
-    .unwrap();
-    assert!(used.status().is_success(), "{}", used.text().await.unwrap());
-    let data = store.snapshot();
-    let in_place = data.config("test-model").unwrap();
-    assert_eq!(in_place.options["context"], 16384);
-    assert_eq!(in_place.options["temperature"], 0.7);
-    assert_eq!(in_place.name, "Renamed since");
-    assert_eq!(
-        in_place.tuned.as_ref().unwrap().base_config_id,
-        "test-model"
-    );
-    assert!(data.config("test-model-tuned-3").is_none(), "no new one");
-    let undone = post("configs/test-model/undo".into(), serde_json::json!({}))
-        .await
-        .unwrap();
-    assert!(
-        undone.status().is_success(),
-        "{}",
-        undone.text().await.unwrap()
-    );
-    assert_eq!(
-        store.snapshot().config("test-model").unwrap().options["context"],
-        8192
-    );
-    // Only a result that loaded, and only while its configuration exists.
-    let refused = post(
-        format!("tuning/jobs/{id}/use"),
-        serde_json::json!({ "candidate": 2 }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(refused.status(), 409);
-    let refused = post("tuning/jobs/nope/use".into(), serde_json::json!({}))
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), 404);
 
     state.supervisor.stop().await.unwrap();
     server.abort();
@@ -2838,7 +2459,8 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
     .unwrap();
     let id = started["run_id"].as_str().expect("run id").to_owned();
 
-    // While it runs, clients get 503 and no other run or tuning job starts.
+    // While it runs, clients get 503 and no other run starts and Ares cannot
+    // be restarted.
     let busy = client
         .post(format!("{base}/v1/chat/completions"))
         .bearer_auth("run-key")
@@ -2854,13 +2476,8 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
     .await
     .unwrap();
     assert_eq!(second.status(), 409);
-    let tuning = post(
-        "tuning/jobs",
-        serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(tuning.status(), 409);
+    let restart = post("ares/restart", serde_json::json!({})).await.unwrap();
+    assert_eq!(restart.status(), 409);
 
     let run = test_run(&client, &base, &id).await;
     assert_eq!(run["status"], "done", "{run}");
@@ -2952,7 +2569,7 @@ async fn a_test_run_measures_configurations_keeps_them_and_compares() {
 
     // Ares is back, and nothing temporary was left.
     assert!(state.supervisor.state().pid.is_some());
-    assert!(!state.tuning.busy());
+    assert!(!state.maintenance.busy());
     assert!(!home.join("state/tests").join(&id).exists());
 
     // The run is kept on disk and read again by a new Easy-Ares.

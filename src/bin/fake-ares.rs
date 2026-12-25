@@ -446,8 +446,11 @@ async fn list_models(State(app): State<App>) -> Json<Value> {
                 "context_length": model.context_length,
                 "aliases": model.aliases,
                 // A context over 1M tokens fails to load, like a real model that
-                // does not fit; the tuning tests use it for a failed candidate.
-                "status": if model.context_length > 1_048_576 {
+                // does not fit; the setup and test-run tests use it.
+                // A model of 32 requests at a time is too large in any context.
+                "status": if model.options.get("parallel").is_some_and(|n| n == "32") {
+                    json!({ "value": "failed", "reason": "the model failed to load: the devices have no room for sequence state next to the model (by estimate: a plan may take 3.40 GiB of device 0 and the model takes 6.91 GiB); name fewer sequences" })
+                } else if model.context_length > 1_048_576 {
                     json!({ "value": "failed", "reason": format!("--context {}: the devices hold about 1048576 tokens of context for 1 sequence with this plan", model.context_length) })
                 } else {
                     json!({ "value": if model.loaded { "loaded" } else { "unloaded" } })

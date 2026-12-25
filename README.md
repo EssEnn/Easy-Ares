@@ -91,28 +91,24 @@ or open it to the network: see **Use it from another machine** under
 ### 3. The setup wizard
 
 The first time you open the dashboard, with no configuration yet, it opens
-the **setup wizard**; it is also on the **Setup** page. It takes you from
-nothing to a running model in four steps:
+the **setup wizard**; it is also on the **Setup** page. It is one button:
 
-1. **Ares.** **Download Ares** installs the official Ares release made for
-   this machine, with a progress bar. You can go on to the next steps while
-   it downloads.
-2. **Models.** Name the folders that hold your GGUF files (**Browse…**
-   helps), and **Scan the folders**. Each model is marked **compatible** or
-   with the architecture Ares does not run. Choose the one to set up.
-3. **Set up.** Pick how you will use it: **Quick chat** (128K context, one
-   request at a time), **Agentic** (256K, two at a time) or **Power user**
-   (up to 1M, four at a time), each marked whether it fits this machine
-   and with the VRAM and RAM it takes. Or choose **Custom** and set the
-   context length, the parallel requests and the context precision (the
-   quantization of the K/V cache) yourself, with the memory they take shown
-   as you change them. In Basic and Advanced mode the reply limit, thinking
-   and the tuning goal can be changed too.
-4. **Tune and start.** **Auto-tune and set up** saves the configuration,
-   loads it on Ares up to eight times with settings near yours (about a
-   minute each, usually a few minutes in all), times the replies, keeps the best as your configuration (a favorite) and starts
-   Ares with it. **Set up without tuning** skips the loads. The wizard ends
-   with the API address and a `curl` line to try.
+1. It lists the models it found in your model folders (`~/models` at first;
+   open **Model folders** to choose others), says which fit this computer
+   and with how much context, and picks one.
+2. **Set up and start** does the rest: it installs Ares if it is missing,
+   saves the settings made for this computer, starts Ares and loads the
+   model. If Ares turns out to have less room than expected, the context is
+   shortened until the model loads.
+3. When the model is loaded it shows the address and model name for your
+   chat app.
+
+Want to choose more? **Change settings first** asks how you will use it:
+**Quick chat** (up to 128K context, one request at a time), **Agentic**
+(up to 256K, two at a time), **Power user** (up to 1M, four at a time), or
+**Custom**, with your own context length, parallel requests and context
+precision (the quantization of the K/V cache). Each shows the context that
+fits and the VRAM and RAM it takes.
 
 **Skip setup** leaves the wizard for the dashboard; the steps below do the
 same by hand.
@@ -135,8 +131,8 @@ machine.
 (the default) sets everything for this machine and makes and changes
 configurations with the wizard; **Basic** also lets you set the context,
 parallel requests, thinking, sampling, images, drafting, context precision
-and reply limit; **Advanced** shows every Ares option, Ares builds, test
-loads and the Tests page. The command line and MCP can change everything in
+and reply limit; **Advanced** shows every Ares option, Ares builds and the
+Tests page. The command line and MCP can change everything in
 any mode. See [docs/dashboard.md](docs/dashboard.md#dashboard-modes).
 
 ### 5. Tell it where your models are
@@ -155,9 +151,8 @@ In the dashboard, open **Settings**:
 A configuration is one model with its settings, under a name clients use.
 
 1. Open **Configurations** and press **New configuration**. The wizard asks
-   which model and how you will use it, picks settings for this machine
-   (sampling from the model's recommended settings), tunes them if you like
-   and starts Ares with it. It is a favorite, so clients see it.
+   which model, picks settings for this machine (sampling from the model's
+   recommended settings) and starts Ares with it. It is a favorite, so clients see it.
 2. To change it later: in Auto, **Change settings** on its card runs the
    wizard again; in Basic and Advanced, edit it, check that the **Memory
    fit** panel says **Fits**, and press **Save & apply** (Basic) or **Apply
@@ -192,19 +187,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 If you have several configurations, name the one you want in the request;
 Ares loads it when needed.
 
-### 8. Optional: find the best settings
-
-In Advanced mode, on a configuration, under **Test loads and auto-tune**, press **Find the best
-settings** (or run `easy-ares tune <configuration> --goal speed` in a terminal). Easy-Ares tries settings on the real Ares, measures memory and
-speed, and offers the best as a new configuration. Your configuration is not
-changed. Ares is put back afterwards.
-
-To tune a configuration again later (after an Ares or driver update, say),
-press **Auto-tune again** at the top of it. When the run finds better
-settings you choose: **Use these settings** updates the configuration (Undo
-puts it back), or **Keep as a new configuration**.
-
-### 9. Optional: measure and compare
+### 8. Optional: measure and compare
 
 In Advanced mode, open **Tests**, tick the configurations to compare and the tests you need
 (speed at prompt sizes from 1K to 1M tokens, several requests at once,
@@ -276,9 +259,8 @@ The [dashboard guide](docs/dashboard.md) explains every page and button.
   ([docs/memory.md](docs/memory.md)).
 - **Recommended settings** for your GPU, RAM, drive and Ares build. Sampling
   and chat settings are never changed for you.
-- **Auto-tune** on the real Ares: longest context, whether the drafter pays,
-  cold and warm speed, several requests at once, ranked for your goal; from
-  the dashboard, the MCP server or `easy-ares tune`.
+- **One-button setup**: finds your models, picks one that fits, installs
+  Ares, and is done only when the model is loaded.
 - **Recent requests** on the Overview: prompt tokens and cache use, time to
   the first token, writing speed, and refusals with Ares' reason.
 - **Sampling templates**: the settings a model's makers recommend per mode.
@@ -300,7 +282,7 @@ The [dashboard guide](docs/dashboard.md) explains every page and button.
 
 ```text
 ~/.config/easy-ares/easy-ares.toml   settings and configurations
-~/.config/easy-ares/state/           the Ares preset, history, trash, measurements, tuning reports, test runs
+~/.config/easy-ares/state/           the Ares preset, history, trash, measurements, test runs
 ~/.config/easy-ares/logs/            logs
 ~/.local/share/easy-ares/builds/     the kept Ares builds
 ~/.local/share/easy-ares/releases/   the unpacked Ares releases (their files besides the program)
@@ -320,7 +302,6 @@ easy-ares token           # print the admin token
 easy-ares mcp             # MCP server on stdio for AI agents
 easy-ares model-info F    # what is inside a GGUF file
 easy-ares systemd-unit    # print a systemd user unit that runs this Easy-Ares
-easy-ares tune ID         # find the best settings for a configuration (stops Ares while it runs)
 ```
 
 ## More documentation
