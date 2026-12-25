@@ -14,7 +14,7 @@ use crate::mcp::{AdminClient, Target};
 #[derive(Debug, Clone)]
 pub struct TuneArgs {
     pub config: String,
-    /// balanced, context, speed or throughput.
+    /// balanced, context or speed.
     pub goal: String,
     pub loads: Option<u64>,
     pub repeats: Option<u64>,
@@ -27,13 +27,8 @@ pub struct TuneArgs {
 }
 
 pub async fn run(target: Target, args: TuneArgs) -> Result<()> {
-    if !matches!(
-        args.goal.as_str(),
-        "balanced" | "context" | "speed" | "throughput"
-    ) {
-        return Err(anyhow!(
-            "--goal must be balanced, context, speed or throughput"
-        ));
+    if !matches!(args.goal.as_str(), "balanced" | "context" | "speed") {
+        return Err(anyhow!("--goal must be balanced, context or speed"));
     }
     if !args.yes && !confirm(&args.config)? {
         println!("Nothing started.");
@@ -140,6 +135,14 @@ pub async fn run(target: Target, args: TuneArgs) -> Result<()> {
             .post(&format!("/tuning/jobs/{id}/configs"), body)
             .await
             .map_err(|e| anyhow!(e))?;
+        if let Some(margin) = config
+            .pointer("/tuned/context_margin")
+            .and_then(Value::as_f64)
+        {
+            println!(
+                "{margin} % of the context is left free, so it still loads, and keeps its drafter, when other programs take more VRAM (--margin 0 for none)."
+            );
+        }
         println!(
             "Made the configuration '{}'. It is not applied or a favorite: apply it in the dashboard, or with the MCP apply tool.",
             config.get("id").and_then(Value::as_str).unwrap_or("?")
@@ -204,18 +207,15 @@ pub fn candidate_line(c: &Value) -> String {
     if let Some(tps) = number("prompt_tps") {
         parts.push(format!("reading {tps:.0} tok/s"));
     }
-    if let Some(k) = c.get("concurrent").filter(|k| !k.is_null()) {
-        let requests = k.get("requests").and_then(Value::as_u64).unwrap_or(0);
-        if let Some(d) = k.get("delivered_tps").and_then(Value::as_f64) {
-            parts.push(format!("{requests} at once {d:.1} tok/s together"));
-        }
-    }
     if let Some(context) = c
         .pointer("/options/context")
         .and_then(Value::as_u64)
         .or_else(|| c.pointer("/measured/context").and_then(Value::as_u64))
     {
         parts.push(format!("{context} tokens"));
+    }
+    if c.get("drafter_dropped").and_then(Value::as_bool) == Some(true) {
+        parts.push("Ares left the drafter out".into());
     }
     if let Some(load) = number("load_seconds") {
         parts.push(format!("loaded in {load:.0} s"));
@@ -230,14 +230,21 @@ mod tests {
     #[test]
     fn candidate_lines_say_what_changed_and_what_was_measured() {
         let done = json!({
-            "n": 3, "status": "done", "options": { "parallel": 2 },
+            "n": 3, "status": "done", "options": { "ubatch-size": 1024 },
             "decode_tps": 104.1, "prompt_tps": 1500.0, "load_seconds": 21.0,
-            "measured": { "context": 90112 },
-            "concurrent": { "requests": 2, "delivered_tps": 181.08 }
+            "measured": { "context": 90112 }
         });
         assert_eq!(
             candidate_line(&done),
-            "#3 parallel 2: writing 104.1 tok/s, reading 1500 tok/s, 2 at once 181.1 tok/s together, 90112 tokens, loaded in 21 s"
+            "#3 ubatch-size 1024: writing 104.1 tok/s, reading 1500 tok/s, 90112 tokens, loaded in 21 s"
+        );
+        let dropped = json!({
+            "n": 2, "status": "done", "options": { "context": 93184 },
+            "decode_tps": 44.6, "drafter_dropped": true
+        });
+        assert_eq!(
+            candidate_line(&dropped),
+            "#2 context 93184: writing 44.6 tok/s, 93184 tokens, Ares left the drafter out"
         );
         let failed = json!({
             "n": 2, "status": "failed",

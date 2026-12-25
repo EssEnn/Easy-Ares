@@ -217,8 +217,9 @@ that only Ares knows is caught at apply time and triggers rollback.
 ## Model discovery
 
 **Settings → Model directories** lists directories scanned for `.gguf` files.
-Split files such as `model-00001-of-00004.gguf` are grouped. The scanner reads
-a bounded GGUF metadata header for architecture, name, context length and block
+Split files such as `model-00001-of-00004.gguf` are grouped within their
+folder; a copy in another folder is listed on its own. The scanner reads a
+bounded GGUF metadata header for architecture, name, context length and block
 count, and tags projector/drafter files. It is a convenience, not a model
 validator.
 

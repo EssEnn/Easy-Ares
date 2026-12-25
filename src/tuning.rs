@@ -119,7 +119,8 @@ fn yes() -> bool {
 }
 
 /// Several requests sent at once, as many as the configuration's
-/// `parallel`: what one request's timing cannot show.
+/// `parallel`: what one request's timing cannot show. Only test runs
+/// (`testbench`) measure it; tuning leaves `parallel` as the user set it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Concurrent {
     pub requests: u64,
@@ -149,6 +150,10 @@ pub struct Candidate {
     pub decode_tps: Option<f64>,
     pub prompt_tps: Option<f64>,
     pub drafts_accepted: Option<f64>,
+    /// Ares ran it without the drafter it asked for, which had no room
+    /// beside the context. Ares reports no error then.
+    #[serde(default)]
+    pub drafter_dropped: bool,
     /// The timed replies: cold, then warm when asked for.
     #[serde(default)]
     pub runs: Vec<BenchRun>,
@@ -158,9 +163,6 @@ pub struct Candidate {
     /// Why a search tried it.
     #[serde(default)]
     pub purpose: String,
-    /// `parallel` requests at once, when the candidate takes more than one.
-    #[serde(default)]
-    pub concurrent: Option<Concurrent>,
     pub error: Option<String>,
     pub log_tail: Vec<String>,
 }
@@ -182,7 +184,7 @@ pub struct Job {
     pub runs: Runs,
     #[serde(default)]
     pub search: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::search::stored_objective")]
     pub objective: crate::search::Objective,
     #[serde(default = "one")]
     pub repeats: u32,
@@ -586,6 +588,11 @@ async fn run(
         _ => None,
     };
     let planned = candidates.len();
+    let (has_mtp, moe) = match &planner {
+        Some(planner) => planner.drafts_with(),
+        None if failure.is_none() => drafts_with(state, &base).await,
+        None => (false, false),
+    };
     if failure.is_none() {
         let mut index = 0;
         loop {
@@ -617,6 +624,10 @@ async fn run(
             let config = candidate_config(&base, &overrides);
             let result = probe(state, &mut job, index, &config, &mut cancel, load_timeout).await;
             let candidate = &mut job.candidates[index];
+            candidate.drafter_dropped = crate::search::left_drafter_out(
+                crate::search::asks_for_drafter(&config.options, has_mtp, moe),
+                candidate,
+            );
             match result {
                 Ok(()) => candidate.status = "done".into(),
                 Err(error) if *cancel.borrow() => {
@@ -1368,13 +1379,6 @@ pub(crate) async fn benchmark(
             candidate.runs.push(bench_run("warm", &reply));
         }
     }
-    if plan.parallel > 1 {
-        candidate.concurrent = Some(
-            concurrent(client, id, plan, target)
-                .await
-                .context("several requests at once")?,
-        );
-    }
     candidate.median = ["cold", "warm"]
         .into_iter()
         .filter_map(|kind| crate::search::median_run(kind, &candidate.runs))
@@ -1685,10 +1689,12 @@ async fn search_start(state: &AppState, base: &Config) -> crate::search::Start {
     let dir =
         (!data.ares.working_dir.trim().is_empty()).then(|| PathBuf::from(&data.ares.working_dir));
     let model = crate::util::expand_path(&base.model, dir.as_deref());
-    let facts = tokio::task::spawn_blocking(move || crate::memory::model_facts(&model).ok())
-        .await
-        .ok()
-        .flatten();
+    let (has_mtp, facts) = tokio::task::spawn_blocking(move || {
+        let facts = crate::memory::model_facts(&model).ok();
+        (has_mtp_block(&model), facts)
+    })
+    .await
+    .unwrap_or_default();
     let host = tokio::task::spawn_blocking(|| crate::memory::read_host(None))
         .await
         .unwrap_or_default();
@@ -1701,7 +1707,7 @@ async fn search_start(state: &AppState, base: &Config) -> crate::search::Start {
             .or(facts.as_ref().map(|f| f.trained_context))
             .unwrap_or(0),
         moe: facts.as_ref().is_some_and(|f| f.is_moe()),
-        has_mtp: facts.as_ref().is_some_and(|f| f.mtp_bytes > 0),
+        has_mtp,
         // Every expert, the K and V of the base's context (in RAM since Ares
         // e67c0cd) and what the engine needs, as the recommendation counts.
         moe_ram_need: facts.as_ref().filter(|f| f.is_moe()).map(|f| {
@@ -1721,6 +1727,30 @@ async fn search_start(state: &AppState, base: &Config) -> crate::search::Start {
         moe_ram_cap: (host.ram_total > 0)
             .then(|| host.ram_available.saturating_sub(host.ram_total / 16) / GIB * GIB),
     }
+}
+
+/// Whether the base's model has an MTP block, and is a mixture.
+async fn drafts_with(state: &AppState, base: &Config) -> (bool, bool) {
+    let data = state.store.snapshot();
+    let dir =
+        (!data.ares.working_dir.trim().is_empty()).then(|| PathBuf::from(&data.ares.working_dir));
+    let model = crate::util::expand_path(&base.model, dir.as_deref());
+    tokio::task::spawn_blocking(move || {
+        let moe = crate::memory::model_facts(&model).is_ok_and(|f| f.is_moe());
+        (has_mtp_block(&model), moe)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Whether the model file has an MTP block of a form Ares drafts with: its
+/// last block, or Flash-Next's `mtp.*` tensors.
+fn has_mtp_block(model: &Path) -> bool {
+    crate::gguf::read_layout(model).is_ok_and(|l| {
+        crate::companions::ModelShape::from_layout(&l)
+            .mtp_block
+            .is_some()
+    })
 }
 
 /// The measured-profile key for a configuration on this machine: model,
@@ -1775,6 +1805,25 @@ fn save_profile(state: &AppState, job: &Job, base: &Config) {
     let mut profile = state.profiles.get(&key).unwrap_or_default();
     if let Some(loaded) = loaded {
         profile.loaded = Some(profile.loaded.map_or(loaded, |l| l.max(loaded)));
+    }
+    // Where the drafter still had room, which Ares' own figure does not say:
+    // that is for the model without it.
+    let of_drafter = |dropped: bool| {
+        job.candidates
+            .iter()
+            .filter(move |c| c.status == "done" && c.drafter_dropped == dropped)
+            .filter(move |c| {
+                let model_drafts = |m: &MeasuredLoad| m.mtp == Some(true) || m.dflash;
+                dropped
+                    || c.drafts_accepted.is_some()
+                    || c.measured.as_ref().is_some_and(model_drafts)
+            })
+            .filter(context_only)
+            .filter_map(|c| crate::search::context_of(base, &c.options))
+    };
+    let (kept, dropped) = (of_drafter(false).max(), of_drafter(true).min());
+    if kept.is_some() || dropped.is_some() {
+        profile.note_drafter(crate::search::drafter_key(&base.options), kept, dropped);
     }
     if held.is_some() {
         // Ares' newest figure replaces an older one.

@@ -485,9 +485,10 @@ POST /applied/{id}/restore
 ## 12. Auto-tune job
 
 > **As built** (section 17, Phases 3 and 4): the modes are the objectives
-> `balanced`, `context`, `speed` and `throughput` (`recommend` is `POST /configs/recommend`);
+> `balanced`, `context` and `speed` (`recommend` is `POST /configs/recommend`);
 > K/V is never varied (section 2), so `allowed_kv` and `allow_lower_kv` do not
-> exist; parallel requests are searched only for `throughput`; the benchmark fills a share of
+> exist; parallel requests are the user's choice and never searched or timed
+> together (owner, 2026-12-24); the benchmark fills a share of
 > the context and times cold and warm runs; the heat safeguard is set in
 > Settings → Tuning. The rest of this section is the original design.
 
@@ -980,7 +981,7 @@ still depends on what is written.
 `POST /tuning/jobs`, `POST /tuning/jobs/{id}/configs`, the MCP tools
 `start_tuning` (with `search`) and `create_tuned_config`, **Find the best
 settings** under **Test loads and auto-tune** on the Configurations page, and
-`easy-ares tune <configuration> [--goal balanced|context|speed|throughput]
+`easy-ares tune <configuration> [--goal balanced|context|speed]
 [--loads N] [--repeats N] [--create [--margin P]] [--yes]` in a terminal,
 which follows the job, prints each candidate as it finishes, cancels on
 Ctrl+C and asks before stopping Ares unless given `--yes`.
@@ -993,9 +994,24 @@ Ctrl+C and asks before stopping Ares unless given `--yes`.
   figure); at most 5 context loads, and the last load of the job is kept
   for the drafter. A load that fails on the model itself (its weights alone
   more than the card gives: `search::context_can_help`) ends the search,
-  since no context helps. Then the drafter on and off at that
+  since no context helps. **The drafter's room** (2026-12-24): a dense
+  model whose context leaves its drafter no room is loaded by Ares without
+  it and without an error, and may write at less than half the speed. Such
+  a candidate is marked `drafter_dropped` (the plan line says "no
+  speculation" though a drafter was asked for). The search then halves
+  between the longest context that kept the drafter and the shortest that
+  did not, to within 2,048 tokens and with at most 4 loads; when the saved
+  context itself lost it, it first tries the estimate, or without a usable
+  one an eighth less (at least 8,192 tokens less, but never under 8,192).
+  For Balanced that context is the one the variants run at, and no longer
+  one is tried, unless the drafter writes less than 10 % faster. Longest
+  context still looks for the longest that loads first, and the verdict
+  names the longest that kept the drafter. A wider micro-batch that takes
+  the drafter's room is measured once more where Ares' plans say it has
+  room again. Then the drafter on and off at that
   context (`drafters = ["none"]` and no `draft-vocab`, which Ares refuses
-  without the MTP drafter). Flash-Next, whose context is in RAM, searches
+  without the MTP drafter), unless a context probe ran without it already.
+  Flash-Next, whose context is in RAM, searches
   its context only downward, when the card cannot hold it (the indexer's
   keys are in VRAM): halving, never below 8,192, then halfway back up. When
   nothing loads, the variants run at the shortest context tried. For
@@ -1009,36 +1025,51 @@ Ctrl+C and asks before stopping Ares unless given `--yes`.
 - **Repeats and medians.** `repeats` (default 3 for a search, else 1) times
   each candidate on a text of its own per repeat; `median` holds the middle
   value of each figure per kind.
-- **Several requests at once.** A candidate with `parallel` above 1 is also
-  timed with that many cold requests sent together, each with a text of
-  its own (`concurrent`: `requests`, `completed`, `failed`,
-  `delivered_tps` = their writing speeds added up, `slowest_first_token`,
-  `wall_seconds`). The `throughput` goal keeps the configuration's context
-  and tries `parallel` 2 and 4 (the context is shared, so each request may
-  hold less). On the RTX 4080 with the 27B IQ3_XXS at 90,112 tokens
-  (2026-12-03): one request 105.6 tok/s; 2 at once 181.1 tok/s together
-  (slowest first token 28.8 s); 4 at once 214.7 tok/s (57.1 s).
+- **Parallel requests** are an option the user sets, not something to tune
+  (owner, 2026-12-24): a search keeps `parallel`, and no candidate is timed
+  with several requests at once. The earlier goal `throughput` (tried 2 and
+  4) is gone; jobs stored with it still open, as `balanced`. A test run
+  measures several requests at once ([tests.md](tests.md)).
 - **Ranking** (`objective`): `balanced` 0.55 writing + 0.20 reading + 0.15
   context + 0.10 steadiness (each against the best of the job), `context`
-  (longest, then writing), `speed` (writing, then reading), `throughput`
-  (the tokens per second several requests get together; one request's
-  writing speed for `parallel` 1; a round where a request failed counts as
-  nothing). A failed load is
-  never ranked, nor one with less than 8,192 tokens of context. `winner`
-  and `verdict` say which and why.
+  (longest, then writing), `speed` (writing, then reading). A failed load is
+  never ranked, nor one with less than 8,192 tokens of context. Drafted
+  candidates that differ only in context and whose cold runs all overlap each
+  other (each range widened by 15 %, since one timing shows no spread) are
+  scored with those runs together, so the longer context wins: how much of a text the drafter guesses
+  moves the speed far more than context does (95 to 227 tok/s seen with the
+  same settings, against 1 % between contexts without a drafter). A drafted
+  candidate with another setting changed (a micro-batch) is measured against
+  the context probe at its own context, which ran the same text, and that
+  difference counts from the speed the probes share; a micro-batch at a
+  context of its own takes the shared speed when its runs come close.
+  Without timings (`benchmark: false`) a candidate that lost the drafter
+  ranks after those that kept it, except for `context`. `winner` and
+  `verdict` say which and why.
 - **Tuned configuration.** From any candidate that loaded (the winner by
   default): the job's base as it was, with only that candidate's settings
   changed; id `<base>-tuned`, not a favorite, no aliases, not loaded at
   startup, not applied; `tuned` records the job, candidate, objective and
-  what changed. The base is never changed.
+  what changed. The base is never changed. A result with no VRAM to spare
+  leaves 5 % of its context free unless the request names a margin
+  (`search::default_margin`): any of a `context` job, and in a `balanced`
+  job where a context lost the drafter, one that changed the context and
+  kept it. The dashboard, the CLI and MCP all follow this.
 - **Measured profile** (`state/tuning-profiles.json`), keyed by machine
   fingerprint (which includes the Ares build), model, K/V format, parallel
   requests and VRAM limit: the longest context that loaded and Ares' own
   figure of the room. A recommendation for the same key uses that room, less
   the usual 512 MiB to spare, instead of the estimate, and says
-  `measured`.
-- Not done: parallel requests in a search (one-request timings cannot judge
-  them; a concurrency benchmark would be needed), and a CLI.
+  `measured`. With a drafter that room does not count, since Ares may have
+  loaded that context without it: the profile keeps the longest context that
+  kept the drafter (`drafting`) and the shortest that lost it (`dropped`),
+  for the drafter measured. A recommendation with that drafter keeps the
+  estimate between the two, and uses `drafting` itself where they are within
+  2,048 tokens. Ares' own figure of the room (`held`) is a limit with a
+  drafter too, also when no context kept it. When these limits leave less
+  than 8,192 tokens beside the drafter, with 512 MiB to spare, the drafter
+  is left out and the plan says so: the context is then Ares' own figure
+  less the 512 MiB, or without one no more than the longest that loaded.
 - Refined after tuning nine quants (2026-11-30,
   [research/auto-tune-results.md](research/auto-tune-results.md)): halving
   when Ares' figure comes out below what already loaded; waiting for the GPU

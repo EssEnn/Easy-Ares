@@ -46,7 +46,7 @@ enum Command {
     Tune {
         /// The configuration id.
         config: String,
-        /// balanced, context, speed or throughput (several users at once).
+        /// balanced, context or speed.
         #[arg(long, default_value = "balanced")]
         goal: String,
         /// Most settings to load (2 to 16; 12 by default).
@@ -59,6 +59,8 @@ enum Command {
         #[arg(long)]
         create: bool,
         /// With --create: per cent of the context to leave free (0 to 50).
+        /// By default 5 for a result with no VRAM to spare (the longest
+        /// context, or the longest that keeps the drafter), else 0.
         #[arg(long)]
         margin: Option<f64>,
         /// Start without asking, though it stops Ares.

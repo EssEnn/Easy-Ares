@@ -1778,9 +1778,11 @@ async fn a_configuration_runs_on_its_own_build() {
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// Waits for a tuning job to finish and returns it.
+/// Waits for a tuning job to finish and returns it. A search of six loads takes
+/// 30 s in a debug build (each load checks the build's SHA-256), more beside
+/// other tests.
 async fn tuning_job(client: &reqwest::Client, base: &str, id: &str) -> serde_json::Value {
-    for _ in 0..300 {
+    for _ in 0..1200 {
         let job: serde_json::Value = client
             .get(format!("{base}/_easy/api/v1/tuning/jobs/{id}"))
             .send()
@@ -2112,6 +2114,88 @@ async fn undoing_an_apply_goes_back_to_the_build_that_ran_it() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// Ares loads a context that leaves its drafter no room without the drafter
+/// and without an error: a search notices, finds the longest context that
+/// keeps it, and the measured profile remembers both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_finds_the_longest_context_that_keeps_the_drafter() {
+    let (store, home) = applied_store();
+    // Only a model file with an MTP block has a drafter to lose.
+    gguf_with_mtp_block(&home.join("model.gguf"));
+    store
+        .update(|data| {
+            let options = &mut data.configs[0].options;
+            options.insert("context".into(), serde_json::json!(65536));
+            options.insert("drafters".into(), serde_json::json!(["mtp"]));
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    let started: serde_json::Value = client
+        .post(format!("{base}/_easy/api/v1/tuning/jobs"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(
+            &serde_json::json!({ "base_config_id": "test-model", "allow_downtime": true,
+                                 "search": true, "objective": "balanced", "runs": "cold",
+                                 "repeats": 1, "fill": 0.02, "max_loads": 6 }),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job = tuning_job(&client, &base, started["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "done", "{job}");
+    // The fake keeps the drafter up to 50,000 tokens.
+    let tried: Vec<(u64, bool)> = job["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(5)
+        .map(|c| {
+            (
+                c["options"]["context"].as_u64().unwrap_or(65536),
+                c["drafter_dropped"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tried,
+        [
+            (65536, true),
+            (57344, true),
+            (49152, false),
+            (53248, true),
+            (51200, true)
+        ],
+        "{job}"
+    );
+    assert_eq!(job["winner"], 3, "{job}");
+    let verdict = job["verdict"].as_str().unwrap();
+    assert!(
+        verdict.contains("Ares left the drafter out at 51200 tokens"),
+        "{verdict}"
+    );
+    let profiles: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/profiles"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let profile = &profiles["profiles"][0];
+    assert_eq!(profile["drafter"], "mtp", "{profile}");
+    assert_eq!(profile["drafting"], 49152, "{profile}");
+    assert_eq!(profile["dropped"], 51200, "{profile}");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_search_ranks_and_a_result_becomes_a_new_configuration() {
     let (store, home) = applied_store();
@@ -2211,7 +2295,10 @@ async fn a_search_ranks_and_a_result_becomes_a_new_configuration() {
         .config("test-model-tuned")
         .expect("the tuned configuration");
     let original = data.config("test-model").unwrap();
-    assert_eq!(tuned.options["context"], 16384);
+    // The longest context has no VRAM to spare: without a margin in the
+    // request the server leaves 5 % of it free.
+    assert_eq!(tuned.options["context"], 15360);
+    assert_eq!(tuned.tuned.as_ref().unwrap().context_margin, Some(5.0));
     assert_eq!(
         tuned.options["temperature"], 0.7,
         "sampling stays the base's"
@@ -2261,9 +2348,13 @@ async fn a_search_ranks_and_a_result_becomes_a_new_configuration() {
         "{}",
         saved.text().await.unwrap()
     );
-    let used = post(format!("tuning/jobs/{id}/use"), serde_json::json!({}))
-        .await
-        .unwrap();
+    // A margin of 0 is the user's choice: none is left.
+    let used = post(
+        format!("tuning/jobs/{id}/use"),
+        serde_json::json!({ "context_margin": 0 }),
+    )
+    .await
+    .unwrap();
     assert!(used.status().is_success(), "{}", used.text().await.unwrap());
     let data = store.snapshot();
     let in_place = data.config("test-model").unwrap();
@@ -3558,6 +3649,43 @@ async fn ares_is_downloaded_checked_and_stored_from_its_releases() {
     server.abort();
     hub_server.abort();
     let _ = std::fs::remove_dir_all(home);
+}
+
+/// A GGUF header of a two-block 27B-like model whose last block is its MTP
+/// block.
+fn gguf_with_mtp_block(path: &std::path::Path) {
+    fn string(out: &mut Vec<u8>, value: &str) {
+        out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+    let keys = [
+        ("block_count", 2u32),
+        ("nextn_predict_layers", 1),
+        ("context_length", 262_144),
+    ];
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GGUF");
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&2u64.to_le_bytes());
+    bytes.extend_from_slice(&(1 + keys.len() as u64).to_le_bytes());
+    string(&mut bytes, "general.architecture");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    string(&mut bytes, "qwen35");
+    for (key, value) in keys {
+        string(&mut bytes, &format!("qwen35.{key}"));
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    for block in 0..2u64 {
+        string(&mut bytes, &format!("blk.{block}.attn_k.weight"));
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&32u64.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&(block * 128).to_le_bytes());
+    }
+    // The tensors' data, from the next multiple of 32 bytes.
+    bytes.resize(bytes.len().next_multiple_of(32) + 2 * 128, 0);
+    std::fs::write(path, bytes).unwrap();
 }
 
 /// A GGUF file with only a metadata header: enough for the model scan.

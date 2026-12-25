@@ -287,7 +287,7 @@ async fn main() {
             model.id, model.context_length
         );
         if let Some(path) = &model.model_path {
-            print_load_log(path, model.context_length);
+            print_load_log(path, model.context_length, drafts(model));
         }
     }
     let app = App {
@@ -321,9 +321,23 @@ async fn main() {
         .expect("serve fake-ares");
 }
 
+/// The longest context the fake keeps a model drafter beside; like Ares it
+/// loads a longer one without the drafter, without an error, and writes
+/// slower.
+const DRAFTER_ROOM: u64 = 50_000;
+
+/// Whether the drafter `drafters = mtp` asks for has room; None: not asked.
+fn drafts(model: &Model) -> Option<bool> {
+    model
+        .options
+        .get("drafters")
+        .filter(|d| d.contains("mtp"))
+        .map(|_| model.context_length <= DRAFTER_ROOM)
+}
+
 /// The memory lines real Ares logs while it loads a model (json format,
 /// trimmed), so Easy-Ares' load recorder can be tested end to end.
-fn print_load_log(path: &str, context: u64) {
+fn print_load_log(path: &str, context: u64, drafts: Option<bool>) {
     let line = |message: String| {
         eprintln!(
             "{}",
@@ -335,7 +349,16 @@ fn print_load_log(path: &str, context: u64) {
     line(format!(
         "plan: context of {context} tokens for all sequences together (as asked); 1 sequence at once (as asked)"
     ));
-    line("plan: K in q8, V in q8; drafts from earlier text".into());
+    line(format!(
+        "plan: K in q8, V in q8; {}",
+        match drafts {
+            Some(true) =>
+                "drafts from the model's MTP block on device 0 (a vocabulary of 57903 tokens) and from earlier text, windows of up to 8 rows",
+            Some(false) =>
+                "no speculation: the model has no MTP block on a device of this placement",
+            None => "drafts from earlier text",
+        }
+    ));
     line("plan: RAM, at most 16.00 GiB for the engine (as asked): 10.8 MiB for its step buffers, 398.7 MiB for the token embedding table and the rows of a step (locked at load)".into());
     line("device 0 (Fake GPU): weights 9.88 GiB in 3.7 s, recurrent state 149.6 MiB (149.6 MiB per sequence), K and V 1.07 GiB (34.3 MiB per 1000 tokens), step scratch 244.5 MiB; taken 11.43 GiB, free 2.87 GiB".into());
 }
@@ -570,6 +593,18 @@ async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
         )
             .into_response();
     }
+    let drafter = {
+        let models = app.models.read().await;
+        models.iter().find(|m| m.id == model).and_then(drafts)
+    };
+    let mut timings = json!({ "prompt_n": prompt_n - cache_n, "cache_n": cache_n,
+                     "prompt_ms": (prompt_n - cache_n) as f64, "prompt_per_second": 1000.0,
+                     "predicted_n": 4, "predicted_ms": 100.0,
+                     "predicted_per_second": if drafter == Some(true) { 90.0 } else { 40.0 } });
+    if drafter == Some(true) {
+        timings["draft_n"] = json!(4);
+        timings["draft_n_accepted"] = json!(3);
+    }
     Json(json!({
         "id": "chatcmpl-fake",
         "object": "chat.completion",
@@ -580,9 +615,7 @@ async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
             "finish_reason": "stop"
         }],
         "usage": { "prompt_tokens": prompt_n, "completion_tokens": 4, "total_tokens": prompt_n + 4 },
-        "timings": { "prompt_n": prompt_n - cache_n, "cache_n": cache_n,
-                     "prompt_ms": (prompt_n - cache_n) as f64, "prompt_per_second": 1000.0,
-                     "predicted_n": 4, "predicted_ms": 100.0, "predicted_per_second": 40.0 }
+        "timings": timings
     }))
     .into_response()
 }

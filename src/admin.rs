@@ -2408,6 +2408,9 @@ async fn list_profiles(State(state): State<AppState>) -> Response {
                 "loaded": profile.loaded,
                 "held": profile.held,
                 "room": profile.room(),
+                "drafter": profile.drafter,
+                "drafting": profile.drafting,
+                "dropped": profile.dropped,
                 "decode_tps": profile.decode_tps,
                 "at": profile.at,
                 "job": profile.job,
@@ -2492,7 +2495,7 @@ async fn recommend_config(
     let cache_dir = shared_cache_dir(&data);
     // What test loads measured for this model on this machine, with one
     // request at a time and this K/V format, under the VRAM limit.
-    let measured_room = {
+    let profile = {
         let mut probe = Config {
             model: request.model.clone(),
             ..Config::default()
@@ -2508,10 +2511,7 @@ async fn recommend_config(
             ),
         );
         let key = crate::tuning::profile_key_for(&state, &hardware.fingerprint, &probe);
-        state.profiles.get(&key).and_then(|p| {
-            p.room()
-                .map(|room| (room, format!("test load job {}", p.job)))
-        })
+        state.profiles.get(&key)
     };
     let backend = data.ares.server.backend.clone();
     let vocab = draft_vocab_dir(&state);
@@ -2535,7 +2535,7 @@ async fn recommend_config(
             cache_dir,
             draft_vocab_dir: vocab,
             kv: request.kv.clone().filter(|k| !k.trim().is_empty()),
-            measured_room,
+            profile: profile.as_ref(),
             backend: &backend,
         };
         let recommendation = crate::recommend::recommend(&model, &inputs);
@@ -3130,6 +3130,7 @@ struct TunedConfigRequest {
     name: Option<String>,
     /// Per cent of the context to leave free (0 to 50), so a result that
     /// loaded with no VRAM to spare still loads when the desktop takes more.
+    /// Left out: what the result needs (`search::default_margin`).
     #[serde(default)]
     context_margin: Option<f64>,
 }
@@ -3227,7 +3228,8 @@ struct UseTunedRequest {
     /// The candidate to use; the job's winner when left out.
     #[serde(default)]
     candidate: Option<usize>,
-    /// Per cent of the context to leave free (0 to 50).
+    /// Per cent of the context to leave free (0 to 50); left out, what the
+    /// result needs (`search::default_margin`).
     #[serde(default)]
     context_margin: Option<f64>,
 }
@@ -3254,11 +3256,13 @@ async fn use_tuned_settings(
             ),
         );
     };
-    let (mut config, changed, margin) =
-        match with_tuned_settings(current, &candidate, request.context_margin) {
-            Ok(result) => result,
-            Err(response) => return response,
-        };
+    let margin = request
+        .context_margin
+        .or_else(|| crate::search::default_margin(&job, &candidate, true));
+    let (mut config, changed, margin) = match with_tuned_settings(current, &candidate, margin) {
+        Ok(result) => result,
+        Err(response) => return response,
+    };
     config.tuned = Some(crate::store::TunedFrom {
         job: job.id.clone(),
         candidate: n,
@@ -3319,11 +3323,14 @@ async fn create_tuned_config(
             &format!("a configuration '{id}' exists already"),
         );
     }
-    let (mut config, changed, margin) =
-        match with_tuned_settings(base.clone(), &candidate, request.context_margin) {
-            Ok(result) => result,
-            Err(response) => return response,
-        };
+    let margin = request
+        .context_margin
+        .or_else(|| crate::search::default_margin(&job, &candidate, false));
+    let (mut config, changed, margin) = match with_tuned_settings(base.clone(), &candidate, margin)
+    {
+        Ok(result) => result,
+        Err(response) => return response,
+    };
     config.id = id.clone();
     config.name = request
         .name

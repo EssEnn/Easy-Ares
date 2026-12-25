@@ -640,7 +640,7 @@ fn tools() -> &'static [ToolSpec] {
                         "fill": { "type": "number", "description": "Share of each candidate's context the test prompt fills, 0.01 to 0.9 (default 0.25)." },
                         "runs": { "type": "string", "enum": ["cold", "cold_warm"], "description": "cold: the prompt read in full; cold_warm (default): then the same prompt again from the prompt cache." },
                         "search": { "type": "boolean", "description": "Let Easy-Ares choose the candidates instead of candidates: the longest context that loads (from the estimate, narrowed with the room Ares reports), then the drafter on and off; for Flash-Next the RAM budget. Never the K/V format or sampling." },
-                        "objective": { "type": "string", "enum": ["balanced", "context", "speed", "throughput"], "description": "What the ranking (and a search) optimises: balanced (default; writing speed most, then reading, context, steadiness), context (longest), speed (fastest writing), throughput (several users: tries 2 and 4 parallel requests, sends that many at once and ranks by their writing speeds added up)." },
+                        "objective": { "type": "string", "enum": ["balanced", "context", "speed"], "description": "What the ranking (and a search) optimises: balanced (default; writing speed most, then reading, context, steadiness), context (longest), speed (fastest writing)." },
                         "max_loads": { "type": "integer", "description": "Most loads of a search, 2 to 16 (default 12)." },
                         "repeats": { "type": "integer", "description": "Times each candidate is timed, 1 to 5; medians are kept (default 3 for a search, else 1)." },
                         "allow_downtime": { "type": "boolean", "description": "Must be true: Ares is stopped while the job runs." },
@@ -674,7 +674,7 @@ fn tools() -> &'static [ToolSpec] {
                         "candidate": { "type": "integer", "description": "The candidate number; the job's winner when left out." },
                         "id": { "type": "string", "description": "The new configuration's id; <base>-tuned by default." },
                         "name": { "type": "string", "description": "Its display name." },
-                        "context_margin": { "type": "number", "description": "Per cent of the context to leave free (0 to 50), so a result that loaded with no VRAM to spare still loads when other programs take more. 5 suits a longest-context result." }
+                        "context_margin": { "type": "number", "description": "Per cent of the context to leave free (0 to 50), so a result that loaded with no VRAM to spare still loads, and keeps its drafter, when other programs take more. Left out: 5 for a longest-context result and for a balanced one from a job where a longer context lost the drafter, else none; 0 for none." }
                     }),
                     &["job"],
                 )

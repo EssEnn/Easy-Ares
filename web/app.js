@@ -3769,7 +3769,7 @@ async function loadProfiles() {
       ${profiles.map((p) => `<tr>
         <td><strong title="${esc(p.model)}">${esc(p.model_name)}</strong>${p.this_machine ? '' : ' <span class="tag" title="Measured on other hardware or another Ares build: recommendations here do not use it">other machine or build</span>'}</td>
         <td>${esc(p.kv)}</td><td>${p.parallel ?? ''}</td><td>${esc(p.vram_limit || 'none')}</td>
-        <td class="mono right">${p.room ? Number(p.room).toLocaleString() : '—'}</td>
+        <td class="mono right">${p.room ? Number(p.room).toLocaleString() : '—'}${p.drafting ? `<br><span class="muted small">${Number(p.drafting).toLocaleString()} with the drafter</span>` : ''}</td>
         <td class="mono right">${p.decode_tps ? `${p.decode_tps.toFixed(1)} tok/s` : '—'}</td>
         <td class="small">${esc(when(p.at))}<br><span class="muted">${esc(p.job)}</span></td>
         <td><button type="button" class="small ghost" data-forget-profile="${esc(p.key)}">Forget</button></td>
@@ -3901,9 +3901,8 @@ function tuningCardHtml() {
         </div>
         <div class="form-grid">
           ${state.tuneMode === 'list' ? `
-          ${field('Context lengths', '<input id="tune-contexts" placeholder="as saved, e.g. 65536, 98304">', 'Tokens of context to try, separated by commas.', '')}
-          ${field('Parallel requests', '<input id="tune-parallel" placeholder="as saved, e.g. 1, 2">', 'Numbers of parallel requests to try.', '')}` : `
-          ${field('Goal', '<select id="tune-objective"><option value="balanced" selected>Balanced</option><option value="context">Longest context</option><option value="speed">Fastest</option><option value="throughput">Several users at once</option></select>', 'What the best settings are best at.', 'Balanced weighs writing speed most, then reading speed, context and steadiness. Longest context finds the most context that loads. Fastest keeps the context and tries what makes replies quicker. Several users at once keeps the context, tries 2 and 4 parallel requests and sends that many at once, ranking by their writing speeds added up.')}
+          ${field('Context lengths', '<input id="tune-contexts" placeholder="as saved, e.g. 65536, 98304">', 'Tokens of context to try, separated by commas.', '')}` : `
+          ${field('Goal', '<select id="tune-objective"><option value="balanced" selected>Balanced</option><option value="context">Longest context</option><option value="speed">Fastest</option></select>', 'What the best settings are best at.', 'Balanced weighs writing speed most, then reading speed, context and steadiness. Longest context finds the most context that loads. Fastest keeps the context and tries what makes replies quicker.')}
           ${field('Most loads', '<input id="tune-loads" type="number" min="2" max="16" step="1" value="12">', 'How many settings it may load, each a minute or two.', 'It starts from the estimate and narrows the context with the room Ares reports, then tries the drafter on and off, then larger micro-batches, which read prompts faster for some context; on Flash-Next also the RAM budget.')}`}
           ${field('Repeats', `<input id="tune-repeats" type="number" min="1" max="5" step="1" value="${state.tuneMode === 'list' ? 1 : 3}">`, 'Times each load is timed; the middle value counts.', '')}
           ${field('Measure speed', '<label class="check"><input id="tune-bench" type="checkbox" checked> Time replies on each load</label>', 'A prompt that fills part of the context, then a 128-token reply.', '')}
@@ -3922,19 +3921,9 @@ function listInput(id, parse) {
 
 function tuningCandidates() {
   const contexts = listInput('#tune-contexts', (s) => Number(s.replace(/[_\s]/g, '')));
-  const parallels = listInput('#tune-parallel', Number);
-  if ([...contexts, ...parallels].some((n) => !Number.isInteger(n) || n <= 0)) {
-    throw new Error('Context lengths and parallel requests must be whole numbers.');
-  }
-  let candidates = [{}];
-  const expand = (key, values) => {
-    if (!values.length) return;
-    candidates = candidates.flatMap((c) => values.map((v) => ({ ...c, [key]: v })));
-  };
-  expand('context', contexts);
-  expand('parallel', parallels);
-  if (candidates.length > 16) throw new Error(`That is ${candidates.length} combinations; at most 16 per run.`);
-  return candidates.length === 1 && !Object.keys(candidates[0]).length ? [] : candidates;
+  if (contexts.some((n) => !Number.isInteger(n) || n <= 0)) throw new Error('Context lengths must be whole numbers.');
+  if (contexts.length > 16) throw new Error(`That is ${contexts.length} context lengths; at most 16 per run.`);
+  return contexts.map((context) => ({ context }));
 }
 
 async function startTuning() {
@@ -3977,6 +3966,19 @@ async function cancelTuning() {
   } catch (error) { toast(error.message, 'error'); }
 }
 
+// The share of the context, in per cent, a result leaves free when it is
+// kept. The longest context that loads has no VRAM to spare; nor has the
+// longest that keeps the drafter, which Ares drops without an error when
+// another program takes a little more. The server does the same when no margin
+// is sent (`default_margin` in src/search.rs); keep the two alike.
+function tunedMargin(job) {
+  if (job.objective === 'context') return 5;
+  const candidates = job.candidates || [];
+  const winner = candidates.find((c) => c.n === job.winner);
+  const lost = candidates.some((c) => c.status === 'done' && c.drafter_dropped);
+  return job.objective === 'balanced' && lost && winner && !winner.drafter_dropped && 'context' in (winner.options || {}) ? 5 : 0;
+}
+
 function candidateLabel(c) {
   const parts = Object.entries(c.options || {}).map(([k, v]) => `${k} ${v === null ? 'default' : v}`);
   return parts.length ? parts.join(' · ') : 'as saved';
@@ -3991,10 +3993,6 @@ function tuningRowsHtml(job) {
     const warm = pick('warm');
     const secs = (s) => (s === undefined || s === null ? '' : `${s < 10 ? s.toFixed(1) : Math.round(s)} s`);
     const speed = c.decode_tps ? `${c.decode_tps.toFixed(1)} tok/s` : '';
-    const k = c.concurrent;
-    const together = k
-      ? `${k.requests} at once: ${k.delivered_tps != null ? `${k.delivered_tps.toFixed(1)} tok/s together` : 'no timing'}${k.slowest_first_token != null ? `, slowest first token ${secs(k.slowest_first_token)}` : ''}${k.failed ? `, ${k.failed} failed` : ''}`
-      : '';
     const coldCell = cold.prompt_tokens
       ? `${secs(cold.prompt_seconds)} <span class="muted small">${Number(cold.prompt_tokens).toLocaleString()} tokens${cold.prompt_tps ? ` at ${Math.round(cold.prompt_tps)} tok/s` : ''}</span>`
       : '';
@@ -4012,8 +4010,8 @@ function tuningRowsHtml(job) {
       <td><span class="status ${c.status === 'done' ? 'loaded' : c.status === 'failed' ? 'failed' : ''}">${esc(c.status)}</span></td>
       <td>${c.load_seconds ? `${c.load_seconds.toFixed(0)} s` : ''}</td>
       <td>${m.taken ? esc(bytes(m.taken)) : ''}</td>
-      <td>${coldCell}</td><td>${warmCell}</td><td>${esc(speed)}${together ? `<br><span class="muted small">${esc(together)}</span>` : ''}</td>
-      <td class="small">${c.error ? esc(c.error) : c.drafts_accepted ? `drafts ${Math.round(c.drafts_accepted * 100)} % accepted` : ''}${made ? `<br>${made}` : ''}</td>
+      <td>${coldCell}</td><td>${warmCell}</td><td>${esc(speed)}</td>
+      <td class="small">${c.error ? esc(c.error) : c.drafter_dropped ? 'Ares left the drafter out: no room beside this context' : c.drafts_accepted ? `drafts ${Math.round(c.drafts_accepted * 100)} % accepted` : ''}${made ? `<br>${made}` : ''}</td>
     </tr>`;
   }).join('');
 }
@@ -4024,7 +4022,7 @@ function renderTuning() {
   if (!box) return;
   if (!job || job.base_config_id !== state.configDraft?.id) { box.innerHTML = ''; return; }
   const running = job.status === 'running';
-  const goal = { balanced: 'balanced', context: 'longest context', speed: 'fastest', throughput: 'several users at once' }[job.objective] || 'balanced';
+  const goal = { balanced: 'balanced', context: 'longest context', speed: 'fastest' }[job.objective] || 'balanced';
   box.innerHTML = `<div class="tuning-head">
       <strong>${running ? 'Running' : esc(job.status)}</strong> <span class="muted small">${job.search ? `finding the best settings, ${esc(goal)} · ` : ''}${esc(job.stage || '')}${job.build ? ` · ${esc(job.build)}` : ''}</span>
       ${running ? '<button type="button" id="cancel-tuning" class="small ghost danger">Cancel</button>' : ''}
@@ -4033,7 +4031,7 @@ function renderTuning() {
       <thead><tr><th>#</th><th>Settings</th><th>Result</th><th>Load</th><th>VRAM Ares took</th><th title="Time to the first token reading the whole prompt (middle of the repeats)">First token, cold</th><th title="The conversation's next turn, from the prompt cache">First token, warm</th><th>Writing</th><th></th></tr></thead>
       <tbody>${tuningRowsHtml(job)}</tbody></table></div>` : ''}
     ${job.verdict && !running ? `<p class="small"><strong>Best:</strong> ${esc(job.verdict)}</p>` : ''}
-    ${!running && job.winner ? `<p class="small"><label>A new configuration leaves <select id="tuned-margin">${[0, 5, 10].map((m) => `<option value="${m}" ${m === (job.objective === 'context' ? 5 : 0) ? 'selected' : ''}>${m ? `${m} %` : 'none'}</option>`).join('')}</select> of the context free</label> <span class="muted">so it still loads on a day the desktop takes more VRAM.</span></p>` : ''}
+    ${!running && job.winner ? `<p class="small"><label>A new configuration leaves <select id="tuned-margin">${[0, 5, 10].map((m) => `<option value="${m}" ${m === tunedMargin(job) ? 'selected' : ''}>${m ? `${m} %` : 'none'}</option>`).join('')}</select> of the context free</label> <span class="muted">so it still loads, and keeps its drafter, on a day the desktop takes more VRAM.</span></p>` : ''}
     ${(job.created || []).length ? `<p class="small">Made from this run: ${job.created.map((id) => `<code>${esc(id)}</code>`).join(', ')}. Pick it in the Configuration list, then Apply &amp; restart to use it.</p>` : ''}
     ${(job.suggestions || []).map((s) => `<p class="small"><strong>Your choice:</strong> ${esc(s)}</p>`).join('')}
     ${job.restore ? `<p class="muted small">${esc(job.restore)}${job.error ? '' : '.'}</p>` : ''}
@@ -5426,18 +5424,25 @@ const WIZARD_PRESETS = [
   { id: 'power', name: 'Power user', context: 1048576, parallel: 4, objective: 'context', upTo: true, detail: 'Up to 1M context · 4 requests at a time', blurb: 'The longest context this machine holds, shared by four requests.' },
 ];
 
+// The fourth choice: the user's own context, parallel requests and K/V
+// format, asked for in every mode (docs/simple-mode.md §5).
+const WIZARD_CUSTOM = { id: 'custom', name: 'Custom', detail: 'Your own settings', blurb: 'Choose the context length, parallel requests and the quantization of the K/V cache.' };
+
 const WIZARD_GOALS = [
   ['speed', 'Fastest at this context'],
   ['context', 'Longest context that loads'],
   ['balanced', 'Balanced'],
-  ['throughput', 'Several users at once'],
 ];
 
 // What the wizard keeps between visits.
 const wiz = (() => {
   try {
     const saved = JSON.parse(localStorage.getItem(WIZARD_KEY) || 'null');
-    if (saved && typeof saved === 'object') return saved;
+    if (saved && typeof saved === 'object') {
+      // A goal that is gone since the form was filled in.
+      if (saved.form && !WIZARD_GOALS.some(([id]) => id === saved.form.objective)) saved.form.objective = 'speed';
+      return saved;
+    }
   } catch { /* storage blocked or damaged: start over */ }
   return {};
 })();
@@ -5506,6 +5511,8 @@ function startWizard(flow, configId = null) {
     wiz.model = { path: config.model, name: model?.name || config.name, architecture: model?.architecture, quant: model?.quant, size_bytes: model?.size_bytes, context_length: model?.context_length, split_count: model?.split_count };
     // The settings the configuration has: everything else stays as it is.
     wiz.baseOptions = clone(o);
+    // Its context, parallel requests and K/V format are the user's own.
+    wiz.preset = WIZARD_CUSTOM.id;
     wiz.form = {
       id: config.id,
       name: config.name,
@@ -5514,7 +5521,9 @@ function startWizard(flow, configId = null) {
       kv: o.kv || '',
       'max-tokens': o['max-tokens'] ?? '',
       reasoning: o.reasoning || '',
-      objective: GOAL_BY_LABEL[config.tuned?.objective] || 'balanced',
+      // Custom keeps the context asked for, whatever it was tuned for before:
+      // Auto does not show the goal.
+      objective: 'speed',
     };
   }
   wiz.step = wizardSteps()[0][0];
@@ -5964,6 +5973,17 @@ function presetContext(preset) {
 }
 
 function applyPreset(id) {
+  if (id === WIZARD_CUSTOM.id) {
+    // Starts from what is on screen. Fastest keeps the context asked for;
+    // the other goals look for another one.
+    wiz.preset = id;
+    wiz.form = { ...(wiz.form || {}), objective: 'speed' };
+    saveWizard();
+    return;
+  }
+  // A K/V format chosen under Custom does not stay behind on a preset, where
+  // Auto does not show it.
+  if (wiz.preset === WIZARD_CUSTOM.id && wiz.form) wiz.form.kv = wizardBaseOptions().kv || '';
   const preset = presetById(id);
   wiz.preset = preset.id;
   wiz.form = {
@@ -6009,6 +6029,22 @@ async function wizardEstimate(options) {
   return api('/_easy/api/v1/configs/estimate', { method: 'POST', body: { model: wiz.model.path, options, exclusive_vram: '' } });
 }
 
+// What an estimate says of a preset: whether it fits and the memory it takes.
+function wizardFitFacts(e) {
+  return { status: e.status, max_fit: e.context?.max_fit || null, headline: e.headline, memory: wizardMemory(e) };
+}
+
+// The memory a configuration takes: the VRAM Ares plans, and the RAM for the
+// context and experts kept there. The prompt cache is left out of the RAM: it
+// takes what is free and gives it back.
+function wizardMemory(e) {
+  const segments = (e.ram?.segments || []).filter((s) => s.key !== 'prompt_cache');
+  return {
+    vram: e.vram || null,
+    ram: e.ram ? { ...e.ram, segments, used: segments.reduce((sum, s) => sum + s.bytes, 0) } : null,
+  };
+}
+
 // Recommended runtime settings, the model's sampling template and whether
 // each preset fits, read once per model.
 async function loadWizardModel() {
@@ -6027,8 +6063,13 @@ async function loadWizardModel() {
   await Promise.all(WIZARD_PRESETS.map(async (preset) => {
     const options = { ...wizardBaseOptions(), context: Math.min(preset.context, wiz.model.context_length || preset.context), parallel: preset.parallel };
     try {
-      const e = await wizardEstimate(options);
-      wizLive.fits[preset.id] = { status: e.status, max_fit: e.context?.max_fit || null, headline: e.headline };
+      wizLive.fits[preset.id] = wizardFitFacts(await wizardEstimate(options));
+      // "Up to": the memory is that of the context the preset really gives.
+      const context = presetContext(preset);
+      if (context < options.context) {
+        const { memory } = wizardFitFacts(await wizardEstimate({ ...options, context }));
+        wizLive.fits[preset.id].memory = memory;
+      }
     } catch {
       wizLive.fits[preset.id] = { status: 'unknown' };
     }
@@ -6056,6 +6097,8 @@ async function loadWizardModel() {
 
 function presetFitHtml(preset) {
   const fit = wizLive.fits[preset.id];
+  // Custom says what it takes once it is the one chosen.
+  if (preset === WIZARD_CUSTOM && (!fit || wiz.preset !== preset.id)) return '';
   const trained = wiz.model?.context_length;
   const capped = trained && trained < preset.context;
   const notes = [];
@@ -6065,7 +6108,10 @@ function presetFitHtml(preset) {
   else if (fit.status === 'tight') notes.push(['over-trained', 'Fits, with little to spare']);
   else if (fit.status === 'fits') notes.push(['fits', 'Fits on this machine']);
   if (capped && !preset.upTo) notes.push(['over-trained', `Model trained for ${tokensLabel(trained)}`]);
-  return notes.map(([cls, text]) => `<span class="tier-fit ${cls}">${esc(text)}</span>`).join('');
+  const { vram, ram } = fit?.memory || {};
+  const memory = [vram && `VRAM ${bytes(vram.used)}`, ram && `RAM ${bytes(ram.used)}`].filter(Boolean);
+  return `<span class="tier-foot">${memory.map((line) => `<span class="small mono">${esc(line)}</span>`).join('')}
+    ${notes.map(([cls, text]) => `<span class="tier-fit ${cls}">${esc(text)}</span>`).join('')}</span>`;
 }
 
 function wizardSelect(id, value, choices, defaultLabel) {
@@ -6080,7 +6126,12 @@ function wizardSetupStep(body) {
     loadWizardModel().then(() => { if (wiz.step === 'setup') wizardSetupStep($('#wiz-body')); });
     return;
   }
+  const presets = [...WIZARD_PRESETS, WIZARD_CUSTOM];
+  if (!presets.some((p) => p.id === wiz.preset)) wiz.preset = WIZARD_CUSTOM.id;
   const f = wiz.form || {};
+  // Custom asks for its three settings in every mode, Auto included.
+  const custom = wiz.preset === WIZARD_CUSTOM.id;
+  const own = custom ? '' : 'basic-up';
   const kvSpec = state.options.find((s) => s.key === 'kv');
   const reasoningSpec = state.options.find((s) => s.key === 'reasoning');
   const kvChoices = (kvSpec?.choices || ['f16', 'q8', 'q7', 'q6', 'q5', 'q4']).filter(Boolean).map((c) => [c, c === 'q8' ? 'q8 (recommended)' : c === 'f16' ? 'f16 (exact, twice the memory)' : `${c} (more context, less accurate)`]);
@@ -6095,19 +6146,19 @@ function wizardSetupStep(body) {
     ${wizLive.rec?.error ? `<div class="banner warn"><span>${esc(wizLive.rec.error)}</span></div>` : ''}
     <div class="section-label"><h3>How will you use it?</h3></div>
     <div class="tier-cards wizard-presets">
-      ${WIZARD_PRESETS.map((p) => `<button type="button" class="tier ${wiz.preset === p.id ? 'on' : ''}" data-preset="${p.id}">
-        <strong>${esc(p.name)}</strong><span class="small">${esc(p.detail)}</span><span class="muted small">${esc(p.blurb)}</span>${presetFitHtml(p)}</button>`).join('')}
+      ${presets.map((p) => `<button type="button" class="tier ${wiz.preset === p.id ? 'on' : ''}" data-preset="${p.id}" aria-pressed="${wiz.preset === p.id}">
+        <strong>${esc(p.name)}</strong><span class="small">${esc(p.detail)}</span><span class="muted small">${esc(p.blurb)}</span><span class="tier-foot-slot">${presetFitHtml(p)}</span></button>`).join('')}
     </div>
-    <div class="section-label wizard-fields-label basic-up"><h3>Settings</h3><span class="muted small">The preset fills these in; change anything you like.</span></div>
+    <div class="section-label wizard-fields-label ${own}"><h3>Settings</h3><span class="muted small">${custom ? 'Set these as you like; the memory they take is below.' : 'The preset fills these in; change anything you like.'}</span></div>
     <div class="form-grid" id="wiz-form">
       ${field('Name', `<input id="wiz-name" value="${esc(f.name || '')}">`, 'Shown in the dashboard.')}
       ${field('Model ID', `<input id="wiz-id" value="${esc(f.id || '')}" spellcheck="false"${change ? " readonly" : ""}>`, 'The name clients ask for in /v1/models.', 'Letters, digits, dots, dashes and underscores.', "basic-up")}
-      ${specField('context', `<div class="input-row"><input id="wiz-context" type="number" min="4096" step="1024" value="${esc(f.context ?? '')}"><span class="muted small" id="wiz-context-label">${esc(tokensLabel(Number(f.context)))}</span></div>`, 'basic-up')}
-      ${specField('parallel', `<div class="stepper"><button type="button" data-wiz-step="-1" aria-label="Fewer parallel requests">−</button><input id="wiz-parallel" type="number" min="1" max="16" value="${esc(f.parallel ?? 1)}"><button type="button" data-wiz-step="1" aria-label="More parallel requests">+</button></div>`, 'basic-up')}
-      ${specField('kv', wizardSelect('wiz-kv', f.kv || '', kvChoices, `Default (${kvSpec?.default || 'q8'})`), 'basic-up')}
+      ${specField('context', `<div class="input-row"><input id="wiz-context" type="number" min="4096" step="1024" value="${esc(f.context ?? '')}"><span class="muted small" id="wiz-context-label">${esc(tokensLabel(Number(f.context)))}</span></div>`, own)}
+      ${specField('parallel', `<div class="stepper"><button type="button" data-wiz-step="-1" aria-label="Fewer parallel requests">−</button><input id="wiz-parallel" type="number" min="1" max="16" value="${esc(f.parallel ?? 1)}"><button type="button" data-wiz-step="1" aria-label="More parallel requests">+</button></div>`, own)}
+      ${specField('kv', wizardSelect('wiz-kv', f.kv || '', kvChoices, `Default (${kvSpec?.default || 'q8'})`), own)}
       ${specField('max-tokens', `<input id="wiz-max-tokens" type="number" min="1" value="${esc(f['max-tokens'] ?? '')}" placeholder="${esc(state.options.find((s) => s.key === 'max-tokens')?.default || 'none')}">`, 'basic-up')}
       ${specField('reasoning', wizardSelect('wiz-reasoning', f.reasoning || '', reasoningChoices, `Default (${reasoningSpec?.default || 'auto'})`), 'basic-up')}
-      ${field('Tuning goal', wizardSelect('wiz-objective', f.objective || 'speed', WIZARD_GOALS, null), 'What auto-tune looks for.', 'Fastest keeps your context and tries what makes replies quicker. Longest context finds the most context that loads, up to what the model was trained for. Balanced weighs writing speed most, then reading speed and context. Several users at once tries 2 and 4 parallel requests.', 'basic-up')}
+      ${field('Tuning goal', wizardSelect('wiz-objective', f.objective || 'speed', WIZARD_GOALS, null), 'What auto-tune looks for.', 'Fastest keeps your context and tries what makes replies quicker. Longest context finds the most context that loads, up to what the model was trained for. Balanced weighs writing speed most, then reading speed and context.', 'basic-up')}
     </div>
     <div id="wiz-fit" class="wizard-fit"></div>
     ${(wizLive.rec?.warnings || []).map((w) => `<p class="warnings">${esc(w)}</p>`).join('')}
@@ -6122,6 +6173,7 @@ function wizardSetupStep(body) {
     </div>`;
   const form = $('#wiz-form', body);
   const read = () => {
+    const before = wiz.form || {};
     wiz.form = {
       ...wiz.form,
       name: $('#wiz-name').value.trim(),
@@ -6133,11 +6185,22 @@ function wizardSetupStep(body) {
       reasoning: $('#wiz-reasoning').value,
       objective: $('#wiz-objective').value,
     };
-    // A context or parallel count of its own is no longer the preset.
+    // A context or parallel count of its own is no longer the preset. Only
+    // an edit makes it so: what a preset fits can change between visits.
     const preset = presetById(wiz.preset);
-    if (wiz.preset && (wiz.form.context !== presetContext(preset) || wiz.form.parallel !== preset.parallel)) {
-      wiz.preset = null;
-      $$('[data-preset]', body).forEach((b) => b.classList.remove('on'));
+    const edited = wiz.form.context !== before.context || wiz.form.parallel !== before.parallel;
+    if (wiz.preset !== WIZARD_CUSTOM.id && edited && (wiz.form.context !== presetContext(preset) || wiz.form.parallel !== preset.parallel)) {
+      wiz.preset = WIZARD_CUSTOM.id;
+      $$('[data-preset]', body).forEach((b) => {
+        b.classList.toggle('on', b.dataset.preset === wiz.preset);
+        b.setAttribute('aria-pressed', b.dataset.preset === wiz.preset);
+      });
+      // The preset's own goal goes with it: Custom keeps the context asked
+      // for. A goal the user chose stays.
+      if (wiz.form.objective === preset.objective) {
+        wiz.form.objective = 'speed';
+        $('#wiz-objective').value = 'speed';
+      }
     }
     $('#wiz-context-label').textContent = tokensLabel(Number(wiz.form.context));
     saveWizard();
@@ -6162,8 +6225,20 @@ function wizardSetupStep(body) {
 }
 
 let wizFitTimer = null;
+let wizFitSeq = 0;
+
+// One memory of the fit under the form: what is taken of the budget, as a bar.
+function wizardPoolHtml(name, pool) {
+  if (!pool) return '';
+  return `<div class="mem-pool">
+    <div class="mem-pool-head"><strong>${name}</strong><span class="mono">about ${esc(bytes(pool.used))}${pool.budget ? ` of ${esc(bytes(pool.budget))}` : ''}</span></div>
+    ${pool.segments?.length ? memoryBar(pool) : ''}</div>`;
+}
+
 function wizardFit() {
   clearTimeout(wizFitTimer);
+  // An answer to earlier settings must not replace a later one.
+  const seq = ++wizFitSeq;
   wizFitTimer = setTimeout(async () => {
     const box = $('#wiz-fit');
     if (!box || !wiz.model) return;
@@ -6171,12 +6246,16 @@ function wizardFit() {
     if (!options.context) { box.innerHTML = ''; return; }
     try {
       const e = await wizardEstimate(options);
-      if (!$('#wiz-fit')) return;
-      const vram = e.vram;
-      box.innerHTML = `<div class="wizard-fit-head"><span class="tier-fit ${e.status === 'over' ? 'over' : e.status === 'tight' ? 'over-trained' : 'fits'}">${esc(e.headline || '')}</span>
-        ${vram?.budget ? `<span class="muted small">VRAM: ${esc(bytes(vram.used))} of ${esc(bytes(vram.budget))}</span>` : ''}</div>
-        ${vram?.segments?.length ? memoryBar(vram) : ''}`;
+      if (seq !== wizFitSeq || !$('#wiz-fit')) return;
+      const facts = wizardFitFacts(e);
+      box.innerHTML = `<span class="tier-fit ${e.status === 'over' ? 'over' : e.status === 'tight' ? 'over-trained' : 'fits'}">${esc(e.headline || '')}</span>
+        <div class="wizard-pools">${wizardPoolHtml('VRAM', facts.memory.vram)}${wizardPoolHtml('RAM', facts.memory.ram)}</div>
+        ${facts.memory.ram ? '<p class="muted small">Estimates. RAM leaves out the prompt cache, which uses what is free and gives it back when other programs need it.</p>' : ''}`;
+      wizLive.fits[WIZARD_CUSTOM.id] = facts;
+      const slot = $('[data-preset="custom"] .tier-foot-slot');
+      if (slot) slot.innerHTML = presetFitHtml(WIZARD_CUSTOM);
     } catch (error) {
+      if (seq !== wizFitSeq) return;
       box.innerHTML = `<p class="muted small">${esc(error.message)}</p>`;
     }
   }, 250);
@@ -6482,6 +6561,7 @@ async function wizardAdvance() {
           else { run.verdict = 'Your settings were already the best.'; run.phase = 'applying'; }
         } else if (job.winner) {
           run.verdict = job.verdict || '';
+          run.margin = tunedMargin(job);
           run.phase = 'saving';
         } else {
           wizardFail(job.status === 'cancelled' ? 'Tuning was stopped before anything loaded.' : 'None of the settings tried loaded.', job.error || '');
@@ -6492,7 +6572,7 @@ async function wizardAdvance() {
       if (!(state.configs || []).some((c) => c.id === run.id)) {
         await api(`/_easy/api/v1/tuning/jobs/${encodeURIComponent(run.jobId)}/configs`, {
           method: 'POST',
-          body: { id: run.id, name: wiz.form.name, context_margin: wiz.form.objective === 'context' ? 5 : 0 },
+          body: { id: run.id, name: wiz.form.name, context_margin: run.margin ?? (wiz.form.objective === 'context' ? 5 : 0) },
         });
         wiz.created = [...(wiz.created || []), run.id];
       }
@@ -6543,7 +6623,7 @@ function wizardStepDone(i, index) {
 // settings", a saved revision Undo reverses) or become a new one.
 
 // The goal a configuration was last tuned for, from the label it keeps.
-const GOAL_BY_LABEL = { balanced: 'balanced', 'longest context': 'context', fastest: 'speed', 'several users at once': 'throughput' };
+const GOAL_BY_LABEL = { balanced: 'balanced', 'longest context': 'context', fastest: 'speed' };
 
 // Jobs started from this button in this tab: their results are offered
 // here; older jobs stay in the Test loads card.
@@ -6571,7 +6651,7 @@ function retuneConfig() {
     <div class="modal">
       <h2>Auto-tune "${esc(config.name || config.id)}" again</h2>
       <p class="small">Easy-Ares loads the saved configuration on Ares up to ${WIZARD_LOADS} times with settings near it and times its replies. Each load takes about a minute. <strong>Ares stops serving while this runs</strong> (clients get "503, try again") and is put back afterwards.</p>
-      ${field('Goal', wizardSelect('retune-goal', last, WIZARD_GOALS, null), config.tuned ? `Last tuned for: ${config.tuned.objective}.` : 'What the best settings are best at.', 'Fastest keeps the context and tries what makes replies quicker. Longest context finds the most context that loads. Balanced weighs writing speed most, then reading speed and context. Several users at once tries 2 and 4 parallel requests.')}
+      ${field('Goal', wizardSelect('retune-goal', last, WIZARD_GOALS, null), config.tuned ? `Last tuned for: ${config.tuned.objective}.` : 'What the best settings are best at.', 'Fastest keeps the context and tries what makes replies quicker. Longest context finds the most context that loads. Balanced weighs writing speed most, then reading speed and context.')}
       <p class="muted small">Nothing changes until you choose what to do with the result. Sampling and the context precision stay as they are.</p>
       <div class="actions">
         <button type="button" class="ghost" id="retune-cancel">Cancel</button>
@@ -6607,7 +6687,7 @@ function retuneConfig() {
 }
 
 function retuneMargin(job, winner) {
-  return job.objective === 'context' && winner?.options && 'context' in winner.options ? 5 : 0;
+  return winner?.options && 'context' in winner.options ? tunedMargin(job) : 0;
 }
 
 function renderRetune() {
@@ -6647,7 +6727,7 @@ function renderRetune() {
     const gain = baseline?.decode_tps && winner.decode_tps ? ` (yours as saved: ${baseline.decode_tps.toFixed(1)} tok/s${baseline.status !== 'done' ? ', did not load' : ''})` : baseline && baseline.status !== 'done' ? ' (yours as saved did not load)' : '';
     body = `<p class="small"><strong>Best:</strong> #${winner.n}, ${esc(candidateLabel(winner))}${winner.decode_tps ? `, ${winner.decode_tps.toFixed(1)} tok/s` : ''}${esc(gain)}.</p>
       ${job.verdict ? `<p class="muted small">${esc(job.verdict)}</p>` : ''}
-      ${retuneMargin(job, winner) ? '<p class="muted small">5 % of the context is left free, so it still loads on a day the desktop takes more VRAM.</p>' : ''}
+      ${retuneMargin(job, winner) ? '<p class="muted small">5 % of the context is left free, so it still loads, and keeps its drafter, on a day the desktop takes more VRAM.</p>' : ''}
       <div class="actions"><span class="spacer"></span>
         <button type="button" class="small" id="retune-new" title="Keep this configuration as it is and make a new one with the tuned settings.">Keep as a new configuration</button>
         <button type="button" class="small primary" id="retune-use" title="Write the tuned settings into this configuration as a saved draft; Undo puts the previous one back.">Use these settings</button>

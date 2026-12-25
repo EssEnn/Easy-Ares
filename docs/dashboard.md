@@ -50,20 +50,26 @@ covers the whole first run in four steps, shown along the top:
    discovery does, then lists each folder (or "not found"), the models
    Ares runs, marked **compatible**, and under a fold the models it does not
    run, with their architecture.
-3. **Set up.** Three presets, each marked whether it fits this machine
-   from the memory estimate:
+3. **Set up.** Three presets, each marked whether it fits this machine,
+   with the VRAM and RAM it takes, from the memory estimate:
    - **Quick chat**: 128K context, 1 request at a time, tuned for speed.
    - **Agentic**: 256K context, 2 requests at a time, tuned for speed.
    - **Power user**: up to 1M context, 4 requests at a time: as much as
      fits, tuned for the longest context.
 
-   A model trained for less gets its own length. Below them (in Basic and
-   Advanced; Auto shows only the **Name**) are the
-   settings the preset filled in, which you can change: **Name**, **Model
-   ID** (the name clients use), **Context length**, **Parallel requests**,
-   **Context precision** (q8 unless you choose), **Default reply limit**,
-   **Thinking** and the **Tuning goal**. The memory bar under them follows
-   your changes. Everything else is the [recommended
+   A model trained for less gets its own length. The fourth choice,
+   **Custom**, asks for your own **Context length**, **Parallel requests**
+   and **Context precision** (the quantization of the K/V cache), starting
+   from the preset you were on; its tuning keeps the context you ask for.
+   With a preset, Auto shows only the **Name** below the choices; Basic and
+   Advanced always show the settings, which you can change: **Name**,
+   **Model ID** (the name clients use), **Context length**, **Parallel
+   requests**, **Context precision** (q8 unless you choose), **Default
+   reply limit**, **Thinking** and the **Tuning goal**. Changing the context
+   or the parallel requests of a preset makes it Custom, with the goal **Fastest**
+   unless you chose another. The VRAM and RAM
+   bars under the settings follow your changes; the RAM leaves out the
+   prompt cache, which only uses what is free. Everything else is the [recommended
    settings](#recommended-settings) and the model's first [sampling
    template](#sampling-templates), as for a new configuration.
 4. **Tune and start.** **Auto-tune and set up** saves the settings as
@@ -484,19 +490,20 @@ two modes:
   It starts with your settings as saved, then looks for the longest context
   that loads (from the estimate, narrowed with the room Ares reports when a
   context does not fit), then tries the drafter on and off; for Flash-Next
-  it tries the RAM budget that holds every expert. Last it tries a larger
+  it tries the RAM budget that holds every expert. Ares loads a context that
+  leaves the drafter no room without the drafter and without an error, and
+  then writes much slower: the table marks such a result **Ares left the
+  drafter out**, and the search looks for the longest context that keeps it.
+  Last it tries a larger
   micro-batch, which reads prompts faster (on the 27B for some context). Pick a **Goal**:
   **Balanced** (writing speed counts most, then reading speed, context and
-  steadiness), **Longest context**, **Fastest** (keeps your context) or
-  **Several users at once** (keeps your context, tries 2 and 4 parallel
-  requests, sends that many requests together and ranks by their writing
-  speeds added up; the Writing column then also shows, for example, "4 at
-  once: 214.7 tok/s together, slowest first token 57 s").
+  steadiness), **Longest context** or **Fastest** (keeps your context).
+  The number of parallel requests always stays as you set it; the Tests
+  page measures several requests at once.
   **Most loads** limits how many settings it loads (12 by default, each a
   minute or two).
-- **Try my list**: fill in **Context lengths** and **Parallel requests**
-  (comma-separated); every combination is tried, at most 16. Leave them
-  empty to test the configuration as saved.
+- **Try my list**: fill in **Context lengths** (comma-separated, at most
+  16). Leave it empty to test the configuration as saved.
 
 Both modes:
 
@@ -520,8 +527,10 @@ Both modes:
   applied; pick it in the **Configuration** list and press **Apply &
   restart** to use it. Your configuration is not changed.
 - **A new configuration leaves … of the context free**: none, 5 % or 10 %
-  (5 % is chosen for a Longest context run). A longest-context result loads
-  with no VRAM to spare and can fail on a day the desktop takes more (on
+  (5 % is chosen for a Longest context run, and for a Balanced run that found
+  the longest context that keeps the drafter). Such a result has no VRAM to
+  spare: on a day the desktop takes more it can fail to load, or Ares leaves
+  the drafter out and it writes much slower (on
   the RTX 4080 the room for the 27B moved from 100,480 to 89,984 tokens in a
   day); the margin shortens the new configuration's context by that share,
   rounded down to 1,024 tokens.
@@ -667,7 +676,8 @@ build does not change what runs until you switch.
 Under **Settings → Tuning**, **What test loads measured** lists what test
 loads and **Find the best settings** found per model: the K/V format,
 parallel requests and VRAM limit they ran with, the longest context that
-fits and the writing speed, with when and which job. Recommendations for
+fits (and the longest that kept the drafter) and the writing speed, with
+when and which job. Recommendations for
 this machine and Ares build use these instead of the estimate; one marked
 **other machine or build** is not used here. **Forget** drops one that no
 longer holds, for example after the desktop started taking more VRAM.

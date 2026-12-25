@@ -22,7 +22,7 @@ Do not change these without the owner.
 | What a mode changes | The dashboard only. The admin API, MCP and CLI keep every feature; nothing is removed from the backend for the modes |
 | Advanced | Today's full dashboard |
 | Basic, by hand | Context length and parallel requests; thinking and the sampling templates; the Images and Speculative decoding switches; context precision (K/V format) and the default reply limit |
-| Auto, by hand | Nothing per option: configurations are made and changed through the wizard |
+| Auto, by hand | Configurations are made and changed through the wizard; its **Custom** choice asks for context length, parallel requests and context precision, nothing else per option (owner, 2026-12-24) |
 | Wizards | The first-run setup wizard stays, and every new configuration is made through a wizard, in every mode |
 | Tests | The Tests page, test loads and the auto-tune tables are shown only in Advanced |
 | Ares | **Releases only.** Easy-Ares downloads the official release for this machine; building Ares from source (git and cargo) is removed |
@@ -139,7 +139,12 @@ Auto.
      with their size; the others under a fold. Not in Change settings.
   2. **Use.** Quick chat (128K, 1 at a time, fastest), Agentic (256K, 2 at
      a time, fastest), Power user (up to 1M, 4 at a time, longest context),
-     each marked whether it fits. Basic and Advanced show the Basic
+     each marked whether it fits, with the VRAM and RAM it takes. Custom
+     (owner, 2026-12-24) asks for the context length, the parallel requests
+     and the context precision (K/V format) in every mode, and is tuned for
+     speed at that context. The estimate of both memories follows the
+     settings. Change settings opens on Custom with the configuration's own
+     values and that goal. Basic and Advanced show the Basic
      settings under them (name, model ID, context, parallel, context
      precision, reply limit, thinking, tuning goal); Auto shows only the
      name.
