@@ -432,7 +432,7 @@ function connectEvents() {
       checkNewBuild();
       if (state.page === '/settings') loadBuilds();
     } else if (event.kind === 'configs') {
-      if (state.page === '/configs') loadConfigs().then(renderConfigs).catch(() => {});
+      if (state.page === '/configs') redrawConfigs().catch(() => {});
       else loadConfigs().catch(() => {});
       refreshAll();
     } else if (event.kind === 'operation') {
@@ -1108,6 +1108,56 @@ function historyLength(series) {
 // ---------------------------------------------------------------------------
 // Configurations
 
+// What was typed in the editor since it was drawn goes into the draft, so
+// drawing it again does not lose it. An editor drawn from another draft than
+// this one (another configuration, one just saved or undone) has nothing of it.
+function keepTyped() {
+  const shown = state.editorShown;
+  if (!shown || shown.draft !== state.configDraft || !$('#options-root')) return;
+  const [old, now] = [shown.values, collectConfig()];
+  const draft = { ...state.configDraft, options: { ...state.configDraft.options } };
+  for (const key of Object.keys(now)) {
+    if (key !== 'options' && !sameValue(now[key], old[key])) draft[key] = now[key];
+  }
+  for (const key of new Set([...Object.keys(old.options), ...Object.keys(now.options)])) {
+    if (sameValue(now.options[key], old.options[key])) continue;
+    if (now.options[key] === undefined) delete draft.options[key];
+    else draft.options[key] = now.options[key];
+  }
+  state.configDraft = draft;
+  state.editorShown = { draft, values: now };
+}
+
+// The configuration in the editor was saved by something else, such as a setup
+// that shortened its context: settings not changed in the draft follow it, so
+// the next save does not put the old ones back.
+function followSaved(before, after) {
+  const draft = state.configDraft;
+  const find = (list) => list.find((c) => c.id === draft?.id)?.options;
+  const [old, now] = [find(before), find(after)];
+  if (!draft || state.configIsNew || !old || !now) return;
+  const changed = [...new Set([...Object.keys(old), ...Object.keys(now)])]
+    .filter((key) => !sameValue(old[key], now[key]) && sameValue(draft.options?.[key], old[key]));
+  if (!changed.length) return;
+  const follow = (options = {}) => {
+    const next = { ...options };
+    for (const key of changed) {
+      if (!sameValue(next[key], old[key])) continue;
+      if (now[key] === undefined) delete next[key];
+      else next[key] = now[key];
+    }
+    return next;
+  };
+  draft.options = follow(draft.options);
+  // The draft's Undo and Redo go back to the user's edits, not past this.
+  const h = state.draftHistory;
+  if (h?.id !== draft.id) return;
+  const step = (text) => { const s = JSON.parse(text); return JSON.stringify({ ...s, options: follow(s.options) }); };
+  h.past = h.past.map(step);
+  h.future = h.future.map(step);
+  h.current = step(h.current);
+}
+
 async function loadConfigs() {
   const [configs, options, models, settings, moved] = await Promise.all([
     api('/_easy/api/v1/configs'),
@@ -1117,6 +1167,8 @@ async function loadConfigs() {
     api('/_easy/api/v1/configs/moved').catch(() => ({ moved: [] })),
   ]);
   state.moved = moved.moved || [];
+  keepTyped();
+  followSaved(state.configs || [], configs.configs || []);
   state.configs = configs.configs || [];
   state.configPending = configs.pending;
   state.options = options.options || [];
@@ -1128,10 +1180,26 @@ async function loadConfigs() {
   applyUiSettings(settings.ui);
 }
 
+// The page drawn again for something that happened elsewhere, such as a setup
+// that saved its context: the field being typed in keeps the cursor.
+async function redrawConfigs() {
+  await loadConfigs();
+  const at = document.activeElement;
+  const [id, start, end] = [at?.id, at?.selectionStart, at?.selectionEnd];
+  const note = $('#dirty-note')?.textContent;
+  renderConfigs();
+  if (note && $('#dirty-note')) $('#dirty-note').textContent = note;
+  const field = id && id !== 'view' ? document.getElementById(id) : null;
+  if (!field || field === document.activeElement) return;
+  field.focus({ preventScroll: true });
+  // Number fields have no cursor to set.
+  if (Number.isInteger(start) && field.setSelectionRange) field.setSelectionRange(start, end);
+}
+
 let configsTimer = null;
 function refreshConfigsSoon() {
   clearTimeout(configsTimer);
-  configsTimer = setTimeout(() => loadConfigs().then(renderConfigs).catch((e) => toast(e.message, 'error')), 800);
+  configsTimer = setTimeout(() => redrawConfigs().catch((e) => toast(e.message, 'error')), 800);
 }
 
 function renderConfigsPage() {
@@ -2825,12 +2893,11 @@ function fillConfigEditor(config) {
     const minutes = $('#cfg-idle-minutes');
     if (minutes) minutes.disabled = event.target.checked;
   });
-  // Inputs are already populated by the template. Keep this hook for future
-  // live validation and dirty-state tracking.
   $$('#config-fields input, #config-fields select, #config-fields textarea').forEach((input) => {
     if (input.id === 'option-filter') return;
     watchEdits(input);
   });
+  state.editorShown = { draft: config, values: collectConfig() };
   startDraftHistory(config);
   bindHistoryPanels();
   scheduleEstimate(0);
@@ -2911,7 +2978,8 @@ async function favoriteConfig() {
       method: 'PUT',
       body: { favorite: !config.favorite },
     });
-    state.configDraft = clone(updated);
+    keepTyped();
+    state.configDraft = { ...state.configDraft, favorite: updated.favorite };
     await loadConfigs();
     renderConfigs();
   } catch (error) { toast(error.message, 'error'); }
@@ -5819,7 +5887,7 @@ function applyPreset(id) {
   // A K/V format chosen under Custom does not stay behind on a preset, where
   // Auto does not show it.
   const kv = wizardFlow() === 'change' ? wiz.baseOptions?.kv || '' : undefined;
-  wiz.form = { ...(wiz.form || {}), context: presetContext(preset), parallel: preset.parallel, kv };
+  wiz.form = { ...(wiz.form || {}), context: presetContext(preset), parallel: preset.parallel, kv, ownContext: false };
   saveWizard();
 }
 
@@ -5852,8 +5920,9 @@ function wizardConfigBody(id, name, favorite) {
     if (value === '' || value === null) delete options[key];
     else options[key] = key === 'max-tokens' ? Number(value) : value;
   }
-  // A reply limit made for a longer context.
-  if (options['max-tokens'] > options.context / 2) options['max-tokens'] = Math.floor(options.context / 4);
+  // A reply limit made for a longer context, not one the user set for this.
+  const shorter = wizardFlow() !== 'change' || !(options.context >= Number(wiz.baseOptions?.context));
+  if (!f.ownLimit && shorter && options['max-tokens'] > options.context / 2) options['max-tokens'] = Math.floor(options.context / 4);
   const rec = wizardRec();
   return {
     id,
@@ -5863,9 +5932,18 @@ function wizardConfigBody(id, name, favorite) {
     aliases: [],
     load_on_startup: false,
     options,
-    recommended: rec?.keep || null,
+    recommended: wizardRecommended(rec?.keep) || null,
     action: 'recommended',
   };
+}
+
+// What is kept as recommended. A context the user typed is theirs, also where
+// the recommendation, asked for that length, says the same: the setup shortens
+// only a context Easy-Ares picked to keep the drafter.
+function wizardRecommended(recommended) {
+  if (!recommended || !wiz.form?.ownContext) return recommended;
+  const { context: _, ...options } = recommended.options || {};
+  return { ...recommended, options };
 }
 
 async function wizardEstimate(options) {
@@ -5901,11 +5979,16 @@ async function loadWizardModel() {
   const [templates] = await Promise.all([
     templatesFor(model),
     ...[...WIZARD_PRESETS, ...own].map(async (preset) => {
-      const asked = preset === WIZARD_CUSTOM ? wizardOwnRequest() : { model, parallel: preset.parallel, longest: preset.context };
+      // New settings for a configuration keep its K/V format.
+      const kv = wizardFlow() === 'change' ? wiz.baseOptions?.kv || undefined : undefined;
+      const asked = preset === WIZARD_CUSTOM ? wizardOwnRequest() : { model, parallel: preset.parallel, longest: preset.context, kv };
       try {
         const rec = await wizardRecommend(asked);
         recs[preset.id] = rec;
-        fits[preset.id] = wizardFitFacts(await wizardEstimate(rec.options));
+        // The recommendation leaves out a format it was given.
+        const options = asked.kv ? { ...rec.options, kv: asked.kv } : rec.options;
+        const facts = wizardFitFacts(await wizardEstimate(options));
+        fits[preset.id] = rec.estimates?.status === 'over' ? { ...facts, status: 'over', headline: rec.estimates.headline } : facts;
       } catch (error) {
         recs[preset.id] = { error: error.message, options: {} };
         fits[preset.id] = { status: 'unknown' };
@@ -6031,8 +6114,10 @@ function wizardSetupStep(body) {
     // Easy-Ares picks.
     const touched = { 'wiz-kv': 'kv', 'wiz-max-tokens': 'max-tokens', 'wiz-reasoning': 'reasoning' }[event?.target?.id];
     if (touched) wiz.form[touched] = event.target.value.trim();
+    if (touched === 'max-tokens') wiz.form.ownLimit = true;
     // A context, parallel count or K/V format of its own is no longer the
     // preset.
+    if (wiz.form.context !== before.context) wiz.form.ownContext = true;
     const edited = wiz.form.context !== before.context || wiz.form.parallel !== before.parallel || touched === 'kv';
     if (wiz.preset !== WIZARD_CUSTOM.id && edited) {
       applyPreset(WIZARD_CUSTOM.id);
@@ -6339,7 +6424,7 @@ async function wizardSave(run) {
     const { options } = wizardConfigBody(run.id, wiz.form.name, config.favorite);
     // The context of a use is Easy-Ares' pick, which the setup may shorten to
     // keep the drafter; one under Custom is the user's own.
-    const recommended = wiz.preset === WIZARD_CUSTOM.id ? config.recommended
+    const recommended = wiz.preset === WIZARD_CUSTOM.id ? wizardRecommended(config.recommended)
       : { ...config.recommended, options: { ...config.recommended?.options, context: options.context } };
     await api(`/_easy/api/v1/configs/${id}`, { method: 'PUT', body: { ...config, name: wiz.form.name, options, recommended, action: 'edit' } });
   } else {
