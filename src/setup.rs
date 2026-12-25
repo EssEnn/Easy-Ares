@@ -24,6 +24,9 @@ use crate::util::now_secs;
 const MAX_LOADS: usize = 5;
 /// The longest wait for one load: a large model read from a slow disk.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(900);
+/// Crashes of Ares while it loads the model before the setup gives up: each
+/// restart would load it again, tens of GB at a time.
+const MAX_CRASHES: u32 = 2;
 
 /// Applies configuration `id`, loads it, and shortens its context while Ares
 /// has no room for it. Says what Ares runs now, or why it does not.
@@ -160,6 +163,8 @@ fn context_of(state: &AppState, id: &str) -> Option<u64> {
 async fn wait_loaded(state: &AppState, id: &str) -> Result<Result<(), String>> {
     let client = AresClient::from_settings(&state.store.snapshot());
     let deadline = Instant::now() + LOAD_TIMEOUT;
+    let mut pid = state.supervisor.state().pid;
+    let mut crashes = 0;
     loop {
         match client.model_status(id).await {
             Some((status, _)) if status == "loaded" => return Ok(Ok(())),
@@ -169,10 +174,29 @@ async fn wait_loaded(state: &AppState, id: &str) -> Result<Result<(), String>> {
                 })));
             }
             // Not asked for, or taken out again.
-            Some((status, _)) if status == "unloaded" => client.load(id).await?,
+            Some((status, _)) if status == "unloaded" => {
+                if let Err(error) = client.load(id).await
+                    && state.supervisor.state().pid == pid
+                    && pid.is_some()
+                    && client.health().await
+                {
+                    return Err(error);
+                }
+            }
             _ => {}
         }
         let process = state.supervisor.state();
+        if process.pid != pid {
+            crashes += u32::from(pid.is_some());
+            pid = process.pid;
+            if crashes >= MAX_CRASHES {
+                let why = process.last_error.unwrap_or_default();
+                let _ = state.supervisor.stop().await;
+                anyhow::bail!(
+                    "Ares stopped by itself {crashes} times while loading this model, so it is left stopped. The model may be too large for this computer's memory, or its file damaged; the logs have Ares' last words. {why}"
+                );
+            }
+        }
         if !process.desired {
             anyhow::bail!(
                 "Ares stopped while the model was loading{}",

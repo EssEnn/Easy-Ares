@@ -521,11 +521,14 @@ may be a disk not mounted yet) and reported:
     { "path": "~/models", "absolute": "/home/me/models", "exists": true, "models": 3 },
     { "path": "/mnt/models", "absolute": "/mnt/models", "exists": false, "models": 0 }
   ],
-  "models": [ ... ]
+  "models": [ ... ],
+  "elsewhere": [{ "path": "~/.lmstudio/models", "models": 2 }]
 }
 ```
 
-`folders[].models` counts the models Ares runs under that folder; `models`
+`elsewhere` names the usual folders of other programs (LM Studio, Hugging
+Face, llama.cpp, `~/Downloads`), not among these, that hold models Ares
+runs. `folders[].models` counts the models Ares runs under that folder; `models`
 is as `GET /models/scan` returns it.
 
 ### `GET /models/companions?model=/models/model.gguf`
@@ -691,7 +694,7 @@ Ares is not touched.
   "options": { "context": 82944, "kv": "q8", "parallel": 1, "drafters": ["mtp"], "...": "..." },
   "reasons": { "context": "The most context that fits with 512 MiB to spare: ..." },
   "omitted": { "drafters": "No Flash-Next MTP block file ... was found" },
-  "estimates": { "status": "fits", "headline": "...", "vram_used": 14600260018, "vram_budget": 15172894720, "context": 82944 },
+  "estimates": { "status": "fits", "headline": "...", "vram_used": 14600260018, "vram_budget": 15172894720, "context": 82944, "experts_on_ssd": 0 },
   "confidence": "measured",
   "warnings": [],
   "hardware": "96e8fbc15e94",
@@ -713,6 +716,8 @@ mixture): the settings are sized for them, with as much of `longest` as
 fits. It may also carry `kv`, the K/V format set on the configuration: it is kept as the
 user's choice (left out of `options`, without a note) and the context is sized for it. Fewer
 K/V bits are never chosen, because they change how the model answers;
+`estimates.experts_on_ssd` above 0 (bytes) means a mixture larger than the
+VRAM and RAM together: it runs, slowly.
 `suggestions` says what they would hold. Options the installed build does not take
 are moved to `omitted`. `keep` is what a configuration stores as
 `recommended` (see Configurations) so the dashboard can mark its fields.

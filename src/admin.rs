@@ -1125,7 +1125,7 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
     for config in &data.configs {
         config.validate(&data, true).map_err(|error| {
             let hint = if error.to_string().contains("does not exist") {
-                ". If the file moved, Configurations → Update paths finds it in the model folders"
+                ". If the file moved, Configurations → Update paths finds it in the model folders; otherwise choose the file again or delete this configuration"
             } else {
                 ""
             };
@@ -1786,12 +1786,17 @@ async fn put_model_directories(
                 })
             })
             .collect();
-        (models, folders)
+        let elsewhere: Vec<Value> = crate::gguf::elsewhere(&settings)
+            .into_iter()
+            .map(|(path, models)| json!({ "path": path, "models": models }))
+            .collect();
+        (models, folders, elsewhere)
     })
     .await;
     match scanned {
-        Ok((models, folders)) => {
-            Json(json!({ "folders": folders, "models": models })).into_response()
+        Ok((models, folders, elsewhere)) => {
+            Json(json!({ "folders": folders, "models": models, "elsewhere": elsewhere }))
+                .into_response()
         }
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }

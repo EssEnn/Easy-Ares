@@ -79,7 +79,7 @@ build switch is not rolled back).
 |---|---|---|---|
 | **New configuration** → the configuration wizard | ✓ | ✓ | ✓ |
 | A card per configuration: name, model, size, context and parallel, fits, active, favorite, applied | ✓ | – | – |
-| Card buttons: Use now (activate), ☆ Favorite, Change settings (the wizard again), Delete (it restarts Ares without an applied configuration) | ✓ | – | – |
+| Card buttons: Use now (starts it on the wizard's last page, installing Ares when it is missing), ☆ Favorite, Change settings (the wizard again), Delete (it restarts Ares without an applied configuration) | ✓ | – | – |
 | Model and Configuration menus, the editor | – | ✓ | ✓ |
 | Editor head: Duplicate, Delete, Favorite, Activate | – | ✓ | ✓ |
 | **Save & apply** (one button: saves and restarts Ares) | – | ✓ | – |
@@ -134,7 +134,7 @@ is in [dashboard.md](dashboard.md#first-run).
 - Routes: `/welcome`, `/configs/new` and `/configs/<id>/setup`.
 - **Model** (the first page): the models found, each checked with a
   recommendation for Quick chat; the largest file that fits with at least
-  32,768 tokens is chosen. **Set up and start** needs nothing else.
+  32,768 tokens, and reads no experts from the SSD, is chosen. **Set up and start** needs nothing else.
 - **Settings** (optional): Quick chat, Agentic and Power user are
   `POST /configs/recommend` with their `parallel` and `longest`, so each
   gives as much of its context as fits and always fits itself. Custom

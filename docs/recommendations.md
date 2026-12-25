@@ -87,6 +87,8 @@ say. Then:
   error, when the context takes its room, and then writes two to four times
   slower. A context Easy-Ares picked gives way by an eighth until the drafter
   is back. A context the user chose stays, and the message says so.
+- **Ares stops by itself** while loading, twice: the setup ends and leaves
+  Ares stopped, instead of loading the model again and again.
 - **Anything else** ends the setup with Ares' reason.
 
 A shortened context is a saved revision ("shortened to fit"), so Undo brings

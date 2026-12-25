@@ -1944,6 +1944,20 @@ async fn a_setup_shortens_a_context_ares_has_no_room_for() {
         65_536
     );
 
+    // Ares going down with the model twice ends it, and Ares stays stopped.
+    store
+        .update(|data| {
+            data.configs[0].options.insert("parallel".into(), 31.into());
+            Ok(())
+        })
+        .unwrap();
+    let failed = set_up(&client, &base).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let error = failed["error"].as_str().unwrap();
+    assert!(error.contains("stopped by itself 2 times"), "{error}");
+    assert!(!state.supervisor.state().desired);
+    assert!(state.supervisor.state().pid.is_none());
+
     // `fit` needs the configuration it is for.
     let refused = client
         .post(format!("{base}/_easy/api/v1/apply"))

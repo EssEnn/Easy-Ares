@@ -279,7 +279,8 @@ async fn main() {
             model_path: None,
         });
     } else if let Some(first) = models.first_mut() {
-        first.loaded = true;
+        // The model that takes Ares down waits to be asked for.
+        first.loaded = first.options.get("parallel").is_none_or(|n| n != "31");
     }
     for model in &models {
         eprintln!(
@@ -511,6 +512,10 @@ async fn load(State(app): State<App>, Json(body): Json<Value>) -> Json<Value> {
     let mut models = app.models.write().await;
     for model in models.iter_mut() {
         if model.id == id || model.aliases.iter().any(|a| a == id) {
+            // A model of 31 requests at a time takes Ares down with it.
+            if model.options.get("parallel").is_some_and(|n| n == "31") {
+                std::process::exit(9);
+            }
             model.loaded = true;
         }
     }

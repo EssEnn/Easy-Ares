@@ -42,10 +42,14 @@ is one button for the whole first run:
 
 1. **The model.** Easy-Ares looks through the model folders and lists the
    models Ares runs, each marked with the context that **fits** this
-   computer or **too large here**. The one **suggested** is the largest file
-   that fits with at least 32K of context, preferring a model without a
+   computer, **slow here** (a mixture of experts larger than the VRAM and
+   RAM together, which reads experts from the SSD as it writes) or **too
+   large here**. The one **suggested** is the largest file that fits with at
+   least 32K of context and is not slow, preferring a model without a
    configuration. Models Ares does not run are under a fold, with their
-   architecture. **Model folders** (open when nothing was found) adds,
+   architecture. When your folders have none,
+   Easy-Ares looks where LM Studio, Hugging Face, llama.cpp and the browser
+   keep them. **Model folders** (open when nothing was found) adds,
    removes or browses folders; **Look again** scans them.
 2. **Set up and start** does everything else:
    - installs Ares, if it is not there, as Settings → Ares does;
@@ -192,7 +196,8 @@ its **Apply & restart** applies them.
   whose name, description or Ares flag matches, for example `penalty` or
   `--kv`. Matching advanced settings are shown too.
 - In **Auto** this page is a card per configuration instead: its model,
-  context and parallel requests, whether it fits, and **Use now**,
+  context and parallel requests, whether it fits, and **Use now** (starts Ares with it and waits until the
+  model is loaded),
   **☆ Favorite**, **Change settings** (the wizard) and **Delete** (which
   restarts Ares without an applied configuration, or stops Ares when it
   was the last one; Easy-Ares then does not start Ares at launch until a

@@ -67,7 +67,7 @@ backend = ""                      # cuda | vulkan; empty = Ares chooses
 
 [models]
 directories = ["~/models", "/models"]
-scan_depth = 4
+scan_depth = 5
 follow_symlinks = false
 group_split_files = true
 

@@ -319,7 +319,8 @@ impl Default for ModelSettings {
     fn default() -> Self {
         Self {
             directories: vec!["~/models".into(), "/models".into()],
-            scan_depth: 4,
+            // Hugging Face keeps a file up to five folders deep.
+            scan_depth: 5,
             follow_symlinks: false,
             group_split_files: true,
         }
@@ -509,7 +510,7 @@ fn normalize(mut data: FileData) -> FileData {
         data.ares.graceful_stop_seconds = 60;
     }
     if data.models.scan_depth == 0 {
-        data.models.scan_depth = 4;
+        data.models.scan_depth = ModelSettings::default().scan_depth;
     }
     if data
         .active

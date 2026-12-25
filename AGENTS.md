@@ -221,7 +221,8 @@ The end-to-end test starts the Rust fake Ares and exercises:
   is stopped, a start with an unsupported server flag is refused
 - the setup (`POST /apply` with `fit`): done only once the model is loaded, a
   context Ares has no room for shortened as an undoable revision, a context
-  Easy-Ares picked shortened to keep the drafter, the user's own kept
+  Easy-Ares picked shortened to keep the drafter, the user's own kept, a
+  model too large in any context, and one that takes Ares down twice
 - test runs: two configurations (one that does not fit), all four tests, a
   size left out for the context, 503 and a refused restart while it runs, the run kept on disk, a standard run of one test, compare and CSV,
   rename and delete, and the coding challenge (two attempts, its room

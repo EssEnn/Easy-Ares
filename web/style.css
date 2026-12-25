@@ -161,7 +161,7 @@ html[data-theme="dark"] .sidebar nav a.active { background: #1c2433; color: #fff
 .top-actions, .page-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .page-actions:empty { display: none; }
 #view { padding: 4px 32px 80px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
-#setup-banner { padding: 0 32px; }
+#setup-banner { padding: 0 32px 14px; }
 #setup-banner:empty { display: none; }
 .page-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 
@@ -179,7 +179,7 @@ html[data-theme="dark"] .sidebar nav a.active { background: #1c2433; color: #fff
   background: color-mix(in srgb, var(--accent) 8%, var(--surface));
 }
 .banner.warn { border-color: var(--tight-border); background: var(--tight-bg); color: var(--tight-fg); }
-.banner .primary { margin-left: auto; }
+.banner .primary, .banner .button-link { margin-left: auto; }
 .empty { color: var(--muted); text-align: center; padding: 32px 16px; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .warnings { display: grid; gap: 4px; color: var(--warn); font-size: 13px; }
@@ -699,6 +699,7 @@ body:not(.mode-advanced) #config-fields:not(.filtering) #options-root > .option-
 .wizard-foot { position: sticky; bottom: 0; display: grid; gap: 10px; margin: 0 -28px -28px; padding: 14px 28px 20px; background: var(--surface); border-top: 1px solid var(--border); border-radius: 0 0 16px 16px; z-index: 2; }
 .wizard-foot .wizard-actions { margin: 0; padding: 0; border: 0; }
 .wizard-model .mono { overflow-wrap: anywhere; }
+.wizard-elsewhere { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 0; }
 .wizard-folder-box > summary { cursor: pointer; color: var(--muted); }
 .wizard-folder-box[open] { display: grid; gap: 10px; }
 .wizard-presets .tier { min-height: 128px; }
@@ -717,6 +718,7 @@ body:not(.mode-advanced) #config-fields:not(.filtering) #options-root > .option-
   .wizard-steps { justify-content: flex-start; }
   .wizard-body { padding: 18px; }
   .wizard-foot { margin: 0 -18px -18px; padding: 12px 18px 16px; }
+  .wizard-foot .wizard-actions { flex-direction: column-reverse; align-items: stretch; }
   .wizard-model { grid-template-columns: auto minmax(0, 1fr); }
   .wizard-model-tags { grid-column: 2; justify-content: flex-start; }
 }

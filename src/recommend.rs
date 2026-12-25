@@ -66,6 +66,8 @@ pub struct Estimates {
     pub ram_used: Option<u64>,
     pub ram_budget: Option<u64>,
     pub context: u64,
+    /// Bytes of a mixture's experts read from the SSD while it runs: slow.
+    pub experts_on_ssd: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -824,6 +826,7 @@ pub fn recommend_facts(
         ram_used: e.ram.as_ref().map(|r| r.used),
         ram_budget: e.ram.as_ref().and_then(|r| r.budget),
         context: e.context.as_ref().map_or(0, |c| c.used),
+        experts_on_ssd: e.experts.as_ref().map_or(0, |x| x.on_ssd),
     };
     if e.source == "measured" {
         rec.confidence = "measured".into();
