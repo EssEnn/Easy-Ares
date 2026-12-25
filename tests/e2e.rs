@@ -2014,6 +2014,24 @@ async fn a_setup_keeps_the_drafter_beside_its_own_context() {
         "{done}"
     );
 
+    // Far too long: no context tried brings the drafter back, so none is
+    // given up for it.
+    store
+        .update(|data| {
+            let config = &mut data.configs[0];
+            config.options.insert("context".into(), 200_000.into());
+            let recommended = config.recommended.as_mut().unwrap();
+            recommended.options.insert("context".into(), 200_000.into());
+            Ok(())
+        })
+        .unwrap();
+    let done = set_up(&client, &base).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(context(), 200_000, "{done}");
+    let message = done["message"].as_str().unwrap();
+    assert!(message.contains("no room for the drafter"), "{done}");
+    assert!(!message.contains("instead of"), "{done}");
+
     set(32_768);
     let done = set_up(&client, &base).await;
     assert_eq!(done["status"], "done", "{done}");

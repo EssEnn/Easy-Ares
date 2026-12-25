@@ -5764,7 +5764,7 @@ async function pickFolder(start, done) {
           ${listing.parent ? `<li><button type="button" class="ghost small" data-folder="${esc(listing.parent)}">↑ Up</button></li>` : ''}
           ${folders.map((f) => `<li><button type="button" class="ghost small" data-folder="${esc(f.path)}">📁 ${esc(f.name)}</button></li>`).join('') || '<li class="muted small">No folders inside.</li>'}
         </ul>
-        <p class="muted small">${ggufs ? `${plural(ggufs, 'GGUF file')} directly in this folder.` : 'Folders inside are scanned too, four levels deep.'}</p>
+        <p class="muted small">${ggufs ? `${plural(ggufs, 'GGUF file')} directly in this folder.` : 'Folders inside are searched too.'}</p>
         <div class="actions">
           <button type="button" class="ghost" id="folder-cancel">Cancel</button>
           <button type="button" class="primary" id="folder-use">Use this folder</button>
@@ -6337,7 +6337,11 @@ async function wizardSave(run) {
     const config = (state.configs || []).find((c) => c.id === run.id);
     if (!config) throw new Error(`The configuration "${run.id}" is gone.`);
     const { options } = wizardConfigBody(run.id, wiz.form.name, config.favorite);
-    await api(`/_easy/api/v1/configs/${id}`, { method: 'PUT', body: { ...config, name: wiz.form.name, options, action: 'edit' } });
+    // The context of a use is Easy-Ares' pick, which the setup may shorten to
+    // keep the drafter; one under Custom is the user's own.
+    const recommended = wiz.preset === WIZARD_CUSTOM.id ? config.recommended
+      : { ...config.recommended, options: { ...config.recommended?.options, context: options.context } };
+    await api(`/_easy/api/v1/configs/${id}`, { method: 'PUT', body: { ...config, name: wiz.form.name, options, recommended, action: 'edit' } });
   } else {
     if (wiz.preset === WIZARD_CUSTOM.id && wizLive.resized === false) await wizardResize();
     const body = wizardConfigBody(run.id, wiz.form.name, true);

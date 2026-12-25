@@ -35,6 +35,9 @@ pub async fn run(state: &AppState, operation: &str, id: &str) -> Result<String> 
     let first = context_of(state, id);
     let picked = recommended_context(state, id);
     let mut why = "";
+    // The longest context that loaded, though without the drafter, and why it
+    // was not longer.
+    let mut longest: Option<(Config, &str)> = None;
     for load in 1..=MAX_LOADS {
         progress("Starting Ares");
         // The apply may already begin the load.
@@ -57,14 +60,27 @@ pub async fn run(state: &AppState, operation: &str, id: &str) -> Result<String> 
             Ok(()) => {
                 let lost = lost_its_drafter(state, &config, started).await;
                 // A context the user set is theirs: they are told instead.
-                match context.map(|n| n / 8 * 7 / 1024 * 1024) {
-                    Some(next)
-                        if lost && picked && load < MAX_LOADS && next >= MIN_USEFUL_CONTEXT =>
-                    {
+                let next = context.map(|n| n / 8 * 7 / 1024 * 1024);
+                match next.filter(|n| picked && *n >= MIN_USEFUL_CONTEXT) {
+                    Some(next) if lost && load < MAX_LOADS => {
+                        longest.get_or_insert((config.clone(), why));
                         why = "with more, Ares leaves the drafter out and writes much slower";
                         next
                     }
-                    _ => return Ok(done_text(first, context, why, lost)),
+                    _ => match longest.filter(|_| lost) {
+                        Some((config, why)) => {
+                            progress("Putting the longer context back");
+                            return put_back(state, first, config, why).await;
+                        }
+                        None => {
+                            let drafter = match (lost, picked) {
+                                (false, _) => "",
+                                (true, false) => LOST_BUT_THEIRS,
+                                (true, true) => LOST,
+                            };
+                            return Ok(done_text(first, context, why, drafter));
+                        }
+                    },
                 }
             }
         };
@@ -74,7 +90,29 @@ pub async fn run(state: &AppState, operation: &str, id: &str) -> Result<String> 
     unreachable!("the last load returns or fails")
 }
 
-fn done_text(first: Option<u64>, context: Option<u64>, why: &str, lost: bool) -> String {
+/// What a setup says of a drafter Ares left out beside the user's own context.
+const LOST_BUT_THEIRS: &str = " Ares left the drafter out, as it has no room beside this context: replies are written much slower. A shorter context brings it back.";
+/// The same where shorter contexts did not bring it back.
+const LOST: &str = " Ares has no room for the drafter on this computer, so replies are written slower than they could be.";
+
+/// No context tried left the drafter its room: runs the longest one that
+/// loaded again, as a shorter one costs context and gains nothing.
+async fn put_back(
+    state: &AppState,
+    first: Option<u64>,
+    config: Config,
+    why: &str,
+) -> Result<String> {
+    let (id, context) = (config.id.clone(), config_number(&config, "context"));
+    save(state, config, "context put back")?;
+    crate::admin::apply_config(state, &id).await?;
+    if let Err(reason) = wait_loaded(state, &id).await? {
+        anyhow::bail!("{}", explain(&reason));
+    }
+    Ok(done_text(first, context, why, LOST))
+}
+
+fn done_text(first: Option<u64>, context: Option<u64>, why: &str, drafter: &str) -> String {
     let mut text = String::from("The model is loaded.");
     if let Some(now) = context.filter(|_| first != context) {
         text.push_str(&format!(
@@ -83,11 +121,7 @@ fn done_text(first: Option<u64>, context: Option<u64>, why: &str, lost: bool) ->
             first.map_or(String::new(), |n| format!(" instead of {}", tokens(n)))
         ));
     }
-    if lost {
-        text.push_str(
-            " Ares left the drafter out, as it has no room beside this context: replies are written much slower. A shorter context brings it back.",
-        );
-    }
+    text.push_str(drafter);
     text
 }
 
@@ -227,6 +261,10 @@ fn shorten(state: &AppState, mut config: Config, context: u64) -> Result<()> {
         let limit = (context / 4) / 1024 * 1024;
         config.options.insert("max-tokens".into(), json!(limit));
     }
+    save(state, config, "shortened to fit")
+}
+
+fn save(state: &AppState, mut config: Config, action: &str) -> Result<()> {
     config.updated_at = now_secs();
     state.store.update(|data| {
         if let Some(slot) = data.configs.iter_mut().find(|c| c.id == config.id) {
@@ -234,7 +272,7 @@ fn shorten(state: &AppState, mut config: Config, context: u64) -> Result<()> {
         }
         Ok(())
     })?;
-    state.history.record("shortened to fit", &config)?;
+    state.history.record(action, &config)?;
     state
         .events
         .send("configs", json!({ "changed": config.id }));

@@ -331,7 +331,9 @@ the model is loaded. With `"fit": true` (it needs `config_id`) the operation
 goes on until the model is loaded. When Ares has no room for the context, or
 leaves the drafter out to make room for a context Easy-Ares recommended, the
 context is shortened, saved as a revision (`shortened to fit`) and applied
-again, up to five loads and never below 8,192 tokens. `message` says what it
+again, up to five loads and never below 8,192 tokens. When no shorter context
+brings the drafter back, the longest that loaded is applied once more
+(`context put back`). `message` says what it
 is doing and at the end what changed; the operation is `failed` with Ares'
 reason when the model does not load. See
 [recommendations.md](recommendations.md) §5.

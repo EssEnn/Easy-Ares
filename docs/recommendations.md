@@ -86,7 +86,9 @@ say. Then:
 - **Loaded, but without the drafter:** Ares leaves a drafter out, without an
   error, when the context takes its room, and then writes two to four times
   slower. A context Easy-Ares picked gives way by an eighth until the drafter
-  is back. A context the user chose stays, and the message says so.
+  is back; if none brings it back, the longest that loaded is put back
+  ("context put back"). A context the user chose stays, and the message says
+  so.
 - **Ares stops by itself** while loading, twice: the setup ends and leaves
   Ares stopped, instead of loading the model again and again.
 - **Anything else** ends the setup with Ares' reason.
