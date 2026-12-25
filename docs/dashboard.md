@@ -68,7 +68,8 @@ covers the whole first run in four steps, shown along the top:
    reply limit**, **Thinking** and the **Tuning goal**. Changing the context
    or the parallel requests of a preset makes it Custom, with the goal **Fastest**
    unless you chose another. The VRAM and RAM
-   bars under the settings follow your changes; the RAM leaves out the
+   bars under the settings follow your changes, with a line from each colour
+   to what it is and how much it takes; the RAM leaves out the
    prompt cache, which only uses what is free. Everything else is the [recommended
    settings](#recommended-settings) and the model's first [sampling
    template](#sampling-templates), as for a new configuration.

@@ -1738,13 +1738,77 @@ const SOURCE_LABEL = {
 
 // One stacked bar: segments scaled to the larger of use and budget, with a
 // marker at the budget so an overflow shows past it.
-function memoryBar(pool, { elasticScale = false } = {}) {
+function memoryScale(pool, elasticScale = false) {
   const total = pool.segments.reduce((sum, s) => sum + s.bytes, 0);
-  const scale = Math.max(elasticScale ? total : pool.used, pool.budget || 0, 1) * 1.02;
+  return Math.max(elasticScale ? total : pool.used, pool.budget || 0, 1) * 1.02;
+}
+
+function memoryBar(pool, { elasticScale = false } = {}) {
+  const scale = memoryScale(pool, elasticScale);
   const parts = pool.segments.map((s) => `<span class="seg seg-${esc(s.key)}${s.elastic ? ' elastic' : ''}"
       style="width:${((s.bytes / scale) * 100).toFixed(2)}%" title="${esc(`${s.label}: ${bytes(s.bytes)}`)}"></span>`).join('');
   const marker = pool.budget ? `<span class="budget-marker" style="left:${((pool.budget / scale) * 100).toFixed(2)}%" title="Budget ${esc(bytes(pool.budget))}"></span>` : '';
   return `<div class="mem-bar" role="img" aria-label="${esc(pool.segments.map((s) => `${s.label} ${bytes(s.bytes)}`).join(', '))}">${parts}${marker}</div>`;
+}
+
+// The name and size of each part under its bar, with a line from the part to
+// them. Lines never cross, however narrow the parts: names stand to the right
+// of their lines, the rightmost part in the top row; where that would pull
+// the lines far from parts at the bar's end, those have their names to the
+// left, the leftmost on top, in rows above the others. `width`: the bar's, in
+// pixels; positions are per cent of it.
+function memoryCallouts(pool, width) {
+  const scale = memoryScale(pool);
+  const [slant, row, apart, edge] = [14, 20, 3, 1];
+  let start = 0;
+  const parts = pool.segments.filter((s) => s.bytes > 0).map((s) => {
+    const [a, b] = [(start / scale) * 100, ((start + s.bytes) / scale) * 100];
+    start += s.bytes;
+    const inset = Math.min(1.5, (b - a) / 2);
+    return { ...s, a: a + inset, b: b - inset, size: bytes(s.bytes) };
+  });
+  if (!parts.length) return '';
+  const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+  // The room the longest name needs beside its line.
+  const room = clamp((Math.max(...parts.map((p) => p.label.length * 7.5 + p.size.length * 7.5)) + 28) / Math.max(width, 1) * 100, 10, 75);
+  // Where the lines of some neighbouring parts go down, between `lo` and
+  // `hi`: under their part where they can, `apart` from each other.
+  const place = (list, lo, hi) => {
+    const at = list.map((p) => clamp((p.a + p.b) / 2, lo, hi));
+    for (let i = at.length - 2; i >= 0; i -= 1) at[i] = Math.min(at[i], at[i + 1] - apart);
+    for (let i = 0; i < at.length; i += 1) at[i] = Math.max(at[i], i ? at[i - 1] + apart : lo);
+    return at;
+  };
+  // Every split into names right of their line and names left of it: the one
+  // whose lines lean least.
+  let best = null;
+  for (let split = parts.length; split >= 0; split -= 1) {
+    const [first, last] = [parts.slice(0, split), parts.slice(split)];
+    // The names on the left stop short of the lines that go further down.
+    const limits = first.length && last.length ? Array.from({ length: 12 }, (_, i) => edge + i * 4) : [100 - room];
+    for (const limit of limits) {
+      const at = [...place(first, edge, limit), ...place(last, first.length ? limit + room : room, 100 - edge)];
+      const fits = (!first.length || at[split - 1] <= limit) && (!last.length || at[at.length - 1] <= 100 - edge);
+      if (!fits && split < parts.length) continue;
+      const lean = at.reduce((sum, x, i) => sum + (x - clamp(x, parts[i].a, parts[i].b)) ** 2, 0);
+      if (!best || lean < best.lean - 0.01) best = { at, split, lean };
+    }
+  }
+  const { at, split } = best;
+  const left = parts.length - split;
+  const height = slant + parts.length * row;
+  const rows = parts.map((p, i) => ({
+    ...p,
+    at: at[i],
+    from: clamp(at[i], p.a, p.b),
+    row: i >= split ? i - split : left + split - 1 - i,
+    side: i >= split ? `right:${(100 - at[i]).toFixed(2)}%` : `left:${at[i].toFixed(2)}%`,
+    cls: i >= split ? ' class="before"' : '',
+  })).sort((x, y) => x.row - y.row);
+  return `<div class="mem-callouts" style="height:${height}px">
+    <svg viewBox="0 0 100 ${height}" preserveAspectRatio="none" aria-hidden="true">${rows.map((p) => `<path class="seg-${esc(p.key)}" d="M${p.from.toFixed(2)} 0L${p.at.toFixed(2)} ${slant}V${slant + p.row * row + row / 2}"></path>`).join('')}</svg>
+    <ul>${rows.map((p) => `<li${p.cls} style="${p.side};top:${slant + p.row * row}px" title="${esc(p.detail)}"><i class="seg-${esc(p.key)}"></i><strong>${esc(p.label)}</strong><span class="mono">${esc(p.size)}</span></li>`).join('')}</ul>
+  </div>`;
 }
 
 function memoryLegend(pool) {
@@ -6227,13 +6291,26 @@ function wizardSetupStep(body) {
 let wizFitTimer = null;
 let wizFitSeq = 0;
 
-// One memory of the fit under the form: what is taken of the budget, as a bar.
-function wizardPoolHtml(name, pool) {
+// One memory of the fit under the form: what is taken of the budget, as a bar
+// with each part named; `width` is the bar's, in pixels.
+function wizardPoolHtml(name, pool, width) {
   if (!pool) return '';
   return `<div class="mem-pool">
     <div class="mem-pool-head"><strong>${name}</strong><span class="mono">about ${esc(bytes(pool.used))}${pool.budget ? ` of ${esc(bytes(pool.budget))}` : ''}</span></div>
-    ${pool.segments?.length ? memoryBar(pool) : ''}</div>`;
+    ${pool.segments?.length ? memoryBar(pool) + memoryCallouts(pool, width) : ''}</div>`;
 }
+
+// The memory bars of the last estimate, laid out for the room they have:
+// again when the window changes size.
+function drawWizardPools() {
+  const box = $('#wiz-fit .wizard-pools');
+  const { vram, ram } = wizLive.pools || {};
+  if (!box) return;
+  box.innerHTML = `${vram ? '<div></div>' : ''}${ram ? '<div></div>' : ''}`;
+  const width = box.firstElementChild?.clientWidth || 0;
+  box.innerHTML = wizardPoolHtml('VRAM', vram, width) + wizardPoolHtml('RAM', ram, width);
+}
+window.addEventListener('resize', drawWizardPools);
 
 function wizardFit() {
   clearTimeout(wizFitTimer);
@@ -6249,8 +6326,10 @@ function wizardFit() {
       if (seq !== wizFitSeq || !$('#wiz-fit')) return;
       const facts = wizardFitFacts(e);
       box.innerHTML = `<span class="tier-fit ${e.status === 'over' ? 'over' : e.status === 'tight' ? 'over-trained' : 'fits'}">${esc(e.headline || '')}</span>
-        <div class="wizard-pools">${wizardPoolHtml('VRAM', facts.memory.vram)}${wizardPoolHtml('RAM', facts.memory.ram)}</div>
+        <div class="wizard-pools"></div>
         ${facts.memory.ram ? '<p class="muted small">Estimates. RAM leaves out the prompt cache, which uses what is free and gives it back when other programs need it.</p>' : ''}`;
+      wizLive.pools = facts.memory;
+      drawWizardPools();
       wizLive.fits[WIZARD_CUSTOM.id] = facts;
       const slot = $('[data-preset="custom"] .tier-foot-slot');
       if (slot) slot.innerHTML = presetFitHtml(WIZARD_CUSTOM);
