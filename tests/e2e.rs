@@ -1973,6 +1973,171 @@ async fn a_setup_shortens_a_context_ares_has_no_room_for() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// A setup that fails leaves the context as it was, and says why: with every
+/// shorter one refused, and when Ares goes down and is not to be restarted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setup_that_fails_puts_the_context_back() {
+    let (store, home) = fake_store(true);
+    let set = |parallel: u64, auto_restart: bool| {
+        store
+            .update(|data| {
+                data.ares.auto_restart = auto_restart;
+                let options = &mut data.configs[0].options;
+                options.insert("context".into(), 65_536.into());
+                options.insert("max-tokens".into(), 40_000.into());
+                options.insert("parallel".into(), parallel.into());
+                Ok(())
+            })
+            .unwrap();
+    };
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+
+    set(28, true);
+    let failed = set_up(&client, &base).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let error = failed["error"].as_str().unwrap();
+    assert!(
+        error.contains("the context it had before the setup"),
+        "{error}"
+    );
+    let config = store.snapshot().config("test-model").unwrap().clone();
+    assert_eq!(config.options["context"], 65_536);
+    assert_eq!(config.options["max-tokens"], 40_000);
+    let actions: Vec<String> = state
+        .history
+        .revisions("test-model")
+        .into_iter()
+        .map(|revision| revision.action)
+        .collect();
+    assert!(
+        actions.iter().any(|a| a == "shortened to fit"),
+        "{actions:?}"
+    );
+
+    // One crash is the last when Ares is not started again.
+    set(31, false);
+    let started = std::time::Instant::now();
+    let failed = set_up(&client, &base).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let error = failed["error"].as_str().unwrap();
+    assert!(error.contains("not started again after a crash"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(!state.supervisor.state().desired);
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// One setup at a time, and unloading its model ends it instead of being
+/// undone by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn unloading_the_model_ends_its_setup() {
+    let (store, home) = fake_store(true);
+    store
+        .update(|data| {
+            data.configs[0].options.insert("parallel".into(), 29.into());
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    let post = |path: &str, body: serde_json::Value| {
+        client
+            .post(format!("{base}/_easy/api/v1{path}"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&body)
+            .send()
+    };
+    let fit = serde_json::json!({ "config_id": "test-model", "fit": true });
+
+    let started: serde_json::Value = post("/apply", fit.clone())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let operation = started["operation_id"].as_str().unwrap();
+    for _ in 0..300 {
+        let now: serde_json::Value = client
+            .get(format!("{base}/_easy/api/v1/operations/{operation}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(now["status"], "running", "{now}");
+        if now["message"] == "Loading the model" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let second = post("/apply", fit).await.unwrap();
+    assert_eq!(second.status(), 409);
+
+    let unloaded = post("/configs/test-model/unload", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(unloaded.status().is_success());
+    let ended = wait_operation(&client, &base, operation).await;
+    assert_eq!(ended["status"], "failed", "{ended}");
+    assert!(
+        ended["error"]
+            .as_str()
+            .unwrap()
+            .contains("the model was unloaded"),
+        "{ended}"
+    );
+
+    // Asked for while Ares still starts, it cannot be told yet: the setup
+    // unloads the model as it ends.
+    store
+        .update(|data| {
+            data.configs[0].options.remove("parallel");
+            Ok(())
+        })
+        .unwrap();
+    state.supervisor.stop().await.unwrap();
+    let started: serde_json::Value = post(
+        "/apply",
+        serde_json::json!({ "config_id": "test-model", "fit": true }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let unloaded = post("/configs/test-model/unload", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(unloaded.status().is_success());
+    let operation = started["operation_id"].as_str().unwrap();
+    let ended = wait_operation(&client, &base, operation).await;
+    assert_eq!(ended["status"], "failed", "{ended}");
+    let ares = easy_ares::ares::AresClient::from_settings(&store.snapshot());
+    assert!(ares.health().await, "Ares runs");
+    let status = ares.model_status("test-model").await.unwrap().0;
+    assert_eq!(status, "unloaded");
+
+    // The next setup may start.
+    store
+        .update(|data| {
+            data.configs[0].options.remove("parallel");
+            Ok(())
+        })
+        .unwrap();
+    let done = set_up(&client, &base).await;
+    assert_eq!(done["status"], "done", "{done}");
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// Ares leaves the drafter out, without an error, when the context takes its
 /// room (the fake: above 50,000 tokens), and then writes much slower. A
 /// context Easy-Ares picked gives way; the user's own does not, and they are
@@ -2025,9 +2190,26 @@ async fn a_setup_keeps_the_drafter_beside_its_own_context() {
             Ok(())
         })
         .unwrap();
-    let done = set_up(&client, &base).await;
+    // What the user changes meanwhile stays.
+    let rename = async {
+        for _ in 0..600 {
+            if context() != 200_000 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_ne!(context(), 200_000, "a shorter context was tried");
+        store
+            .update(|data| {
+                data.configs[0].name = "Renamed".into();
+                Ok(())
+            })
+            .unwrap();
+    };
+    let (done, ()) = tokio::join!(set_up(&client, &base), rename);
     assert_eq!(done["status"], "done", "{done}");
     assert_eq!(context(), 200_000, "{done}");
+    assert_eq!(store.snapshot().configs[0].name, "Renamed");
     let message = done["message"].as_str().unwrap();
     assert!(message.contains("no room for the drafter"), "{done}");
     assert!(!message.contains("instead of"), "{done}");

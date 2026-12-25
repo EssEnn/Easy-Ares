@@ -7,6 +7,7 @@
 //! what Ares says it holds and applied again, as a revision Undo reverses.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -28,17 +29,141 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(900);
 /// restart would load it again, tens of GB at a time.
 const MAX_CRASHES: u32 = 2;
 
+/// The setup under way: one at a time, and what the user asks for meanwhile
+/// (another model, this one unloaded) ends it.
+#[derive(Default)]
+pub struct Current(Mutex<Option<Running>>);
+
+struct Running {
+    id: String,
+    /// Why it has to end, once something else was asked for.
+    ended: Option<String>,
+    /// Its model is to be unloaded: the apply under way may still load it.
+    unload: bool,
+}
+
+/// Held while a setup runs.
+pub struct Claim(Arc<Current>);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap() = None;
+    }
+}
+
+impl Current {
+    /// Takes the one setup for `id`; the error is the id of the one running.
+    pub fn claim(self: &Arc<Self>, id: &str) -> Result<Claim, String> {
+        let mut current = self.0.lock().unwrap();
+        if let Some(running) = current.as_ref() {
+            return Err(running.id.clone());
+        }
+        *current = Some(Running {
+            id: id.to_owned(),
+            ended: None,
+            unload: false,
+        });
+        Ok(Claim(self.clone()))
+    }
+
+    /// Ends the setup under way when `concerns` its configuration.
+    pub fn end(&self, why: &str, concerns: impl Fn(&str) -> bool) {
+        if let Some(running) = self.0.lock().unwrap().as_mut()
+            && concerns(&running.id)
+        {
+            running.ended.get_or_insert_with(|| why.to_owned());
+        }
+    }
+
+    /// Ends the setup under way when it is that of `id`, which then unloads the
+    /// model once Ares can be asked. Whether it was.
+    pub fn unload(&self, id: &str) -> bool {
+        match self.0.lock().unwrap().as_mut() {
+            Some(running) if running.id == id => {
+                running
+                    .ended
+                    .get_or_insert_with(|| "the model was unloaded".to_owned());
+                running.unload = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn unload_asked(&self) -> bool {
+        self.0.lock().unwrap().as_ref().is_some_and(|r| r.unload)
+    }
+
+    fn check(&self) -> Result<()> {
+        match self.0.lock().unwrap().as_ref() {
+            Some(Running {
+                id,
+                ended: Some(why),
+                ..
+            }) => anyhow::bail!("the setup of '{id}' was ended: {why}"),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The options a setup changes.
+const ROOM_KEYS: [&str; 2] = ["context", "max-tokens"];
+
+/// Their values in a configuration, in the order of `ROOM_KEYS`.
+type Room = [Option<Value>; 2];
+
+fn room_of(config: &Config) -> Room {
+    ROOM_KEYS.map(|key| config.options.get(key).cloned())
+}
+
 /// Applies configuration `id`, loads it, and shortens its context while Ares
-/// has no room for it. Says what Ares runs now, or why it does not.
+/// has no room for it. Says what Ares runs now, or why it does not; then the
+/// configuration has the context it had before.
 pub async fn run(state: &AppState, operation: &str, id: &str) -> Result<String> {
+    let Some(before) = state.store.snapshot().config(id).map(room_of) else {
+        anyhow::bail!("config '{id}' does not exist");
+    };
+    let mut ours = before.clone();
+    let result = attempt(state, operation, id, &mut ours).await;
+    let Err(error) = result else {
+        return result;
+    };
+    // Asked for while Ares was starting, before it could be told. Not at once:
+    // Ares (b85c4346) forgets an unload that comes within moments of the load.
+    if state.setup.unload_asked() {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = AresClient::from_settings(&state.store.snapshot())
+            .unload(id)
+            .await;
+    }
+    if ours == before {
+        return Err(error);
+    }
+    let mut error = format!("{error:#}");
+    if !error.ends_with(['.', '!', '?']) {
+        error.push('.');
+    }
+    match change_room(state, id, &ours, &before, "context put back") {
+        Ok(()) => Err(anyhow::anyhow!(
+            "{error} The configuration has the context it had before the setup."
+        )),
+        Err(failed) => Err(anyhow::anyhow!(
+            "{error} The configuration was left with a shorter context: {failed:#}"
+        )),
+    }
+}
+
+/// The loads of a setup. `ours` is the context and reply limit it last saved.
+async fn attempt(state: &AppState, operation: &str, id: &str, ours: &mut Room) -> Result<String> {
     let progress = |message: &str| state.update_operation(operation, "running", message, None);
     let first = context_of(state, id);
     let picked = recommended_context(state, id);
     let mut why = "";
     // The longest context that loaded, though without the drafter, and why it
     // was not longer.
-    let mut longest: Option<(Config, &str)> = None;
+    let mut longest: Option<(Room, &str)> = None;
     for load in 1..=MAX_LOADS {
+        state.setup.check()?;
         progress("Starting Ares");
         // The apply may already begin the load.
         let started = now_secs();
@@ -63,14 +188,16 @@ pub async fn run(state: &AppState, operation: &str, id: &str) -> Result<String> 
                 let next = context.map(|n| n / 8 * 7 / 1024 * 1024);
                 match next.filter(|n| picked && *n >= MIN_USEFUL_CONTEXT) {
                     Some(next) if lost && load < MAX_LOADS => {
-                        longest.get_or_insert((config.clone(), why));
+                        longest.get_or_insert((room_of(&config), why));
                         why = "with more, Ares leaves the drafter out and writes much slower";
                         next
                     }
                     _ => match longest.filter(|_| lost) {
-                        Some((config, why)) => {
+                        Some((room, why)) => {
                             progress("Putting the longer context back");
-                            return put_back(state, first, config, why).await;
+                            change_room(state, id, &room_of(&config), &room, "context put back")?;
+                            *ours = room;
+                            return put_back(state, first, id, why).await;
                         }
                         None => {
                             let drafter = match (lost, picked) {
@@ -85,7 +212,7 @@ pub async fn run(state: &AppState, operation: &str, id: &str) -> Result<String> 
             }
         };
         progress(&format!("Trying a context of {} tokens", tokens(next)));
-        shorten(state, config, next)?;
+        *ours = shorten(state, &config, next)?;
     }
     unreachable!("the last load returns or fails")
 }
@@ -97,19 +224,13 @@ const LOST: &str = " Ares has no room for the drafter on this computer, so repli
 
 /// No context tried left the drafter its room: runs the longest one that
 /// loaded again, as a shorter one costs context and gains nothing.
-async fn put_back(
-    state: &AppState,
-    first: Option<u64>,
-    config: Config,
-    why: &str,
-) -> Result<String> {
-    let (id, context) = (config.id.clone(), config_number(&config, "context"));
-    save(state, config, "context put back")?;
-    crate::admin::apply_config(state, &id).await?;
-    if let Err(reason) = wait_loaded(state, &id).await? {
+async fn put_back(state: &AppState, first: Option<u64>, id: &str, why: &str) -> Result<String> {
+    state.setup.check()?;
+    crate::admin::apply_config(state, id).await?;
+    if let Err(reason) = wait_loaded(state, id).await? {
         anyhow::bail!("{}", explain(&reason));
     }
-    Ok(done_text(first, context, why, LOST))
+    Ok(done_text(first, context_of(state, id), why, LOST))
 }
 
 fn done_text(first: Option<u64>, context: Option<u64>, why: &str, drafter: &str) -> String {
@@ -200,6 +321,7 @@ async fn wait_loaded(state: &AppState, id: &str) -> Result<Result<(), String>> {
     let mut pid = state.supervisor.state().pid;
     let mut crashes = 0;
     loop {
+        state.setup.check()?;
         match client.model_status(id).await {
             Some((status, _)) if status == "loaded" => return Ok(Ok(())),
             Some((status, reason)) if status == "failed" => {
@@ -207,8 +329,11 @@ async fn wait_loaded(state: &AppState, id: &str) -> Result<Result<(), String>> {
                     "Ares gave no reason; the logs may have it".into()
                 })));
             }
-            // Not asked for, or taken out again.
-            Some((status, _)) if status == "unloaded" => {
+            // Not asked for, or taken out again. Only once the supervisor has
+            // seen Ares healthy: a crash before that counts as a failed start.
+            Some((status, _))
+                if status == "unloaded" && state.supervisor.state().status == "running" =>
+            {
                 if let Err(error) = client.load(id).await
                     && state.supervisor.state().pid == pid
                     && pid.is_some()
@@ -231,6 +356,18 @@ async fn wait_loaded(state: &AppState, id: &str) -> Result<Result<(), String>> {
                 );
             }
         }
+        // Ares went down and Easy-Ares is set not to start it again.
+        let settings = state.store.snapshot().ares;
+        if process.pid.is_none()
+            && process.status == "failed"
+            && (!settings.auto_restart || process.restarts > settings.max_restarts)
+        {
+            let why = process.last_error.unwrap_or_default();
+            let _ = state.supervisor.stop().await;
+            anyhow::bail!(
+                "Ares stopped by itself while loading this model and is not started again after a crash (Settings). The model may be too large for this computer's memory, or its file damaged; the logs have Ares' last words. {why}"
+            );
+        }
         if !process.desired {
             anyhow::bail!(
                 "Ares stopped while the model was loading{}",
@@ -252,30 +389,47 @@ async fn wait_loaded(state: &AppState, id: &str) -> Result<Result<(), String>> {
 
 /// Saves the configuration with a shorter context. A reply limit that no
 /// longer leaves the prompt its room is cut to the recommended quarter.
-fn shorten(state: &AppState, mut config: Config, context: u64) -> Result<()> {
+/// Returns what it saved.
+fn shorten(state: &AppState, config: &Config, context: u64) -> Result<Room> {
     if state.history.revisions(&config.id).is_empty() {
-        state.history.record("saved", &config)?;
+        state.history.record("saved", config)?;
     }
-    config.options.insert("context".into(), json!(context));
-    if config_number(&config, "max-tokens").is_some_and(|n| n > context / 2) {
-        let limit = (context / 4) / 1024 * 1024;
-        config.options.insert("max-tokens".into(), json!(limit));
+    let from = room_of(config);
+    let mut to = from.clone();
+    to[0] = Some(json!(context));
+    if config_number(config, "max-tokens").is_some_and(|n| n > context / 2) {
+        to[1] = Some(json!((context / 4) / 1024 * 1024));
     }
-    save(state, config, "shortened to fit")
+    change_room(state, &config.id, &from, &to, "shortened to fit")?;
+    Ok(to)
 }
 
-fn save(state: &AppState, mut config: Config, action: &str) -> Result<()> {
-    config.updated_at = now_secs();
+/// Changes the context and reply limit of `id` as it is saved now, each only
+/// where it still is what `from` says: everything else, and what the user
+/// changed meanwhile, stays.
+fn change_room(state: &AppState, id: &str, from: &Room, to: &Room, action: &str) -> Result<()> {
+    let mut saved = None;
     state.store.update(|data| {
-        if let Some(slot) = data.configs.iter_mut().find(|c| c.id == config.id) {
-            *slot = config.clone();
+        let Some(config) = data.configs.iter_mut().find(|c| c.id == id) else {
+            return Ok(());
+        };
+        for ((key, from), to) in ROOM_KEYS.iter().zip(from).zip(to) {
+            if config.options.get(*key) != from.as_ref() {
+                continue;
+            }
+            match to {
+                Some(value) => config.options.insert((*key).into(), value.clone()),
+                None => config.options.remove(*key),
+            };
         }
+        config.updated_at = now_secs();
+        saved = Some(config.clone());
         Ok(())
     })?;
-    state.history.record(action, &config)?;
-    state
-        .events
-        .send("configs", json!({ "changed": config.id }));
+    if let Some(config) = saved {
+        state.history.record(action, &config)?;
+        state.events.send("configs", json!({ "changed": id }));
+    }
     Ok(())
 }
 

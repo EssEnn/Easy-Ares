@@ -223,7 +223,9 @@ The end-to-end test starts the Rust fake Ares and exercises:
   context Ares has no room for shortened as an undoable revision, a context
   Easy-Ares picked shortened to keep the drafter, or put back when no shorter
   one brings it back, the user's own kept, a
-  model too large in any context, and one that takes Ares down twice
+  model too large in any context, and one that takes Ares down twice; a
+  failed one puts the context back, a crash without automatic restart ends
+  it, a second one is refused, and an unload ends it
 - test runs: two configurations (one that does not fit), all four tests, a
   size left out for the context, 503 and a refused restart while it runs, the run kept on disk, a standard run of one test, compare and CSV,
   rename and delete, and the coding challenge (two attempts, its room

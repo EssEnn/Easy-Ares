@@ -472,6 +472,12 @@ async fn list_models(State(app): State<App>) -> Json<Value> {
                 // A model of 32 requests at a time is too large in any context.
                 "status": if model.options.get("parallel").is_some_and(|n| n == "32") {
                     json!({ "value": "failed", "reason": "the model failed to load: the devices have no room for sequence state next to the model (by estimate: a plan may take 3.40 GiB of device 0 and the model takes 6.91 GiB); name fewer sequences" })
+                } else if model.options.get("parallel").is_some_and(|n| n == "28") {
+                    // One of 28 has no room for any context, and no figure.
+                    json!({ "value": "failed", "reason": format!("--context {}: no room for this much context", model.context_length) })
+                } else if model.options.get("parallel").is_some_and(|n| n == "29") && model.loaded {
+                    // One of 29 never gets done loading.
+                    json!({ "value": "loading" })
                 } else if model.context_length > 1_048_576 {
                     json!({ "value": "failed", "reason": format!("--context {}: the devices hold about 1048576 tokens of context for 1 sequence with this plan", model.context_length) })
                 } else {

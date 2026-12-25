@@ -335,7 +335,10 @@ again, up to five loads and never below 8,192 tokens. When no shorter context
 brings the drafter back, the longest that loaded is applied once more
 (`context put back`). `message` says what it
 is doing and at the end what changed; the operation is `failed` with Ares'
-reason when the model does not load. See
+reason when the model does not load, and the context is then what it was
+before. Only one setup runs at a time: a second `fit` answers `409`.
+Unloading its model, loading or activating another configuration, an apply
+without `fit`, undoing an apply or switching the build ends it. See
 [recommendations.md](recommendations.md) §5.
 
 ### `GET /operations`

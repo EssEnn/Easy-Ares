@@ -437,7 +437,9 @@ same staged apply, asks Ares to load it and watches its status in Ares'
 ends. When Ares has no room for the context, or drops the drafter to make
 room for a context Easy-Ares picked, the context is shortened, saved as a
 revision and applied again. The operation's `message` says what it is doing
-and, at the end, what changed. See [recommendations.md](recommendations.md)
+and, at the end, what changed. A failed setup puts the context back.
+`setup::Current` allows one at a time and lets the admin routes end it, so an
+unload is not undone by the next poll. See [recommendations.md](recommendations.md)
 §5.
 
 ## Test Ares and benchmark (`src/bench.rs`)

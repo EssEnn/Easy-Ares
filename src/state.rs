@@ -28,6 +28,8 @@ pub struct AppState {
     /// Whether a test run holds Ares.
     pub maintenance: Arc<crate::bench::Maintenance>,
     pub tests: Arc<crate::testbench::TestBench>,
+    /// The one-button setup under way.
+    pub setup: Arc<crate::setup::Current>,
     pub operations: Arc<RwLock<HashMap<String, Operation>>>,
     pub started_at: u64,
     pub active_requests: Arc<AtomicU64>,
@@ -88,6 +90,7 @@ impl AppState {
             releases,
             maintenance,
             tests,
+            setup: Arc::default(),
             operations: Arc::new(RwLock::new(HashMap::new())),
             started_at: now_secs(),
             active_requests: Arc::new(AtomicU64::new(0)),

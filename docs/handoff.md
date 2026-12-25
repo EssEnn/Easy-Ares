@@ -167,6 +167,7 @@ writing a new test:
 | A preset section naming a missing model file | exits like Ares at preset parse (rollback tests) |
 | `fake-unhealthy = true` in a section | `/health` never answers (startup timeout) |
 | `fake-crash-after = <ms>` | exits with code 1 that long after it is first healthy (crash restarts) |
+| `parallel` 28, 29, 31, 32 | no room for any context, without a figure; never done loading; exits when loading; too large in any context |
 | `context` over 1,048,576 | load status `failed` with Ares' "hold about N tokens" text |
 | A copy of the binary with `FAKE-ARES-VARIANT:no-a,b` appended | another build whose `--help` lacks `--a` and `--b` |
 | … with `FAKE-ARES-VARIANT:broken` | answers `--version`/`--help`, exits when started |

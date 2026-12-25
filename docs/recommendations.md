@@ -90,7 +90,18 @@ say. Then:
   so.
 - **Ares stops by itself** while loading, twice: the setup ends and leaves
   Ares stopped, instead of loading the model again and again.
+  When automatic restart is off, or its limit is reached, the first time
+  ends it.
 - **Anything else** ends the setup with Ares' reason.
+
+A setup that fails puts the context and reply limit it changed back, and says
+so. Only those two are ever changed: edits made to the configuration
+meanwhile stay.
+
+One setup runs at a time. Unloading its model, loading or activating another
+configuration, another apply, undoing an apply or switching the Ares build
+ends it. An unload asked for while Ares is still starting is done as the
+setup ends.
 
 A shortened context is a saved revision ("shortened to fit"), so Undo brings
 the old one back, and the message says what changed.

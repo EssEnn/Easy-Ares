@@ -914,6 +914,9 @@ async fn activate_config(
             "this config is not in the running preset; press Apply & restart first",
         );
     }
+    state
+        .setup
+        .end(&format!("'{id}' was activated"), |other| other != id);
     let old_active = data.active.clone();
     let exclusive = !config.exclusive_vram.trim().is_empty();
     if let Err(error) = state.store.update(|data| {
@@ -986,6 +989,9 @@ async fn load_config(State(state): State<AppState>, Path(id): Path<String>) -> R
     if let Some(other) = on_other_build(&state, &data, &id) {
         return json_error(StatusCode::CONFLICT, &other);
     }
+    state
+        .setup
+        .end(&format!("'{id}' was loaded"), |other| other != id);
     if state.supervisor.state().pid.is_none()
         && let Err(error) = state.supervisor.start().await
     {
@@ -1013,9 +1019,13 @@ async fn unload_config(State(state): State<AppState>, Path(id): Path<String>) ->
     if let Some(response) = testing_busy(&state) {
         return response;
     }
+    // Else the setup would load it again.
+    let ended = state.setup.unload(&id);
     let client = AresClient::from_settings(&state.store.snapshot());
     match client.unload(&id).await {
         Ok(()) => Json(json!({ "success": true })).into_response(),
+        // Ares is still starting: the setup unloads the model as it ends.
+        Err(_) if ended => Json(json!({ "success": true })).into_response(),
         Err(error) => json_error(StatusCode::BAD_GATEWAY, &error.to_string()),
     }
 }
@@ -1089,9 +1099,27 @@ async fn apply(State(state): State<AppState>, Json(request): Json<ApplyRequest>)
     if let Some(busy) = testing_busy(&state) {
         return busy;
     }
-    if request.fit && request.config_id.is_none() {
-        return json_error(StatusCode::BAD_REQUEST, "fit needs the config_id to load");
-    }
+    // One setup at a time: two would take each other's model out of Ares.
+    let claim = match (&request.config_id, request.fit) {
+        (None, true) => {
+            return json_error(StatusCode::BAD_REQUEST, "fit needs the config_id to load");
+        }
+        (Some(id), true) => match state.setup.claim(id) {
+            Ok(claim) => Some(claim),
+            Err(running) => {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    &format!(
+                        "'{running}' is being set up; wait until it is done, or unload it to end that"
+                    ),
+                );
+            }
+        },
+        (_, false) => {
+            state.setup.end("another apply was started", |_| true);
+            None
+        }
+    };
     let operation = state.start_operation("apply", request.config_id.clone());
     let state2 = state.clone();
     let operation2 = operation.clone();
@@ -1100,6 +1128,8 @@ async fn apply(State(state): State<AppState>, Json(request): Json<ApplyRequest>)
             Some(id) if request.fit => crate::setup::run(&state2, &operation2, id).await,
             _ => do_apply(&state2, request).await,
         };
+        // Before the operation reads as ended: the next setup may start then.
+        drop(claim);
         match result {
             Ok(message) => state2.update_operation(&operation2, "done", &message, None),
             Err(error) => state2.update_operation(
@@ -2272,6 +2302,7 @@ async fn restore_applied(State(state): State<AppState>, Path(id): Path<u64>) -> 
     let Some(snapshot) = state.history.apply_snapshot(id) else {
         return json_error(StatusCode::NOT_FOUND, "no such earlier apply");
     };
+    state.setup.end("an earlier apply was restored", |_| true);
     let operation = state.start_operation("undo-apply", snapshot.active.clone());
     let state2 = state.clone();
     let operation2 = operation.clone();
@@ -2832,6 +2863,9 @@ async fn activate_build(
     if let Some(busy) = testing_busy(&state) {
         return busy;
     }
+    state
+        .setup
+        .end("Ares is switched to another build", |_| true);
     let operation = state.start_operation("switch-build", None);
     let state2 = state.clone();
     let operation2 = operation.clone();
