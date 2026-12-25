@@ -32,6 +32,8 @@ struct Model {
     context_length: u64,
     options: BTreeMap<String, String>,
     loaded: bool,
+    /// When a load was last asked for.
+    asked_at: Option<std::time::Instant>,
     model_path: Option<String>,
 }
 
@@ -282,6 +284,7 @@ async fn main() {
             context_length: 32768,
             options: BTreeMap::new(),
             loaded: true,
+            asked_at: None,
             model_path: None,
         });
     } else if let Some(first) = models.first_mut() {
@@ -409,6 +412,7 @@ fn read_preset(path: &str) -> Vec<Model> {
                 context_length: 32768,
                 options: BTreeMap::new(),
                 loaded: false,
+                asked_at: None,
                 model_path: None,
             });
         } else if let Some((key, value)) = line.split_once('=') {
@@ -544,6 +548,7 @@ async fn load(State(app): State<App>, Json(body): Json<Value>) -> Json<Value> {
                 std::process::exit(9);
             }
             model.loaded = true;
+            model.asked_at = Some(std::time::Instant::now());
         }
     }
     Json(json!({ "success": true }))
@@ -557,6 +562,14 @@ async fn unload(State(app): State<App>, Json(body): Json<Value>) -> Json<Value> 
     let mut models = app.models.write().await;
     for model in models.iter_mut() {
         if model.id == id || model.aliases.iter().any(|a| a == id) {
+            // Like Ares b85c4346, which answers an unload that comes within
+            // moments of the load, and forgets it.
+            if model
+                .asked_at
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(100))
+            {
+                continue;
+            }
             model.loaded = false;
         }
     }

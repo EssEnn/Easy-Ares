@@ -101,7 +101,7 @@ meanwhile stay.
 One setup runs at a time. Unloading its model, loading or activating another
 configuration, another apply, undoing an apply or switching the Ares build
 ends it. An unload asked for while Ares is still starting is done as the
-setup ends.
+setup ends; if that fails, the error says so.
 
 A shortened context is a saved revision ("shortened to fit"), so Undo brings
 the old one back, and the message says what changed.

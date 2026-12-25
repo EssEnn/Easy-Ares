@@ -43,11 +43,41 @@ struct Running {
 }
 
 /// Held while a setup runs.
-pub struct Claim(Arc<Current>);
+pub struct Claim {
+    current: Arc<Current>,
+    released: bool,
+}
+
+impl Claim {
+    /// Releases a setup that went well, or says why it was ended after all: in
+    /// one step, so nothing asked for at the last moment is lost.
+    fn finish(&mut self) -> Option<anyhow::Error> {
+        let mut current = self.current.0.lock().unwrap();
+        let ended = current.as_ref().and_then(Running::error);
+        if ended.is_none() {
+            *current = None;
+            self.released = true;
+        }
+        ended
+    }
+}
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        *self.0.0.lock().unwrap() = None;
+        // Released, the one there may be the next setup's.
+        if !self.released {
+            *self.current.0.lock().unwrap() = None;
+        }
+    }
+}
+
+impl Running {
+    fn error(&self) -> Option<anyhow::Error> {
+        let why = self.ended.as_ref()?;
+        Some(anyhow::anyhow!(
+            "the setup of '{}' was ended: {why}",
+            self.id
+        ))
     }
 }
 
@@ -63,7 +93,10 @@ impl Current {
             ended: None,
             unload: false,
         });
-        Ok(Claim(self.clone()))
+        Ok(Claim {
+            current: self.clone(),
+            released: false,
+        })
     }
 
     /// Ends the setup under way when `concerns` its configuration.
@@ -95,13 +128,9 @@ impl Current {
     }
 
     fn check(&self) -> Result<()> {
-        match self.0.lock().unwrap().as_ref() {
-            Some(Running {
-                id,
-                ended: Some(why),
-                ..
-            }) => anyhow::bail!("the setup of '{id}' was ended: {why}"),
-            _ => Ok(()),
+        match self.0.lock().unwrap().as_ref().and_then(Running::error) {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 }
@@ -119,38 +148,51 @@ fn room_of(config: &Config) -> Room {
 /// Applies configuration `id`, loads it, and shortens its context while Ares
 /// has no room for it. Says what Ares runs now, or why it does not; then the
 /// configuration has the context it had before.
-pub async fn run(state: &AppState, operation: &str, id: &str) -> Result<String> {
+pub async fn run(state: &AppState, operation: &str, id: &str, mut claim: Claim) -> Result<String> {
     let Some(before) = state.store.snapshot().config(id).map(room_of) else {
         anyhow::bail!("config '{id}' does not exist");
     };
     let mut ours = before.clone();
-    let result = attempt(state, operation, id, &mut ours).await;
-    let Err(error) = result else {
-        return result;
+    let error = match attempt(state, operation, id, &mut ours).await {
+        Ok(message) => match claim.finish() {
+            None => return Ok(message),
+            Some(ended) => ended,
+        },
+        Err(error) => error,
     };
-    // Asked for while Ares was starting, before it could be told. Not at once:
-    // Ares (b85c4346) forgets an unload that comes within moments of the load.
-    if state.setup.unload_asked() {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = AresClient::from_settings(&state.store.snapshot())
-            .unload(id)
-            .await;
-    }
-    if ours == before {
-        return Err(error);
-    }
     let mut error = format!("{error:#}");
-    if !error.ends_with(['.', '!', '?']) {
-        error.push('.');
+    // Asked for while Ares was starting, before it could be told. Not at once:
+    // Ares (b85c4346) forgets an unload that comes within moments of the load;
+    // later in a load it keeps it, and unloads the model once that is done.
+    if state.setup.unload_asked() && state.supervisor.state().pid.is_some() {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let client = AresClient::from_settings(&state.store.snapshot());
+        if let Err(failed) = client.unload(id).await {
+            tracing::warn!(
+                config = id,
+                "unloading at the end of a setup failed: {failed:#}"
+            );
+            add_sentence(&mut error, &format!("Unloading failed: {failed:#}"));
+        }
     }
-    match change_room(state, id, &ours, &before, "context put back") {
-        Ok(()) => Err(anyhow::anyhow!(
-            "{error} The configuration has the context it had before the setup."
-        )),
-        Err(failed) => Err(anyhow::anyhow!(
-            "{error} The configuration was left with a shorter context: {failed:#}"
-        )),
+    if ours != before {
+        let kept = match change_room(state, id, &ours, &before, "context put back") {
+            Ok(()) => "The configuration has the context it had before the setup.".into(),
+            Err(failed) => {
+                format!("The configuration was left with a shorter context: {failed:#}")
+            }
+        };
+        add_sentence(&mut error, &kept);
     }
+    anyhow::bail!(error)
+}
+
+fn add_sentence(text: &mut String, sentence: &str) {
+    if !text.ends_with(['.', '!', '?']) {
+        text.push('.');
+    }
+    text.push(' ');
+    text.push_str(sentence);
 }
 
 /// The loads of a setup. `ours` is the context and reply limit it last saved.
@@ -508,6 +550,29 @@ fn context_can_help(error: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_asked_for_at_the_last_moment_still_ends_a_setup() {
+        let current = Arc::new(Current::default());
+        let mut claim = current.claim("a").ok().unwrap();
+        assert!(!current.unload("b"), "not the one set up");
+        assert!(current.unload("a"));
+        let ended = claim.finish().expect("ended").to_string();
+        assert!(ended.contains("the model was unloaded"), "{ended}");
+        assert!(current.claim("b").is_err(), "held until it cleaned up");
+        drop(claim);
+
+        // One that went well is over at once: a request now goes to Ares, and
+        // the claim of the next setup is not dropped with this one.
+        let mut claim = current.claim("a").ok().unwrap();
+        assert!(claim.finish().is_none());
+        assert!(!current.unload("a"));
+        let next = current.claim("b").ok().unwrap();
+        drop(claim);
+        assert_eq!(current.claim("c").err().unwrap(), "b");
+        drop(next);
+        assert!(current.claim("c").is_ok());
+    }
 
     const HELD: &str = "--context 131072: the devices hold about 84500 tokens of context for 1 sequence with this plan";
     const INDEXER: &str = "--context 262144: the devices have no room for the indexer's keys of so many tokens next to the experts' slots; name a smaller context";

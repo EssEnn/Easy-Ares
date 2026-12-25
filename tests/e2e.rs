@@ -2138,6 +2138,111 @@ async fn unloading_the_model_ends_its_setup() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// Undoing an apply and switching the Ares build each end a setup under way,
+/// which then neither undoes them nor keeps the next setup waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn undoing_an_apply_or_switching_the_build_ends_a_setup() {
+    let (store, home) = fake_store(true);
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    let post = |path: String, body: serde_json::Value| {
+        let request = client
+            .post(format!("{base}/_easy/api/v1{path}"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&body);
+        async move {
+            let answer: serde_json::Value = request.send().await.unwrap().json().await.unwrap();
+            answer["operation_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no operation: {answer}"))
+                .to_owned()
+        }
+    };
+    let set = |key: &str, value: u64| {
+        store
+            .update(|data| {
+                data.configs[0].options.insert(key.into(), value.into());
+                Ok(())
+            })
+            .unwrap();
+    };
+    // A setup of a model that is never done loading, once it waits for it.
+    let begin = || async {
+        let operation = post(
+            "/apply".into(),
+            serde_json::json!({ "config_id": "test-model", "fit": true }),
+        )
+        .await;
+        for _ in 0..300 {
+            let now = state.operation(&operation).unwrap();
+            assert_eq!(now.status, "running", "{:?}", now.error);
+            if now.message == "Loading the model" {
+                return operation;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the setup did not come to the loading");
+    };
+    let second = new_build(&state, &fake_variant(&home, "second")).await;
+
+    // Two applies, so there is an earlier one to go back to.
+    for context in [16384, 20480] {
+        set("context", context);
+        let applied = apply_all(&client, &base).await;
+        assert_eq!(applied["status"], "done", "{applied}");
+    }
+    set("parallel", 29);
+
+    let setup = begin().await;
+    let history: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/applied/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = history["applied"][0]["id"].as_u64().unwrap();
+    let undo = post(format!("/applied/{id}/restore"), serde_json::json!({})).await;
+    let ended = wait_operation(&client, &base, &setup).await;
+    assert_eq!(ended["status"], "failed", "{ended}");
+    let why = ended["error"].as_str().unwrap();
+    assert!(why.contains("an earlier apply was restored"), "{ended}");
+    let undone = wait_operation(&client, &base, &undo).await;
+    assert_eq!(undone["status"], "done", "{undone}");
+    let preset = std::fs::read_to_string(&store.paths.preset).unwrap();
+    assert!(!preset.contains("parallel"), "the undo stays: {preset}");
+
+    let setup = begin().await;
+    let switch = post(
+        format!("/ares/builds/{second}/activate"),
+        serde_json::json!({}),
+    )
+    .await;
+    let ended = wait_operation(&client, &base, &setup).await;
+    assert_eq!(ended["status"], "failed", "{ended}");
+    let why = ended["error"].as_str().unwrap();
+    assert!(why.contains("switched to another build"), "{ended}");
+    let switched = wait_operation(&client, &base, &switch).await;
+    assert_eq!(switched["status"], "done", "{switched}");
+    assert_eq!(state.builds.active_id(), Some(second));
+
+    // The next setup may start.
+    store
+        .update(|data| {
+            data.configs[0].options.remove("parallel");
+            Ok(())
+        })
+        .unwrap();
+    let done = set_up(&client, &base).await;
+    assert_eq!(done["status"], "done", "{done}");
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// Ares leaves the drafter out, without an error, when the context takes its
 /// room (the fake: above 50,000 tokens), and then writes much slower. A
 /// context Easy-Ares picked gives way; the user's own does not, and they are

@@ -1124,12 +1124,12 @@ async fn apply(State(state): State<AppState>, Json(request): Json<ApplyRequest>)
     let state2 = state.clone();
     let operation2 = operation.clone();
     tokio::spawn(async move {
-        let result = match &request.config_id {
-            Some(id) if request.fit => crate::setup::run(&state2, &operation2, id).await,
+        // A setup drops its claim before the operation reads as ended: the
+        // next one may start then.
+        let result = match (&request.config_id, claim) {
+            (Some(id), Some(claim)) => crate::setup::run(&state2, &operation2, id, claim).await,
             _ => do_apply(&state2, request).await,
         };
-        // Before the operation reads as ended: the next setup may start then.
-        drop(claim);
         match result {
             Ok(message) => state2.update_operation(&operation2, "done", &message, None),
             Err(error) => state2.update_operation(
