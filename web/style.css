@@ -431,13 +431,15 @@ body:not(.mode-advanced) #config-fields .option-group.only-advanced { display: n
 }
 .mem-bar .seg { height: 100%; flex: none; transition: width 350ms ease; box-shadow: inset -1px 0 0 color-mix(in srgb, var(--bg) 55%, transparent); }
 .budget-marker { position: absolute; top: -2px; bottom: -2px; width: 2px; margin-left: -1px; background: var(--text); }
-.seg-weights, .seg-embedding { background: var(--seg-weights); }
-.seg-context { background: var(--seg-context); }
-.seg-state, .seg-transit { background: var(--seg-state); }
-.seg-drafter { background: var(--seg-drafter); }
-.seg-experts { background: var(--seg-experts); }
-.seg-images, .seg-projector { background: var(--seg-images); }
-.seg-buffers { background: var(--seg-buffers); }
+/* The colour of a part, for its bar, swatch and line. */
+.seg-weights, .seg-embedding { --part: var(--seg-weights); }
+.seg-context { --part: var(--seg-context); }
+.seg-state, .seg-transit { --part: var(--seg-state); }
+.seg-drafter { --part: var(--seg-drafter); }
+.seg-experts { --part: var(--seg-experts); }
+.seg-images, .seg-projector { --part: var(--seg-images); }
+.seg-buffers { --part: var(--seg-buffers); }
+.seg, .swatch { background: var(--part); }
 .place-vram { background: var(--accent); }
 .place-ram { background: var(--accent-2); }
 .place-ssd { background: repeating-linear-gradient(135deg, var(--warn) 0 5px, color-mix(in srgb, var(--warn) 55%, transparent) 5px 10px); }
@@ -445,6 +447,15 @@ body:not(.mode-advanced) #config-fields .option-group.only-advanced { display: n
 .seg.elastic, .swatch.elastic {
   background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--accent) 42%, transparent) 0 5px, color-mix(in srgb, var(--accent) 22%, transparent) 5px 10px);
 }
+/* The names of the parts under a bar, each with a line from its colour. */
+.mem-callouts { position: relative; margin: -8px 1px 0; font-size: 12.5px; }
+.mem-callouts svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.mem-callouts path { fill: none; stroke: var(--part, var(--accent)); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.mem-callouts ul { list-style: none; margin: 0; padding: 0; }
+.mem-callouts li { position: absolute; display: flex; align-items: center; gap: 6px; height: 20px; white-space: nowrap; }
+.mem-callouts li i { width: 10px; height: 1.5px; margin-right: -1px; background: var(--part, var(--accent)); }
+.mem-callouts li.before i { order: 1; margin: 0 0 0 -1px; }
+.mem-callouts .mono { color: var(--muted); font-size: 12px; }
 .mem-legend { list-style: none; margin: 0; padding: 0; display: grid; }
 .mem-legend li { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: 7px 0; border-top: 1px solid var(--border); font-size: 13px; }
 .mem-legend li > span:nth-child(2) { display: grid; gap: 1px; }
@@ -687,7 +698,7 @@ body:not(.mode-advanced) #config-fields:not(.filtering) #options-root > .option-
 .wizard-presets .tier { min-height: 128px; }
 .wizard-fields-label { margin-top: 8px; margin-bottom: 0; }
 .wizard-fit { display: grid; gap: 8px; }
-.wizard-pools { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px 20px; }
+.wizard-pools { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(330px, 100%), 1fr)); gap: 12px 20px; align-items: start; }
 .tier-foot-slot { display: contents; }
 .tier-foot { display: grid; gap: 2px; margin-top: auto; padding-top: 6px; }
 .wizard-candidates li > span:last-child { text-align: right; }
