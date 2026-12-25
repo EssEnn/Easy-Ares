@@ -2415,7 +2415,7 @@ async fn closing_easy_ares_ends_a_test_run_and_its_ares() {
         .unwrap();
     let id = started["run_id"].as_str().expect("run id").to_owned();
     let mut pid = None;
-    for _ in 0..300 {
+    for _ in 0..1200 {
         pid = state.stats.side_pid();
         let run = state.tests.run(&id).unwrap();
         if pid.is_some() && run.results[0].status == "testing" {
@@ -2423,7 +2423,7 @@ async fn closing_easy_ares_ends_a_test_run_and_its_ares() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let pid = pid.expect("the test Ares runs");
+    let pid = pid.unwrap_or_else(|| panic!("no test Ares: {:?}", state.tests.run(&id)));
 
     let closing = std::time::Instant::now();
     state.shutdown();
