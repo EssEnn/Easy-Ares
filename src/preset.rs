@@ -56,6 +56,9 @@ pub fn render_section(config: &Config, data: &FileData) -> Result<String> {
         ) {
             continue;
         }
+        if unset(key, value) {
+            continue;
+        }
         match options::find(key) {
             Some(spec) => rendered.push((spec.key, render_value(spec.key, value, base)?)),
             None => unknown.push((key, value)),
@@ -76,6 +79,27 @@ pub fn render_section(config: &Config, data: &FileData) -> Result<String> {
         out.push_str(&format!("{key} = {}\n", render_value(key, value, base)?));
     }
     Ok(out)
+}
+
+/// A null, an empty list, and an empty choice or path stand for "not set",
+/// as validation reads them. Written out, an empty path would become the
+/// working folder. An empty text is the user's.
+fn unset(key: &str, value: &Value) -> bool {
+    use options::Control;
+    match value {
+        Value::Null => true,
+        Value::Array(items) => items.is_empty(),
+        Value::String(text) => {
+            text.trim().is_empty()
+                && options::find(key).is_some_and(|spec| {
+                    matches!(
+                        spec.control,
+                        Control::Path | Control::Select | Control::List
+                    )
+                })
+        }
+        _ => false,
+    }
 }
 
 fn absolute_path(value: &str, base: &Path) -> String {
@@ -494,6 +518,21 @@ mod tests {
                 "preset line 1: a line before any section",
                 "cannot read the preset file",
             ]
+        );
+    }
+
+    #[test]
+    fn options_left_empty_are_not_written() {
+        let mut data = data();
+        let options = &mut data.configs[0].options;
+        options.insert("mmproj".into(), serde_json::json!(""));
+        options.insert("drafters".into(), serde_json::json!([]));
+        options.insert("max-tokens".into(), Value::Null);
+        // The working folder is no projector.
+        assert_eq!(
+            render_section(&data.configs[0], &data).unwrap(),
+            "[demo]\nmodel = /models/demo.gguf\naliases = default\nidle-unload = 10m\n\
+             context = 32768\nkv = q5\nchat-var = a=b\u{1f}c=d\n"
         );
     }
 

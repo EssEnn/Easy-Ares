@@ -3601,7 +3601,8 @@ async function saveSettings(event) {
       startup_timeout_seconds: Number($('#set-startup-timeout').value) || 30,
       graceful_stop_seconds: Number($('#set-graceful-stop').value) || 60,
       auto_restart: $('#set-auto-restart').value === 'true',
-      max_restarts: Number($('#set-max-restarts').value) || 10,
+      // 0 is a limit too: no restart after a crash.
+      max_restarts: $('#set-max-restarts').value.trim() === '' ? 10 : Number($('#set-max-restarts').value),
       preload_active: $('#set-preload').value === 'true',
       start_on_launch: $('#set-start-on-launch').value === 'true',
     },

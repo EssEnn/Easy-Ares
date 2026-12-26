@@ -1001,7 +1001,7 @@ impl McpServer {
             }
             "undo_config" => {
                 let id = id_arg(args, "id")?;
-                match args.get("revision").and_then(Value::as_u64) {
+                match int_arg(args, "revision")? {
                     Some(revision) => {
                         client
                             .post(
@@ -1150,7 +1150,9 @@ impl McpServer {
         let current = self.client.get(&format!("/configs/{id}")).await?;
         let mut body = Map::new();
         body.insert("id".into(), json!(id));
-        for field in CONFIG_FIELDS.iter().chain(["options"].iter()) {
+        // The record of what was recommended stays with the configuration: an
+        // update without one clears it.
+        for field in CONFIG_FIELDS.iter().chain(&["options", "recommended"]) {
             if let Some(value) = current.get(*field) {
                 body.insert((*field).into(), value.clone());
             }
@@ -1291,7 +1293,7 @@ impl McpServer {
 
     /// Restarts Ares with an earlier preset and waits for the operation.
     async fn undo_apply(&self, args: &Map<String, Value>) -> ToolResult {
-        let id = match args.get("id").and_then(Value::as_u64) {
+        let id = match int_arg(args, "id")? {
             Some(id) => id,
             None => {
                 let list = self.client.get("/applied/history").await?;

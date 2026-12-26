@@ -12,12 +12,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::ares::AresClient;
 use crate::gateway::json_error;
 use crate::options;
 use crate::preset;
 use crate::state::AppState;
 use crate::store::{AresSettings, Config, ModelSettings, ServerSettings, UiSettings, parse_listen};
+use crate::supervisor::RunFor;
 use crate::util::{expand_path, now_secs, random_token, valid_id};
 
 pub fn router() -> Router<AppState> {
@@ -439,6 +439,18 @@ impl ConfigInput {
     }
 }
 
+/// Saves a new configuration, unless its id was taken since it was checked.
+fn add_config(state: &AppState, config: &Config) -> anyhow::Result<bool> {
+    state.store.update(|data| {
+        if data.config(&config.id).is_some() {
+            return Ok(false);
+        }
+        data.configs.push(config.clone());
+        data.configs.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(true)
+    })
+}
+
 async fn create_config(State(state): State<AppState>, Json(input): Json<ConfigInput>) -> Response {
     // A new configuration stays on the build it was made on.
     let config = input.into_config(None, state.builds.active_id().unwrap_or_default());
@@ -458,12 +470,9 @@ async fn create_config(State(state): State<AppState>, Json(input): Json<ConfigIn
         return json_error(StatusCode::BAD_REQUEST, &format!("{error:#}"));
     }
     let action = "create";
-    match state.store.update(|data| {
-        data.configs.push(config.clone());
-        data.configs.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(())
-    }) {
-        Ok(()) => {
+    match add_config(&state, &config) {
+        Ok(false) => json_error(StatusCode::CONFLICT, "config id already exists"),
+        Ok(true) => {
             remember(&state, action, &config);
             state
                 .events
@@ -745,6 +754,8 @@ async fn update_moved_files(State(state): State<AppState>) -> Response {
         if !crate::relocate::apply(&mut config, &moved) {
             continue;
         }
+        // Ares has the old paths until the next apply.
+        config.updated_at = data.saved_at(&config);
         if state.history.revisions(&config.id).is_empty() {
             remember(&state, "saved", existing);
         }
@@ -830,7 +841,9 @@ async fn favorite_config(
     }) {
         Ok(()) => {
             let data = state.store.snapshot();
-            let config = data.config(&id).unwrap();
+            let Some(config) = data.config(&id) else {
+                return json_error(StatusCode::NOT_FOUND, "config not found");
+            };
             remember(&state, "favorite", config);
             state.events.send("configs", json!({ "changed": id }));
             Json(config_json(&data, config)).into_response()
@@ -864,18 +877,17 @@ async fn duplicate_config(
     config.id = request.id;
     config.name = request.name;
     config.favorite = false;
+    // An alias names one configuration only.
+    config.aliases.clear();
     config.created_at = now_secs();
     config.updated_at = now_secs();
     if let Err(error) = config.validate(&data, true) {
         return json_error(StatusCode::BAD_REQUEST, &error.to_string());
     }
     let action = "copy";
-    match state.store.update(|data| {
-        data.configs.push(config.clone());
-        data.configs.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(())
-    }) {
-        Ok(()) => {
+    match add_config(&state, &config) {
+        Ok(false) => json_error(StatusCode::CONFLICT, "config id already exists"),
+        Ok(true) => {
             remember(&state, action, &config);
             state
                 .events
@@ -905,9 +917,9 @@ async fn activate_config(
         return busy;
     }
     let data = state.store.snapshot();
-    let Some(config) = data.config(&id) else {
+    if data.config(&id).is_none() {
         return json_error(StatusCode::NOT_FOUND, "config not found");
-    };
+    }
     if !data.applied_contains(&id) {
         return json_error(
             StatusCode::CONFLICT,
@@ -918,64 +930,53 @@ async fn activate_config(
         .setup
         .end(&format!("'{id}' was activated"), |other| other != id);
     let old_active = data.active.clone();
-    let exclusive = !config.exclusive_vram.trim().is_empty();
+    // As applied: a limit saved since waits for an apply.
+    let run = RunFor::of(data.applied_configs(), Some(&id));
     if let Err(error) = state.store.update(|data| {
         data.active = Some(id.clone());
         Ok(())
     }) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
-    // A configuration on another build restarts Ares on that build.
-    let restarted = match follow_active_build(&state).await {
-        Ok(restarted) => restarted,
+    match activate(&state, &id, &run, request.unload_others).await {
+        Ok(restarted) => Json(json!({ "success": true, "loading": true, "restarted": restarted }))
+            .into_response(),
         Err(error) => {
             let _ = state.store.update(|data| {
                 data.active = old_active;
                 Ok(())
             });
-            return json_error(StatusCode::BAD_GATEWAY, &format!("{error:#}"));
+            json_error(StatusCode::BAD_GATEWAY, &format!("{error:#}"))
         }
-    };
-    if request.unload_others && !restarted {
-        let client = AresClient::from_settings(&data);
-        for other in data.configs.iter().filter(|c| c.id != id) {
+    }
+}
+
+/// Loads the configuration just made active, on an Ares with its build and
+/// VRAM limit. Returns whether Ares was restarted for it.
+async fn activate(
+    state: &AppState,
+    id: &str,
+    run: &RunFor,
+    unload_others: bool,
+) -> anyhow::Result<bool> {
+    // A configuration on another build restarts Ares on that build.
+    let mut restarted = follow_active_build(state).await?;
+    // A limit of its own, or the end of another one's, needs a restart.
+    if !restarted && (run.vram.is_some() || state.supervisor.limit_differs(run)) {
+        state.supervisor.restart().await?;
+        restarted = true;
+    }
+    if !state.supervisor.is_running() {
+        state.supervisor.start().await?;
+    }
+    let client = state.supervisor.client();
+    if unload_others && !restarted {
+        for other in state.store.snapshot().configs.iter().filter(|c| c.id != id) {
             let _ = client.unload(&other.id).await;
         }
     }
-    if exclusive && !restarted {
-        match state.supervisor.restart().await {
-            Ok(()) => Json(json!({ "success": true, "restarted": true })).into_response(),
-            Err(error) => {
-                let _ = state.store.update(|data| {
-                    data.active = old_active;
-                    Ok(())
-                });
-                json_error(StatusCode::BAD_GATEWAY, &error.to_string())
-            }
-        }
-    } else {
-        let client = AresClient::from_settings(&state.store.snapshot());
-        if state.supervisor.state().pid.is_none()
-            && let Err(error) = state.supervisor.start().await
-        {
-            let _ = state.store.update(|data| {
-                data.active = old_active;
-                Ok(())
-            });
-            return json_error(StatusCode::BAD_GATEWAY, &error.to_string());
-        }
-        match client.load(&id).await {
-            Ok(()) => Json(json!({ "success": true, "loading": true, "restarted": restarted }))
-                .into_response(),
-            Err(error) => {
-                let _ = state.store.update(|data| {
-                    data.active = old_active;
-                    Ok(())
-                });
-                json_error(StatusCode::BAD_GATEWAY, &error.to_string())
-            }
-        }
-    }
+    client.load(id).await?;
+    Ok(restarted)
 }
 
 async fn load_config(State(state): State<AppState>, Path(id): Path<String>) -> Response {
@@ -997,7 +998,7 @@ async fn load_config(State(state): State<AppState>, Path(id): Path<String>) -> R
     {
         return json_error(StatusCode::BAD_GATEWAY, &error.to_string());
     }
-    let client = AresClient::from_settings(&state.store.snapshot());
+    let client = state.supervisor.client();
     match client.load(&id).await {
         Ok(()) => {
             // With nothing active, the model just loaded is what Ares serves.
@@ -1021,7 +1022,7 @@ async fn unload_config(State(state): State<AppState>, Path(id): Path<String>) ->
     }
     // Else the setup would load it again.
     let ended = state.setup.unload(&id);
-    let client = AresClient::from_settings(&state.store.snapshot());
+    let client = state.supervisor.client();
     match client.unload(&id).await {
         Ok(()) => Json(json!({ "success": true })).into_response(),
         // Ares is still starting: the setup unloads the model as it ends.
@@ -1147,7 +1148,29 @@ async fn apply(State(state): State<AppState>, Json(request): Json<ApplyRequest>)
         .into_response()
 }
 
+/// Applies the saved configurations. A failure, wherever it comes, leaves the
+/// active configuration as it was.
 async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<String> {
+    let old_active = state.store.snapshot().active;
+    let wanted = request.config_id.clone();
+    let result = apply_saved(state, request, old_active.clone()).await;
+    if result.is_err() && wanted.is_some() && wanted != old_active {
+        let _ = state.store.update(|data| {
+            // Unless another one was made active meanwhile.
+            if data.active == wanted {
+                data.active = old_active;
+            }
+            Ok(())
+        });
+    }
+    result
+}
+
+async fn apply_saved(
+    state: &AppState,
+    request: ApplyRequest,
+    old_active: Option<String>,
+) -> anyhow::Result<String> {
     let mut data = state.store.snapshot();
     if data.configs.is_empty() {
         anyhow::bail!("no configurations saved");
@@ -1162,7 +1185,6 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
             anyhow::anyhow!("configuration '{}': {error}{hint}", config.id)
         })?;
     }
-    let old_active = data.active.clone();
     if let Some(id) = &request.config_id {
         if data.config(id).is_none() {
             anyhow::bail!("config '{id}' does not exist");
@@ -1206,8 +1228,12 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
     let installed = std::fs::read_to_string(&state.store.paths.preset)
         .is_ok_and(|text| preset::preset_hash(&text) == hash);
     let on_build = state.supervisor.state().pid.is_none() || state.builds.running_id() == build;
-    let already =
-        installed && on_build && data.applied.as_ref().is_some_and(|a| a.preset_hash == hash);
+    // The VRAM limit and the server settings are arguments, not preset lines.
+    let run = RunFor::of(&data.configs, data.active.as_deref());
+    let already = installed
+        && on_build
+        && !state.supervisor.starts_differently(&run)
+        && data.applied.as_ref().is_some_and(|a| a.preset_hash == hash);
     if already && !request.force {
         state.store.update(|data| {
             data.applied = Some(crate::store::Applied {
@@ -1257,13 +1283,7 @@ async fn do_apply(state: &AppState, request: ApplyRequest) -> anyhow::Result<Str
             let note = preload_active(state, data.active.as_deref()).await;
             Ok(format!("configuration applied; Ares restarted{note}"))
         }
-        Err(error) => {
-            let _ = state.store.update(|data| {
-                data.active = old_active;
-                Ok(())
-            });
-            Err(error)
-        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1274,7 +1294,7 @@ async fn preload_active(state: &AppState, active: Option<&str>) -> String {
     let Some(active) = active else {
         return String::new();
     };
-    let client = AresClient::from_settings(&state.store.snapshot());
+    let client = state.supervisor.client();
     match client.load(active).await {
         Ok(()) => String::new(),
         Err(error) => {
@@ -1494,10 +1514,8 @@ async fn put_settings(
         || old.ares.working_dir != payload.ares.working_dir
         || old.ares.extra_args != payload.ares.extra_args
         || old.ares.env != payload.ares.env
-        || old.ares.server.ram_limit != payload.ares.server.ram_limit
-        || old.ares.server.vram != payload.ares.server.vram
-        || old.ares.server.backend != payload.ares.server.backend
-        || old.ares.server.timeout != payload.ares.server.timeout
+        || old.ares.server != payload.ares.server
+        || old.ares.log != payload.ares.log
         || old.server.api_key != server.api_key;
     let listen_changed = old.server.listen != server.listen;
     match state.store.update(|data| {
@@ -2286,6 +2304,7 @@ async fn applied_history(State(state): State<AppState>) -> Response {
                 "active": a.active,
                 "config_ids": a.config_ids,
                 "applied_at": a.applied.as_ref().map(|x| x.at),
+                "build": a.build,
             })
         })
         .collect();
@@ -2312,9 +2331,21 @@ async fn restore_applied(State(state): State<AppState>, Path(id): Path<u64>) -> 
         // Go back to the build that ran it too, when it is still kept and
         // enabled; the restart of the apply then runs it.
         let build_before = state2.builds.active_id();
+        let ran_on = state2.builds.running_id().or_else(|| build_before.clone());
+        let snapshot_configs = snapshot
+            .applied
+            .as_ref()
+            .map_or(&[][..], |applied| &applied.configs);
+        // The build it runs on with the Settings as they are: a configuration
+        // with a build of its own needs no other choice there.
+        let planned = crate::store::running_build(
+            snapshot_configs,
+            snapshot.active.as_deref(),
+            build_before.as_deref(),
+        );
         let mut build_note = String::new();
         if let Some(build) = snapshot.build.as_deref()
-            && build_before.as_deref() != Some(build)
+            && planned.as_deref() != Some(build)
         {
             match state2.builds.get(build) {
                 Some(record) if record.enabled => {
@@ -2343,7 +2374,11 @@ async fn restore_applied(State(state): State<AppState>, Path(id): Path<u64>) -> 
             .clone()
             .filter(|b| state2.builds.get(b).is_some_and(|r| r.enabled))
             .or_else(|| state2.builds.running_id());
-        let result = state2.supervisor.apply(&snapshot.preset, run_on).await;
+        let run = RunFor::of(snapshot_configs, snapshot.active.as_deref());
+        let result = state2
+            .supervisor
+            .apply_for(&snapshot.preset, run_on, run, true)
+            .await;
         if result.is_err()
             && let Some(build) = &build_before
             && state2.builds.active_id().as_deref() != Some(build.as_str())
@@ -2364,7 +2399,7 @@ async fn restore_applied(State(state): State<AppState>, Path(id): Path<u64>) -> 
                         preset,
                         before.applied.clone(),
                         before.active.clone(),
-                        build_before.clone(),
+                        ran_on,
                     )
                 {
                     tracing::warn!("keeping the undone apply: {error:#}");
@@ -2707,7 +2742,8 @@ async fn follow_active_build(state: &AppState) -> anyhow::Result<bool> {
             preset::build_args(&view, &state.store.paths.preset, preset::active_vram(&view))?;
         crate::capabilities::check_args(&args, &checked)?;
     }
-    state.supervisor.apply(&text, build).await?;
+    let run = RunFor::of(data.applied_configs(), data.active.as_deref());
+    state.supervisor.apply_for(&text, build, run, true).await?;
     let hash = preset::preset_hash(&text);
     state.store.update(|data| {
         if let Some(applied) = data.applied.as_mut() {
@@ -2980,8 +3016,13 @@ async fn do_switch_build(
     let result = if installed.as_deref() == Some(text.as_str()) {
         state.supervisor.restart().await
     } else {
-        let started = state.supervisor.apply(&text, run_on.clone()).await;
-        if started.is_ok() {
+        let run = RunFor::of(data.applied_configs(), data.active.as_deref());
+        let started = state
+            .supervisor
+            .apply_for(&text, run_on.clone(), run, false)
+            .await;
+        // Also when the build did not start: its preset stays with it.
+        if std::fs::read_to_string(&state.store.paths.preset).is_ok_and(|now| now == text) {
             let hash = preset::preset_hash(&text);
             state.store.update(|data| {
                 if let Some(applied) = data.applied.as_mut() {
@@ -2993,6 +3034,11 @@ async fn do_switch_build(
         started
     };
     result.map_err(|error| {
+        if state.supervisor.is_running() {
+            return anyhow::anyhow!(
+                "Ares was not restarted on {name}, and runs as before: {error:#}. The build stays selected.{back}"
+            );
+        }
         anyhow::anyhow!(
             "Ares did not start on {name}: {error:#}. The build stays selected and nothing was rolled back.{back}"
         )

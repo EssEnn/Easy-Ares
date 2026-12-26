@@ -210,7 +210,7 @@ A configuration object:
 | `PUT` | `/configs/{id}` | update (id immutable) |
 | `DELETE` | `/configs/{id}` | delete |
 | `PUT` | `/configs/{id}/favorite` | `{"favorite": true}` or `{}` to toggle |
-| `POST` | `/configs/{id}/duplicate` | `{"id":"new-id","name":"New name"}` |
+| `POST` | `/configs/{id}/duplicate` | `{"id":"new-id","name":"New name"}`; the copy is no favorite and has no aliases, as an alias names one configuration only |
 | `POST` | `/configs/{id}/activate` | `{"unload_others": false}` |
 | `POST` | `/configs/{id}/load` | ask Ares to load it |
 | `POST` | `/configs/{id}/unload` | ask Ares to unload it |
@@ -222,8 +222,9 @@ A configuration object:
 
 Activation requires that the configuration is in the running preset. For a
 non-exclusive configuration, activation preloads it with `/models/load`. For a
-configuration with `exclusive_vram`, activation restarts Ares with that cap and
-unloads other models.
+configuration with `exclusive_vram`, or when Ares runs with the cap of another
+one, activation restarts Ares with the right cap, which unloads other models,
+and then loads the configuration.
 
 `ares_build` is the kept Ares build the configuration runs on, or `""` to
 follow the build chosen in Settings. Left out on create, it is the build Ares

@@ -189,7 +189,12 @@ Details:
 - waits for `/health` until the startup timeout
 - marks unexpected exits failed and restarts with exponential backoff, up to
   `max_restarts` exits in a row; a run that stayed healthy for five minutes,
-  or a start, restart or apply by hand, starts the count again
+  or a start, restart or apply by hand, starts the count again. A restart that
+  exits before it is healthy counts as one more exit and is tried again; a
+  start by hand that fails is not repeated
+- remembers what Ares was started with (arguments, address, keys): Easy-Ares
+  talks to the running Ares with those (`Supervisor::client`) until it is
+  started again, whatever Settings say meanwhile
 - stops with `SIGTERM`, waits for the graceful timeout, signals again, then
   sends `SIGKILL`
 - auto-restart is driven by a dedicated watchdog task, not the child monitor
@@ -210,15 +215,18 @@ Details:
 4. save the current preset as `preset.previous.ini`, then write the new one
 5. start Ares and wait for health; a startup timeout waits for the unhealthy
    child to exit before returning
-6. on start failure, restore the previous preset and start it again; on a
+6. on start failure, restore the previous preset and start it again, with the
+   build and exclusive VRAM limit it ran with; on a
    first apply with no previous preset, remove the rejected preset and leave
    Ares stopped
 7. return a useful error with the captured log tail
 
 The admin `apply` operation validates configurations first, renders and hashes
 the preset, then calls the supervisor. A successful apply records an applied
-snapshot. A no-op (same hash) only refreshes metadata and starts Ares if it was
-stopped. After either, the active configuration is preloaded; a preload
+snapshot. A no-op (same hash, and the running Ares was started with the
+arguments, keys and environment it would get now: the VRAM limit is not in the
+preset) only refreshes metadata and starts Ares if it was stopped. A failed
+apply leaves the active configuration as it was. After either, the active configuration is preloaded; a preload
 failure does not fail the operation but is appended to its message.
 
 ### Gateway (`src/gateway.rs`)
@@ -247,7 +255,8 @@ failure does not fail the operation but is appended to its message.
   client has received nothing when the gateway retries.
 
 `/v1/models` is generated from favorited configurations, with Ares status and
-defaults overlaid when Ares is reachable:
+defaults overlaid when Ares is reachable. The context, reply limit and aliases
+are the applied ones; `GET /v1/models/{id}` takes an alias too:
 
 ```json
 {

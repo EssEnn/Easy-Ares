@@ -11,7 +11,6 @@ use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
-use crate::ares::AresClient;
 use crate::state::AppState;
 use crate::store::FileData;
 
@@ -43,7 +42,7 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
         return error;
     }
     let data = state.store.snapshot();
-    let ares = AresClient::from_settings(&data);
+    let ares = state.supervisor.client();
     let upstream = ares.models().await.ok();
     let upstream_data = upstream
         .as_ref()
@@ -85,14 +84,18 @@ pub async fn get_model(
         return error;
     }
     let data = state.store.snapshot();
-    let Some(config) = data.configs.iter().find(|c| c.favorite && c.id == id) else {
+    // By its id or an alias it is served under, as Ares finds a model.
+    let Some(config) = data.favorite_configs().find(|c| {
+        let served = served_as(&data, c);
+        c.id == id || served.aliases.iter().any(|alias| alias.trim() == id)
+    }) else {
         return openai_error(
             StatusCode::NOT_FOUND,
             "model_not_found",
             &format!("unknown model '{id}'"),
         );
     };
-    let ares = AresClient::from_settings(&data);
+    let ares = state.supervisor.client();
     let upstream = ares.models().await.ok();
     let mut by_id = std::collections::HashMap::new();
     for model in upstream
@@ -130,6 +133,15 @@ fn other_build(state: &AppState, data: &FileData, config: &crate::store::Config)
     (wanted != running).then(|| wanted.unwrap_or_default())
 }
 
+/// The configuration as Ares has it: the applied copy, or the saved one
+/// before its first apply.
+fn served_as<'a>(data: &'a FileData, config: &'a crate::store::Config) -> &'a crate::store::Config {
+    data.applied_configs()
+        .iter()
+        .find(|c| c.id == config.id)
+        .unwrap_or(config)
+}
+
 fn favorite_json(
     data: &FileData,
     config: &crate::store::Config,
@@ -153,7 +165,9 @@ fn favorite_json(
             .cloned()
             .unwrap_or_else(|| json!({ "value": "unloaded" }))
     };
-    let context_length = config
+    // What a request gets now: later edits wait for an apply.
+    let served = served_as(data, config);
+    let context_length = served
         .options
         .get("context")
         .and_then(|v| v.as_u64())
@@ -167,12 +181,12 @@ fn favorite_json(
         "object": "model",
         "created": config.created_at,
         "owned_by": "easy-ares",
-        "aliases": config.aliases,
+        "aliases": served.aliases,
         "status": status,
         "easy_ares": {
             "favorite": config.favorite,
             "config_name": config.name,
-            "model_file": config.model,
+            "model_file": served.model,
             "applied": applied,
             "active": data.active.as_deref() == Some(config.id.as_str()),
             "exclusive_vram": config.exclusive_vram,
@@ -185,7 +199,7 @@ fn favorite_json(
     if let Some(defaults) = upstream.and_then(|m| m.get("defaults")) {
         out["defaults"] = defaults.clone();
     }
-    if let Some(limit) = config.options.get("max-tokens-limit") {
+    if let Some(limit) = served.options.get("max-tokens-limit") {
         out["max_tokens_limit"] = limit.clone();
     }
     if let Some(vision) = upstream.and_then(|m| m.get("modalities")) {
@@ -195,8 +209,7 @@ fn favorite_json(
 }
 
 pub async fn health(State(state): State<AppState>) -> Response {
-    let data = state.store.snapshot();
-    let client = AresClient::from_settings(&data);
+    let client = state.supervisor.client();
     let healthy = client.health().await;
     Json(json!({
         "status": "ok",
@@ -231,8 +244,7 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
         );
         return response;
     }
-    let data = state.store.snapshot();
-    let client = AresClient::from_settings(&data);
+    let client = state.supervisor.client();
     let upstream_base = client.base().to_owned();
     let (parts, body) = request.into_parts();
     let bytes = match axum::body::to_bytes(body, BODY_LIMIT).await {

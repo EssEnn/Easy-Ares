@@ -59,6 +59,20 @@ pub struct Operation {
     pub config_id: Option<String>,
 }
 
+/// Ended operations kept for clients that still ask about them.
+const OPERATIONS_KEPT: usize = 200;
+
+fn forget_old(operations: &mut HashMap<String, Operation>) {
+    let mut ended: Vec<(u64, String)> = operations
+        .values()
+        .filter_map(|o| Some((o.ended_at?, o.id.clone())))
+        .collect();
+    ended.sort();
+    for (_, id) in ended.iter().rev().skip(OPERATIONS_KEPT) {
+        operations.remove(id);
+    }
+}
+
 impl AppState {
     pub fn new(store: Arc<Store>) -> Self {
         let events = EventBus::new(4096);
@@ -120,10 +134,11 @@ impl AppState {
             error: None,
             config_id,
         };
-        self.operations
-            .write()
-            .unwrap()
-            .insert(id.clone(), operation.clone());
+        {
+            let mut operations = self.operations.write().unwrap();
+            operations.insert(id.clone(), operation.clone());
+            forget_old(&mut operations);
+        }
         self.events.send(
             "operation",
             serde_json::to_value(&operation).unwrap_or_default(),
@@ -163,5 +178,33 @@ impl AppState {
 
     pub fn emit(&self, kind: &str, data: Value) {
         self.events.send(kind, data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_operations_are_forgotten_but_never_one_under_way() {
+        let mut operations: HashMap<String, Operation> = (0..OPERATIONS_KEPT as u64 + 10)
+            .map(|n| {
+                let operation = Operation {
+                    id: format!("op-{n}"),
+                    kind: "apply".into(),
+                    status: if n == 0 { "running" } else { "done" }.into(),
+                    message: String::new(),
+                    started_at: n,
+                    ended_at: (n > 0).then_some(n),
+                    error: None,
+                    config_id: None,
+                };
+                (operation.id.clone(), operation)
+            })
+            .collect();
+        forget_old(&mut operations);
+        assert_eq!(operations.len(), OPERATIONS_KEPT + 1);
+        assert!(operations.contains_key("op-0"));
+        assert!(!operations.contains_key("op-1"));
     }
 }

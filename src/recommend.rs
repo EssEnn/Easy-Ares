@@ -331,8 +331,6 @@ pub fn recommend(model: &Path, inputs: &Inputs) -> Recommendation {
     recommend_facts(model, &facts, inputs, rec)
 }
 
-/// The file of `kind` to take among those Ares would take for this model:
-/// the one beside the model when there are several.
 /// Ares' ready general draft vocabulary for a model's tokenizer, with the
 /// number of tokens it lists: `qwen35-general.txt` for the Qwen3.5 family,
 /// `inkling2-general.txt` for Muse Glimmer (Ares b85c4346 on).
@@ -364,6 +362,8 @@ fn thousands(n: usize) -> String {
     out
 }
 
+/// The file of `kind` to take among those Ares would take for this model:
+/// the one beside the model when there are several.
 fn matching<'a>(model: &Path, list: &'a [Candidate], kind: &str) -> Option<&'a Candidate> {
     let found: Vec<&Candidate> = list
         .iter()
@@ -573,11 +573,13 @@ pub fn recommend_facts(
             "No GPU reading: the context cannot be sized for this machine; Ares picks it at load."
                 .into(),
         );
-        plan.set(
-            "kv",
-            json!("q8"),
-            "q8 keeps the context almost exact at half the memory of f16.".into(),
-        );
+        if inputs.kv.is_none() {
+            plan.set(
+                "kv",
+                json!("q8"),
+                "q8 keeps the context almost exact at half the memory of f16.".into(),
+            );
+        }
     } else if moe {
         let mut trial = plan.options.clone();
         trial.insert("kv".into(), json!(kv));
@@ -1277,6 +1279,46 @@ mod tests {
         };
         let model = Path::new("/m/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf");
         recommend_facts(model, &flash_next(), &inputs, Recommendation::default())
+    }
+
+    /// The K/V format is the user's, also where no GPU is found.
+    #[test]
+    fn a_kv_format_of_the_user_is_kept_without_a_gpu() {
+        let hardware = Hardware::default();
+        let companions = Companions::default();
+        let env = Environment {
+            gpus: Ok(Vec::new()),
+            host: memory::Host {
+                ram_total: 64 * GIB,
+                ram_available: 54 * GIB,
+                ares_ram: 0,
+                kernel_reserve: 194 * MIB,
+            },
+            measured: None,
+            devices: Vec::new(),
+            vram_cap: None,
+            cap_source: "Settings",
+            server_ram_limit: None,
+        };
+        let plan = |kv: Option<&str>| {
+            let inputs = Inputs {
+                hardware: &hardware,
+                build: None,
+                companions: &companions,
+                env: &env,
+                base: None,
+                cache_dir: "~/.cache/ares-prompts".into(),
+                draft_vocab_dir: None,
+                kv: kv.map(str::to_owned),
+                parallel: 1,
+                longest: None,
+                backend: "",
+            };
+            let model = Path::new("/m/flash.gguf");
+            recommend_facts(model, &flash_next(), &inputs, Recommendation::default())
+        };
+        assert_eq!(plan(None).options["kv"], "q8");
+        assert!(!plan(Some("q6")).options.contains_key("kv"));
     }
 
     #[test]

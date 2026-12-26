@@ -227,6 +227,8 @@ async fn main() {
     let mut port = 18000u16;
     let mut host = "127.0.0.1".to_owned();
     let mut preset = None;
+    // Read once at the start, like Ares.
+    let mut keys: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -242,6 +244,11 @@ async fn main() {
                 preset = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--api-key-file" if i + 1 < args.len() => {
+                let text = std::fs::read_to_string(&args[i + 1]).expect("the key file");
+                keys = text.lines().map(str::to_owned).collect();
+                i += 2;
+            }
             _ => i += 1,
         }
     }
@@ -255,6 +262,14 @@ async fn main() {
             eprintln!("error: model file for [{}] not found: {path}", model.id);
             std::process::exit(2);
         }
+    }
+    // `fake-fail-once = <file>` fails one start: the file is removed and the
+    // process exits before it is healthy.
+    if let Some(file) = models.iter().find_map(|m| m.options.get("fake-fail-once"))
+        && std::fs::remove_file(file).is_ok()
+    {
+        eprintln!("fake-ares: this start fails on purpose");
+        std::process::exit(1);
     }
     // `fake-unhealthy = true` in any section keeps /health failing, which
     // exercises the startup-timeout path.
@@ -326,7 +341,11 @@ async fn main() {
         .route("/models/unload", post(unload))
         .route("/v1/chat/completions", post(chat))
         .route("/tokenize", post(tokenize))
-        .with_state(app);
+        .with_state(app)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(keys),
+            want_key,
+        ));
     let address: SocketAddr = format!("{host}:{port}")
         .parse()
         .expect("valid listen address");
@@ -338,6 +357,27 @@ async fn main() {
         .with_graceful_shutdown(shutdown())
         .await
         .expect("serve fake-ares");
+}
+
+/// Like Ares: with keys, every route but `/health` wants one of them.
+async fn want_key(
+    State(keys): State<Arc<Vec<String>>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let given = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
+    let known = given.is_some_and(|given| keys.iter().any(|key| key == given));
+    if keys.is_empty() || known || request.uri().path() == "/health" {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": { "message": "this server wants an API key", "code": "invalid_api_key" } })),
+    )
+        .into_response()
 }
 
 /// `parallel = 30`: an answer that never ends, which holds SIGTERM up.

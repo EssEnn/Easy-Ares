@@ -9,7 +9,7 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 
 use crate::ares::AresClient;
 use crate::events::EventBus;
-use crate::store::Store;
+use crate::store::{FileData, Store};
 use crate::util::now_secs;
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,6 +48,66 @@ pub struct LogLine {
     pub line: String,
 }
 
+/// What an Ares is started for besides its preset: the configuration it loads
+/// and the VRAM limit that one brings (`exclusive_vram`), which Ares takes as
+/// an argument, not from the preset.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunFor {
+    pub active: Option<String>,
+    pub vram: Option<String>,
+}
+
+impl RunFor {
+    /// `active` as it stands in `configs`.
+    pub fn of(configs: &[crate::store::Config], active: Option<&str>) -> Self {
+        let config = active.and_then(|id| configs.iter().find(|c| c.id == id));
+        Self {
+            active: config.map(|c| c.id.clone()),
+            vram: config
+                .map(|c| c.exclusive_vram.trim().to_owned())
+                .filter(|vram| !vram.is_empty()),
+        }
+    }
+}
+
+/// What Ares was last started with. Settings saved since wait for its next
+/// start.
+#[derive(Debug, Clone, PartialEq)]
+struct Launch {
+    run: RunFor,
+    args: Vec<String>,
+    keys: Vec<String>,
+    env: std::collections::BTreeMap<String, String>,
+    working_dir: String,
+    log_level: String,
+    /// The address it listens on.
+    listen: String,
+}
+
+impl Launch {
+    fn new(data: &FileData, preset: &std::path::Path, run: RunFor) -> Result<Self> {
+        Ok(Self {
+            args: crate::preset::build_args(data, preset, run.vram.as_deref())?,
+            run,
+            keys: crate::preset::api_keys(data),
+            env: data.ares.env.clone(),
+            working_dir: data.ares.working_dir.trim().to_owned(),
+            log_level: data.ares.log.level.trim().to_owned(),
+            listen: data.ares.internal_listen.trim().to_owned(),
+        })
+    }
+
+    /// The same for Ares: which configuration it loads first is no part of
+    /// how it is started.
+    fn same_start(&self, other: &Self) -> bool {
+        let strip = |launch: &Self| Self {
+            run: RunFor::default(),
+            ..launch.clone()
+        };
+        strip(self) == strip(other)
+    }
+}
+
 #[derive(Clone)]
 pub struct Supervisor {
     inner: Arc<SupervisorInner>,
@@ -62,6 +122,7 @@ struct SupervisorInner {
     log_tx: broadcast::Sender<LogLine>,
     events: EventBus,
     restart_tx: mpsc::Sender<()>,
+    launch: RwLock<Option<Launch>>,
     /// Set while a test run has Ares (`bench::Maintenance`).
     claimed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -80,6 +141,7 @@ impl Supervisor {
                 log_tx,
                 events,
                 restart_tx,
+                launch: RwLock::new(None),
                 claimed: std::sync::OnceLock::new(),
             }),
         };
@@ -133,6 +195,41 @@ impl Supervisor {
 
     pub fn is_running(&self) -> bool {
         self.state().pid.is_some()
+    }
+
+    /// The launch of the Ares that runs; none while none does.
+    fn running_launch(&self) -> Option<Launch> {
+        self.state().pid?;
+        self.inner.launch.read().unwrap().clone()
+    }
+
+    /// A client of the Ares that runs, at the address and with a key it was
+    /// started with: those of Settings may have changed since and wait for
+    /// its next start. While none runs, those of Settings.
+    pub fn client(&self) -> AresClient {
+        let data = self.inner.store.snapshot();
+        match self.running_launch() {
+            Some(launch) => AresClient::new(&launch.listen, launch.keys.into_iter().next()),
+            None => AresClient::from_settings(&data),
+        }
+    }
+
+    /// Whether the Ares that runs was started otherwise than it would be now
+    /// for `run`: with another VRAM limit, or before a change in Settings.
+    pub fn starts_differently(&self, run: &RunFor) -> bool {
+        let Some(launch) = self.running_launch() else {
+            return false;
+        };
+        let data = self.inner.store.snapshot();
+        Launch::new(&data, &self.inner.store.paths.preset, run.clone())
+            .is_ok_and(|now| !now.same_start(&launch))
+    }
+
+    /// Whether the Ares that runs has another VRAM limit of a configuration
+    /// than `run` brings.
+    pub fn limit_differs(&self, run: &RunFor) -> bool {
+        self.running_launch()
+            .is_some_and(|launch| launch.run.vram != run.vram)
     }
 
     fn set_state<F>(&self, f: F)
@@ -203,11 +300,25 @@ impl Supervisor {
         Ok(())
     }
 
+    /// `apply_for` with the saved configurations: what an apply runs.
+    pub async fn apply(&self, new_preset: &str, build: Option<String>) -> Result<()> {
+        let data = self.inner.store.snapshot();
+        let run = RunFor::of(&data.configs, data.active.as_deref());
+        self.apply_for(new_preset, build, run, true).await
+    }
+
     /// Stop Ares, install a new preset and start it again. The order matters:
     /// a running Ares must never be left pointing at a preset file it did not
     /// read. If the new preset does not come up, restore the previous one and
-    /// start it again.
-    pub async fn apply(&self, new_preset: &str, build: Option<String>) -> Result<()> {
+    /// start it again, for what it ran then. Without `roll_back` the new
+    /// preset stays, and Ares stopped (a switch of builds).
+    pub async fn apply_for(
+        &self,
+        new_preset: &str,
+        build: Option<String>,
+        run: RunFor,
+        roll_back: bool,
+    ) -> Result<()> {
         let _guard = self.inner.op.lock().await;
         // Checked under the lock: a job that took Ares after the route's own
         // check would otherwise find this Ares started beside its own.
@@ -216,18 +327,21 @@ impl Supervisor {
         let paths = &self.inner.store.paths;
         let old = std::fs::read_to_string(&paths.preset).ok();
         // The previous preset goes back on the build it ran on.
-        let previous = self.inner.builds.running_id();
+        let previous = Previous {
+            build: self.inner.builds.running_id(),
+            run: self.last_run(),
+        };
 
         // 0. What no preset can fix (a key Ares refuses, a bad listen address
         //    or extra argument) is refused while the running Ares still serves:
         //    the rollback would fail on it the same way.
         let data = self.inner.store.snapshot();
         crate::preset::check_api_keys(&data)?;
-        crate::preset::build_args(&data, &paths.preset, crate::preset::active_vram(&data))?;
+        crate::preset::build_args(&data, &paths.preset, run.vram.as_deref())?;
         //    A preset the build would refuse at its start (a missing file, a
         //    bad value, an unknown architecture) is refused here too, when the
         //    build can check one (`--check-preset`).
-        self.check_preset(&data, new_preset, build.as_deref())
+        self.check_preset(&data, new_preset, build.as_deref(), &run)
             .await?;
 
         // 1. Stop first. Nothing has been written yet, so a failed stop leaves
@@ -249,8 +363,9 @@ impl Supervisor {
         }
 
         // 3. Start the new preset on its build; on failure roll back.
-        match self.start_on(build).await {
+        match self.start_on(build, run).await {
             Ok(()) => Ok(()),
+            Err(error) if !roll_back => Err(error),
             Err(error) => {
                 self.append_log("easy-ares", format!("apply failed: {error}"));
                 match &old {
@@ -291,6 +406,7 @@ impl Supervisor {
         data: &crate::store::FileData,
         text: &str,
         wanted: Option<&str>,
+        run: &RunFor,
     ) -> Result<()> {
         let Some(binary) = self.inner.builds.binary_for(wanted) else {
             return Ok(());
@@ -319,7 +435,7 @@ impl Supervisor {
         let file = paths.preset.with_extension("check.ini");
         crate::util::atomic_write(&file, text.as_bytes())
             .with_context(|| format!("writing {} to check it", file.display()))?;
-        let start = crate::preset::build_args(data, &file, crate::preset::active_vram(data))?;
+        let start = crate::preset::build_args(data, &file, run.vram.as_deref())?;
         let mut args = vec![
             "--check-preset".to_owned(),
             file.to_string_lossy().into_owned(),
@@ -395,13 +511,13 @@ impl Supervisor {
         &self,
         error: anyhow::Error,
         had_previous: bool,
-        build: Option<String>,
+        previous: Previous,
     ) -> anyhow::Error {
         if !had_previous {
             return error;
         }
-        let build = build.or_else(|| self.planned_build());
-        match self.start_on(build).await {
+        let build = previous.build.or_else(|| self.planned_build());
+        match self.start_on(build, previous.run).await {
             Ok(()) => {
                 anyhow::anyhow!("{error:#}; the previous preset was restored and Ares restarted")
             }
@@ -422,7 +538,22 @@ impl Supervisor {
     }
 
     async fn start_locked(&self) -> Result<()> {
-        self.start_on(self.planned_build()).await
+        self.start_on(self.planned_build(), self.planned_run())
+            .await
+    }
+
+    /// What Ares runs for the applied configurations; a limit saved since
+    /// waits for an apply, like every other option.
+    fn planned_run(&self) -> RunFor {
+        let data = self.inner.store.snapshot();
+        RunFor::of(data.applied_configs(), data.active.as_deref())
+    }
+
+    /// What Ares ran for last, to go back to; before its first start, what
+    /// the applied configurations say.
+    fn last_run(&self) -> RunFor {
+        let launch = self.inner.launch.read().unwrap().clone();
+        launch.map_or_else(|| self.planned_run(), |launch| launch.run)
     }
 
     /// A start that failed before Ares ran: the state and the log say why,
@@ -438,7 +569,7 @@ impl Supervisor {
         error
     }
 
-    async fn start_on(&self, wanted: Option<String>) -> Result<()> {
+    async fn start_on(&self, wanted: Option<String>, run: RunFor) -> Result<()> {
         if self.state().pid.is_some() {
             return Ok(());
         }
@@ -474,13 +605,14 @@ impl Supervisor {
             state.version = version.clone();
         });
 
-        let args =
-            match crate::preset::build_args(&data, &preset, crate::preset::active_vram(&data))
-                .and_then(|args| crate::preset::write_api_key_file(&data, &preset).map(|_| args))
-            {
-                Ok(args) => args,
-                Err(error) => return Err(self.start_failed(error)),
-            };
+        let active = run.active.clone();
+        let launch = match Launch::new(&data, &preset, run)
+            .and_then(|launch| crate::preset::write_api_key_file(&data, &preset).map(|_| launch))
+        {
+            Ok(launch) => launch,
+            Err(error) => return Err(self.start_failed(error)),
+        };
+        let args = launch.args.clone();
         // Never start Ares with a flag this build does not take: it would
         // exit at once with "unknown option". When the build cannot be
         // probed, its own start reports the problem.
@@ -505,6 +637,7 @@ impl Supervisor {
             Err(error) => return Err(self.start_failed(error)),
         };
         let pid = child.id();
+        *self.inner.launch.write().unwrap() = Some(launch);
         self.inner.builds.run_started(&build_id);
         self.inner
             .events
@@ -611,7 +744,7 @@ impl Supervisor {
                 });
                 self.append_log("easy-ares", "Ares is healthy".into());
                 if data.ares.preload_active
-                    && let Some(active) = data.active.clone()
+                    && let Some(active) = active
                 {
                     let client = client.clone();
                     tokio::spawn(async move {
@@ -645,7 +778,19 @@ impl Supervisor {
         if !state.desired || state.pid.is_some() {
             return Ok(());
         }
-        self.start_locked().await
+        let result = self.start_locked().await;
+        // An Ares that exited before it was healthy is one more unexpected
+        // exit, and its monitor asks for the next restart while the limit
+        // allows one: the failed start must not have ended that.
+        let after = self.state();
+        if result.is_err()
+            && after.pid.is_none()
+            && after.restarts > state.restarts
+            && after.restarts <= self.inner.store.snapshot().ares.max_restarts
+        {
+            self.set_state(|state| state.desired = true);
+        }
+        result
     }
 
     async fn stop_locked(&self) -> Result<()> {
@@ -695,6 +840,12 @@ impl Supervisor {
     pub async fn shutdown(&self) {
         let _ = self.stop().await;
     }
+}
+
+/// What an apply goes back to when the new preset does not start.
+struct Previous {
+    build: Option<String>,
+    run: RunFor,
 }
 
 /// The Ares command with the environment Easy-Ares gives it, its output
