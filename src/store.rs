@@ -259,7 +259,7 @@ impl Default for AresReleaseSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AresLogSettings {
     pub level: String,
@@ -279,7 +279,7 @@ impl Default for AresLogSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AresServerSettings {
     /// Total RAM for all models. Each config may set its own part.
@@ -430,7 +430,13 @@ impl Store {
             save_data(&paths.config_file, &data)?;
             data
         };
+        // A token made here for a file without one must be the same at the
+        // next start, and for `easy-ares token`.
+        let without_token = data.server.admin_token.trim().is_empty();
         let data = normalize(data);
+        if without_token {
+            save_data(&paths.config_file, &data)?;
+        }
         Ok(Self {
             paths,
             inner: Arc::new(RwLock::new(data)),
@@ -596,8 +602,22 @@ impl Config {
         if check_files && !model.is_file() {
             anyhow::bail!("model file does not exist: {}", model.display());
         }
-        for alias in &self.aliases {
+        if let Some(other) = data
+            .configs
+            .iter()
+            .find(|c| c.id != self.id && c.aliases.iter().any(|a| a.trim() == self.id))
+        {
+            anyhow::bail!(
+                "config id '{}' is an alias of configuration '{}'",
+                self.id,
+                other.id
+            );
+        }
+        for (index, alias) in self.aliases.iter().enumerate() {
             let alias = alias.trim();
+            if self.aliases[..index].iter().any(|a| a.trim() == alias) {
+                anyhow::bail!("alias '{alias}' is listed twice");
+            }
             if alias.is_empty() {
                 anyhow::bail!("aliases must not be empty");
             }
@@ -614,11 +634,8 @@ impl Config {
             }
         }
         let idle = self.idle_unload.trim();
-        if !idle.is_empty() && idle != "never" {
-            let number = idle.trim_end_matches(['s', 'm', 'h']);
-            if number.parse::<u64>().is_err() {
-                anyhow::bail!("idle-unload must be 'never', seconds, or a number with s, m or h");
-            }
+        if !idle.is_empty() && idle != "never" && crate::idle::idle_seconds(idle).is_none() {
+            anyhow::bail!("idle-unload must be 'never', seconds, or a number with s, m or h");
         }
         if !self.exclusive_vram.trim().is_empty() && !options::valid_size(&self.exclusive_vram) {
             anyhow::bail!("exclusive VRAM cap must be a size such as 10G or empty");
@@ -1041,6 +1058,56 @@ mod tests {
             lock_file: dir.join("easy-ares.lock"),
             builds_dir: dir.join("builds"),
             releases_dir: dir.join("releases"),
+        }
+    }
+
+    #[test]
+    fn a_token_made_for_a_file_without_one_is_saved() {
+        let paths = temp_paths();
+        std::fs::write(
+            &paths.config_file,
+            "[server]\nlisten = \"127.0.0.1:8080\"\nadmin_token = \"\"\n",
+        )
+        .unwrap();
+        let made = Store::open(paths.clone())
+            .unwrap()
+            .snapshot()
+            .server
+            .admin_token;
+        assert!(!made.is_empty());
+        let saved = Store::read_unlocked(&paths).unwrap().server.admin_token;
+        assert_eq!(saved, made);
+        let _ = std::fs::remove_dir_all(paths.home);
+    }
+
+    #[test]
+    fn names_that_would_clash_and_idle_times_nothing_reads_are_refused() {
+        let named = |id: &str, aliases: &[&str]| Config {
+            id: id.into(),
+            name: id.into(),
+            model: "/nonexistent.gguf".into(),
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            ..Config::default()
+        };
+        let data = FileData {
+            configs: vec![named("a", &["default"])],
+            ..FileData::default()
+        };
+        let refused = |c: &Config| c.validate(&data, false).unwrap_err().to_string();
+        // An id another configuration answers to as an alias.
+        assert!(refused(&named("default", &[])).contains("alias of configuration 'a'"));
+        assert!(refused(&named("b", &["x", "x"])).contains("listed twice"));
+        assert!(named("b", &["x", "y"]).validate(&data, false).is_ok());
+        // Each was taken, and then read as "never".
+        for idle in [
+            "10mm",
+            "5hms",
+            "99999999999999999999h",
+            "9999999999999999999h",
+        ] {
+            let mut c = named("b", &[]);
+            c.idle_unload = idle.into();
+            assert!(refused(&c).contains("idle-unload"), "{idle}");
         }
     }
 

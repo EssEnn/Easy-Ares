@@ -247,6 +247,14 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - moved model files found again, and an apply error naming the
   configuration
 - a request Ares refuses for want of room is sent again (a stand-in Ares)
+- the exclusive VRAM limit, an argument: a change restarts Ares at the next
+  apply or activation, and a rollback or an undone apply brings back the one
+  Ares had
+- a key or address saved while Ares runs does not cut Easy-Ares off from it
+  (the fake wants the key it was started with)
+- a restart after a crash that fails is tried again; a refused apply leaves the
+  active configuration; a failed switch that changes the preset is not rolled
+  back
 
 When changing the supervisor, add a test for the failure path. When changing
 the preset renderer, add a golden-style assertion.

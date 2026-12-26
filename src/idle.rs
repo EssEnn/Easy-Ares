@@ -99,7 +99,7 @@ pub fn idle_seconds(value: &str) -> Option<u64> {
         'h' => 3600,
         _ => return None,
     };
-    number.parse::<u64>().ok().map(|n| n * scale)
+    number.parse::<u64>().ok()?.checked_mul(scale)
 }
 
 #[cfg(test)]

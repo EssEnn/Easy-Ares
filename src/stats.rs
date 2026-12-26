@@ -184,7 +184,7 @@ impl Stats {
                 let client = side
                     .as_ref()
                     .map(|s| s.client.clone())
-                    .unwrap_or_else(|| AresClient::from_settings(&data));
+                    .unwrap_or_else(|| supervisor.client());
                 // GPU and RAM figures follow the Ares that is running.
                 let ares_pid = side.as_ref().map(|s| s.pid).or(process.pid);
                 let ares_requests = side.as_ref().map_or(&requests, |s| &s.requests);
@@ -192,6 +192,8 @@ impl Stats {
                 // finishes: count only those the running Ares took.
                 let since = if side.is_some() {
                     0
+                } else if process.pid.is_none() {
+                    u64::MAX
                 } else {
                     process.started_at.unwrap_or(0)
                 };
@@ -213,7 +215,7 @@ impl Stats {
                     gpu_error: None,
                     host: HostStats::default(),
                     warnings: crate::preset::warnings(&data),
-                    requests: ares_requests.summary(RECENT_REQUESTS, now_secs()),
+                    requests: ares_requests.summary(RECENT_REQUESTS, now_secs(), since),
                     testing: side.as_ref().map(|s| s.purpose.clone()),
                 };
 

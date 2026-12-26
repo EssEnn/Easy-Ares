@@ -337,9 +337,20 @@ impl Requests {
             .collect()
     }
 
-    /// The newest `count` requests first, and how many wait and run now.
-    pub fn summary(&self, count: usize, now: u64) -> Summary {
-        let list = self.list.lock().unwrap();
+    /// The newest `count` requests first, and how many wait and run now. One
+    /// taken before `since`, when the running Ares started, ended with the
+    /// Ares that took it, which logged no end.
+    pub fn summary(&self, count: usize, now: u64, since: u64) -> Summary {
+        let mut list = self.list.lock().unwrap();
+        for request in list.iter_mut() {
+            if request.taken_at < since && matches!(request.status.as_str(), "waiting" | "running")
+            {
+                request.status = "failed".into();
+                request.finish = Some("Ares stopped".into());
+                request.error = Some("Ares stopped before it finished this request".into());
+                request.finished_at = Some(request.last_seen);
+            }
+        }
         let open = |status: &str| {
             list.iter()
                 .filter(|r| r.status == status && now.saturating_sub(r.last_seen) < STALE_SECS)
@@ -450,11 +461,11 @@ mod tests {
         let requests = Requests::default();
         let r = "request 18ed8d947111fedc";
         requests.observe(&line(&format!("{r} taken: chat, model qwen38-27b, streamed, max_tokens 26331, temperature 1, top_k 20, top_p 0.95, min_p 0, tools 12, a grammar or schema")), 100);
-        let s = requests.summary(10, 100);
+        let s = requests.summary(10, 100, 0);
         assert_eq!((s.waiting, s.running), (1, 0));
         requests.observe(&line(&format!("{r} started after 5.4 ms: prompt of 34971 tokens, 33464 from the cache, 1507 to compute")), 100);
         requests.observe(&line(&format!("{r} prompt eval time =    1715.93 ms /  1507 tokens (    1.14 ms per token,   878.24 tokens per second)")), 102);
-        assert_eq!(requests.summary(10, 102).running, 1);
+        assert_eq!(requests.summary(10, 102, 0).running, 1);
         let running = requests.running(102, 0);
         assert_eq!(running.len(), 1);
         // An Ares started after it was taken is not running it.
@@ -463,6 +474,12 @@ mod tests {
             (running[0].model.as_str(), running[0].prompt_tokens),
             ("qwen38-27b", Some(34_971))
         );
+        // Nor does its list show it running for ever.
+        let other = Requests::default();
+        other.observe(&line("request aa taken: chat, model m"), 100);
+        let ended = other.summary(10, 102, 101);
+        assert_eq!((ended.waiting, ended.running), (0, 0));
+        assert_eq!(ended.recent[0].request.status, "failed");
         requests.observe(&line(&format!("{r}        eval time =      80.60 ms /     8 tokens (   11.51 ms per token,    86.85 tokens per second)")), 110);
         requests.observe(&line(&format!("{r} draft acceptance = 0.54889 (  320 accepted /   583 proposed), mean len =  3.25, mean chain =  4.11")), 110);
         requests.observe(&line(&format!("{r} finished (stop): prompt of 34971 tokens (33464 from the cache), 716 generated (519 of them thinking)")), 110);
@@ -471,7 +488,7 @@ mod tests {
             &line("request ffff prompt eval time = 1.0 ms / 1 tokens"),
             111,
         );
-        let s = requests.summary(10, 111);
+        let s = requests.summary(10, 111, 0);
         assert_eq!((s.waiting, s.running), (0, 0));
         assert!(requests.running(111, 0).is_empty());
         assert_eq!(requests.finished()[0].generated, Some(716));
@@ -494,13 +511,13 @@ mod tests {
             &line("request bbbb prompt eval time =     166.53 ms /    20 tokens"),
             150,
         );
-        let quick = requests.summary(1, 150);
+        let quick = requests.summary(1, 150, 0);
         assert!((quick.recent[0].first_token_ms.unwrap() - 166.652).abs() < 0.001);
         assert_eq!(duration_ms("2.5 s"), Some(2500.0));
         // A refusal before the request had an id is listed as failed, with
         // Ares' reason (Ares 192928b, 2026-12-03).
         requests.observe(&line("POST /v1/chat/completions: 503 model_load_failed: the model 'qwen38-27b' could not be loaded: --context 90112: the devices hold about 0 tokens of context"), 160);
-        let refused = &requests.summary(1, 160).recent[0].request;
+        let refused = &requests.summary(1, 160, 0).recent[0].request;
         assert_eq!(refused.status, "failed");
         assert_eq!(refused.model, "qwen38-27b");
         assert_eq!(refused.finish.as_deref(), Some("503 model_load_failed"));
@@ -517,7 +534,7 @@ mod tests {
             &line("POST /v1/chat/completions: 500 internal (request cccc): the engine failed"),
             171,
         );
-        let failed = &requests.summary(1, 171).recent[0].request;
+        let failed = &requests.summary(1, 171, 0).recent[0].request;
         assert_eq!(
             (failed.id.as_str(), failed.status.as_str()),
             ("cccc", "failed")
@@ -525,9 +542,9 @@ mod tests {
         assert_eq!(failed.error.as_deref(), Some("the engine failed"));
         // A request that never finishes stops counting as open after an hour.
         requests.observe(&line("request aaaa taken: chat, model x"), 200);
-        assert_eq!(requests.summary(10, 200).waiting, 1);
-        assert_eq!(requests.summary(10, 150 + STALE_SECS).running, 0);
-        assert_eq!(requests.summary(10, 200 + STALE_SECS).waiting, 0);
+        assert_eq!(requests.summary(10, 200, 0).waiting, 1);
+        assert_eq!(requests.summary(10, 150 + STALE_SECS, 0).running, 0);
+        assert_eq!(requests.summary(10, 200 + STALE_SECS, 0).waiting, 0);
     }
 
     #[test]
@@ -544,12 +561,12 @@ mod tests {
         let call = requests.count_call();
         drop(call);
         requests.observe(&taken("c2"), 100);
-        let s = requests.summary(10, 100);
+        let s = requests.summary(10, 100, 0);
         assert_eq!((s.waiting, s.recent.len()), (0, 0));
 
         // With no call open, a "taken" line is a request that waits.
         requests.observe(&taken("r1"), 101);
-        assert_eq!(requests.summary(10, 101).waiting, 1);
+        assert_eq!(requests.summary(10, 101, 0).waiting, 1);
 
         // A call answered longer ago than the grace claims nothing.
         let call = requests.count_call();
@@ -558,7 +575,7 @@ mod tests {
             c.1 = Instant::now().checked_sub(COUNT_GRACE * 2);
         }
         requests.observe(&taken("r2"), 102);
-        assert_eq!(requests.summary(10, 102).waiting, 2);
+        assert_eq!(requests.summary(10, 102, 0).waiting, 2);
 
         // A real request taken while a call was open is matched wrongly,
         // and comes back with its next line.
@@ -566,12 +583,12 @@ mod tests {
             let _call = requests.count_call();
             requests.observe(&taken("r3"), 103);
         }
-        assert_eq!(requests.summary(10, 103).waiting, 2);
+        assert_eq!(requests.summary(10, 103, 0).waiting, 2);
         requests.observe(
             &line("request r3 started after 2 s: prompt of 20 tokens, 0 from the cache, 20 to compute"),
             105,
         );
-        let s = requests.summary(10, 105);
+        let s = requests.summary(10, 105, 0);
         assert_eq!((s.waiting, s.running), (2, 1));
         assert_eq!(s.recent[0].request.id, "r3");
         assert!(

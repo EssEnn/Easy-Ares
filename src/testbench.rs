@@ -766,24 +766,38 @@ impl TestBench {
         name: Option<String>,
         notes: Option<String>,
     ) -> Result<Run> {
-        let mut run = self
-            .run(id)
+        let name = name.map(|name| name.trim().to_owned());
+        if name.as_ref().is_some_and(|n| n.is_empty() || n.len() > 200) {
+            anyhow::bail!("a run's name is 1 to 200 characters");
+        }
+        if notes.as_ref().is_some_and(|n| n.len() > 20_000) {
+            anyhow::bail!("notes are at most 20,000 characters");
+        }
+        self.change(state, id, |run| {
+            if let Some(name) = name {
+                run.name = name;
+            }
+            if let Some(notes) = notes {
+                run.notes = notes;
+            }
+            Ok(())
+        })
+    }
+
+    /// Changes what the user adds to a run, which may be going on.
+    fn change(
+        &self,
+        state: &AppState,
+        id: &str,
+        change: impl FnOnce(&mut Run) -> Result<()>,
+    ) -> Result<Run> {
+        let mut runs = self.runs.lock().unwrap();
+        let run = runs
+            .get_mut(id)
             .ok_or_else(|| anyhow::anyhow!("test run '{id}' does not exist"))?;
-        if let Some(name) = name {
-            let name = name.trim();
-            if name.is_empty() || name.len() > 200 {
-                anyhow::bail!("a run's name is 1 to 200 characters");
-            }
-            name.clone_into(&mut run.name);
-        }
-        if let Some(notes) = notes {
-            if notes.len() > 20_000 {
-                anyhow::bail!("notes are at most 20,000 characters");
-            }
-            run.notes = notes;
-        }
-        self.put(state, &run);
-        Ok(run)
+        change(run)?;
+        self.keep(state, run);
+        Ok(run.clone())
     }
 
     /// Deletes a finished run and its file.
@@ -804,17 +818,51 @@ impl TestBench {
         }
     }
 
+    /// Keeps the progress of a run, with what the user changed of it since
+    /// it began: the run under way has its own copy.
     fn put(&self, state: &AppState, run: &Run) {
-        self.runs
-            .lock()
-            .unwrap()
-            .insert(run.id.clone(), run.clone());
+        let mut runs = self.runs.lock().unwrap();
+        let mut run = run.clone();
+        if let Some(kept) = runs.get(&run.id) {
+            take_edits(&mut run, kept);
+        }
+        self.keep(state, &run);
+        runs.insert(run.id.clone(), run);
+    }
+
+    /// Writes a run to disk and tells the dashboard. Called with `runs`
+    /// locked, so the file never goes back to an older state.
+    fn keep(&self, state: &AppState, run: &Run) {
         if let Err(error) = save_run(&self.dir, run) {
             tracing::warn!("saving test run {}: {error:#}", run.id);
         }
         state
             .events
             .send("tests", serde_json::to_value(run).unwrap_or_default());
+    }
+}
+
+/// Takes the name, the notes and the verdicts of `kept` over into `run`.
+fn take_edits(run: &mut Run, kept: &Run) {
+    run.name.clone_from(&kept.name);
+    run.notes.clone_from(&kept.notes);
+    for result in &mut run.results {
+        let Some(before) = kept
+            .results
+            .iter()
+            .find(|r| r.config_id == result.config_id)
+        else {
+            continue;
+        };
+        for attempt in &mut result.challenge {
+            let given = before
+                .challenge
+                .iter()
+                .find(|c| c.attempt == attempt.attempt);
+            if let Some(verdict) = given.and_then(|c| c.verdict.as_ref()) {
+                attempt.verdict = Some(verdict.clone());
+            }
+        }
     }
 }
 
@@ -910,7 +958,7 @@ pub async fn start(state: &AppState, request: RunRequest) -> Result<String> {
         hardware_fingerprint: hardware.fingerprint.clone(),
         hardware: serde_json::to_value(&hardware).unwrap_or_default(),
         easy_ares_version: env!("CARGO_PKG_VERSION").into(),
-        vram_limit: crate::preset::active_vram(&data).map(str::to_owned),
+        vram_limit: Some(data.ares.server.vram.trim().to_owned()).filter(|v| !v.is_empty()),
         results: configs
             .iter()
             .map(|c| ConfigResult {
@@ -2203,20 +2251,20 @@ impl TestBench {
             anyhow::bail!("a note is at most 20,000 characters");
         }
         verdict.at = now_secs();
-        let mut run = self
-            .run(id)
-            .ok_or_else(|| anyhow::anyhow!("test run '{id}' does not exist"))?;
-        let entry = run
-            .results
-            .iter_mut()
-            .find(|r| r.config_id == config_id)
-            .and_then(|r| r.challenge.iter_mut().find(|c| c.attempt == attempt))
-            .ok_or_else(|| {
-                anyhow::anyhow!("run '{id}' has no challenge attempt {attempt} of '{config_id}'")
-            })?;
-        entry.verdict = Some(verdict);
-        self.put(state, &run);
-        Ok(run)
+        self.change(state, id, |run| {
+            let entry = run
+                .results
+                .iter_mut()
+                .find(|r| r.config_id == config_id)
+                .and_then(|r| r.challenge.iter_mut().find(|c| c.attempt == attempt))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "run '{id}' has no challenge attempt {attempt} of '{config_id}'"
+                    )
+                })?;
+            entry.verdict = Some(verdict);
+            Ok(())
+        })
     }
 }
 
@@ -2588,6 +2636,34 @@ fn csv_field(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_keeps_what_the_user_changed_meanwhile() {
+        let run = |name: &str, verdict: Option<Verdict>| Run {
+            name: name.into(),
+            results: vec![ConfigResult {
+                config_id: "a".into(),
+                challenge: vec![ChallengeResult {
+                    attempt: 1,
+                    verdict,
+                    ..ChallengeResult::default()
+                }],
+                ..ConfigResult::default()
+            }],
+            ..Run::default()
+        };
+        let verdict = Verdict {
+            score: Some(4),
+            ..Verdict::default()
+        };
+        let kept = run("Renamed", Some(verdict.clone()));
+        let mut progress = run("As started", None);
+        progress.stage = "2 of 2".into();
+        take_edits(&mut progress, &kept);
+        assert_eq!(progress.name, "Renamed");
+        assert_eq!(progress.stage, "2 of 2");
+        assert_eq!(progress.results[0].challenge[0].verdict, Some(verdict));
+    }
 
     #[test]
     fn a_prompt_a_little_over_the_room_is_trimmed_and_a_larger_one_left_out() {

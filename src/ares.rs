@@ -19,8 +19,17 @@ pub struct AresClient {
 }
 
 impl AresClient {
+    /// A client of the Ares Settings describe. The one that runs may have been
+    /// started before they changed: `Supervisor::client` talks to that.
     pub fn from_settings(data: &FileData) -> Self {
-        let base = format!("http://{}", data.ares.internal_listen.trim());
+        // Ares takes any of the keys of Settings, which may be several
+        // separated by commas; one is enough for Easy-Ares' requests.
+        let key = crate::preset::api_keys(data).into_iter().next();
+        Self::new(&data.ares.internal_listen, key)
+    }
+
+    pub fn new(listen: &str, api_key: Option<String>) -> Self {
+        let base = format!("http://{}", listen.trim());
         crate::util::install_tls_provider();
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
@@ -31,9 +40,7 @@ impl AresClient {
         Self {
             http,
             base,
-            // Ares takes any of the keys of Settings, which may be several
-            // separated by commas; one is enough for Easy-Ares' requests.
-            api_key: crate::preset::api_keys(data).into_iter().next(),
+            api_key,
             requests: None,
         }
     }

@@ -2338,7 +2338,7 @@ async fn a_setup_keeps_the_drafter_beside_its_own_context() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_moved_model_is_found_again_and_the_apply_names_the_configuration() {
-    let (store, home) = fake_store(true);
+    let (store, home) = applied_store();
     // The model moves into a folder of its own inside the model folders.
     let folder = home.join("models/Test");
     std::fs::create_dir_all(&folder).unwrap();
@@ -2389,6 +2389,8 @@ async fn a_moved_model_is_found_again_and_the_apply_names_the_configuration() {
     );
     assert_eq!(updated["moved"], serde_json::json!([]), "{updated}");
     assert_eq!(store.snapshot().configs[0].model, new_path);
+    // Ares still has the old path: the change waits for an apply.
+    assert!(store.snapshot().pending());
     let history: serde_json::Value = client
         .get(api("/configs/test-model/history"))
         .send()
@@ -3787,4 +3789,507 @@ async fn the_setup_saves_the_model_folders_and_finds_the_models_ares_runs() {
         .unwrap();
     assert_eq!(scan["models"].as_array().unwrap().len(), scanned.len());
     server.abort();
+}
+
+/// Adds a second configuration, `other`, with the same model file.
+fn add_other(store: &Store, change: impl FnOnce(&mut Config)) {
+    store
+        .update(|data| {
+            let mut other = data.configs[0].clone();
+            other.id = "other".into();
+            other.name = "Other".into();
+            other.aliases.clear();
+            change(&mut other);
+            data.configs.push(other);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The command line of the Ares that runs.
+fn ares_arguments(state: &AppState) -> Vec<String> {
+    let pid = state.supervisor.state().pid.expect("Ares runs");
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .unwrap()
+        .split(|b| *b == 0)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
+}
+
+fn vram_argument(state: &AppState) -> Option<String> {
+    let args = ares_arguments(state);
+    let at = args.iter().position(|a| a == "--vram")?;
+    args.get(at + 1).cloned()
+}
+
+async fn apply_active(client: &reqwest::Client, base: &str, id: &str) -> serde_json::Value {
+    let started: serde_json::Value = client
+        .post(format!("{base}/_easy/api/v1/apply"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "config_id": id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    wait_operation(client, base, started["operation_id"].as_str().unwrap()).await
+}
+
+async fn post_json(
+    client: &reqwest::Client,
+    url: String,
+    body: serde_json::Value,
+) -> (reqwest::StatusCode, serde_json::Value) {
+    let reply = client
+        .post(url)
+        .header("X-Easy-Ares-Request", "1")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = reply.status();
+    (status, reply.json().await.unwrap_or_default())
+}
+
+/// The exclusive VRAM limit is an argument of Ares, not a line of its preset:
+/// an apply or an activation that changes only that restarts Ares all the
+/// same, and one that changes nothing does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_exclusive_vram_limit_restarts_ares() {
+    let (store, home) = applied_store();
+    add_other(&store, |_| {});
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    let applied = apply_active(&client, &base, "test-model").await;
+    assert_eq!(applied["status"], "done", "{applied}");
+    assert_ne!(vram_argument(&state).as_deref(), Some("8G"));
+
+    store
+        .update(|data| {
+            data.configs[0].exclusive_vram = "8G".into();
+            Ok(())
+        })
+        .unwrap();
+    let applied = apply_active(&client, &base, "test-model").await;
+    assert_eq!(applied["status"], "done", "{applied}");
+    assert_eq!(vram_argument(&state).as_deref(), Some("8G"), "{applied}");
+
+    // Nothing changed since: Ares keeps running.
+    let pid = state.supervisor.state().pid;
+    let applied = apply_active(&client, &base, "test-model").await;
+    assert_eq!(applied["status"], "done", "{applied}");
+    assert_eq!(state.supervisor.state().pid, pid, "{applied}");
+
+    // Another configuration does not inherit the limit, applied or activated.
+    let applied = apply_active(&client, &base, "other").await;
+    assert_eq!(applied["status"], "done", "{applied}");
+    assert_ne!(vram_argument(&state).as_deref(), Some("8G"), "{applied}");
+    for (id, limited) in [("test-model", true), ("other", false)] {
+        let (status, activated) = post_json(
+            &client,
+            format!("{base}/_easy/api/v1/configs/{id}/activate"),
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(status.is_success(), "{activated}");
+        assert_eq!(
+            vram_argument(&state).as_deref() == Some("8G"),
+            limited,
+            "{id}: {activated}"
+        );
+    }
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// An apply that is refused before Ares is touched leaves the active
+/// configuration as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_apply_leaves_the_active_configuration() {
+    let (store, home) = applied_store();
+    store
+        .update(|data| {
+            data.active = Some("test-model".into());
+            Ok(())
+        })
+        .unwrap();
+    // On a build that is not stored any more.
+    add_other(&store, |other| other.ares_build = "0123456789ab".into());
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    let refused = apply_active(&client, &base, "other").await;
+    assert_eq!(refused["status"], "failed", "{refused}");
+    assert_eq!(store.snapshot().active.as_deref(), Some("test-model"));
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// Easy-Ares talks to the Ares that runs, with the address and key that one
+/// was started with, until it is restarted with the new ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_key_or_address_does_not_cut_off_the_running_ares() {
+    let (store, home) = applied_store();
+    store
+        .update(|data| {
+            data.server.api_key = "first-key".into();
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    state.supervisor.start().await.expect("start fake Ares");
+    let ask = |key: &'static str| {
+        client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(key)
+            .json(&serde_json::json!({
+                "model": "test-model",
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .send()
+    };
+    assert_eq!(ask("first-key").await.unwrap().status(), 200);
+
+    store
+        .update(|data| {
+            data.server.api_key = "second-key".into();
+            data.ares.internal_listen = format!("127.0.0.1:{}", free_port());
+            Ok(())
+        })
+        .unwrap();
+    // Clients use the new key at once.
+    assert_eq!(ask("first-key").await.unwrap().status(), 401);
+    let answer = ask("second-key").await.unwrap();
+    assert_eq!(answer.status(), 200, "{}", answer.text().await.unwrap());
+
+    state.supervisor.restart().await.expect("restart fake Ares");
+    let answer = ask("second-key").await.unwrap();
+    assert_eq!(answer.status(), 200, "{}", answer.text().await.unwrap());
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A configuration with aliases can be duplicated; the copy has none, since
+/// an alias names one configuration only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configuration_with_aliases_can_be_duplicated() {
+    let (store, home) = fake_store(false);
+    store
+        .update(|data| {
+            data.configs[0].aliases = vec!["default".into()];
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    let (status, copy) = post_json(
+        &client,
+        format!("{base}/_easy/api/v1/configs/test-model/duplicate"),
+        serde_json::json!({ "id": "copy", "name": "Copy" }),
+    )
+    .await;
+    assert_eq!(status, 201, "{copy}");
+    assert_eq!(copy["aliases"], serde_json::json!([]), "{copy}");
+    assert_eq!(store.snapshot().configs.len(), 2);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// Undoing an apply of a configuration with a build of its own runs that
+/// build, and leaves the build chosen in Settings.
+#[tokio::test(flavor = "multi_thread")]
+async fn undoing_an_apply_keeps_the_settings_build_of_a_pinned_configuration() {
+    let (store, home) = applied_store();
+    let pinned = store_build(&store, &fake_variant(&home, "pinned"));
+    let chosen = store_build(&store, &fake_variant(&home, "chosen"));
+    store
+        .update(|data| {
+            data.configs[0].ares_build = pinned.clone();
+            data.active = Some("test-model".into());
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    for context in [16384, 8192] {
+        store
+            .update(|data| {
+                data.configs[0]
+                    .options
+                    .insert("context".into(), serde_json::json!(context));
+                Ok(())
+            })
+            .unwrap();
+        let applied = apply_all(&client, &base).await;
+        assert_eq!(applied["status"], "done", "{applied}");
+    }
+    let undo = |id: u64| {
+        let (client, base) = (client.clone(), base.clone());
+        async move {
+            let (_, started) = post_json(
+                &client,
+                format!("{base}/_easy/api/v1/applied/{id}/restore"),
+                serde_json::json!({}),
+            )
+            .await;
+            wait_operation(&client, &base, started["operation_id"].as_str().unwrap()).await
+        }
+    };
+    let last = state.history.applies()[0].id;
+    let undone = undo(last).await;
+    assert_eq!(undone["status"], "done", "{undone}");
+    assert_eq!(state.builds.running_id(), Some(pinned.clone()));
+    assert_eq!(state.builds.active_id(), Some(chosen.clone()), "{undone}");
+    // The undone apply is kept with the build that ran it.
+    assert_eq!(state.history.applies()[0].build, Some(pinned));
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A start that fails after a crash is one more unexpected exit: Easy-Ares
+/// tries again, up to the limit, instead of giving up at the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_restart_after_a_crash_is_tried_again() {
+    let (store, home) = fake_store(false);
+    store
+        .update(|data| {
+            data.ares.auto_restart = true;
+            data.ares.max_restarts = 3;
+            Ok(())
+        })
+        .unwrap();
+    let fail = home.join("fail-once");
+    std::fs::write(
+        &store.paths.preset,
+        format!(
+            "[test-model]\nmodel = {}\nfake-fail-once = {}\n",
+            home.join("model.gguf").display(),
+            fail.display()
+        ),
+    )
+    .unwrap();
+    let state = AppState::new(store.clone());
+    let sup = state.supervisor.clone();
+    sup.start().await.expect("start fake Ares");
+    let first = sup.state().pid.unwrap();
+    std::fs::write(&fail, b"").unwrap();
+    let killed = std::process::Command::new("kill")
+        .args(["-9", &first.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    wait_for("Ares to run again", 20, || {
+        let s = sup.state();
+        s.status == "running" && s.pid != Some(first)
+    })
+    .await;
+    assert!(!fail.exists(), "the first restart was to fail");
+    assert_eq!(sup.state().restarts, 2);
+
+    // A first start by hand that fails is not repeated.
+    sup.stop().await.unwrap();
+    std::fs::write(&fail, b"").unwrap();
+    assert!(sup.start().await.is_err());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(sup.state().pid.is_none());
+
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A switch to a build that does not start is not rolled back, also when it
+/// changes which configurations are in the preset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_switch_that_changes_the_preset_is_not_rolled_back() {
+    let (store, home) = applied_store();
+    let state = AppState::new(store.clone());
+    let first = state.builds.active_id().unwrap();
+    // `test-model` follows Settings, `other` stays on the first build.
+    let pinned = first.clone();
+    add_other(&store, |other| other.ares_build = pinned);
+    store
+        .update(|data| {
+            data.active = Some("test-model".into());
+            Ok(())
+        })
+        .unwrap();
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    let applied = apply_all(&client, &base).await;
+    assert_eq!(applied["status"], "done", "{applied}");
+
+    let broken = new_build(&state, &fake_variant(&home, "broken")).await;
+    let failed = switch_build(&client, &base, &broken).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let error = failed["error"].as_str().unwrap();
+    assert!(error.contains("nothing was rolled back"), "{error}");
+    assert_eq!(state.builds.active_id(), Some(broken));
+    assert!(state.supervisor.state().pid.is_none(), "{failed}");
+    assert!(!read(&store.paths.preset).contains("[other]"));
+
+    // Switching back starts Ares with both again.
+    let back = switch_build(&client, &base, &first).await;
+    assert_eq!(back["status"], "done", "{back}");
+    assert!(state.supervisor.state().pid.is_some());
+    assert!(read(&store.paths.preset).contains("[other]"));
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A failed apply and an undone one bring back the VRAM limit Ares had, not
+/// only its preset.
+#[tokio::test(flavor = "multi_thread")]
+async fn going_back_to_an_earlier_preset_brings_its_vram_limit() {
+    let (store, home) = applied_store();
+    store
+        .update(|data| {
+            data.configs[0].exclusive_vram = "8G".into();
+            data.active = Some("test-model".into());
+            Ok(())
+        })
+        .unwrap();
+    add_other(&store, |other| other.exclusive_vram = "6G".into());
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    let applied = apply_active(&client, &base, "test-model").await;
+    assert_eq!(applied["status"], "done", "{applied}");
+    assert_eq!(vram_argument(&state).as_deref(), Some("8G"));
+
+    // `other` cannot start: Ares goes back to what it ran, as it ran.
+    let set_unhealthy = |on: bool| {
+        store
+            .update(|data| {
+                let other = data.configs.iter_mut().find(|c| c.id == "other").unwrap();
+                other.options.clear();
+                if on {
+                    other
+                        .options
+                        .insert("fake-unhealthy".into(), serde_json::json!("true"));
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    set_unhealthy(true);
+    let failed = apply_active(&client, &base, "other").await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert_eq!(vram_argument(&state).as_deref(), Some("8G"), "{failed}");
+    assert_eq!(store.snapshot().active.as_deref(), Some("test-model"));
+
+    set_unhealthy(false);
+    let applied = apply_active(&client, &base, "other").await;
+    assert_eq!(applied["status"], "done", "{applied}");
+    assert_eq!(vram_argument(&state).as_deref(), Some("6G"));
+    let mcp = easy_ares::mcp::McpServer::new(easy_ares::mcp::Target {
+        base: base.clone(),
+        token: None,
+    });
+    // An id that is no number is refused, not read as "the last one".
+    let (error, refused) = mcp_tool(&mcp, "undo_apply", serde_json::json!({ "id": "1" })).await;
+    assert!(error, "{refused}");
+    assert_eq!(vram_argument(&state).as_deref(), Some("6G"));
+    let (error, undone) = mcp_tool(&mcp, "undo_apply", serde_json::json!({})).await;
+    assert!(!error, "{undone}");
+    assert_eq!(vram_argument(&state).as_deref(), Some("8G"), "{undone}");
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// `/v1/models` says what a request gets now: edits wait for an apply. Saving
+/// settings Ares reads at its start says that it must restart, and an edit
+/// through MCP keeps the record of what was recommended.
+#[tokio::test(flavor = "multi_thread")]
+async fn models_show_what_is_applied_and_settings_say_when_ares_restarts() {
+    let (store, home) = fake_store(false);
+    store
+        .update(|data| {
+            let config = &mut data.configs[0];
+            config.aliases = vec!["default".into()];
+            config.options.insert("context".into(), 16384.into());
+            config.recommended = Some(easy_ares::recommend::Recommended {
+                confidence: "estimated".into(),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    let applied = apply_all(&client, &base).await;
+    assert_eq!(applied["status"], "done", "{applied}");
+
+    let mcp = easy_ares::mcp::McpServer::new(easy_ares::mcp::Target {
+        base: base.clone(),
+        token: None,
+    });
+    let edit = serde_json::json!({ "id": "test-model", "options": { "context": 8192 } });
+    let (error, edited) = mcp_tool(&mcp, "update_config", edit).await;
+    assert!(!error, "{edited}");
+    assert_eq!(edited["recommended"]["confidence"], "estimated", "{edited}");
+
+    for name in ["test-model", "default"] {
+        let model: serde_json::Value = client
+            .get(format!("{base}/v1/models/{name}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(model["id"], "test-model", "{model}");
+        assert_eq!(model["context_length"], 16384, "{model}");
+    }
+
+    let settings: serde_json::Value = client
+        .get(format!("{base}/_easy/api/v1/settings"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for (pointer, value) in [
+        ("/ares/log/level", "debug"),
+        ("/ares/server/allowed_hosts", "box.lan"),
+        ("/ares/server/cors_origins", "https://a.example"),
+    ] {
+        let mut payload = settings.clone();
+        payload["server"]["admin_token"] = serde_json::Value::Null;
+        payload["server"]["api_key"] = serde_json::Value::Null;
+        *payload.pointer_mut(pointer).unwrap() = value.into();
+        let saved: serde_json::Value = client
+            .put(format!("{base}/_easy/api/v1/settings"))
+            .header("X-Easy-Ares-Request", "1")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(saved["ares_restart_required"], true, "{pointer}: {saved}");
+    }
+
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
 }

@@ -807,7 +807,9 @@ section 3, which differ from the first proposal in sections 9 and 10:
 
 Each apply snapshot records the build that ran it, and undo of an apply
 switches back to that build when it is still kept and enabled (otherwise
-it stays on the current build and says so). Settings → Ares builds names a
+it stays on the current build and says so). The build chosen in Settings
+changes only when the restored configuration follows it, not when it has that
+build as its own. Settings → Ares builds names a
 build with **Label**.
 
 Acceptance (covered by `ares_runs_a_stored_build_and_switches_without_rollback`):

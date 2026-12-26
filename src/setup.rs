@@ -14,7 +14,6 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::ares::AresClient;
 use crate::bench::config_number;
 use crate::recommend::{MIN_USEFUL_CONTEXT, tokens};
 use crate::state::AppState;
@@ -166,7 +165,7 @@ pub async fn run(state: &AppState, operation: &str, id: &str, mut claim: Claim) 
     // later in a load it keeps it, and unloads the model once that is done.
     if state.setup.unload_asked() && state.supervisor.state().pid.is_some() {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let client = AresClient::from_settings(&state.store.snapshot());
+        let client = state.supervisor.client();
         if let Err(failed) = client.unload(id).await {
             tracing::warn!(
                 config = id,
@@ -358,7 +357,7 @@ fn context_of(state: &AppState, id: &str) -> Option<u64> {
 /// Waits until Ares has loaded `id`: the inner error is Ares' reason why it
 /// could not.
 async fn wait_loaded(state: &AppState, id: &str) -> Result<Result<(), String>> {
-    let client = AresClient::from_settings(&state.store.snapshot());
+    let client = state.supervisor.client();
     let deadline = Instant::now() + LOAD_TIMEOUT;
     let mut pid = state.supervisor.state().pid;
     let mut crashes = 0;

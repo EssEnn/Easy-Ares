@@ -307,7 +307,11 @@ This is the owner's setup; do not build any of it into the application.
   SSE stream (`/events`), plus the log stream on the Logs page only. Put new
   live data on `/events`.
 - **The apply shortcut** skips a restart only when the preset matches both
-  the last applied hash and `state/preset.ini` on disk.
+  the last applied hash and `state/preset.ini` on disk, and the running Ares
+  was started as it would be now (`Supervisor::starts_differently`): the
+  VRAM limit and the server settings are arguments, not preset lines.
+- **Talk to the running Ares with `Supervisor::client`**, not
+  `AresClient::from_settings`: a saved address or key waits for a restart.
 - **Writing speed depends on the text** (drafts are accepted more on some
   replies); compare with 3 replies or more. The test bench asks for long
   replies and no longer forces them past their end (`ignore_eos`), where
