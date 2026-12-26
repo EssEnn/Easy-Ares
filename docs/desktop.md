@@ -89,7 +89,8 @@ packaging/appimage/build.sh            # needs appimagetool on PATH or APPIMAGET
 It builds `cargo build --release --locked --features desktop` and packs
 `dist/Easy-Ares-<version>-<arch>.AppImage` with `packaging/appimage/AppRun`,
 `easy-ares.desktop` and the logo. CI builds one on Ubuntu 22.04 and uploads
-it as an artifact.
+it as an artifact; a pushed version tag publishes one
+([self-update.md](self-update.md)).
 
 The AppImage links the system's WebKitGTK and GTK instead of carrying them
 (WebKitGTK's helper processes do not run from inside an AppImage without
@@ -101,6 +102,10 @@ The launcher runs `easy-ares desktop`. `<AppImage> systemd-unit` writes a
 unit that starts the `.AppImage` file itself (`$APPIMAGE`), not the program
 in its mount, which goes away when the AppImage exits; move the AppImage
 first if it is to live elsewhere.
+
+The app updates itself from its releases: the `.AppImage` file is replaced
+under the name it has, and the app restarts in the same process, behind the
+tray if its window was hidden ([self-update.md](self-update.md)).
 
 ## Next
 

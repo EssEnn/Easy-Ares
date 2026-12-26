@@ -155,6 +155,18 @@ a time; a cancel or Easy-Ares stopping ends a download under way. HTTPS is
 reqwest on rustls with the `ring` provider (`util::install_tls_provider`).
 See [updates.md](updates.md).
 
+### Easy-Ares updates (`src/update.rs`)
+
+Easy-Ares replacing its own program from its GitHub releases, with the
+download code of `src/releases.rs`. The new program is run once
+(`--version`) beside the installed file, then renamed over it. A restart asked
+for ends `server::run` like a stop does (Ares, test runs and downloads end),
+which returns a `Relaunch`: `serve` and the desktop app then `exec` the new
+program, so the process id and the arguments stay. Two environment variables
+tell it whether Ares ran and whether the window was hidden. Automatic updates
+are one task (`Updater::run_automatic`) that also decides when Easy-Ares is
+idle. See [self-update.md](self-update.md).
+
 ### Ares adapter (`src/ares.rs`)
 
 A small tolerant HTTP client:

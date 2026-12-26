@@ -82,6 +82,12 @@ pub fn router() -> Router<AppState> {
         .route("/ares/releases/check", post(check_releases))
         .route("/ares/releases/download", post(download_release))
         .route("/ares/releases/cancel", post(cancel_release))
+        .route("/update", get(get_update))
+        .route("/update/settings", put(put_update_settings))
+        .route("/update/check", post(check_update))
+        .route("/update/install", post(install_update))
+        .route("/update/restart", post(restart_for_update))
+        .route("/update/cancel", post(cancel_update))
         .route("/tests", get(list_test_runs).post(start_test_run))
         .route("/tests/compare", get(compare_test_runs))
         .route(
@@ -3362,6 +3368,88 @@ async fn cancel_release(State(state): State<AppState>) -> Response {
         )
     }
 }
+
+// ---------------------------------------------------------------------------
+// Easy-Ares' own updates (src/update.rs)
+
+async fn get_update(State(state): State<AppState>) -> Response {
+    Json(state.updates.view(&state.store.snapshot().update)).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateSettingsInput {
+    auto: bool,
+}
+
+/// Automatic updates on or off. The repository and the API address stay as
+/// the settings file has them.
+async fn put_update_settings(
+    State(state): State<AppState>,
+    Json(input): Json<UpdateSettingsInput>,
+) -> Response {
+    if input.auto
+        && let Some(why) = state.updates.installation.blocked()
+    {
+        return json_error(StatusCode::CONFLICT, &why);
+    }
+    match state.store.update(|data| {
+        data.update.auto = input.auto;
+        Ok(())
+    }) {
+        Ok(()) => {
+            if input.auto {
+                state.updates.wake();
+            }
+            Json(json!({ "auto": input.auto })).into_response()
+        }
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
+    }
+}
+
+async fn check_update(State(state): State<AppState>) -> Response {
+    match state.updates.start_check(state.store.snapshot().update) {
+        Ok(()) => Json(json!({ "success": true })).into_response(),
+        Err(error) => json_error(StatusCode::CONFLICT, &format!("{error:#}")),
+    }
+}
+
+/// Installs the newest release and restarts Easy-Ares on it.
+async fn install_update(State(state): State<AppState>) -> Response {
+    match state.updates.start_install(state.clone()) {
+        Ok(()) => Json(json!({ "success": true })).into_response(),
+        Err(error) => json_error(StatusCode::CONFLICT, &format!("{error:#}")),
+    }
+}
+
+/// Restarts on an update that is installed and waits.
+async fn restart_for_update(State(state): State<AppState>) -> Response {
+    if state.updates.ready().is_none() {
+        return json_error(
+            StatusCode::CONFLICT,
+            "no Easy-Ares update is waiting for a restart",
+        );
+    }
+    if let Some(why) = crate::update::busy_with_work(&state) {
+        return json_error(
+            StatusCode::CONFLICT,
+            &format!("{why}: restart Easy-Ares when it is done"),
+        );
+    }
+    state.updates.request_restart();
+    Json(json!({ "success": true })).into_response()
+}
+
+async fn cancel_update(State(state): State<AppState>) -> Response {
+    if state.updates.cancel() {
+        Json(json!({ "success": true })).into_response()
+    } else {
+        json_error(
+            StatusCode::CONFLICT,
+            "no Easy-Ares update check or download is running",
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

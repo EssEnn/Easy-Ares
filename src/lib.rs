@@ -30,6 +30,7 @@ pub mod stats;
 pub mod store;
 pub mod supervisor;
 pub mod testbench;
+pub mod update;
 pub mod util;
 pub mod web;
 

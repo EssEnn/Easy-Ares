@@ -95,9 +95,37 @@ pub struct FileData {
     /// Named `tuning` until the auto-tuner was removed.
     #[serde(alias = "tuning")]
     pub tests: TestSettings,
+    /// Easy-Ares' own updates (`src/update.rs`).
+    pub update: UpdateSettings,
     pub configs: Vec<Config>,
     pub applied: Option<Applied>,
     pub active: Option<String>,
+}
+
+/// The Easy-Ares repository on GitHub whose releases it updates itself from.
+pub const EASY_ARES_REPOSITORY: &str = "EssEnn/Easy-Ares";
+
+/// How Easy-Ares updates itself (docs/self-update.md). `auto` has its own
+/// route; the rest is only in the settings file. `PUT /settings` keeps all.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    /// Look for a new release once a day, install it and restart when idle.
+    pub auto: bool,
+    /// `owner/name` on GitHub.
+    pub repository: String,
+    /// The GitHub API: tests point it at a local server.
+    pub api_url: String,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            auto: false,
+            repository: EASY_ARES_REPOSITORY.into(),
+            api_url: GITHUB_API.into(),
+        }
+    }
 }
 
 /// Safety limits for test runs.
@@ -128,6 +156,7 @@ impl Default for FileData {
             ares: AresSettings::default(),
             models: ModelSettings::default(),
             tests: TestSettings::default(),
+            update: UpdateSettings::default(),
             configs: Vec::new(),
             applied: None,
             active: None,
@@ -519,6 +548,12 @@ fn normalize(mut data: FileData) -> FileData {
     if data.ares.releases.api_url.trim().is_empty() {
         data.ares.releases.api_url = GITHUB_API.into();
     }
+    if data.update.repository.trim().is_empty() {
+        data.update.repository = EASY_ARES_REPOSITORY.into();
+    }
+    if data.update.api_url.trim().is_empty() {
+        data.update.api_url = GITHUB_API.into();
+    }
     if data.ares.internal_listen.trim().is_empty() {
         data.ares.internal_listen = "127.0.0.1:18000".into();
     }
@@ -836,13 +871,18 @@ impl FileData {
     /// The time to save `config` with. Pending compares save times, so a save
     /// that is the same for Ares as what was applied (a rename, an undo, an
     /// edit typed back) takes the applied copy's time; any other save takes
-    /// the time now.
+    /// the time now, or a later one: times are whole seconds, and an edit in the
+    /// second of the applied save is still an edit.
     pub fn saved_at(&self, config: &Config) -> u64 {
-        self.applied
+        let applied = self
+            .applied
             .as_ref()
-            .and_then(|a| a.configs.iter().find(|c| c.id == config.id))
-            .filter(|applied| applied.same_for_ares(config))
-            .map_or_else(now_secs, |applied| applied.updated_at)
+            .and_then(|a| a.configs.iter().find(|c| c.id == config.id));
+        match applied {
+            Some(applied) if applied.same_for_ares(config) => applied.updated_at,
+            Some(applied) => now_secs().max(applied.updated_at + 1),
+            None => now_secs(),
+        }
     }
 
     pub fn pending(&self) -> bool {
@@ -1152,6 +1192,27 @@ mod tests {
         let reopened = Store::open(paths).unwrap();
         assert_eq!(reopened.snapshot().configs.len(), 1);
         assert!(reopened.snapshot().configs[0].favorite);
+    }
+
+    #[test]
+    fn an_edit_in_the_second_of_the_applied_save_is_pending() {
+        let mut config = Config {
+            id: "test".into(),
+            updated_at: now_secs() + 1,
+            ..Config::default()
+        };
+        let mut data = FileData {
+            applied: Some(Applied {
+                at: 0,
+                preset_hash: String::new(),
+                configs: vec![config.clone()],
+            }),
+            ..FileData::default()
+        };
+        config.options.insert("context".into(), 4096.into());
+        config.updated_at = data.saved_at(&config);
+        data.configs = vec![config];
+        assert!(data.pending());
     }
 
     #[test]

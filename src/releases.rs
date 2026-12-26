@@ -441,9 +441,18 @@ impl Releases {
         let file = staging.join(&asset.name);
         self.step(&format!("downloading {} ({})", asset.name, release.tag));
         self.phase("download", asset.size);
-        let fetched = until_cancelled(cancel.clone(), self.fetch_to(&client, &asset, &file))
-            .await
-            .and_then(|r| r);
+        let fetched = until_cancelled(
+            cancel.clone(),
+            fetch_to(&client, &asset, &file, |done| {
+                self.with_job(|job| {
+                    if let Some(p) = job.progress.as_mut() {
+                        p.done = done;
+                    }
+                })
+            }),
+        )
+        .await
+        .and_then(|r| r);
         let got = match fetched {
             Ok(got) => got,
             Err(error) => {
@@ -517,57 +526,54 @@ impl Releases {
         }
         self.save()
     }
+}
 
-    /// Streams the asset into `file`; returns its SHA-256.
-    async fn fetch_to(
-        &self,
-        client: &reqwest::Client,
-        asset: &Asset,
-        file: &Path,
-    ) -> Result<String> {
-        let mut response = client
-            .get(&asset.url)
-            .header(reqwest::header::ACCEPT, "application/octet-stream")
-            .send()
-            .await
-            .with_context(|| format!("downloading {}", asset.name))?
-            .error_for_status()
-            .with_context(|| format!("downloading {}", asset.name))?;
-        let mut out =
-            std::fs::File::create(file).with_context(|| format!("creating {}", file.display()))?;
-        let mut hasher = Sha256::new();
-        let mut done = 0u64;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .with_context(|| format!("downloading {}", asset.name))?
-        {
-            done += chunk.len() as u64;
-            if done > MAX_ASSET_BYTES {
-                anyhow::bail!(
-                    "{} is larger than {} GiB",
-                    asset.name,
-                    MAX_ASSET_BYTES >> 30
-                );
-            }
-            hasher.update(&chunk);
-            out.write_all(&chunk)
-                .with_context(|| format!("writing {}", file.display()))?;
-            self.with_job(|job| {
-                if let Some(p) = job.progress.as_mut() {
-                    p.done = done;
-                }
-            });
+/// Streams the asset into `file`, telling `progress` the bytes so far;
+/// returns its SHA-256.
+pub(crate) async fn fetch_to(
+    client: &reqwest::Client,
+    asset: &Asset,
+    file: &Path,
+    progress: impl Fn(u64),
+) -> Result<String> {
+    let mut response = client
+        .get(&asset.url)
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
+        .send()
+        .await
+        .with_context(|| format!("downloading {}", asset.name))?
+        .error_for_status()
+        .with_context(|| format!("downloading {}", asset.name))?;
+    let mut out =
+        std::fs::File::create(file).with_context(|| format!("creating {}", file.display()))?;
+    let mut hasher = Sha256::new();
+    let mut done = 0u64;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("downloading {}", asset.name))?
+    {
+        done += chunk.len() as u64;
+        if done > MAX_ASSET_BYTES {
+            anyhow::bail!(
+                "{} is larger than {} GiB",
+                asset.name,
+                MAX_ASSET_BYTES >> 30
+            );
         }
-        out.sync_all().ok();
-        Ok(hex(&hasher.finalize()))
+        hasher.update(&chunk);
+        out.write_all(&chunk)
+            .with_context(|| format!("writing {}", file.display()))?;
+        progress(done);
     }
+    out.sync_all().ok();
+    Ok(hex(&hasher.finalize()))
 }
 
 /// A GitHub client: GitHub refuses requests without a user agent. A server
 /// that stops sending fails the request after a minute rather than holding
 /// the job forever; a large download that keeps coming is not cut short.
-fn http_client() -> Result<reqwest::Client> {
+pub(crate) fn http_client() -> Result<reqwest::Client> {
     crate::util::install_tls_provider();
     reqwest::Client::builder()
         .user_agent(concat!("easy-ares/", env!("CARGO_PKG_VERSION")))
@@ -741,7 +747,7 @@ pub fn pick_asset<'a>(release: &'a Release, machine: &Machine) -> Result<&'a Ass
 
 /// The SHA-256 the release gives for `asset`: GitHub's digest, else a line
 /// of a checksum file of the release. Without one nothing is downloaded.
-async fn expected_sha256(
+pub(crate) async fn expected_sha256(
     client: &reqwest::Client,
     release: &Release,
     asset: &Asset,
@@ -883,7 +889,7 @@ fn push_line(log: &mut VecDeque<String>, line: String) {
     log.push_back(line);
 }
 
-async fn until_cancelled<T>(
+pub(crate) async fn until_cancelled<T>(
     mut cancel: watch::Receiver<bool>,
     work: impl std::future::Future<Output = T>,
 ) -> Result<T> {
@@ -942,9 +948,7 @@ fn validate_api_url(url: &str) -> Result<()> {
     if ok {
         Ok(())
     } else {
-        anyhow::bail!(
-            "ares.releases.api_url must be an https address, or http on this machine, not '{url}'"
-        )
+        anyhow::bail!("api_url must be an https address, or http on this machine, not '{url}'")
     }
 }
 

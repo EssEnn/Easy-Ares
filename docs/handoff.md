@@ -101,6 +101,7 @@ only used for that check here, never as a build step).
 | Running Easy-Ares (listener, Ares at launch, orderly stop), shared by `serve` and the desktop app | `src/server.rs` |
 | Desktop window and tray (feature `desktop`) | `src/desktop.rs` |
 | Ares from its releases: list, pick the file, check, unpack, store | `src/releases.rs` |
+| Easy-Ares updating itself | `src/update.rs` |
 | Router | `src/lib.rs` |
 | Live events for SSE | `src/events.rs` |
 | Atomic writes, paths, time | `src/util.rs` |
@@ -345,6 +346,7 @@ This is the owner's setup; do not build any of it into the application.
 | [ares-builds.md](ares-builds.md) | Ares build design, decisions, Phases A to D |
 | [desktop.md](desktop.md) | The desktop app, Ares from GitHub, the AppImage |
 | [updates.md](updates.md) | Easy-Ares owns Ares: update channels and what is next |
+| [self-update.md](self-update.md) | Easy-Ares updating itself, version numbers, publishing a release |
 | [ares-compatibility.md](ares-compatibility.md) | What Easy-Ares relies on in Ares |
 | [development.md](development.md) | Build, test and debug workflow |
 | [research/memory-measurements.md](research/memory-measurements.md) | The real loads behind the estimate |

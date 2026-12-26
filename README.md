@@ -42,7 +42,9 @@ dashboard, API and features; the desktop app adds a window and a tray icon.
 
 #### Desktop app
 
-The desktop app is an AppImage: make it executable and open it.
+The desktop app is an AppImage from the
+[releases](https://github.com/EssEnn/Easy-Ares/releases): make it executable
+and open it. Keep it in a folder of yours, and it can update itself.
 
 ```sh
 chmod +x Easy-Ares-*.AppImage
@@ -64,8 +66,10 @@ dashboard needs no password.
 
 #### Server
 
-Build it without the desktop feature, which leaves out the window and its
-libraries:
+Take `easy-ares-linux-x86_64.tar.gz` from the
+[releases](https://github.com/EssEnn/Easy-Ares/releases), unpack it and run
+`./easy-ares serve`. Or build it without the desktop feature, which leaves out
+the window and its libraries:
 
 ```sh
 git clone https://github.com/EssEnn/Easy-Ares
@@ -222,6 +226,11 @@ Other clients and the list of tools: [docs/mcp.md](docs/mcp.md).
   changes until you choose: it shows the new release with **Switch to
   it**, and keeps the old one to switch back to. A configuration can also be
   kept on a build of its own (its **Ares build** field).
+- **Update Easy-Ares:** **Settings → Easy-Ares updates → Check for updates**,
+  then **Update to …**: it downloads and checks the release, then restarts
+  Easy-Ares and Ares. **Automatic updates** does it for you when nothing is
+  going on. A build from source is updated by building it again. See
+  [docs/self-update.md](docs/self-update.md).
 - **Something is wrong:** run `./target/release/easy-ares doctor`; it checks
   the stored Ares build, the GPU, the model folders and every configuration.
 - **Use it from another machine:** set the public address under **Settings →
@@ -256,6 +265,8 @@ The [dashboard guide](docs/dashboard.md) explains every page and button.
   each configuration shows whether a build can run it, renamed or removed
   options are migrated on your say-so, and a configuration can stay on a
   build of its own.
+- **Updates itself** from its own releases, with a button or automatically
+  when idle ([docs/self-update.md](docs/self-update.md)).
 - **Idle unload**: a model unloads after 10 minutes without a request (set
   per configuration, or Never), freeing VRAM and RAM.
 - **Admin API, live events and MCP**: the dashboard uses the same API as

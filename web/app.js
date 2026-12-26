@@ -315,6 +315,13 @@ function setupBannerHtml(boot) {
   return `<div class="banner"><span>${step[0]}</span>${here ? '' : `<a class="button-link" href="${step[1]}" data-link>${step[2]}</a>`}</div>`;
 }
 
+// This page came from an Easy-Ares that was updated since.
+let pageVersion = null;
+function pageOutdated() {
+  pageVersion ||= state.bootstrap?.version || null;
+  return !!pageVersion && !!state.bootstrap?.version && state.bootstrap.version !== pageVersion;
+}
+
 function updateSideStatus() {
   const process = state.stats?.process || state.status?.process;
   const pill = $('#side-status');
@@ -340,6 +347,9 @@ function updateSideStatus() {
     // A run holding Ares comes first: clients are refused until it ends.
     if (state.tests?.current?.status === 'running') {
       banner.innerHTML = testBannerHtml(state.tests.current);
+    } else if (pageOutdated()) {
+      banner.innerHTML = `<div class="banner"><span>Easy-Ares was updated to ${esc(state.bootstrap.version)}. Reload this page to use it; save your changes first.</span><button type="button" id="reload-page">Reload</button></div>`;
+      $('#reload-page').addEventListener('click', () => location.reload());
     } else if (state.bootstrap?.setup_required) {
       banner.innerHTML = setupBannerHtml(state.bootstrap);
     } else if (state.newBuild && state.newBuild.id !== state.dismissedBuild) {
@@ -361,8 +371,10 @@ function stopStream(key) {
   delete state.streams[key];
 }
 
-async function startStream(path, onEvent, key = 'default') {
+// `onReconnect` runs when the stream is back after it broke.
+async function startStream(path, onEvent, key = 'default', onReconnect = null) {
   stopStream(key);
+  let opened = false;
   const controller = new AbortController();
   state.streams[key] = controller;
   while (!controller.signal.aborted) {
@@ -370,6 +382,8 @@ async function startStream(path, onEvent, key = 'default') {
       const headers = state.token ? { Authorization: `Bearer ${state.token}` } : {};
       const response = await fetch(path, { headers, signal: controller.signal });
       if (!response.ok) throw new Error(`stream ${response.status}`);
+      if (opened) onReconnect?.();
+      opened = true;
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -428,6 +442,8 @@ function connectEvents() {
       onTestEvent(event.data);
     } else if (event.kind === 'releases') {
       if (['/settings', '/setup'].includes(state.page) && !releaseTimer) loadReleases();
+    } else if (event.kind === 'update') {
+      if (state.page === '/settings' && !updateTimer) loadUpdate();
     } else if (event.kind === 'builds') {
       checkNewBuild();
       if (state.page === '/settings') loadBuilds();
@@ -441,7 +457,7 @@ function connectEvents() {
       if (event.data.status === 'failed') toast(event.data.error || (applying ? 'Apply failed' : event.data.message), 'error');
       if (state.page === '/configs') refreshConfigsSoon();
     }
-  });
+  }, 'default', () => { refreshAll(); if (state.page === '/settings') loadUpdate(); });
 }
 
 // Chart points the server kept (one a second, up to 15 minutes), merged with
@@ -3354,6 +3370,12 @@ async function renderSettingsPage() {
         <div id="release-box"><p class="muted small">Loading…</p></div>
       </div>
 
+      <div class="card" id="update-card">
+        <h2>Easy-Ares updates</h2>
+        <p class="group-note muted small">Updates of Easy-Ares itself, this program and dashboard. Ares has its own updates, in the card above.</p>
+        <div id="update-box"><p class="muted small">Loading…</p></div>
+      </div>
+
       <div class="card adv-only" id="builds-card">
         <h2>Ares builds</h2>
         <p class="group-note muted small">Ares runs from a copy kept here, so a new build does not change what runs until you switch. The newest 5 builds, the one Ares runs, the builds configurations are set to run on and the last build each configuration worked on are kept.</p>
@@ -3473,6 +3495,7 @@ async function renderSettingsPage() {
   $('#settings-form')?.addEventListener('submit', saveSettings);
   loadBuilds();
   loadReleases();
+  loadUpdate();
 }
 
 // "Who can connect" stands for the public address's host: this computer
@@ -5284,6 +5307,121 @@ async function loadReleases() {
     releaseSwitchAfter = false;
     if (job.status === 'done' && stored) switchBuild(job.build_id, `Ares ${job.release}`);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Easy-Ares updating itself (docs/self-update.md): check, update and
+// restart, or automatically.
+
+let updateTimer = null;
+// Set once this page asked for a restart: the version it left, and when to
+// stop waiting for the new one.
+let updateRestart = null;
+
+function updateJobHtml(job) {
+  if (!job) return '';
+  if (job.status === 'running') {
+    if (job.kind === 'check') return '<p class="small">Looking for a new release…</p>';
+    const percent = job.step === 'downloading' ? Math.round(2 + 90 * Math.min(1, job.total ? job.done / job.total : 0)) : job.step === 'installing' ? 95 : 1;
+    const text = job.step === 'downloading' ? `Downloading Easy-Ares ${job.version || ''}: ${humanBytes(job.done)}${job.total ? ` of ${humanBytes(job.total)}` : ''}`
+      : job.step === 'installing' ? 'Checking and installing it' : 'Looking for the release';
+    return `<div class="source-job"><div class="wizard-progress-head"><strong>${esc(text)}</strong><span class="muted small">${percent} %</span></div>${progressBar(percent, 'Easy-Ares update')}</div>`;
+  }
+  if (job.status === 'cancelled') return '<p class="small">Stopped.</p>';
+  if (job.status === 'failed') return `<p class="error small">${job.kind === 'check' ? 'The check' : 'The update'} failed: ${esc(job.error || 'unknown error')}</p>`;
+  return '';
+}
+
+async function updateCall(path, method = 'POST', body = {}) {
+  try {
+    await api(`/_easy/api/v1/update/${path}`, { method, body });
+    return true;
+  } catch (error) {
+    toast(error.message, 'error');
+    return false;
+  }
+}
+
+// Easy-Ares stops Ares and starts again on the new program: wait for it, then
+// load the new dashboard.
+async function waitForUpdate() {
+  const box = $('#update-box');
+  if (box) box.innerHTML = `<p class="small"><strong>Restarting Easy-Ares…</strong> Ares is stopped first, then both start again.</p><div class="progress busy" role="progressbar" aria-label="Restarting"><span></span></div>`;
+  while (updateRestart && Date.now() < updateRestart.until) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    try {
+      const boot = await fetch('/_easy/api/v1/bootstrap').then((r) => r.json());
+      if (boot.version !== updateRestart.from) { location.reload(); return; }
+    } catch { /* not back yet */ }
+  }
+  updateRestart = null;
+  toast('Easy-Ares is not back on the new version. Its log says why.', 'error');
+  loadUpdate();
+}
+
+async function loadUpdate() {
+  clearTimeout(updateTimer);
+  updateTimer = null;
+  const box = $('#update-box');
+  if (!box || updateRestart?.waiting) return;
+  let u;
+  try { u = await api('/_easy/api/v1/update'); } catch (error) {
+    // The restart may come between two looks.
+    if (updateRestart && error.unanswered) { updateRestart.waiting = true; waitForUpdate(); return; }
+    box.innerHTML = `<p class="error small">${esc(error.message)}</p>`;
+    return;
+  }
+  // A restart can be over before the next look.
+  if (updateRestart && u.version !== updateRestart.from) { location.reload(); return; }
+  if (updateRestart && u.restarting) { updateRestart.waiting = true; waitForUpdate(); return; }
+  const job = u.job;
+  const running = job?.status === 'running';
+  if (updateRestart && !running) updateRestart = null;
+  const latest = u.latest;
+  const notes = latest?.url?.startsWith('https://') ? ` <a href="${esc(latest.url)}" target="_blank" rel="noopener noreferrer">What is new</a>` : '';
+  let offer = '';
+  if (running) offer = '';
+  else if (u.ready) {
+    offer = `<span class="small">Easy-Ares <strong>${esc(u.ready)}</strong> is installed and runs from the next start.</span>
+      <button type="button" class="primary" id="update-restart">Restart now</button>`;
+  } else if (u.update_available) {
+    const out = latest.version === u.version ? `The release of Easy-Ares <strong>${esc(latest.version)}</strong> is out; this is a build of that version from source.` : `Easy-Ares <strong>${esc(latest.version)}</strong> is out${latest.published_at ? ` (${esc(releaseDate(latest.published_at))})` : ''}.`;
+    offer = `<span class="small">${out}${notes}</span>
+      ${u.blocked ? '' : `<button type="button" class="primary" id="update-install">Update to ${esc(latest.version)}</button>`}`;
+  } else if (u.checked_at) {
+    offer = `<span class="muted small">${latest ? 'Up to date' : 'No release is published yet'}, checked ${esc(when(u.checked_at))}.</span>`;
+  }
+  box.innerHTML = `
+    <p class="small">Easy-Ares <strong>${esc(u.version)}</strong>${u.release_build ? '' : ' <span class="muted">(not a published release)</span>'}.</p>
+    <div class="actions">
+      ${offer}
+      <span class="spacer"></span>
+      ${running ? (job.step === 'installing' ? '' : '<button type="button" class="ghost danger" id="update-cancel">Stop</button>') : '<button type="button" class="ghost" id="update-check">Check for updates</button>'}
+    </div>
+    ${updateJobHtml(job)}
+    <div class="form-grid">
+      ${field('Automatic updates', `<label class="check"><input id="update-auto" type="checkbox" ${u.auto ? 'checked' : ''} ${u.blocked && !u.auto ? 'disabled' : ''}> Keep Easy-Ares up to date</label>`, 'Looks for a release once a day, installs it, and restarts Easy-Ares when nothing is going on.', 'It waits until no request, load, setup or test ran for 15 minutes, because the restart stops Ares for a moment. Off, nothing is looked for or downloaded until you ask. Saved at once.')}
+    </div>
+    ${u.blocked ? `<p class="muted small">${esc(u.blocked)}.</p>` : ''}`;
+  const startUpdate = async (path) => {
+    updateRestart = { from: u.version, until: Date.now() + 10 * 60 * 1000 };
+    if (!await updateCall(path)) updateRestart = null;
+    loadUpdate();
+  };
+  $('#update-install')?.addEventListener('click', () => {
+    if (confirm(`Update Easy-Ares to ${latest.version}? It is downloaded and checked, then Easy-Ares and Ares restart: replies under way get about a minute to finish, and the model is loaded again. Unsaved changes on this page are lost.`)) startUpdate('install');
+  });
+  $('#update-restart')?.addEventListener('click', () => {
+    if (confirm(`Restart Easy-Ares on ${u.ready} now? Ares restarts with it: replies under way get about a minute to finish, and the model is loaded again. Unsaved changes on this page are lost.`)) startUpdate('restart');
+  });
+  $('#update-check')?.addEventListener('click', async () => { await updateCall('check'); loadUpdate(); });
+  $('#update-cancel')?.addEventListener('click', async () => { await updateCall('cancel'); loadUpdate(); });
+  $('#update-auto')?.addEventListener('change', async (event) => {
+    const on = event.target.checked;
+    if (await updateCall('settings', 'PUT', { auto: on })) toast(on ? 'Automatic updates are on' : 'Automatic updates are off', 'success');
+    loadUpdate();
+  });
+  if (running || updateRestart) updateTimer = setTimeout(loadUpdate, 1000);
 }
 
 // ---------------------------------------------------------------------------

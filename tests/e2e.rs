@@ -4293,3 +4293,407 @@ async fn models_show_what_is_applied_and_settings_say_when_ares_restarts() {
     server.abort();
     let _ = std::fs::remove_dir_all(home);
 }
+
+/// A stand-in GitHub for Easy-Ares' own releases, with one release whose
+/// AppImage is `program`.
+async fn easy_ares_release(
+    store: &Store,
+    tag: &str,
+    program: &str,
+    digest: Option<String>,
+) -> tokio::task::JoinHandle<()> {
+    use sha2::Digest;
+    let sum: String = sha2::Sha256::digest(program.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let list = serde_json::json!([{
+        "tag_name": tag,
+        "published_at": "2026-12-26T10:00:00Z",
+        "html_url": "https://example.invalid/release",
+        "assets": [{
+            "name": format!("Easy-Ares-{}.AppImage", std::env::consts::ARCH),
+            "browser_download_url": format!("{base}/file"),
+            "size": program.len(),
+            "digest": format!("sha256:{}", digest.unwrap_or(sum)),
+        }],
+    }]);
+    let program = program.to_owned();
+    let app = axum::Router::new()
+        .route(
+            "/repos/EssEnn/Easy-Ares/releases",
+            axum::routing::get(move || async move { axum::Json(list) }),
+        )
+        .route(
+            "/file",
+            axum::routing::get(move || async move { program.clone() }),
+        );
+    store
+        .update(|data| {
+            data.update.api_url = base.clone();
+            Ok(())
+        })
+        .unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() })
+}
+
+/// The update state once its job has ended.
+async fn update_job(client: &reqwest::Client, base: &str, path: &str) -> serde_json::Value {
+    let started = client
+        .post(format!("{base}/_easy/api/v1/update/{path}"))
+        .header("X-Easy-Ares-Request", "1")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        started.status().is_success(),
+        "{path}: {}",
+        started.text().await.unwrap()
+    );
+    for _ in 0..400 {
+        let view = get_json(client, &format!("{base}/_easy/api/v1/update")).await;
+        if view["job"]["status"] != "running" {
+            return view;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the Easy-Ares update {path} did not finish");
+}
+
+async fn get_json(client: &reqwest::Client, url: &str) -> serde_json::Value {
+    client.get(url).send().await.unwrap().json().await.unwrap()
+}
+
+/// A program that says it is `version`.
+fn says_version(version: &str) -> String {
+    format!("#!/bin/sh\necho 'easy-ares {version}'\n")
+}
+
+/// Easy-Ares served here as if installed as the AppImage `file`.
+async fn serve_installed(
+    store: &Arc<Store>,
+    file: &std::path::Path,
+) -> (AppState, String, tokio::task::JoinHandle<()>) {
+    use easy_ares::update::{Installation, Kind, Updater};
+    std::fs::write(file, "the old program").unwrap();
+    let mut state = AppState::new(store.clone());
+    state.updates = Arc::new(Updater::open(
+        store.paths.home.join("update"),
+        &store.paths.state_dir,
+        state.events.clone(),
+        Installation {
+            kind: Kind::AppImage,
+            path: file.to_owned(),
+        },
+    ));
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    (state, base, server)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_is_not_what_it_says_changes_nothing() {
+    let client = http_client();
+    for (program, digest, error) in [
+        (
+            says_version("99.0.0"),
+            Some("0".repeat(64)),
+            "is not the file the release lists",
+        ),
+        (says_version("98.0.0"), None, "not Easy-Ares 99.0.0"),
+        (
+            "#!/bin/sh\necho 'no such glibc' >&2\nexit 1\n".into(),
+            None,
+            "does not run on this machine",
+        ),
+    ] {
+        let (store, home) = fake_store(false);
+        let hub = easy_ares_release(&store, "v99.0.0", &program, digest).await;
+        let file = home.join("Easy-Ares.AppImage");
+        let (state, base, server) = serve_installed(&store, &file).await;
+
+        let view = update_job(&client, &base, "check").await;
+        assert_eq!(view["update_available"], true, "{view:#}");
+        assert_eq!(view["latest"]["version"], "99.0.0");
+        let view = update_job(&client, &base, "install").await;
+        assert_eq!(view["job"]["status"], "failed", "{view:#}");
+        assert!(
+            view["job"]["error"].as_str().unwrap().contains(error),
+            "{view:#}"
+        );
+        assert_eq!(view["ready"], serde_json::Value::Null);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "the old program");
+        assert!(!home.join(".Easy-Ares.AppImage.new").exists());
+        assert!(!state.updates.restart_wanted());
+        server.abort();
+        hub.abort();
+        let _ = std::fs::remove_dir_all(home);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_build_is_told_of_a_release_and_not_replaced() {
+    let (store, home) = fake_store(false);
+    let hub = easy_ares_release(&store, "v99.0.0", &says_version("99.0.0"), None).await;
+    let state = AppState::new(store.clone());
+    let (base, server) = serve_easy_ares(state).await;
+    let client = http_client();
+    let view = update_job(&client, &base, "check").await;
+    assert_eq!(view["kind"], "source");
+    assert_eq!(view["update_available"], true);
+    let install = client
+        .post(format!("{base}/_easy/api/v1/update/install"))
+        .header("X-Easy-Ares-Request", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(install.status(), 409);
+    assert!(install.text().await.unwrap().contains("built from source"));
+    let auto = client
+        .put(format!("{base}/_easy/api/v1/update/settings"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "auto": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auto.status(), 409);
+    server.abort();
+    hub.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn automatic_updates_wait_until_they_are_on_and_easy_ares_is_idle() {
+    use std::sync::atomic::Ordering;
+    let (store, home) = fake_store(false);
+    let hub = easy_ares_release(&store, "v99.0.0", &says_version("99.0.0"), None).await;
+    let file = home.join("Easy-Ares.AppImage");
+    let (state, base, server) = serve_installed(&store, &file).await;
+    let client = http_client();
+    let updates = tokio::spawn(state.updates.clone().run_automatic(
+        state.clone(),
+        easy_ares::update::Timing {
+            first: Duration::ZERO,
+            check: Duration::from_secs(3600),
+            retry: Duration::from_secs(3600),
+            tick: Duration::from_millis(20),
+            idle: Duration::from_millis(400),
+        },
+    ));
+
+    // Off: nothing is even looked for.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let view = get_json(&client, &format!("{base}/_easy/api/v1/update")).await;
+    assert_eq!(view["checked_at"], serde_json::Value::Null);
+    assert_eq!(view["job"], serde_json::Value::Null);
+
+    // On, with a request running: installed at once, no restart.
+    state.active_requests.fetch_add(1, Ordering::SeqCst);
+    let on = client
+        .put(format!("{base}/_easy/api/v1/update/settings"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&serde_json::json!({ "auto": true, "api_url": "https://evil.invalid" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(on.status().is_success());
+    assert!(store.snapshot().update.api_url.starts_with("http://127."));
+    wait_for("the update in place", 20, || {
+        state.updates.ready().is_some()
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        says_version("99.0.0")
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join("update/previous")).unwrap(),
+        "the old program"
+    );
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(!state.updates.restart_wanted());
+
+    // The Settings form does not turn it off.
+    let settings = get_json(&client, &format!("{base}/_easy/api/v1/settings")).await;
+    let saved = client
+        .put(format!("{base}/_easy/api/v1/settings"))
+        .header("X-Easy-Ares-Request", "1")
+        .json(&settings)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        saved.status().is_success(),
+        "{}",
+        saved.text().await.unwrap()
+    );
+    assert!(store.snapshot().update.auto);
+
+    // The request ends: the restart follows once it was quiet a while.
+    state.active_requests.fetch_sub(1, Ordering::SeqCst);
+    wait_for("the restart", 20, || state.updates.restart_wanted()).await;
+    updates.await.unwrap();
+    server.abort();
+    hub.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// The real program served as if from the AppImage `home/Easy-Ares.AppImage`,
+/// with a release out whose program notes that it started (`home/restarted`)
+/// and then runs the same Easy-Ares.
+async fn easy_ares_with_an_update(
+    store: Arc<Store>,
+    home: &std::path::Path,
+) -> (
+    tokio::process::Child,
+    String,
+    String,
+    tokio::task::JoinHandle<()>,
+) {
+    let program = std::path::Path::new(env!("CARGO_BIN_EXE_easy-ares"));
+    let port = free_port();
+    let started = home.join("restarted");
+    let new = format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'easy-ares 99.0.0'; exit; fi\n\
+         echo \"$$ $APPIMAGE $*\" > {started:?}\nexec {program:?} \"$@\"\n"
+    );
+    let hub = easy_ares_release(&store, "v99.0.0", &new, None).await;
+    store
+        .update(|data| {
+            data.server.listen = format!("127.0.0.1:{port}");
+            // Ares is started by hand: the update starts it again.
+            data.ares.start_on_launch = false;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let file = home.join("Easy-Ares.AppImage");
+    std::fs::write(&file, "the old program").unwrap();
+    let child = tokio::process::Command::new(program)
+        .args(["--home", &home.to_string_lossy(), "serve"])
+        .env("APPDIR", program.parent().unwrap())
+        .env("APPIMAGE", &file)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    (child, format!("http://127.0.0.1:{port}"), new, hub)
+}
+
+/// A stop that comes while Easy-Ares stops for an update (systemd, a
+/// shutdown) wins: it does not start again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_an_updates_restart_ends_easy_ares() {
+    use tokio::io::AsyncWriteExt;
+    let (store, home) = fake_store(false);
+    let (mut child, base, new, hub) = easy_ares_with_an_update(store, &home).await;
+    let client = http_client();
+    for _ in 0..200 {
+        if client.get(&base).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A request whose body never comes keeps the server from closing.
+    let address = base.trim_start_matches("http://").to_owned();
+    let mut held = tokio::net::TcpStream::connect(&address).await.unwrap();
+    held.write_all(
+        format!(
+            "POST /_easy/api/v1/apply HTTP/1.1\r\nHost: {address}\r\nX-Easy-Ares-Request: 1\r\n\
+             Content-Type: application/json\r\nContent-Length: 100\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let (status, reply) = post_json(
+        &client,
+        format!("{base}/_easy/api/v1/update/install"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(status.is_success(), "{reply}");
+    let file = home.join("Easy-Ares.AppImage");
+    wait_for("the update in place", 20, || {
+        std::fs::read_to_string(&file).unwrap() == new
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(40), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert!(!home.join("restarted").exists(), "it started again");
+    drop(held);
+    hub.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// The whole way with the real program: it is started as if from an
+/// AppImage, updates that file, stops Ares and becomes the new program, in
+/// the same process and with the same arguments; Ares runs again after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_restarts_easy_ares_in_place_on_the_new_program() {
+    let (store, home) = applied_store();
+    let (mut child, base, new, hub) = easy_ares_with_an_update(store, &home).await;
+    let started = home.join("restarted");
+    let file = home.join("Easy-Ares.AppImage");
+    let home_text = home.to_string_lossy().into_owned();
+    let pid = child.id().unwrap();
+    let client = http_client();
+    let ares_runs = async |what: &str| {
+        for _ in 0..400 {
+            if let Ok(reply) = client
+                .get(format!("{base}/_easy/api/v1/status"))
+                .send()
+                .await
+                && let Ok(status) = reply.json::<serde_json::Value>().await
+                && status["process"]["status"] == what
+            {
+                return status["process"]["pid"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("Ares is not {what}");
+    };
+    ares_runs("stopped").await;
+    post_json(
+        &client,
+        format!("{base}/_easy/api/v1/ares/start"),
+        serde_json::json!({}),
+    )
+    .await;
+    let ares_before = ares_runs("running").await;
+
+    let install = client
+        .post(format!("{base}/_easy/api/v1/update/install"))
+        .header("X-Easy-Ares-Request", "1")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        install.status().is_success(),
+        "{}",
+        install.text().await.unwrap()
+    );
+    wait_for("the new program", 60, || started.exists()).await;
+    let ares_after = ares_runs("running").await;
+    assert_ne!(ares_after, ares_before);
+    assert_eq!(
+        std::fs::read_to_string(&started).unwrap().trim(),
+        format!("{pid}  --home {home_text} serve"),
+        "the same process and arguments, without the AppImage's variables"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), new);
+
+    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(60), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    hub.abort();
+    let _ = std::fs::remove_dir_all(home);
+}
