@@ -421,8 +421,10 @@ impl Store {
         lock.try_lock_exclusive()
             .context("another Easy-Ares instance is already running for this data directory")?;
 
+        let mut without_token = false;
         let data = if paths.config_file.exists() {
             let text = std::fs::read_to_string(&paths.config_file)?;
+            without_token = !names_token(&text);
             toml::from_str::<FileData>(&text)
                 .with_context(|| format!("reading {}", paths.config_file.display()))?
         } else {
@@ -432,7 +434,6 @@ impl Store {
         };
         // A token made here for a file without one must be the same at the
         // next start, and for `easy-ares token`.
-        let without_token = data.server.admin_token.trim().is_empty();
         let data = normalize(data);
         if without_token {
             save_data(&paths.config_file, &data)?;
@@ -485,6 +486,18 @@ impl Store {
     pub fn read_previous_preset(&self) -> Option<String> {
         std::fs::read_to_string(&self.paths.preset_previous).ok()
     }
+}
+
+/// Whether a settings file has an admin token. A file that leaves the line
+/// out is read with one made up, so the parsed settings do not tell.
+fn names_token(text: &str) -> bool {
+    toml::from_str::<toml::Table>(text)
+        .ok()
+        .and_then(|file| {
+            let token = file.get("server")?.get("admin_token")?.as_str()?;
+            Some(!token.trim().is_empty())
+        })
+        .unwrap_or(false)
 }
 
 fn normalize(mut data: FileData) -> FileData {
@@ -1063,21 +1076,24 @@ mod tests {
 
     #[test]
     fn a_token_made_for_a_file_without_one_is_saved() {
-        let paths = temp_paths();
-        std::fs::write(
-            &paths.config_file,
+        // Left empty, left out, and no `[server]` at all.
+        for text in [
             "[server]\nlisten = \"127.0.0.1:8080\"\nadmin_token = \"\"\n",
-        )
-        .unwrap();
-        let made = Store::open(paths.clone())
-            .unwrap()
-            .snapshot()
-            .server
-            .admin_token;
-        assert!(!made.is_empty());
-        let saved = Store::read_unlocked(&paths).unwrap().server.admin_token;
-        assert_eq!(saved, made);
-        let _ = std::fs::remove_dir_all(paths.home);
+            "[server]\nlisten = \"127.0.0.1:8080\"\n",
+            "[ui]\ndensity = \"compact\"\n",
+        ] {
+            let paths = temp_paths();
+            std::fs::write(&paths.config_file, text).unwrap();
+            let store = Store::open(paths.clone()).unwrap();
+            let made = store.snapshot().server.admin_token;
+            assert!(!made.is_empty());
+            // Read twice: a token that is not in the file differs each time.
+            for _ in 0..2 {
+                let saved = Store::read_unlocked(&paths).unwrap().server.admin_token;
+                assert_eq!(saved, made, "{text}");
+            }
+            let _ = std::fs::remove_dir_all(paths.home);
+        }
     }
 
     #[test]
