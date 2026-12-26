@@ -871,13 +871,18 @@ impl FileData {
     /// The time to save `config` with. Pending compares save times, so a save
     /// that is the same for Ares as what was applied (a rename, an undo, an
     /// edit typed back) takes the applied copy's time; any other save takes
-    /// the time now.
+    /// the time now, or a later one: times are whole seconds, and an edit in the
+    /// second of the applied save is still an edit.
     pub fn saved_at(&self, config: &Config) -> u64 {
-        self.applied
+        let applied = self
+            .applied
             .as_ref()
-            .and_then(|a| a.configs.iter().find(|c| c.id == config.id))
-            .filter(|applied| applied.same_for_ares(config))
-            .map_or_else(now_secs, |applied| applied.updated_at)
+            .and_then(|a| a.configs.iter().find(|c| c.id == config.id));
+        match applied {
+            Some(applied) if applied.same_for_ares(config) => applied.updated_at,
+            Some(applied) => now_secs().max(applied.updated_at + 1),
+            None => now_secs(),
+        }
     }
 
     pub fn pending(&self) -> bool {
@@ -1187,6 +1192,27 @@ mod tests {
         let reopened = Store::open(paths).unwrap();
         assert_eq!(reopened.snapshot().configs.len(), 1);
         assert!(reopened.snapshot().configs[0].favorite);
+    }
+
+    #[test]
+    fn an_edit_in_the_second_of_the_applied_save_is_pending() {
+        let mut config = Config {
+            id: "test".into(),
+            updated_at: now_secs() + 1,
+            ..Config::default()
+        };
+        let mut data = FileData {
+            applied: Some(Applied {
+                at: 0,
+                preset_hash: String::new(),
+                configs: vec![config.clone()],
+            }),
+            ..FileData::default()
+        };
+        config.options.insert("context".into(), 4096.into());
+        config.updated_at = data.saved_at(&config);
+        data.configs = vec![config];
+        assert!(data.pending());
     }
 
     #[test]
