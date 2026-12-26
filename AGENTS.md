@@ -40,6 +40,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/server.rs` | Running Easy-Ares: listener, Ares at launch, orderly stop (`serve` and the desktop app) |
 | `src/desktop.rs` | Feature `desktop`: the window (wry/tao, WebKitGTK) on the dashboard and the tray icon (ksni) |
 | `src/releases.rs` | Ares from its releases: list them on GitHub, pick the file for this machine, check its SHA-256, unpack, store the program |
+| `src/update.rs` | Easy-Ares updating itself from its releases: check, replace the program, restart in place, automatic updates |
 | `src/state.rs` | `AppState`, operation records, shared counters |
 | `src/store.rs` | Settings + configuration schema, validation, atomic persistence |
 | `src/preset.rs` | Deterministic preset renderer and Ares CLI arguments |
@@ -75,6 +76,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `packaging/appimage/` | AppImage: `build.sh`, `AppRun`, the `.desktop` file |
 | `docs/desktop.md` | The desktop app: decisions, design, AppImage, next steps |
 | `docs/updates.md` | Ares updates: Easy-Ares owns Ares (no program path), installed from its releases, next steps |
+| `docs/self-update.md` | Easy-Ares' own updates, version numbers, publishing a release |
 | `docs/simple-mode.md` | Dashboard modes (Auto, Basic, Advanced), the configuration wizard, Ares from releases: decisions and design |
 | `docs/recommendations.md` | Recommended settings, what the setup does when they do not fit, undo |
 | `docs/tests.md` | Test runs: the tests, the standard plan, storage and comparison |
@@ -216,6 +218,11 @@ The end-to-end test starts the Rust fake Ares and exercises:
   with Easy-Ares; bad release settings are refused and `PUT /settings` keeps
   them; with nothing installed, apply says to install Ares; the dashboard
   mode is saved on its own
+- Easy-Ares updating itself from a stand-in GitHub: a wrong checksum, a wrong
+  version and a program that does not run change nothing; a build from source
+  is not replaced; automatic updates do nothing while off and restart only
+  once idle; the real program updates its file and comes back in the same
+  process with the same arguments and Ares running
 - an Ares build without some options (a copy of the fake with a marker
   appended): the dashboard marks them, save and apply refuse them before Ares
   is stopped, a start with an unsupported server flag is refused
@@ -339,6 +346,16 @@ runs, later ones wait for a switch. Updates happen only when the user asks.
 `ares.releases` is dashboard-only for MCP, like `ares.env`, and its
 `api_url` only in the settings file. reqwest uses rustls with `ring`: call
 `util::install_tls_provider` before building any HTTP client.
+
+## Easy-Ares updates itself
+
+`docs/self-update.md` is the design. Easy-Ares' version follows Ares' release
+numbers; a fix between two Ares releases adds a build number (`0.1.0+1`). A
+build from source never replaces itself. Nothing may change the installed
+file before the download is checked and has run here, and automatic updates
+stay off by default and wait until nothing is going on. `[update]` is not
+reachable through MCP or `PUT /settings`. The release workflow's file names
+and `Installation::asset_name` must match.
 
 ## Dashboard modes
 

@@ -25,6 +25,8 @@ pub struct AppState {
     pub builds: Arc<crate::builds::Builds>,
     /// Ares releases: the check and the download.
     pub releases: Arc<crate::releases::Releases>,
+    /// Easy-Ares' own updates.
+    pub updates: Arc<crate::update::Updater>,
     /// Whether a test run holds Ares.
     pub maintenance: Arc<crate::bench::Maintenance>,
     pub tests: Arc<crate::testbench::TestBench>,
@@ -89,6 +91,12 @@ impl AppState {
             &store.paths.state_dir,
             events.clone(),
         ));
+        let updates = Arc::new(crate::update::Updater::open(
+            store.paths.releases_dir.with_file_name("update"),
+            &store.paths.state_dir,
+            events.clone(),
+            crate::update::Installation::detect(),
+        ));
         let maintenance = Arc::new(crate::bench::Maintenance::default());
         supervisor.respect_claims(maintenance.claim_flag());
         let tests = Arc::new(crate::testbench::TestBench::open(&store.paths.state_dir));
@@ -102,6 +110,7 @@ impl AppState {
             history,
             builds,
             releases,
+            updates,
             maintenance,
             tests,
             setup: Arc::default(),

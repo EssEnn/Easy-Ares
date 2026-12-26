@@ -9,10 +9,12 @@ use anyhow::{Context, Result};
 
 use crate::state::AppState;
 use crate::store::{Store, parse_listen};
+use crate::update::Relaunch;
 
-/// Serves until `stop` completes or the state is shut down, then stops Ares.
-/// `ready` gets the address once the listener is bound.
-pub async fn run<S, R>(store: Arc<Store>, stop: S, ready: R) -> Result<()>
+/// Serves until `stop` completes, the state is shut down or an update asks for
+/// a restart, then stops Ares. `ready` gets the address once the listener is
+/// bound. Returns how to start again when an update asked for it.
+pub async fn run<S, R>(store: Arc<Store>, stop: S, ready: R) -> Result<Option<Relaunch>>
 where
     S: Future<Output = ()>,
     R: FnOnce(SocketAddr),
@@ -43,9 +45,12 @@ where
             "without a VRAM limit in Settings, Ares may use {vram} (92% of each GPU's memory)"
         );
     }
+    // An update's restart leaves Ares as it was: running, or stopped by the
+    // user.
+    let start_ares = crate::update::resumed_ares().unwrap_or(data.ares.start_on_launch);
     // With every configuration deleted, the applied one would only serve
     // what was deleted.
-    if data.ares.start_on_launch && data.applied.is_some() && !data.configs.is_empty() {
+    if start_ares && data.applied.is_some() && !data.configs.is_empty() {
         let supervisor = state.supervisor.clone();
         tokio::spawn(async move {
             if let Err(error) = supervisor.start().await {
@@ -55,6 +60,12 @@ where
     }
     ready(local);
     remove_old_source(&state);
+    tokio::spawn(
+        state
+            .updates
+            .clone()
+            .run_automatic(state.clone(), crate::update::Timing::default()),
+    );
 
     let app = crate::app(state.clone());
     let mut shutdown = state.shutdown_receiver();
@@ -71,28 +82,44 @@ where
     })
     .into_future();
     tokio::pin!(server);
-    let served = tokio::select! {
-        result = &mut server => result.context("serving HTTP"),
-        _ = stop => {
-            state.shutdown();
-            if tokio::time::timeout(std::time::Duration::from_secs(10), &mut server)
-                .await
-                .is_err()
-            {
-                tracing::warn!("HTTP server did not drain within 10 seconds");
-            }
-            Ok(())
+    tokio::pin!(stop);
+    let mut stopped = false;
+    let ended = tokio::select! {
+        result = &mut server => Some(result.context("serving HTTP")),
+        _ = &mut stop => {
+            stopped = true;
+            None
         }
+        _ = state.updates.restart_requested() => None,
     };
+    let ares_ran = state.supervisor.is_running();
     // Ares, a test run and a release download are stopped however the server
     // ended: Ares runs in its own process group and would outlive Easy-Ares.
     state.shutdown();
-    tokio::join!(
-        state.releases.shutdown(),
-        state.tests.shutdown(&state),
-        state.supervisor.shutdown()
-    );
-    served
+    let serving = ended.is_none();
+    let close = async {
+        let drain = tokio::time::timeout(std::time::Duration::from_secs(10), &mut server);
+        if serving && drain.await.is_err() {
+            tracing::warn!("HTTP server did not drain within 10 seconds");
+        }
+        tokio::join!(
+            state.releases.shutdown(),
+            state.updates.shutdown(),
+            state.tests.shutdown(&state),
+            state.supervisor.shutdown()
+        );
+    };
+    tokio::pin!(close);
+    // Asked to stop while it stops for an update: it does not start again.
+    loop {
+        tokio::select! {
+            _ = &mut close => break,
+            _ = &mut stop, if !stopped => stopped = true,
+        }
+    }
+    ended.unwrap_or(Ok(()))?;
+    let restart = state.updates.restart_wanted() && !stopped;
+    Ok(restart.then(|| state.updates.relaunch(ares_ran)))
 }
 
 /// Removes, in the background, what is left of the Ares checkout Easy-Ares

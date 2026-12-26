@@ -203,6 +203,8 @@ cargo test --all-features
 The CI workflow (`.github/workflows/ci.yml`) runs those on stable Rust,
 then a headless release build, and builds the AppImage as an artifact.
 There is no Python step, no Node step and no separate asset build.
+A pushed tag `v<version>` publishes a release
+(`.github/workflows/release.yml`; [self-update.md](self-update.md)).
 
 ## Repository
 

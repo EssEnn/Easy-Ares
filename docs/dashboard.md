@@ -493,6 +493,7 @@ effect.
 |---|---|---|
 | **Dashboard mode** | Auto, Basic or Advanced ([above](#dashboard-modes)); saved at once | every mode |
 | **Ares** | The Ares release that runs, **Check for updates**, **Install** / **Update**; in Advanced also every release and where they come from | every mode |
+| **Easy-Ares updates** | The version of Easy-Ares, **Check for updates**, **Update to …** and **Automatic updates** | every mode |
 | **Running Ares** | The folder Ares runs in, extra arguments and environment | Advanced |
 | **Ares builds** | The Ares builds kept to run and switch between | Advanced |
 | **Memory limits** | The RAM and VRAM limits for Ares as a whole; in Advanced also the GPU backend (CUDA or Vulkan; empty lets Ares choose, and Vulkan takes no VRAM limit) | Basic, Advanced |
@@ -528,6 +529,20 @@ runs; after **Update**, the dashboard asks before restarting Ares on the
 new one, and **Switch to …** stays on the card until you do. In Advanced,
 **Releases and where they come from** holds the repository, whether to
 offer pre-releases, and every release with **Install**.
+
+### Easy-Ares updates
+
+Updates of Easy-Ares itself ([self-update.md](self-update.md)). **Check for
+updates** looks for a new release; **Update to …** downloads it, checks it and
+restarts Easy-Ares and Ares on it, and the page loads again on the new
+version. Running requests are cut off, so the dashboard asks first; a setup, an
+apply, a test run or an Ares download has to end before.
+
+**Automatic updates** (off by default, saved at once) looks once a day,
+installs what it finds and restarts once nothing was going on for 15 minutes.
+Until then the card shows **Restart now**. A dashboard left open meanwhile
+shows a **Reload** banner. Where Easy-Ares cannot replace itself (built from
+source, or in a folder you may not write to), the card says why.
 
 ### Ares builds
 

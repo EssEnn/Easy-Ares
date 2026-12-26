@@ -65,6 +65,11 @@ allowed_hosts = ""                # only for clients that reach Ares directly
 cors_origins = ""                 # also applies through the public API
 backend = ""                      # cuda | vulkan; empty = Ares chooses
 
+[update]                          # Easy-Ares' own updates (docs/self-update.md)
+auto = false                      # look once a day, install, restart when idle
+repository = "EssEnn/Easy-Ares"   # only in this file
+api_url = "https://api.github.com" # only in this file; tests
+
 [models]
 directories = ["~/models", "/models"]
 scan_depth = 5

@@ -25,6 +25,7 @@ use tao::window::{Icon, WindowBuilder};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtUnix};
 
 use crate::store::{Paths, Store, parse_listen};
+use crate::update::Relaunch;
 
 const LOGO: &[u8] = include_bytes!("../web/logo.png");
 
@@ -40,6 +41,8 @@ enum UserEvent {
     Quit,
     /// The server ended; with the error if it failed.
     Stopped(Option<String>),
+    /// The server ended for an update: start again on the new program.
+    Restart(Relaunch),
 }
 
 /// Variables that must be set before GTK or WebKit start, while the program
@@ -102,7 +105,10 @@ pub fn run(paths: Paths) -> Result<()> {
     };
 
     let icon = logo_rgba().and_then(|(rgba, w, h)| Icon::from_rgba(rgba, w, h).ok());
+    // An update that restarted Easy-Ares behind the tray opens no window.
+    let hidden = tray.is_some() && crate::update::resumed_hidden();
     let window = WindowBuilder::new()
+        .with_visible(!hidden)
         .with_title("Easy-Ares")
         .with_inner_size(LogicalSize::new(1400.0, 900.0))
         .with_min_inner_size(LogicalSize::new(720.0, 480.0))
@@ -176,6 +182,17 @@ pub fn run(paths: Paths) -> Result<()> {
                 }
                 _ => *control_flow = ControlFlow::Exit,
             },
+            // A Quit asked for meanwhile wins.
+            Event::UserEvent(UserEvent::Restart(_)) if stopping => {
+                *control_flow = ControlFlow::Exit
+            }
+            Event::UserEvent(UserEvent::Restart(mut relaunch)) => {
+                relaunch.hidden = !window.is_visible();
+                // Its helper processes end with it.
+                webview = None;
+                let error = relaunch.run();
+                let _ = proxy.send_event(UserEvent::Stopped(Some(format!("{error:#}"))));
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -222,10 +239,14 @@ fn start(
             let _ = ready.send_event(UserEvent::Ready(address));
         })
         .await;
-        if let Err(error) = &result {
-            tracing::error!("{error:#}");
-        }
-        let _ = stopped.send_event(UserEvent::Stopped(result.err().map(|e| format!("{e:#}"))));
+        let _ = stopped.send_event(match result {
+            Ok(Some(relaunch)) => UserEvent::Restart(relaunch),
+            Ok(None) => UserEvent::Stopped(None),
+            Err(error) => {
+                tracing::error!("{error:#}");
+                UserEvent::Stopped(Some(format!("{error:#}")))
+            }
+        });
     });
     Ok((Some(stop_tx), true))
 }

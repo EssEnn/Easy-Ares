@@ -732,6 +732,7 @@ dependencies = [
  "reqwest",
  "rust-embed",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

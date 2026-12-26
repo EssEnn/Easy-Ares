@@ -629,6 +629,22 @@ otherwise). Nothing is checked or downloaded unless asked.
 SSE `releases` events (`kind`, `status`, `step`) mark each step; poll
 `GET /ares/releases` for the progress.
 
+### Easy-Ares updates
+
+Easy-Ares updating itself; see [self-update.md](self-update.md). One check or
+update runs at a time.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/update` | `version`, `release_build` (a published release), `kind` (`appimage`, `program`, `source`), `path` (the file an update replaces), `blocked` (why it cannot update itself, or null), `auto`, `repository`, `checked_at`, `latest` (`version`, `url`, `published_at`), `update_available`, `ready` (a version installed that runs from the next start), `restarting`, `job` (`kind` `check`/`install`, `status` running/done/failed/cancelled, `step`, `version`, `automatic`, `started_at`, `ended_at`, `error`, `done` and `total` bytes) |
+| `PUT` | `/update/settings` | `{"auto"}`: automatic updates; 409 to turn them on where Easy-Ares cannot update itself |
+| `POST` | `/update/check` | looks for the newest release |
+| `POST` | `/update/install` | downloads, checks and installs the newest release, then restarts Easy-Ares on it; 409 when it cannot update itself, or an operation, a test run or an Ares download is under way |
+| `POST` | `/update/restart` | restarts on an installed update; 409 when none waits, or work is under way |
+| `POST` | `/update/cancel` | stops the check or download; 409 when none runs |
+
+SSE `update` events (`kind`, `status`, `step`, `restarting`) mark each step.
+
 ### Ares builds
 
 Ares runs from a copy in the build store (`~/.local/share/easy-ares/builds`,

@@ -23,6 +23,7 @@
 | Desktop app: a window on the dashboard, a tray icon, an AppImage; Ares fetched from GitHub and built on request | Done | [desktop.md](desktop.md) |
 | Up to date with Ares `31ab584`: its December options (`keys`, `draft-device`, the `dflash` drafter Ares downloads), the load-end line it reworded; context in use counted from the running requests; a larger micro-batch recommended for mixtures on CUDA | Done | [ares-compatibility.md](ares-compatibility.md) |
 | Ares updates: Easy-Ares owns Ares (no program path; it runs only the releases it installed) | Done; the file picker is to be checked against the first release | [updates.md](updates.md) |
+| Easy-Ares updates itself: a button and automatic updates in Settings, a release workflow, version numbers that follow Ares | Done; to be checked against the first two releases | [self-update.md](self-update.md) |
 | Simple Easy-Ares: dashboard modes Auto / Basic / Advanced, a wizard for every configuration, Ares from releases only | In progress | [simple-mode.md](simple-mode.md) |
 
 Locked decisions (owner): [recommendations.md](recommendations.md) §1 and

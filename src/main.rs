@@ -165,7 +165,11 @@ async fn run(cli: Cli, command: Command, paths: Paths) -> Result<()> {
 
 async fn serve(paths: Paths) -> Result<()> {
     let store = Arc::new(Store::open(paths)?);
-    easy_ares::server::run(store, easy_ares::server::shutdown_signal(), |_| {}).await
+    match easy_ares::server::run(store, easy_ares::server::shutdown_signal(), |_| {}).await? {
+        // Returns only when the updated program could not be started.
+        Some(relaunch) => Err(relaunch.run()),
+        None => Ok(()),
+    }
 }
 
 async fn doctor(paths: Paths) -> Result<()> {

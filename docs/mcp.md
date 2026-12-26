@@ -133,6 +133,7 @@ Details:
   public API key, filesystem browser, theme
 - `ares.releases` (where Ares is installed from), `ares.working_dir`,
   `ares.extra_args`, `ares.env`: they choose what gets executed
+- Easy-Ares' own updates (`[update]`): not in the settings an agent sees
 - `ares.internal_listen`, `ares.server.allowed_hosts`,
   `ares.server.cors_origins`: they decide who can reach Ares directly
 - `ares.log.text` and `ares.log.file`: prompt logging stays off unless the
