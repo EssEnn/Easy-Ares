@@ -535,7 +535,8 @@ offer pre-releases, and every release with **Install**.
 Updates of Easy-Ares itself ([self-update.md](self-update.md)). **Check for
 updates** looks for a new release; **Update to …** downloads it, checks it and
 restarts Easy-Ares and Ares on it, and the page loads again on the new
-version. Running requests are cut off, so the dashboard asks first; a setup, an
+version. New requests fail until Ares is back; replies under way get the **Stop
+timeout** (60 seconds) to finish. The dashboard asks first; a setup, an
 apply, a test run or an Ares download has to end before.
 
 **Automatic updates** (off by default, saved at once) looks once a day,

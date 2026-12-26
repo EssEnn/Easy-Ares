@@ -5409,10 +5409,10 @@ async function loadUpdate() {
     loadUpdate();
   };
   $('#update-install')?.addEventListener('click', () => {
-    if (confirm(`Update Easy-Ares to ${latest.version}? It is downloaded and checked, then Easy-Ares and Ares restart: running requests are cut off, and the model is loaded again. Unsaved changes on this page are lost.`)) startUpdate('install');
+    if (confirm(`Update Easy-Ares to ${latest.version}? It is downloaded and checked, then Easy-Ares and Ares restart: replies under way get about a minute to finish, and the model is loaded again. Unsaved changes on this page are lost.`)) startUpdate('install');
   });
   $('#update-restart')?.addEventListener('click', () => {
-    if (confirm(`Restart Easy-Ares on ${u.ready} now? Ares restarts with it: running requests are cut off, and the model is loaded again. Unsaved changes on this page are lost.`)) startUpdate('restart');
+    if (confirm(`Restart Easy-Ares on ${u.ready} now? Ares restarts with it: replies under way get about a minute to finish, and the model is loaded again. Unsaved changes on this page are lost.`)) startUpdate('restart');
   });
   $('#update-check')?.addEventListener('click', async () => { await updateCall('check'); loadUpdate(); });
   $('#update-cancel')?.addEventListener('click', async () => { await updateCall('cancel'); loadUpdate(); });
