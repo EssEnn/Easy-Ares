@@ -1248,6 +1248,28 @@ impl MeasuredLoad {
         self.weights.is_some() && self.taken.is_some() && self.kv_per_1000.is_some()
     }
 
+    /// The lines every load has whose figures are missing here: Ares may have
+    /// reworded them.
+    fn missing_lines(&self) -> Vec<&'static str> {
+        let mixture = self.moe_slot_room.is_some();
+        [
+            ("device 0: … a plan may take", self.plan_may_take.is_none()),
+            ("plan: context of", self.context.is_none()),
+            ("plan: K in", self.kv.is_none()),
+            (
+                "estimate, device 0: dense weights",
+                mixture && (self.weights.is_none() || self.kv_per_1000.is_none()),
+            ),
+            (
+                "device 0: the ledger holds",
+                self.dflash && self.dflash_ledger.is_none(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(line, missing)| missing.then_some(line))
+        .collect()
+    }
+
     /// The settings this load ran with, as estimate inputs.
     fn inputs(&self, facts: &ModelFacts) -> Inputs {
         let kv = self.kv.clone().unwrap_or(("q8".into(), "q8".into()));
@@ -1456,6 +1478,9 @@ fn apply(parts: Parts, c: &Calibration) -> Parts {
 pub struct Profiles {
     path: PathBuf,
     loads: Mutex<BTreeMap<String, MeasuredLoad>>,
+    /// Loads the recorder read from the supervised Ares' log, and the lines
+    /// whose figures the latest one lacked.
+    reading: Mutex<(u64, Vec<&'static str>)>,
 }
 
 impl Profiles {
@@ -1467,7 +1492,19 @@ impl Profiles {
         Self {
             path,
             loads: Mutex::new(loads),
+            reading: Mutex::default(),
         }
+    }
+
+    /// How many loads were read from Ares' log since Easy-Ares started, and
+    /// the lines the latest one lacked, for `logwatch`.
+    pub fn reading(&self) -> (u64, Vec<&'static str>) {
+        self.reading.lock().unwrap().clone()
+    }
+
+    fn note_read(&self, missing: Vec<&'static str>) {
+        let mut reading = self.reading.lock().unwrap();
+        *reading = (reading.0 + 1, missing);
     }
 
     pub fn get(&self, model_path: &str) -> Option<MeasuredLoad> {
@@ -1883,11 +1920,16 @@ pub fn spawn_recorder(
                 Ok(entry) if entry.stream != "easy-ares" => {
                     if let Some(load) = recorder.observe(&entry.line) {
                         tracing::info!("recorded the memory Ares measured for {}", load.model_path);
+                        profiles.note_read(load.missing_lines());
                         profiles.record(load);
                     }
                 }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                // Lines were dropped: a load missing now says nothing about
+                // the wording.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    profiles.note_read(Vec::new());
+                }
                 Err(_) => break,
             }
         }
@@ -3214,6 +3256,7 @@ mod tests {
         }
         let load = done.expect("a complete measurement");
         assert_eq!(load.model_path, "/models/test.gguf");
+        assert!(load.missing_lines().is_empty());
         assert_eq!(load.device_name.as_deref(), Some("NVIDIA GeForce RTX 4080"));
         approx(load.cuda_total.unwrap(), 15.62 * 1024.0);
         approx(load.engine_held.unwrap(), 238.0);
@@ -3234,6 +3277,28 @@ mod tests {
         approx(load.ram_step_buffers.unwrap(), 10.8);
         approx(load.ram_embedding.unwrap(), 398.7);
         approx(load.ram_transit.unwrap(), 448.9);
+    }
+
+    #[test]
+    fn a_reworded_load_line_is_noticed() {
+        let read = |from: &str, to: &str| {
+            let mut recorder = LoadRecorder::default();
+            LOAD.iter()
+                .find_map(|line| recorder.observe(&line.replace(from, to)))
+                .map(|load| load.missing_lines())
+        };
+        assert_eq!(read("", ""), Some(vec![]));
+        for (from, to, line) in [
+            ("a plan may take", "room for", "device 0: … a plan may take"),
+            ("plan: context of", "plan: room for", "plan: context of"),
+            ("plan: K in", "plan: keys in", "plan: K in"),
+        ] {
+            assert_eq!(read(from, to), Some(vec![line]), "{from}");
+        }
+        // No measurement at all; the model's status shows that one was due
+        // (`logwatch`).
+        assert_eq!(read("opened the model file", "reading the model"), None);
+        assert_eq!(read("; taken ", "; used "), None);
     }
 
     #[test]
@@ -4139,6 +4204,7 @@ mod tests {
             .expect("a load");
         assert_eq!(load.context, Some(90_112));
         assert_eq!(load.kv_near_tokens, Some(MOE_NEAR_TOKENS));
+        assert!(load.missing_lines().is_empty());
         assert_eq!(load.mtp, Some(false));
 
         // The same settings and budget: the slots fill what Ares planned.

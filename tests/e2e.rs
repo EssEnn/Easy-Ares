@@ -4717,3 +4717,62 @@ async fn an_update_restarts_easy_ares_in_place_on_the_new_program() {
     hub.abort();
     let _ = std::fs::remove_dir_all(home);
 }
+
+/// Runs `program` as Ares, sends it requests one after another, and returns
+/// the warnings about its log: once there are `wanted`, or after `secs`.
+async fn log_warnings(
+    program: impl FnOnce(&std::path::Path) -> String,
+    wanted: usize,
+    secs: u64,
+) -> Vec<String> {
+    let (store, home) = fake_store_without_build(true);
+    store_build(&store, &program(&home));
+    let state = AppState::new(store.clone());
+    state.supervisor.start().await.expect("start fake Ares");
+    let (base, server) = serve_easy_ares(state.clone()).await;
+    let client = http_client();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let warnings = loop {
+        let answer = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "test-model",
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_success());
+        let warnings: Vec<String> = state
+            .stats
+            .latest()
+            .map(|s| s.warnings)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| w.contains("Ares' log"))
+            .collect();
+        if warnings.len() >= wanted || tokio::time::Instant::now() > deadline {
+            break warnings;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    };
+    state.supervisor.stop().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(home);
+    warnings
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_that_rewords_its_log_is_warned_of() {
+    let warnings = log_warnings(|home| fake_variant(home, "reworded"), 2, 45).await;
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("Recent requests is incomplete"));
+    assert!(warnings[1].contains("Ares loaded a model"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_with_the_known_log_lines_is_not_warned_of() {
+    // Past the grace for a load's figures.
+    let warnings = log_warnings(|_| env!("CARGO_BIN_EXE_fake-ares").to_owned(), 1, 35).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+}

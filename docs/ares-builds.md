@@ -630,7 +630,8 @@ Found by going through the Easy-Ares work up to 2026-12-14 and checking
 against Ares `c8eaf75`'s `/metrics`, `/props`, `/v1/models` and `/slots`.
 Easy-Ares starts Ares with `--log-format json`, but the figures are in the
 English `message` of each line (only `path` is a field of its own), so a
-reworded line makes Easy-Ares lose the figure without an error.
+reworded line makes Easy-Ares lose the figure; it can only warn that it did
+(`src/logwatch.rs`).
 
 6. **`/metrics` during a step** (prometheion/ares#311). `GET /metrics`
    (plain or `?model=`) is answered only between the model's steps. One

@@ -351,6 +351,11 @@ The same loop feeds three more parts:
 - **The build store**: a configuration Ares reports `loaded` is verified on
   the running build, one it reports `failed` is recorded with Ares' reason
   (config compatibility, below).
+- **Log wording** (`src/logwatch.rs`): requests and load measurements are
+  read from Ares' English log lines. Each tick compares the lines read with
+  Ares' own count of finished requests and with the models it reports
+  loaded; when lines stay out, or lack figures several requests in a row,
+  the snapshot's `warnings` say so. An idle Ares moves neither count.
 - **Recent requests** (`src/requests.rs`): a separate follower of Ares'
   log keeps the last 100 requests from the lines Ares writes for each one
   (taken, started, eval times, finished, refusals): counts and timings,

@@ -80,11 +80,16 @@ impl AppState {
         let events = EventBus::new(4096);
         let builds = Arc::new(crate::builds::Builds::open(store.paths.builds_dir.clone()));
         let supervisor = Supervisor::new(store.clone(), builds.clone(), events.clone());
-        let stats = Stats::spawn(store.clone(), supervisor.clone(), events.clone());
         let memory = Arc::new(crate::memory::Profiles::open(
             store.paths.state_dir.join("memory-profiles.json"),
         ));
         crate::memory::spawn_recorder(memory.clone(), supervisor.subscribe_logs());
+        let stats = Stats::spawn(
+            store.clone(),
+            supervisor.clone(),
+            events.clone(),
+            memory.clone(),
+        );
         let history = Arc::new(crate::history::History::open(&store.paths.state_dir));
         let releases = Arc::new(crate::releases::Releases::open(
             store.paths.releases_dir.clone(),
