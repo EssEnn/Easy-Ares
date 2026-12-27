@@ -83,6 +83,8 @@ second after startup.
       "ttft_p90_ms": 400.0,
       "cache_hit_ratio": 0.73,
       "draft_acceptance": 0.81,
+      "requests_refused_total": 0,
+      "requests_cancelled_total": 2,
       "sequences": 1,
       "pages_used": 60,
       "pages_total": 100
@@ -128,6 +130,9 @@ the newest 12, newest first (`status` `waiting`, `running`, `done` or `failed`; 
 many wait or run now; Easy-Ares keeps the last 100. They hold counts and
 timings only. TTFT percentiles are approximated from Ares' fixed histogram buckets. Counter
 rates become zero rather than negative when Ares resets counters at a load.
+`requests_refused_total` (refused for lack of room) and
+`requests_cancelled_total` count since the model loaded, and are `null` when
+Ares does not report them or the model is not loaded.
 
 `pcie_rx` and `pcie_tx` are bytes a second over PCIe to and from each GPU,
 the driver's short sample from `nvidia-smi dmon -s t` (taken every two

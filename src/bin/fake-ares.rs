@@ -582,6 +582,8 @@ async fn metrics(State(app): State<App>) -> Response {
          ares_prompt_tokens_total {prompt}\n\
          ares_generated_tokens_total {generated}\n\
          ares_requests_finished_total {requests}\n\
+         ares_requests_refused_total 3\n\
+         ares_requests_cancelled_total 2\n\
          ares_sequences 1\n\
          ares_pages 100\n\
          ares_pages_free 40\n\

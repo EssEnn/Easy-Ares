@@ -21,6 +21,11 @@ pub struct ModelStats {
     pub prompt_tokens_total: u64,
     pub generated_tokens_total: u64,
     pub requests_finished_total: u64,
+    /// Requests Ares refused for lack of room, since the model loaded; none
+    /// when this Ares does not report it.
+    pub requests_refused_total: Option<u64>,
+    /// Requests that were cancelled, since the model loaded.
+    pub requests_cancelled_total: Option<u64>,
     pub prompt_tokens_per_s: f64,
     pub generated_tokens_per_s: f64,
     pub requests_per_min: f64,
@@ -653,6 +658,8 @@ fn fill_model_stats(stat: &mut ModelStats, metrics: &Metrics, prev: Option<Prev>
     stat.prompt_tokens_total = counter(metrics, "ares_prompt_tokens_total") as u64;
     stat.generated_tokens_total = counter(metrics, "ares_generated_tokens_total") as u64;
     stat.requests_finished_total = counter(metrics, "ares_requests_finished_total") as u64;
+    stat.requests_refused_total = reported_total(metrics, "ares_requests_refused_total");
+    stat.requests_cancelled_total = reported_total(metrics, "ares_requests_cancelled_total");
     stat.prompt_tokens_per_s = rate(
         stat.prompt_tokens_total as f64,
         prev.map(|p| p.prompt),
@@ -811,6 +818,12 @@ fn sample<'a>(metrics: &'a Metrics, name: &str) -> Option<&'a Sample> {
 
 fn counter(metrics: &Metrics, name: &str) -> f64 {
     sample(metrics, name).map(|s| s.value).unwrap_or(0.0)
+}
+
+/// A counter that stays unknown, not zero, when Ares does not report it.
+fn reported_total(metrics: &Metrics, name: &str) -> Option<u64> {
+    let value = sample(metrics, name)?.value;
+    (value.is_finite() && value >= 0.0).then_some(value as u64)
 }
 
 fn gauge(metrics: &Metrics, name: &str) -> f64 {
@@ -1036,6 +1049,22 @@ ares_time_to_first_token_seconds_count 2
             percentile_ms(&metrics, "ares_time_to_first_token_seconds", 0.5),
             Some(250.0)
         );
+    }
+
+    #[test]
+    fn a_total_ares_does_not_report_is_unknown_not_zero() {
+        let filled = |text: &str| {
+            let mut stat = ModelStats::default();
+            fill_model_stats(&mut stat, &parse_metrics(text), None, 0);
+            (stat.requests_refused_total, stat.requests_cancelled_total)
+        };
+        assert_eq!(
+            filled("ares_requests_refused_total 3\nares_requests_cancelled_total 2\n"),
+            (Some(3), Some(2))
+        );
+        assert_eq!(filled("ares_requests_refused_total 0\n"), (Some(0), None));
+        assert_eq!(filled("ares_requests_cancelled_total NaN\n"), (None, None));
+        assert_eq!(filled("ares_requests_finished_total 7\n"), (None, None));
     }
 
     #[test]

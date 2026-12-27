@@ -161,7 +161,11 @@ and out and disk reads and writes; *out* and *write* are the fainter lines.
 PCIe is the driver's short sample taken every two seconds, so it is spiky.
 **Last 10 requests** averages the ten newest finished requests: writing and
 reading speed, time to the first token, prompt reuse, drafts accepted, how
-many failed, and the average prompt and reply length.
+many failed, and the average prompt and reply length. Below them, **Refused
+since load** and **Cancelled since load** are Ares' own totals, over all loaded
+models: requests it refused for lack of room and requests that were cancelled.
+They start again at zero when a model loads, and show `—` when no model is loaded
+or Ares does not report them.
 **Recent requests** lists the newest requests from Ares' own log, with how
 many are running or waiting now: when each was taken, the model, how it
 finished (`stop`, `length`, …), its prompt tokens and how many came from the

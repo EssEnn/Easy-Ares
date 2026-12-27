@@ -871,10 +871,18 @@ function computerHtml(stats) {
   </section>`;
 }
 
+// A request total over the loaded models; null when one of them has no
+// figure, since a partial sum would read as the whole.
+function requestTotal(models, key) {
+  const loaded = (models || []).filter((m) => m.loaded);
+  if (!loaded.length || loaded.some((m) => m[key] == null)) return null;
+  return loaded.reduce((sum, m) => sum + m[key], 0);
+}
+
 // Averages over the last ten finished requests, from Ares' log. While a test
 // run runs (`testing` is "test run"), the requests are its own, from its
 // Ares.
-function lastRequestsHtml(requests, testing) {
+function lastRequestsHtml(requests, testing, models) {
   const finished = (requests?.recent || []).filter((r) => r.status === 'done' || r.status === 'failed').slice(0, 10);
   const done = finished.filter((r) => r.status === 'done');
   const failed = finished.length - done.length;
@@ -888,6 +896,11 @@ function lastRequestsHtml(requests, testing) {
   const promptTokens = mean(done.map((r) => r.prompt_tokens));
   const generated = mean(done.map((r) => r.generated));
   const cell = (label, value) => `<div><span class="muted small">${esc(label)}</span><strong class="mono">${value}</strong></div>`;
+  const total = (key) => requestTotal(models, key)?.toLocaleString() ?? '—';
+  const totals = `<div class="mini-stats two">
+      <div title="Requests Ares refused for lack of room since the model was loaded"><span class="muted small">Refused since load</span><strong class="mono">${total('requests_refused_total')}</strong></div>
+      <div title="Requests that were cancelled since the model was loaded"><span class="muted small">Cancelled since load</span><strong class="mono">${total('requests_cancelled_total')}</strong></div>
+    </div>`;
   const body = finished.length
     ? `<div class="mini-stats six">
         ${cell('Writing', writing != null ? `${writing.toFixed(1)} tok/s` : '—')}
@@ -902,6 +915,7 @@ function lastRequestsHtml(requests, testing) {
   return `<div class="card">
     <div class="card-head"><h2>Last ${finished.length === 1 ? 'request' : `${finished.length || 10} requests`}</h2><span class="muted small">${esc(testing ? `averages of the ${testing}'s test requests` : "averages, from Ares' log")}</span></div>
     ${body}
+    ${totals}
   </div>`;
 }
 
@@ -978,7 +992,7 @@ function overviewParts() {
       </div>
 
       <div class="basic-up page-stack">
-        ${lastRequestsHtml(stats.requests, stats.testing)}
+        ${lastRequestsHtml(stats.requests, stats.testing, models)}
         ${recentRequestsHtml(stats.requests, stats.testing)}
       </div>
       ${(stats.warnings || []).length ? `<div class="card warnings">${stats.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join('')}</div>` : ''}`,
