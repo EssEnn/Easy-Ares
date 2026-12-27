@@ -207,7 +207,13 @@ text; they are validated generically and passed through to Ares.
 - The memory estimate's load measurements (`LoadRecorder` in
   `src/memory.rs`) and the recent requests (`src/requests.rs`) are read
   from the English text of Ares' log lines. When Ares rewords one, the
-  figure is lost without an error: check both after an Ares upgrade.
+  figure is lost. Easy-Ares then warns on the Overview and in the log
+  (`src/logwatch.rs`): when Ares' `/metrics` counts finished requests or
+  `/v1/models` shows a model loaded and no line was read for it, or when
+  finished requests or a load lack the figures of a line they always have.
+  It cannot tell for lines Ares writes only sometimes (draft acceptance,
+  images, RAM), for the token counts inside a line, or while Ares logs as
+  text or below level info: check those after an Ares upgrade.
   [ares-builds.md](ares-builds.md) §15 lists what Ares could report as data
   instead.
 - A dense model's DFlash drafter is sized from its file as Ares sizes it

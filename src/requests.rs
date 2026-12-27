@@ -2,7 +2,7 @@
 //! timings only. These lines carry no prompt or reply text (Ares logs text
 //! only with `--log-text`, which Easy-Ares leaves off).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,15 @@ const COUNT_GRACE: Duration = Duration::from_secs(2);
 /// in seconds: Ares does it as it hands the request to the engine, within
 /// milliseconds.
 const REFUSAL_GRACE: u64 = 2;
+/// Finished requests in a row that must lack a line's figures before the line
+/// counts as reworded: Ares may leave one out for a single request.
+const MISSED_IN_A_ROW: u32 = 3;
+/// Seconds after a request's "finished" line before its figures are judged:
+/// Ares logs the timing lines right after it.
+const JUDGE_AFTER: u64 = 2;
+/// Tokens a request must have written to be due an "eval time" line: fewer
+/// may all come from its first step.
+const EVAL_TOKENS: u64 = 16;
 /// Count-only requests remembered, in case Ares logs more about one.
 const COUNTED_KEPT: usize = 64;
 
@@ -51,6 +60,9 @@ pub struct Request {
     pub error: Option<String>,
     #[serde(skip)]
     last_seen: u64,
+    /// Whether its "started after" line gave the wait and the prompt.
+    #[serde(skip)]
+    start_read: bool,
 }
 
 impl Request {
@@ -64,6 +76,60 @@ impl Request {
 pub struct Requests {
     list: Mutex<VecDeque<Request>>,
     counting: Mutex<Counting>,
+    reading: Mutex<Reading>,
+}
+
+/// How well Ares' lines were read, for `logwatch`.
+#[derive(Debug, Default)]
+struct Reading {
+    finished: u64,
+    refused: u64,
+    /// Finished requests not judged yet.
+    unjudged: VecDeque<String>,
+    /// Per line, the latest finished requests in a row without its figures.
+    missed: BTreeMap<&'static str, u32>,
+}
+
+impl Reading {
+    /// Notes which lines a finished request was due and which gave figures.
+    fn judge(&mut self, request: &Request) {
+        let answered = matches!(
+            request.finish.as_deref(),
+            Some("stop" | "length" | "tool_calls")
+        );
+        let generated = request.generated.unwrap_or(0);
+        let computed = request
+            .prompt_tokens
+            .zip(request.cached_tokens)
+            .is_some_and(|(prompt, cached)| prompt > cached);
+        // A request cancelled while it waited has only its last line, and
+        // any cancelled one lacks the timing lines.
+        let ran = answered || generated > 0;
+        for (line, due, read) in [
+            (
+                "finished",
+                answered,
+                request.generated.is_some() && request.prompt_tokens.is_some(),
+            ),
+            ("started after", ran, request.start_read),
+            (
+                "prompt eval time",
+                answered && computed,
+                request.prompt_ms.is_some(),
+            ),
+            (
+                "eval time",
+                answered && generated >= EVAL_TOKENS,
+                request.decode_tps.is_some(),
+            ),
+        ] {
+            if read {
+                self.missed.remove(line);
+            } else if due {
+                *self.missed.entry(line).or_default() += 1;
+            }
+        }
+    }
 }
 
 /// Ares logs "request … taken" for calls that only count tokens
@@ -131,12 +197,55 @@ impl Requests {
                         watching.observe(&entry.line, entry.at);
                     }
                     Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        watching.lines_lost()
+                    }
                     Err(_) => break,
                 }
             }
         });
         requests
+    }
+
+    /// Lines were dropped before they were read: figures missing now say
+    /// nothing about the wording, as if the lines had been read.
+    fn lines_lost(&self) {
+        let mut reading = self.reading.lock().unwrap();
+        reading.finished += 1;
+        reading.unjudged.clear();
+        reading.missed.clear();
+    }
+
+    /// Another Ares runs now, perhaps another build with other lines.
+    pub fn ares_changed(&self) {
+        let mut reading = self.reading.lock().unwrap();
+        reading.unjudged.clear();
+        reading.missed.clear();
+    }
+
+    /// The lines that ended a request, the refusals, and the lines whose
+    /// figures the latest finished requests lacked.
+    pub fn reading(&self, now: u64) -> (u64, u64, Vec<&'static str>) {
+        let list = self.list.lock().unwrap();
+        let mut reading = self.reading.lock().unwrap();
+        for id in std::mem::take(&mut reading.unjudged) {
+            let Some(request) = list.iter().rfind(|r| r.id == id) else {
+                continue;
+            };
+            let finished = request.finished_at.unwrap_or(request.last_seen);
+            if now.saturating_sub(finished) < JUDGE_AFTER {
+                reading.unjudged.push_back(id);
+            } else {
+                reading.judge(request);
+            }
+        }
+        let missed = reading
+            .missed
+            .iter()
+            .filter(|(_, count)| **count >= MISSED_IN_A_ROW)
+            .map(|(line, _)| *line)
+            .collect();
+        (reading.finished, reading.refused, missed)
     }
 
     /// Marks a count-only call to this Ares as open until the guard is
@@ -325,6 +434,7 @@ impl Requests {
             request.waited_ms = started.split(':').next().and_then(duration_ms);
             request.prompt_tokens = number_after(started, "prompt of ").map(|n| n as u64);
             request.cached_tokens = number_before(started, " from the cache").map(|n| n as u64);
+            request.start_read = request.waited_ms.is_some() && request.prompt_tokens.is_some();
         } else if let Some(eval) = what.strip_prefix("prompt eval time =") {
             request.prompt_ms = number_before(eval, " ms");
         } else if let Some(eval) = what.strip_prefix("eval time =") {
@@ -347,6 +457,12 @@ impl Requests {
                 .or(request.cached_tokens);
             request.generated = number_before(finished, " generated").map(|n| n as u64);
             request.thinking = number_before(finished, " of them thinking").map(|n| n as u64);
+            let mut reading = self.reading.lock().unwrap();
+            reading.finished += 1;
+            reading.unjudged.push_back(id.to_owned());
+            while reading.unjudged.len() > KEPT {
+                reading.unjudged.pop_front();
+            }
         }
     }
 
@@ -354,6 +470,7 @@ impl Requests {
     /// taken when it names none, or a new entry when it was refused before it
     /// was taken (a model that would not load, a bad request).
     fn refused(&self, refusal: Refusal, at: u64) {
+        self.reading.lock().unwrap().refused += 1;
         let mut list = self.list.lock().unwrap();
         let known = match refusal.request.as_deref() {
             Some(id) => self.listed(&mut list, id),
@@ -735,6 +852,85 @@ mod tests {
         assert_eq!((s.waiting, s.recent.len()), (2, 3));
         assert_eq!(s.recent[0].request.id, "r3");
         assert_eq!(s.recent[0].request.status, "failed");
+    }
+
+    /// Four requests in the order Ares 1c90f89f logs them (2026-12-27), the
+    /// timing lines after the last, with `from` replaced by `to`.
+    fn read_reworded(from: &str, to: &str) -> (u64, Vec<&'static str>) {
+        let requests = Requests::default();
+        for id in ["a1", "a2", "a3", "a4"] {
+            for what in [
+                "taken: chat, model m",
+                "started after 5.4 ms: prompt of 30 tokens, 10 from the cache, 20 to compute",
+                "finished (stop): prompt of 30 tokens (10 from the cache), 40 generated (5 of them thinking)",
+                "prompt eval time =    1715.93 ms /    20 tokens (    1.14 ms per token,   878.24 tokens per second)",
+                "       eval time =      80.60 ms /    40 tokens (   11.51 ms per token,    86.85 tokens per second)",
+            ] {
+                let what = what.replace(from, to);
+                requests.observe(&line(&format!("request {id} {what}")), 100);
+                // The statistics may look between any two lines.
+                assert!(requests.reading(100).2.is_empty());
+            }
+        }
+        let (finished, _, missed) = requests.reading(100 + JUDGE_AFTER);
+        (finished, missed)
+    }
+
+    #[test]
+    fn a_reworded_line_is_noticed() {
+        assert_eq!(read_reworded("", ""), (4, vec![]));
+        for (from, to, missed) in [
+            ("started after", "admitted after", "started after"),
+            (
+                "prompt of 30 tokens, ",
+                "30 tokens to read, ",
+                "started after",
+            ),
+            ("prompt eval time", "prompt read in", "prompt eval time"),
+            ("       eval time", "decode time", "eval time"),
+            ("40 generated", "40 written", "finished"),
+        ] {
+            assert_eq!(read_reworded(from, to), (4, vec![missed]), "{from}");
+        }
+        // With the first or the last line reworded no request is read to its
+        // end; Ares' own count shows that (`logwatch`).
+        assert_eq!(read_reworded("taken: ", "accepted: ").0, 0);
+        assert_eq!(read_reworded("finished (", "done (").0, 0);
+    }
+
+    #[test]
+    fn a_line_ares_leaves_out_for_a_reason_is_not_missed() {
+        let requests = Requests::default();
+        for id in ["a1", "a2", "a3", "a4"] {
+            // Cancelled while it waited.
+            requests.observe(&line(&format!("request {id} taken: chat, model m")), 100);
+            requests.observe(
+                &line(&format!("request {id} finished (cancelled): prompt of 30 tokens (0 from the cache), 0 generated")),
+                100,
+            );
+        }
+        for id in ["c1", "c2", "c3", "c4"] {
+            // Cancelled while it wrote: no timing lines.
+            for what in [
+                "taken: chat, model m",
+                "started after 1 ms: prompt of 30 tokens, 0 from the cache, 30 to compute",
+                "finished (cancelled): prompt of 30 tokens (0 from the cache), 50 generated",
+            ] {
+                requests.observe(&line(&format!("request {id} {what}")), 100);
+            }
+        }
+        for id in ["b1", "b2", "b3", "b4"] {
+            // One token, from the step that read the prompt.
+            for what in [
+                "taken: chat, model m",
+                "started after 1 ms: prompt of 30 tokens, 0 from the cache, 30 to compute",
+                "prompt eval time = 3.0 ms / 30 tokens",
+                "finished (length): prompt of 30 tokens (0 from the cache), 1 generated",
+            ] {
+                requests.observe(&line(&format!("request {id} {what}")), 100);
+            }
+        }
+        assert_eq!(requests.reading(200), (12, 0, vec![]));
     }
 
     #[test]

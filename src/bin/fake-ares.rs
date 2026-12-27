@@ -58,7 +58,7 @@ const HELP: &str = include_str!("../../tests/fixtures/ares-help/0a8ffef.txt");
 /// tolerates trailing bytes) is another build, with its own hash. `checks`
 /// answers --help-json and --check-preset, like Ares 9ff45848 and later. `no-vram`
 /// answers --help without `--vram`, like Ares before it had the option;
-/// `no-vram,kv` drops both.
+/// `no-vram,kv` drops both. `reworded` words its log lines otherwise.
 fn variant() -> Option<String> {
     let exe = std::fs::read(std::env::current_exe().ok()?).ok()?;
     let tail = &exe[exe.len().saturating_sub(256)..];
@@ -399,15 +399,50 @@ fn drafts(model: &Model) -> Option<bool> {
         .map(|_| model.context_length <= DRAFTER_ROOM)
 }
 
+/// A json log line like Ares'. The variant `reworded` says some of them in
+/// other words, like a later Ares.
+fn log_line(message: &str, path: Option<&str>) {
+    static REWORDED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| variant().as_deref() == Some("reworded"));
+    let message = if *REWORDED {
+        message
+            .replace("; taken ", "; in use ")
+            .replace(" finished (", " completed (")
+    } else {
+        message.to_owned()
+    };
+    let mut fields = json!({ "message": message });
+    if let Some(path) = path {
+        fields["path"] = json!(path);
+    }
+    eprintln!("{}", json!({ "level": "INFO", "fields": fields }));
+}
+
+/// The lines real Ares logs for a request it answered, in its order.
+fn print_request_log(id: u64, model: &str, prompt: u64, cached: u64) {
+    let computed = prompt - cached;
+    for what in [
+        format!("taken: chat, model {model}"),
+        format!(
+            "started after 122 us: prompt of {prompt} tokens, {cached} from the cache, {computed} to compute"
+        ),
+        format!(
+            "finished (stop): prompt of {prompt} tokens ({cached} from the cache), 40 generated"
+        ),
+        format!(
+            "prompt eval time = {computed}.00 ms / {computed} tokens ( 1.00 ms per token, 1000.00 tokens per second)"
+        ),
+        "       eval time = 1000.00 ms / 40 tokens ( 25.00 ms per token, 40.00 tokens per second)"
+            .to_owned(),
+    ] {
+        log_line(&format!("request {id:016x} {what}"), None);
+    }
+}
+
 /// The memory lines real Ares logs while it loads a model (json format,
 /// trimmed), so Easy-Ares' load recorder can be tested end to end.
 fn print_load_log(path: &str, context: u64, drafts: Option<bool>) {
-    let line = |message: String| {
-        eprintln!(
-            "{}",
-            json!({ "level": "INFO", "fields": { "message": message, "path": path } })
-        );
-    };
+    let line = |message: String| log_line(&message, Some(path));
     line("opened the model file".into());
     line("device 0: Fake GPU, compute capability 8.9, 14.30 GiB of 15.62 GiB free; a cap of 14.80 GiB (--vram), of which the engine holds 238.0 MiB there already: a plan may take 14.30 GiB".into());
     line(format!(
@@ -647,10 +682,11 @@ async fn chat(State(app): State<App>, Json(body): Json<Value>) -> Response {
     if use_cache {
         app.cached.lock().unwrap().insert(text.clone());
     }
-    app.requests.fetch_add(1, Ordering::Relaxed);
+    let id = app.requests.fetch_add(1, Ordering::Relaxed);
     app.prompt_tokens.fetch_add(5, Ordering::Relaxed);
     app.generated_tokens.fetch_add(4, Ordering::Relaxed);
     let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("fake");
+    print_request_log(id, model, prompt_n, cache_n);
     // The test bench hides vault codes in long prompts and asks for one by
     // the vault's name.
     let asked = text

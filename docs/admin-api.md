@@ -122,6 +122,9 @@ second after startup.
 }
 ```
 
+`warnings` holds problems with the configurations, and with reading Ares' log
+(a build that words its lines otherwise).
+
 `requests` comes from the lines Ares logs for each request (`src/requests.rs`):
 the newest 12, newest first (`status` `waiting`, `running`, `done` or `failed`; a failed one has `finish` "503 model_load_failed" and Ares' reason in `error`), and how
 many wait or run now; Easy-Ares keeps the last 100. They hold counts and
