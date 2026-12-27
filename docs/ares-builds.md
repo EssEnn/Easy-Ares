@@ -698,7 +698,6 @@ reworded line makes Easy-Ares lose the figure without an error.
     counts a tool call Ares could not read. The ask: a counter of them.
 
 Ares `c8eaf75` already reports these, and Easy-Ares does not read them yet:
-`requests_refused_total`, `requests_cancelled_total`,
 `requests_outranked_total`, `requests_displaced_total`, `prefix_hits_total`,
 `graph_failures_total`, the SSD cache (`cache_ssd_*`),
 `checkpoint_ram_bytes`, `expert_ahead_wasted_total` and `GET /slots`.
