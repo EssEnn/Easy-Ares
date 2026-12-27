@@ -200,6 +200,26 @@ async fn gateway_and_supervisor_work_against_the_fake_ares() {
     assert!(stream.contains("data: [DONE]"));
     assert!(stream.contains("hello "));
 
+    // The totals Ares reports reach the live snapshot.
+    let mut stats = serde_json::Value::Null;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        stats = client
+            .get(format!("{base}/_easy/api/v1/stats"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if stats["models"][0]["requests_refused_total"].is_u64() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(stats["models"][0]["requests_refused_total"], 3, "{stats}");
+    assert_eq!(stats["models"][0]["requests_cancelled_total"], 2, "{stats}");
+
     // Ares' control routes are not reachable through the public port.
     for (method, path) in [
         (reqwest::Method::POST, "/models/unload"),
