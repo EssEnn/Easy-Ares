@@ -168,6 +168,9 @@ finished (`stop`, `length`, …), its prompt tokens and how many came from the
 prompt cache, the time to its first token (its wait plus reading what was not
 cached), writing speed, tokens generated (and how many were thinking) and
 drafts accepted. A request Ares refused or that failed is listed as **failed** with its HTTP status and Ares' reason, such as `503 model_load_failed` when the model could not be loaded. Ares logs only counts and timings here, never the text.
+A warning at the bottom of the Overview says when Easy-Ares can no longer read
+these lines, or those with the memory of a load, because an Ares build words
+them otherwise; look for an Easy-Ares update then.
 Token counts (a client's `count_tokens`, `/tokenize`) are not listed.
 While a test run goes, a banner says so: clients get 503 until
 it ends, and both request cards show the run's own test requests (**Recent

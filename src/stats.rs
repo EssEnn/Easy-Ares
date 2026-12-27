@@ -149,7 +149,12 @@ pub struct SideAres {
 }
 
 impl Stats {
-    pub fn spawn(store: Arc<Store>, supervisor: Supervisor, events: EventBus) -> Self {
+    pub fn spawn(
+        store: Arc<Store>,
+        supervisor: Supervisor,
+        events: EventBus,
+        memory: Arc<crate::memory::Profiles>,
+    ) -> Self {
         let stats = Self {
             latest: Arc::new(RwLock::new(None)),
             history: Arc::new(RwLock::new(VecDeque::new())),
@@ -168,6 +173,9 @@ impl Stats {
             // model's written count.
             let mut accounted: std::collections::HashSet<String> = Default::default();
             let mut idle = crate::idle::IdleWatch::default();
+            let mut log_watch = crate::logwatch::LogWatch::default();
+            let mut log_pid = None;
+            let mut log_warnings: Vec<String> = Vec::new();
             let mut sys = sysinfo::System::new().ok();
             let mut tick = 0u64;
             let mut gpu_cache: Option<(u64, Vec<GpuStats>, Option<String>)> = None;
@@ -342,6 +350,35 @@ impl Stats {
                             });
                         }
                     }
+                }
+
+                // Log lines Ares may have reworded. A test Ares has its own log,
+                // and meanwhile the supervised one does not run.
+                if side.is_none() {
+                    let pid = snapshot.process.pid;
+                    if log_pid != pid {
+                        log_pid = pid;
+                        requests.ares_changed();
+                    }
+                    let (finished, refused, request_lines) = requests.reading();
+                    let (loads, load_lines) = memory.reading();
+                    let read = crate::logwatch::Read {
+                        finished,
+                        refused,
+                        request_lines,
+                        loads,
+                        load_lines,
+                    };
+                    let models = snapshot.ares.healthy.then_some(snapshot.models.as_slice());
+                    // Without the lines in the log there is nothing to compare.
+                    let pid = pid.filter(|_| supervisor.logs_figures());
+                    let warnings = log_watch.observe(now_secs(), pid, models, read);
+                    for warning in warnings.iter().filter(|w| !log_warnings.contains(w)) {
+                        tracing::warn!("{warning}");
+                        supervisor.append_log("easy-ares", warning.clone());
+                    }
+                    snapshot.warnings.extend(warnings.iter().cloned());
+                    log_warnings = warnings;
                 }
 
                 // Unload models that went their idle time without a request.

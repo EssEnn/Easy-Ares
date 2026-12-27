@@ -66,6 +66,7 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `src/mcp.rs` | `easy-ares mcp`: stdio MCP server, a client of the admin API |
 | `src/memory.rs` | VRAM/RAM estimate per configuration, Ares load-log recorder, GPU budget |
 | `src/requests.rs` | Recent requests from Ares' per-request log lines (counts and timings, never text) |
+| `src/logwatch.rs` | Warns when Ares' log lines no longer read as `src/requests.rs` and `src/memory.rs` expect |
 | `src/stats.rs` | Ares metrics parser, rates, GPU/host sampling, history |
 | `src/gguf.rs` | Minimal metadata reader and model scanner |
 | `src/web.rs` | Embedded dashboard assets |
@@ -262,6 +263,8 @@ The end-to-end test starts the Rust fake Ares and exercises:
 - a restart after a crash that fails is tried again; a refused apply leaves the
   active configuration; a failed switch that changes the preset is not rolled
   back
+- a build that words its log lines otherwise (the fake's variant `reworded`)
+  is warned of, and one with the known lines is not
 
 When changing the supervisor, add a test for the failure path. When changing
 the preset renderer, add a golden-style assertion.

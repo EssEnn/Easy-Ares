@@ -203,6 +203,27 @@ impl Supervisor {
         self.inner.launch.read().unwrap().clone()
     }
 
+    /// Whether the Ares that runs logs the lines Easy-Ares reads figures
+    /// from: in json, and at a level that has them.
+    pub fn logs_figures(&self) -> bool {
+        self.running_launch().is_some_and(|launch| {
+            // As `ares_command` sets it: `ares.env` over the log level, over
+            // Easy-Ares' own environment.
+            let filter = launch
+                .env
+                .get("RUST_LOG")
+                .cloned()
+                .or_else(|| (!launch.log_level.is_empty()).then(|| launch.log_level.clone()))
+                .or_else(|| std::env::var("RUST_LOG").ok())
+                .unwrap_or_default();
+            let json = launch
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == "--log-format" && pair[1] == "json");
+            json && crate::logwatch::logs_info(&filter)
+        })
+    }
+
     /// A client of the Ares that runs, at the address and with a key it was
     /// started with: those of Settings may have changed since and wait for
     /// its next start. While none runs, those of Settings.
