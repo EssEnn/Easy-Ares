@@ -7,8 +7,9 @@
 //! asks.
 //!
 //! An unpacked release stays in `<data>/releases/<tag>/` without its program
-//! (the build store keeps that), for the files Ares ships beside it, such as
-//! the draft vocabularies in `docs/user/draft-vocab`.
+//! (the build store keeps that), for the files beside it: the draft
+//! vocabularies of `docs/user/draft-vocab`, taken from the source at the
+//! release's tag when the archive does not carry them.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -31,6 +32,13 @@ const LOG_LINES: usize = 200;
 const RELEASES_SHOWN: usize = 20;
 /// The largest asset Easy-Ares downloads.
 const MAX_ASSET_BYTES: u64 = 8 << 30;
+/// Ares' ready draft vocabularies, in its repository and in an unpacked
+/// release.
+pub const DRAFT_VOCAB: &str = "docs/user/draft-vocab";
+/// The most vocabulary files taken, and the largest one (Ares' are under
+/// 400 kB).
+const MAX_VOCAB_FILES: usize = 64;
+const MAX_VOCAB_BYTES: u64 = 8 << 20;
 
 /// One file of a release.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -480,6 +488,21 @@ impl Releases {
         // Unpacked or not, the archive is done with.
         let _ = std::fs::remove_file(&file);
         let program = unpacked.context("unpacking")??;
+        // Ares' archive holds the program and its licences only; the draft
+        // vocabularies are in its source. Ares runs without them, so a
+        // failure here is told and does not stop the installation.
+        if !has_draft_vocab(&folder) {
+            self.step("fetching the draft vocabularies");
+            let fetched = until_cancelled(
+                cancel.clone(),
+                fetch_draft_vocab(&client, settings, &release.tag, &folder),
+            )
+            .await?;
+            self.line(match fetched {
+                Ok(count) => format!("{count} draft vocabularies stored"),
+                Err(error) => format!("installed without draft vocabularies: {error:#}"),
+            });
+        }
 
         self.step("storing the program");
         self.phase("store", 1);
@@ -568,6 +591,84 @@ pub(crate) async fn fetch_to(
     }
     out.sync_all().ok();
     Ok(hex(&hasher.finalize()))
+}
+
+/// Whether the unpacked release brought draft vocabularies, wherever its
+/// archive has its top folder.
+fn has_draft_vocab(folder: &Path) -> bool {
+    walkdir::WalkDir::new(folder)
+        .max_depth(5)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_type().is_dir() && e.path().ends_with(DRAFT_VOCAB))
+}
+
+/// Takes the draft vocabularies of the source at `tag` into
+/// `<folder>/docs/user/draft-vocab`; returns how many. All of them or none:
+/// the folder appears once every file is there.
+async fn fetch_draft_vocab(
+    client: &reqwest::Client,
+    settings: &AresReleaseSettings,
+    tag: &str,
+    folder: &Path,
+) -> Result<usize> {
+    let mut url = reqwest::Url::parse(&format!(
+        "{}/repos/{}/contents/{DRAFT_VOCAB}",
+        settings.api_url.trim_end_matches('/'),
+        settings.repository
+    ))?;
+    url.query_pairs_mut().append_pair("ref", tag);
+    let body: Value = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .context("listing the draft vocabularies")?
+        .json()
+        .await
+        .context("reading the list of draft vocabularies")?;
+    let files = vocab_files(&body);
+    if files.is_empty() {
+        anyhow::bail!("the source of {tag} has none");
+    }
+    let partial = folder.join("draft-vocab.partial");
+    std::fs::create_dir_all(&partial).with_context(|| format!("creating {}", partial.display()))?;
+    for file in &files {
+        fetch_to(client, file, &partial.join(&file.name), |_| {}).await?;
+    }
+    let target = folder.join(DRAFT_VOCAB);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    std::fs::rename(&partial, &target).with_context(|| format!("creating {}", target.display()))?;
+    Ok(files.len())
+}
+
+/// The vocabulary files in GitHub's listing of the folder: plain `.txt`
+/// names only, since each becomes a file name here.
+fn vocab_files(body: &Value) -> Vec<Asset> {
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+    body.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| text(f, "type") == "file")
+        .map(|f| Asset {
+            name: text(f, "name"),
+            url: text(f, "download_url"),
+            size: f.get("size").and_then(Value::as_u64).unwrap_or(0),
+            digest: None,
+        })
+        .filter(|f| {
+            f.name.ends_with(".txt")
+                && !f.name.starts_with('.')
+                && f.name == safe_name(&f.name)
+                && !f.url.is_empty()
+                && f.size <= MAX_VOCAB_BYTES
+        })
+        .take(MAX_VOCAB_FILES)
+        .collect()
 }
 
 /// A GitHub client: GitHub refuses requests without a user agent. A server
@@ -1093,6 +1194,55 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// The files Ares' release workflow publishes (`release.yml` at e5c733a):
+    /// one archive for every backend, without the version in its name.
+    #[test]
+    fn the_files_of_ares_release_workflow_are_taken() {
+        let r = release(&["ares-linux-x86_64.tar.gz", "SHA256SUMS"]);
+        for backend in ["cuda", "vulkan"] {
+            assert_eq!(
+                pick_asset(&r, &machine(backend)).unwrap().name,
+                "ares-linux-x86_64.tar.gz"
+            );
+        }
+        let arm = Machine {
+            arch: "aarch64".into(),
+            ..machine("cuda")
+        };
+        assert!(pick_asset(&r, &arm).is_err());
+        let sum = "c".repeat(64);
+        assert_eq!(
+            sum_for(
+                &format!("{sum}  ares-linux-x86_64.tar.gz\n"),
+                "ares-linux-x86_64.tar.gz"
+            ),
+            Some(sum)
+        );
+    }
+
+    #[test]
+    fn only_plain_vocabulary_files_are_taken() {
+        let file = |name: &str, kind: &str, size: u64| {
+            serde_json::json!({
+                "name": name, "type": kind, "size": size,
+                "download_url": "https://example.invalid/x",
+            })
+        };
+        let body = serde_json::json!([
+            file("qwen35-general.txt", "file", 341_790),
+            file("../evil.txt", "file", 1),
+            file("a/b.txt", "file", 1),
+            file(".hidden.txt", "file", 1),
+            file("README.md", "file", 1),
+            file("old.txt", "dir", 0),
+            file("huge.txt", "file", MAX_VOCAB_BYTES + 1),
+            { "name": "no-url.txt", "type": "file", "download_url": null },
+        ]);
+        let names: Vec<String> = vocab_files(&body).into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["qwen35-general.txt"]);
+        assert!(vocab_files(&serde_json::json!({ "message": "Not Found" })).is_empty());
     }
 
     #[test]

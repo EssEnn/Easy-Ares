@@ -210,8 +210,9 @@ the download is refused. Archives (`.tar.gz`, `.zip`) are unpacked into a
 staging folder under the data folder and the `ares` program in them is
 stored; a bare program is stored as is.
 
-The exact asset names are not known until Ares publishes its first
-release (prometheion/ares#314); the picker is checked against it then.
+The names and layout Ares' release workflow gives its files are in
+[updates.md](updates.md#picking-the-file); they are to be checked against
+its first published release.
 
 ### 7.4 Admin API
 
