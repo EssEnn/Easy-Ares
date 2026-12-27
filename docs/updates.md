@@ -36,7 +36,7 @@ Everything Easy-Ares needs for Ares is under its data folder
 
 | Path | What |
 |---|---|
-| `releases/<tag>/` | An unpacked release without its program: the files Ares ships beside it, such as `docs/user/draft-vocab` |
+| `releases/<tag>/` | An unpacked release without its program: its licences, and the draft vocabularies in `docs/user/draft-vocab` |
 | `releases/download/` | A download under way; emptied when a download starts, and its file removed when it fails or is stopped |
 | `builds/<id>/ares` | Stored builds, read-only copies; Ares runs only from these |
 | `builds/index.json` | The build Ares runs, the one before, each configuration's last good build |
@@ -76,8 +76,22 @@ bare program; other archives and packages (`.zip`, `.tar.xz`, `.deb`,
 A server that stops sending fails the request after a minute, and Stop ends
 a check or download at any step that waits on the network.
 
-The exact names Ares gives its files are not known until its first release
-(prometheion/ares#314): check the picker against it.
+Ares has published no release yet. Its release workflow (`release.yml` and
+`docs/dev/releases.md` at Ares `e5c733a`) says what one will hold, and the
+tests use the same names and layout:
+
+| | |
+|---|---|
+| Tag | `v<version>`, such as `v0.1.0` |
+| Files | `ares-linux-x86_64.tar.gz` (CUDA and Vulkan in one program; no other system or architecture) and `SHA256SUMS` |
+| Archive | the folder `ares-linux-x86_64/` with `ares`, `LICENSE` and `THIRD-PARTY-NOTICES` |
+
+The archive has no draft vocabularies. When a release brings none, the
+installer takes them from the source at the release's tag
+(`GET {api}/repos/{repository}/contents/docs/user/draft-vocab?ref=<tag>`)
+into `releases/<tag>/docs/user/draft-vocab`. If that fails, Ares is installed
+without them, the job's log says so, and recommendations leave
+`draft-vocab` out.
 
 ### Settings
 
@@ -110,8 +124,8 @@ an HTTP client calls it first, the e2e tests through `http_client()`.
 
 ## Next
 
-1. **Check the asset picker against the first real release** and the
-   archive layout (where `ares` and `docs/user/draft-vocab` are).
+1. **Install the first real release**: the file names and layout above are
+   read from Ares' workflow, not from a published release.
 2. **An update notice.** An opt-in check at start (or daily), shown like the
    newer-build banner. Still never downloads on its own.
 3. **MCP tools** for releases (check, install, status), with the repository

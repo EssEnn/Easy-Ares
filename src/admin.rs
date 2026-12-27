@@ -2482,14 +2482,15 @@ struct RecommendRequest {
 }
 
 /// Ares' draft-vocabulary files, in the release (or source tree) the active
-/// build came from: `<release>/bin/ares` → `<release>/docs/user/draft-vocab`.
-/// The unpacked release stays in `<data>/releases/<tag>/` for this.
+/// build came from: `<release>/ares-linux-x86_64/ares` →
+/// `<release>/docs/user/draft-vocab`. The unpacked release stays in
+/// `<data>/releases/<tag>/` for this.
 fn draft_vocab_dir(state: &AppState) -> Option<std::path::PathBuf> {
     let beside_program = |path: std::path::PathBuf| {
         let path = path.canonicalize().unwrap_or(path);
         path.ancestors()
             .take(5)
-            .map(|dir| dir.join("docs/user/draft-vocab"))
+            .map(|dir| dir.join(crate::releases::DRAFT_VOCAB))
             .find(|dir| dir.is_dir())
     };
     state

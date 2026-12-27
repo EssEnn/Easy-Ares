@@ -3174,6 +3174,35 @@ impl FakeGithub {
                 None => axum::http::StatusCode::NOT_FOUND.into_response(),
             }
         }
+        // The draft vocabularies in the source at a tag: the files named
+        // `<tag>-vocab-<name>`.
+        async fn contents(
+            Shared(hub): Shared<FakeGithub>,
+            headers: axum::http::HeaderMap,
+            axum::extract::Query(query): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >,
+        ) -> axum::response::Response {
+            let host = headers["host"].to_str().unwrap();
+            let prefix = format!("{}-vocab-", query["ref"]);
+            let files = hub.files.lock().unwrap();
+            let found: Vec<serde_json::Value> = files
+                .iter()
+                .filter_map(|(key, bytes)| Some((key, key.strip_prefix(&prefix)?, bytes)))
+                .map(|(key, name, bytes)| {
+                    serde_json::json!({
+                        "name": name,
+                        "type": "file",
+                        "size": bytes.len(),
+                        "download_url": format!("http://{host}/files/{key}"),
+                    })
+                })
+                .collect();
+            if found.is_empty() {
+                return axum::http::StatusCode::NOT_FOUND.into_response();
+            }
+            axum::Json(found).into_response()
+        }
         // Headers, one chunk, and then nothing: a download under way.
         async fn slow() -> axum::response::Response {
             let stream = futures_util::stream::unfold(0u8, |n| async move {
@@ -3189,6 +3218,10 @@ impl FakeGithub {
         }
         let app = axum::Router::new()
             .route("/repos/prometheion/ares/releases", axum::routing::get(list))
+            .route(
+                "/repos/prometheion/ares/contents/docs/user/draft-vocab",
+                axum::routing::get(contents),
+            )
             .route("/files/slow", axum::routing::get(slow))
             .route("/files/{name}", axum::routing::get(file))
             .with_state(self.clone());
@@ -3216,11 +3249,11 @@ impl FakeGithub {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let name = format!("{tag}-{asset}");
+        let key = format!("{tag}-{asset}");
         self.files
             .lock()
             .unwrap()
-            .insert(name.clone(), bytes.clone());
+            .insert(key.clone(), bytes.clone());
         self.releases.lock().unwrap().push(serde_json::json!({
             "tag_name": tag,
             "name": format!("Ares {tag}"),
@@ -3228,8 +3261,8 @@ impl FakeGithub {
             "prerelease": false,
             "draft": false,
             "assets": [{
-                "name": name,
-                "browser_download_url": format!("{base}/files/{name}"),
+                "name": asset,
+                "browser_download_url": format!("{base}/files/{key}"),
                 "size": bytes.len(),
                 "digest": format!("sha256:{}", digest.unwrap_or(sum)),
             }],
@@ -3237,9 +3270,10 @@ impl FakeGithub {
     }
 }
 
-/// A release archive: `ares-<tag>/bin/ares`, a script that hands its
-/// arguments to the fake Ares (the tag makes each a build of its own), and a
-/// draft vocabulary beside it.
+/// A release archive as Ares' release workflow packs it: the folder
+/// `ares-linux-<arch>/` with `ares` and its licences. `ares` is a script that
+/// hands its arguments to the fake Ares (the tag makes each a build of its
+/// own).
 fn release_archive(tag: &str) -> Vec<u8> {
     let script = format!(
         "#!/bin/sh\n# Ares {tag}\nexec {:?} \"$@\"\n",
@@ -3247,14 +3281,12 @@ fn release_archive(tag: &str) -> Vec<u8> {
     );
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     let mut archive = tar::Builder::new(gz);
-    for (path, body, mode) in [
-        (format!("ares-{tag}/bin/ares"), script.as_str(), 0o755),
-        (
-            format!("ares-{tag}/docs/user/draft-vocab/qwen.txt"),
-            "hello\n",
-            0o644,
-        ),
+    for (name, body, mode) in [
+        ("LICENSE", "licence\n", 0o644),
+        ("THIRD-PARTY-NOTICES", "notices\n", 0o644),
+        ("ares", script.as_str(), 0o755),
     ] {
+        let path = format!("ares-linux-{}/{name}", std::env::consts::ARCH);
         let mut header = tar::Header::new_gnu();
         header.set_size(body.len() as u64);
         header.set_mode(mode);
@@ -3345,7 +3377,12 @@ async fn ares_is_downloaded_checked_and_stored_from_its_releases() {
     assert!(error.contains("Settings → Ares"), "{error}");
     assert!(state.supervisor.state().pid.is_none());
 
-    // The first release: listed, downloaded, checked, stored and run.
+    // The first release: listed, downloaded, checked, stored and run. Its
+    // draft vocabulary is in the source at its tag, not in the archive.
+    hub.files.lock().unwrap().insert(
+        "v1.0.0-vocab-qwen35-general.txt".into(),
+        b"# list\n1\n2\n".to_vec(),
+    );
     hub.release(
         &hub_base,
         "v1.0.0",
@@ -3368,9 +3405,25 @@ async fn ares_is_downloaded_checked_and_stored_from_its_releases() {
     assert_eq!(state.builds.get(&first).unwrap().label, "release v1.0.0");
     // The release stays unpacked for the files beside the program; the
     // program itself is only in the build store.
-    let unpacked = home.join("releases/v1.0.0/ares-v1.0.0");
-    assert!(unpacked.join("docs/user/draft-vocab/qwen.txt").is_file());
-    assert!(!unpacked.join("bin/ares").exists());
+    let release = home.join("releases/v1.0.0");
+    let unpacked = release.join(format!("ares-linux-{}", std::env::consts::ARCH));
+    assert!(unpacked.join("LICENSE").is_file());
+    assert!(!unpacked.join("ares").exists());
+    let vocab = release.join("docs/user/draft-vocab");
+    assert_eq!(
+        std::fs::read(vocab.join("qwen35-general.txt")).unwrap(),
+        b"# list\n1\n2\n"
+    );
+    // Recommendations look for it above the path the build came from.
+    let source = std::path::PathBuf::from(state.builds.get(&first).unwrap().source_path);
+    assert!(
+        source
+            .ancestors()
+            .take(5)
+            .any(|dir| dir.join("docs/user/draft-vocab") == vocab),
+        "{}",
+        source.display()
+    );
     let bootstrap: serde_json::Value = client
         .get(format!("{base}/_easy/api/v1/bootstrap"))
         .send()
@@ -3400,6 +3453,13 @@ async fn ares_is_downloaded_checked_and_stored_from_its_releases() {
     let releases = release_job(&client, &base, "download", serde_json::json!({})).await;
     assert_eq!(releases["job"]["status"], "done", "{releases:#}");
     assert_eq!(releases["job"]["activated"], false);
+    // Its source has no draft vocabulary: said, and installed all the same.
+    assert!(
+        releases["job"]["log"]
+            .to_string()
+            .contains("installed without draft vocabularies"),
+        "{releases:#}"
+    );
     assert_eq!(releases["update_available"], false);
     let second = releases["job"]["build_id"].as_str().unwrap().to_owned();
     assert_ne!(second, first);
