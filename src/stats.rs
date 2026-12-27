@@ -360,7 +360,7 @@ impl Stats {
                         log_pid = pid;
                         requests.ares_changed();
                     }
-                    let (finished, refused, request_lines) = requests.reading();
+                    let (finished, refused, request_lines) = requests.reading(now_secs());
                     let (loads, load_lines) = memory.reading();
                     let read = crate::logwatch::Read {
                         finished,

@@ -418,7 +418,7 @@ fn log_line(message: &str, path: Option<&str>) {
     eprintln!("{}", json!({ "level": "INFO", "fields": fields }));
 }
 
-/// The lines real Ares logs for a request it answered.
+/// The lines real Ares logs for a request it answered, in its order.
 fn print_request_log(id: u64, model: &str, prompt: u64, cached: u64) {
     let computed = prompt - cached;
     for what in [
@@ -427,13 +427,13 @@ fn print_request_log(id: u64, model: &str, prompt: u64, cached: u64) {
             "started after 122 us: prompt of {prompt} tokens, {cached} from the cache, {computed} to compute"
         ),
         format!(
+            "finished (stop): prompt of {prompt} tokens ({cached} from the cache), 40 generated"
+        ),
+        format!(
             "prompt eval time = {computed}.00 ms / {computed} tokens ( 1.00 ms per token, 1000.00 tokens per second)"
         ),
-        "       eval time = 100.00 ms / 4 tokens ( 25.00 ms per token, 40.00 tokens per second)"
+        "       eval time = 1000.00 ms / 40 tokens ( 25.00 ms per token, 40.00 tokens per second)"
             .to_owned(),
-        format!(
-            "finished (stop): prompt of {prompt} tokens ({cached} from the cache), 4 generated"
-        ),
     ] {
         log_line(&format!("request {id:016x} {what}"), None);
     }
