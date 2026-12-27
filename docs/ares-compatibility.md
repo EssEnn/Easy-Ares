@@ -96,8 +96,16 @@ Ares has no release. Treat this as a snapshot, not a version guarantee.
      `request … taken` with an id of its own, then answered with no
      `started` or `finished` line (8ec55ba). Ares reports no queue length,
      so Easy-Ares matches these lines to the counting calls it makes or
-     passes on (`src/requests.rs`). Upstream ask (prometheion/ares#311): log
-     them as counts, or not as taken.
+     passes on (`src/requests.rs`). Newer builds (1c90f89f) log
+     `request … counted` instead, which settles the call.
+   - A request the engine does not take (a prompt too long for the context,
+     an empty one) is logged `request … taken` and then refused in a line
+     without its id (`POST /v1/chat/completions: 400
+     context_length_exceeded: …`, 1c90f89f), with no `finished` line.
+     Easy-Ares takes a 400 without an id as the end of the newest request of
+     that route taken within 2 s and not started. A bad parameter reads the
+     same though it was never taken: a request matched wrongly is put right
+     when it starts.
    - Ares gives an unloaded model's VRAM back with a delay at times (8 GiB
      after about a minute, Flash-Next on 192928b), and refuses the next load
      meanwhile (503 `model_load_failed`, "the devices hold about 0 tokens").
