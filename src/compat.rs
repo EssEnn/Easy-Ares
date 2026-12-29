@@ -1,6 +1,6 @@
 //! Whether a configuration runs on an Ares build, and the migration that
 //! makes it run when Ares renamed or removed an option it uses
-//! (docs/ares-builds.md §8).
+//! (docs/ares-builds.md).
 
 use serde::Serialize;
 use serde_json::Value;

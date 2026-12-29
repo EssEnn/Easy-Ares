@@ -554,7 +554,7 @@ async fn update_config(
 }
 
 // ---------------------------------------------------------------------------
-// Compatibility of configurations with Ares builds (docs/ares-builds.md §8)
+// Compatibility of configurations with Ares builds (docs/ares-builds.md)
 
 /// A stored build by id. Returns its id and what it accepts.
 async fn probe_build(
@@ -2611,7 +2611,7 @@ pub async fn memory_estimate(
 }
 
 // ---------------------------------------------------------------------------
-// Ares builds (docs/ares-builds.md Phase B)
+// Ares builds (docs/ares-builds.md)
 
 /// Sets the configurations' own build to `build`, saved as a revision each.
 fn keep_on_build(state: &AppState, ids: &[String], build: &str) -> anyhow::Result<()> {

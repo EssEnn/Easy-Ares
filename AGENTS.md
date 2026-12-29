@@ -75,19 +75,20 @@ OpenAI/Anthropic APIs, and serves a small embedded dashboard.
 | `web/` | Dashboard HTML/CSS/JS |
 | `tests/e2e.rs` | End-to-end test against the Rust fake Ares |
 | `packaging/appimage/` | AppImage: `build.sh`, `AppRun`, the `.desktop` file |
-| `docs/desktop.md` | The desktop app: decisions, design, AppImage, next steps |
-| `docs/updates.md` | Ares updates: Easy-Ares owns Ares (no program path), installed from its releases, next steps |
+| `docs/desktop.md` | The desktop app: decisions, design, AppImage |
+| `docs/updates.md` | Ares updates: Easy-Ares owns Ares, installed from its releases |
 | `docs/self-update.md` | Easy-Ares' own updates, version numbers, publishing a release |
-| `docs/simple-mode.md` | Dashboard modes (Auto, Basic, Advanced), the configuration wizard, Ares from releases: decisions and design |
+| `docs/simple-mode.md` | Dashboard modes (Auto, Basic, Advanced) and the configuration wizard: decisions and design |
 | `docs/recommendations.md` | Recommended settings, what the setup does when they do not fit, undo |
 | `docs/tests.md` | Test runs: the tests, the standard plan, storage and comparison |
-| `docs/ares-builds.md` | Ares builds: identity, capabilities, the build store, config compatibility and a build per configuration (done) |
+| `docs/ares-builds.md` | Ares builds: identity, capabilities, the build store, compatibility and a build per configuration |
 | `docs/memory.md` | The memory estimate: what is counted, measured and shown |
 | `docs/mcp.md` | `easy-ares mcp`: setup, tools and limits |
 | `docs/research/` | Measurements on real Ares behind the estimate and recommendations |
-| `docs/roadmap.md` | Status and the remaining work, in order |
-| `docs/handoff.md` | Current state and known issues for the next agent |
-| `docs/` | Architecture, configuration, API, compatibility, development |
+| `docs/development.md` | Building, testing, the fake Ares, trying it on the real Ares, pitfalls |
+| `docs/ares-compatibility.md` | What Easy-Ares relies on in Ares, and what to do when Ares changes |
+| `docs/roadmap.md` | The remaining work, in order |
+| `docs/` | Architecture, configuration, API, dashboard guide |
 
 ## Ares integration rules
 
@@ -280,7 +281,7 @@ Update the relevant file when behavior changes:
 - `docs/configuration.md` — settings/config fields
 - `docs/admin-api.md` — routes, auth, SSE shapes
 - `docs/ares-compatibility.md` — upstream assumptions and limitations
-- `docs/development.md` — build/test workflow
+- `docs/development.md` — build/test workflow and pitfalls
 
 If a change makes an older statement false, delete it rather than adding a
 contradictory note.
@@ -293,7 +294,7 @@ contradictory note.
   setup uses. Measurements that beat it improve `src/recommend.rs`
 - recommend only runtime/memory/performance, never sampling/chat behavior
 - never pick the K/V format: q8 or what the user set; fewer bits are only
-  suggested. The same holds for the indexer keys' format (`keys`)
+  suggested.
 - the setup says a model is ready only when Ares has it `loaded`; Ares
   answers `/models/load` when the loading starts
 - a context is shortened only when Ares has no room for it, or, when
@@ -307,6 +308,8 @@ future fixtures stay in Rust.
 
 ## Commits
 
+- Commit, push and restart the owner's running Easy-Ares only when the owner
+  says so.
 - Keep commits scoped and descriptive.
 - Do not commit local data directories, generated presets, logs, tokens or
   model files.
@@ -314,19 +317,15 @@ future fixtures stay in Rust.
 
 ## Ares builds and capabilities
 
-`docs/ares-builds.md` is the design for Ares builds. Phase A (build identity
-and the options a build accepts, `src/capabilities.rs`) and Phase B (the
-build store and switching, `src/builds.rs`) are done; section 3 has the
-owner's decisions. Ares always runs from a stored copy: anything that needs
-the running build uses `Builds::current_binary`. A failed
-switch is deliberately not rolled back. Phase D is done: a configuration
-has an `ares_build` (empty follows Settings; a new one takes the build Ares
-runs), Ares runs the active configuration's build, and the preset holds
-only the configurations on it (`FileData::for_build`). Phase C is done:
-`src/compat.rs` gives each configuration a status on each build and
-applies migrations from `options::OPTION_CHANGES`, which you extend when
-Ares renames or removes an option; the build store records where each
-configuration loaded or failed.
+`docs/ares-builds.md` is the design and has the owner's decisions. Ares
+always runs from a stored copy: anything that needs the running build uses
+`Builds::current_binary`. A failed switch is deliberately not rolled back. A
+configuration has an `ares_build` (empty follows Settings; a new one takes
+the build Ares runs), Ares runs the active configuration's build, and the
+preset holds only the configurations on it (`FileData::for_build`).
+`src/compat.rs` gives each configuration a status on each build and applies
+migrations from `options::OPTION_CHANGES`, which you extend when Ares
+renames or removes an option.
 
 ## Desktop app
 

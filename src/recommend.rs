@@ -204,7 +204,7 @@ const MOE_LONGEST_CONTEXT: u64 = 131_072;
 /// The micro-batch sizes a mixture is given on CUDA, the first that keeps
 /// its context. Against Ares' default (512 rows on a 16 GB card), measured
 /// on the RTX 4080: Flash-Next read prompts 15 % faster at 1,024 and 11 %
-/// at 2,048 (`docs/research/auto-tune-small-machines.md`), so it gets
+/// at 2,048 (Ares `0a8ffef`), so it gets
 /// 1,024; the 35B 21 % at 1,024 and 25 % at 2,048, writing no slower
 /// (`docs/research/qwen4-35b.md`).
 fn moe_ubatch(model: &Path) -> &'static [u64] {

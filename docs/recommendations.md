@@ -1,11 +1,10 @@
 # Recommended settings and undo
 
-> How Easy-Ares picks the settings for a model on this machine, and how
-> every change can be taken back. This page replaces the design of the
-> auto-tuner, which was removed on 2026-12-25: measured on the real Ares on
-> machines from 6 to 16 GB of VRAM and 24 to 64 GB of RAM, it changed
-> little that the recommendation had not already got right
-> ([research/defaults-against-tuning.md](research/defaults-against-tuning.md)).
+How Easy-Ares picks the settings for a model on this machine, and how every
+change can be taken back. There is no auto-tuner: measured on machines from
+6 to 16 GB of VRAM and 24 to 64 GB of RAM, one changed little that the
+recommendation had not already got right
+([research/defaults-against-tuning.md](research/defaults-against-tuning.md)).
 
 ## 1. Locked decisions (owner)
 
@@ -15,7 +14,7 @@
   chat**. Sampling comes from the model makers' own template
   (`src/sampling.rs`).
 - It **never picks the K/V format**: q8 or what the user set. Fewer bits are
-  only suggested. The same holds for the indexer keys' format (`keys`).
+  only suggested.
 - More context wins over about 10 % more speed.
 - Every change can be undone: drafts, saves, deletes and applies.
 
@@ -23,7 +22,8 @@
 
 - **The machine** (`src/hardware.rs`): GPUs (total and free VRAM, compute
   class, whether a display is on it), RAM, CPU features, the drives and
-  their free space. NVIDIA cards through `nvidia-smi`.
+  their free space. NVIDIA cards through
+  `nvidia-smi`; other GPUs are not read, so they get no context or VRAM figure.
 - **The model** (`src/gguf.rs`, `src/memory.rs`): architecture, layers,
   experts, trained context, whether the file has an MTP block, and the
   drafters and image projectors in the model folders that fit it
@@ -54,7 +54,7 @@ context as fits, with the other settings sized for it.
 |---|---|
 | `context` | the most that fits with 512 MiB of VRAM to spare, in steps of 1,024 tokens. Mixtures: the longest whose K and V fit the RAM budget beside the experts. None, with a warning, when less than 8,192 tokens fit |
 | `kv` | `q8` |
-| `drafters`, `draft-vocab` | a DFlash drafter made for the model, else its MTP block, with Ares' vocabulary for it; left out when it leaves less than 8,192 tokens of context. Qwen4 mixtures draft with the MTP block in their file on cards from 10 GiB; on smaller ones it gains nothing, so `none` |
+| `drafters`, `draft-vocab` | a DFlash drafter made for the model, else its MTP block, with Ares' vocabulary for it; left out when it leaves less than 8,192 tokens of context. Naming the drafter also spares the first load the minutes Ares takes to measure them all. Qwen4 mixtures draft with the MTP block in their file on cards from 10 GiB; on smaller ones it gains nothing, so `none` |
 | `ram` | mixtures only: what the experts need, within what is free less the sixteenth of RAM Ares itself keeps free |
 | `ubatch-size` | mixtures on CUDA: 2,048, else 1,024, when it costs neither context nor the drafter. Left to Ares for dense models and on Vulkan |
 | `mmproj`, `mmproj-weights`, `image-max-tokens` | the projector in the model's folder; in RAM up to 16 GiB cards, in VRAM from 24 GiB; 1,024 tokens an image on 16 GiB, more on larger cards |
@@ -128,3 +128,5 @@ The routes are in [admin-api.md](admin-api.md).
 
 - Several models sharing one machine's RAM, and splits over two GPUs:
   recommended one model at a time today.
+- The micro-batch for mixtures was measured on Ares `b85c4346` and earlier.
+  Ares has since changed what a larger one costs (prometheion/ares#410).

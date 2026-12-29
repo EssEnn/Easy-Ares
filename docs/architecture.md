@@ -124,7 +124,7 @@ with it, and a saved configuration keeps the recommendation as metadata.
 
 Identifies an Ares binary by its SHA-256 (cached by size, mtime
 and inode) and the version, commit and date it reports, and reads its
-`--help-json` (Ares `9ff45848` and later; `--help` text for older builds)
+`--help-json` (`--help` text for older builds)
 into a capability record: every option with its short form, value kind,
 default, choices, group and, from `--help-json`, scope. The record is kept per build in
 `state/capabilities/`. `GET /options` marks catalog options the build does not
@@ -346,7 +346,7 @@ The same loop feeds three more parts:
 - **Idle unload** (`src/idle.rs`): a loaded model whose request counters
   and running requests stand still for its configuration's `idle-unload` is
   unloaded through `POST /models/unload`. Ares' own idle unload never fires
-  under Easy-Ares, because Ares counts the `/metrics?model=` reads above as
+  under Easy-Ares on builds that count the `/metrics?model=` reads above as
   use.
 - **The build store**: a configuration Ares reports `loaded` is verified on
   the running build, one it reports `failed` is recorded with Ares' reason
@@ -490,17 +490,17 @@ GPU and process peaks every 2 s, and stops it. Runs are saved to
 
 ## Config compatibility across builds
 
-Build identity, per-build options and the build store with switching are
-built. Every configuration has a status on every build (`src/compat.rs`):
+Every configuration has a status on every build (`src/compat.rs`):
 verified, compatible, needs-migration, incompatible or failed, from the
 options the build takes, the known option changes
 (`options::OPTION_CHANGES`) and what the build store saw load or fail. A
 migration renames or drops options, accepted line by line, as a revision.
 A build switch refuses what the target cannot run unless the user keeps
 those configurations on their current build. A configuration has
-a build of its own (Phase D): Ares runs the active configuration's build,
+a build of its own: Ares runs the active configuration's build,
 and its preset holds only the configurations on that build
-(`FileData::for_build`, `Supervisor::start_on`).
+(`FileData::for_build`, `Supervisor::start_on`). See
+[ares-builds.md](ares-builds.md).
 
 ## Known trade-offs
 

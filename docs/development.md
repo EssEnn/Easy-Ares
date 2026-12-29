@@ -4,7 +4,8 @@
 
 - Linux (Easy-Ares itself has no CUDA build dependency)
 - Rust stable; `rust-toolchain.toml` pins the channel
-- For real inference: an Ares build, CUDA 13+, a supported NVIDIA GPU
+- For real inference: a GPU Ares supports
+  ([ares-compatibility.md](ares-compatibility.md#gpus))
 - For the desktop feature (and so for `--all-features`): the WebKitGTK 4.1
   and GTK 3 development files (`webkit2gtk-4.1` on Arch,
   `libwebkit2gtk-4.1-dev libgtk-3-dev` on Debian and Ubuntu)
@@ -34,8 +35,8 @@ EASY_ARES_HOME=/tmp/easy-ares-dev cargo run --features desktop
 packaging/appimage/build.sh     # dist/Easy-Ares-<version>-<arch>.AppImage; needs appimagetool
 ```
 
-A real Ares build from the source needs several GB in the checkout's
-`target/`: give a test instance a data folder on disk, not in a RAM `/tmp`.
+`node --check web/app.js` catches a syntax error in the dashboard; Node is
+used for nothing else.
 
 ## Test layers
 
@@ -89,64 +90,67 @@ cargo run --features test-fixture --bin fake-ares -- \
   --port 18000
 ```
 
-It serves:
-
-- `/health`
-- `/v1/models`
-- `/metrics`
-- `/props`
-- `/models/load`, `/models/unload`
-- `/v1/chat/completions` (JSON and a minimal SSE response)
-
 It reads model sections from the preset file. Metrics are static-ish counters
 that increase on chat requests.
 
-It answers `--version` and exits, and `--help` with the help of Ares
-`0a8ffef` (`tests/fixtures/ares-help/0a8ffef.txt`), instead of starting a
-server. Like Ares, it exits with code 2 when a section names a model file
-that does not exist. A section with `fake-unhealthy = true` makes `/health`
-return 503, which exercises the startup timeout, and `fake-crash-after = <ms>`
-makes it exit with code 1 that long after it first says it is healthy.
+It answers `--version`, and `--help` with the help of Ares `0a8ffef`
+(`tests/fixtures/ares-help/0a8ffef.txt`).
 
-A copy of the fake with `FAKE-ARES-VARIANT:no-<a>,<b>` appended is another
-Ares build (its own hash) whose `--help` lacks `--<a>` and `--<b>`; the e2e
-tests use it for builds without an option.
-The variant `broken` answers `--version` and `--help` but exits at once when
-started, like a build that fails at startup.
+What the fake does on request, for writing a test:
 
-## Manual test against real Ares
+| Trigger | Fake behaviour |
+|---|---|
+| A section naming a missing model file | exits like Ares when it reads the preset |
+| `fake-unhealthy = true` in a section | `/health` never answers |
+| `fake-crash-after = <ms>` | exits with code 1 that long after it is first healthy |
+| `parallel` 28, 29, 31, 32 | no room for any context, without a figure; never done loading; exits when loading; too large in any context |
+| `POST /models/unload` within 100 ms of a load | answered, and forgotten |
+| `context` over 1,048,576 | the load fails with Ares' "hold about N tokens" text |
+| A copy with `FAKE-ARES-VARIANT:no-a,b` appended | another build whose `--help` lacks `--a` and `--b` |
+| … `FAKE-ARES-VARIANT:broken` | answers `--version` and `--help`, exits when started |
+| … `FAKE-ARES-VARIANT:checks` | also answers `--help-json` and `--check-preset` |
+| … `FAKE-ARES-VARIANT:reworded` | words its log lines differently |
 
-1. Start Easy-Ares with an isolated home.
-2. Settings → Ares: **Install Ares** downloads the release for this
-   machine. Easy-Ares runs only builds it stored, never `ares` on `PATH`; to
-   try an Ares that is not released, copy a stored build into the isolated
-   home (docs/handoff.md, "Testing by hand").
-3. Settings → Model directories.
-4. Configurations → new configuration → choose a GGUF.
-5. Apply & restart.
-6. Verify:
-   - process state becomes `running`
-   - `/v1/models` lists the favorite with status `loaded`
-   - a chat completion works
-   - a streamed completion arrives incrementally
-   - `/stats` shows GPU and token rates
-   - stopping Ares and pressing Start works
-   - a deliberately invalid option makes apply fail and roll back
+## By hand, with the real Ares
 
-## What to work on
+Check features on the real Ares too, not only on the fake. Use a second
+Easy-Ares with a data folder of its own:
 
-[roadmap.md](roadmap.md) lists the remaining work in order.
-[handoff.md](handoff.md) has the hands-on test setup with the real Ares.
-Before changing the recommended settings, read:
+```toml
+# /var/tmp/easy-ares-test/easy-ares.toml
+[server]
+listen = "127.0.0.1:8093"
 
-- [recommendations.md](recommendations.md) — what is recommended, the
-  owner's decisions, and what the setup does when the estimate is wrong
-- [research/memory-measurements.md](research/memory-measurements.md) — how
-  the real loads were measured
-- [handoff.md](handoff.md) — current state, known issues and file map
+[ares]
+internal_listen = "127.0.0.1:18093"
+start_on_launch = false
+preload_active = false
+```
 
-The locked rules are also in `AGENTS.md`. Do not add Python probes or a Node
-build step.
+```sh
+./target/release/easy-ares --home /var/tmp/easy-ares-test serve
+```
+
+- **Ares:** install a release in Settings → Ares. To try an Ares that is not
+  released, copy a stored build,
+  `~/.local/share/easy-ares/builds/<id>/`, into
+  `/var/tmp/easy-ares-test/builds/<id>/` and write a `builds/index.json`
+  there that names it as `active` (the format is `builds::Index`).
+- **The GPU is shared.** Unload the model of the Easy-Ares you use every day
+  first (`POST /_easy/api/v1/configs/<id>/unload`), and stop the test
+  instance before loading it again. An idle Ares still holds about 240 MiB
+  of VRAM.
+- **Stop processes by pid.** `pkill -f` and `pgrep -f` also match the shell
+  that runs them.
+- **Verify:** the setup ends with the model loaded, a chat and a streamed
+  chat work, the Overview shows GPU and token rates, Stop and Start work, and
+  an apply that fails rolls back.
+
+### Screenshots
+
+The pictures in `docs/assets/` are taken with headless Chromium, 1440 px wide
+at a device scale of 1.5, in the light theme, with `/home/<user>/` replaced by
+`~/` in the page first. Retake the ones of a page whose look changed.
 
 ## Debugging
 
@@ -219,12 +223,27 @@ Do not commit:
 - tokens/API keys
 - model files
 
-## Known dev environment
+## Pitfalls
 
-The current development machine used:
-
-- Rust 1.100
-- an RTX 4080 (Ada, supported by Ares)
-- the real Ares, built by Easy-Ares from its GitHub repository, for
-  hands-on tests (`31ab584` was the Settings build on 2026-12-17; see
-  handoff.md); the Rust fake Ares for the automated tests
+- **`/health` is not readiness.** Wait for the model's status in Ares'
+  `/v1/models`; `/models/load` answers when loading starts.
+- **Apply is asynchronous.** `POST /apply` returns an operation id: poll it
+  or watch `/events`.
+- **Talk to the running Ares with `Supervisor::client`**, not
+  `AresClient::from_settings`: a saved address or key waits for a restart.
+- **An apply skips the restart** only when the preset matches both the last
+  applied hash and the file on disk, and the running Ares was started as it
+  would be now (`Supervisor::starts_differently`). The VRAM limit and the
+  server settings are arguments, not preset lines.
+- **Browsers allow six connections per server.** Each dashboard tab holds
+  one event stream. Put new live data on `/events`.
+- **Event streams end through a watch channel** when Easy-Ares stops. Keep
+  that, or closing it hangs.
+- **Tokenless admin trusts the peer address.** Behind a reverse proxy, set
+  `admin_auth = "token"`.
+- **Writing speed depends on the text**, since drafts are accepted more on
+  some replies. Compare with 3 replies or more, and do not force replies
+  past their end (`ignore_eos`): models repeat themselves there.
+- **A prompt changed inside a message is read again** from Ares' last
+  checkpoint, at most 8,192 tokens back. That is why the test bench measures
+  its warm run on a conversation's next turn.

@@ -6,7 +6,7 @@
 //! An older build has no `--help-json`; its options come from parsing
 //! `ares --help` (the format of Ares `0a8ffef`). Both parses are tolerant: an
 //! entry or line they do not understand is a warning, never an error. See
-//! `docs/ares-builds.md`, sections 6 and 7.
+//! `docs/ares-builds.md`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;

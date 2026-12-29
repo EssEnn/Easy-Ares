@@ -442,7 +442,7 @@ build has are added as advanced options of the group `Other Ares options`.
 SHA-256 of the binary), `sha256`, `size`, `path`, `raw_version`, `version`,
 `commit`, `date`; `null` when the binary cannot be probed.
 
-`advanced` is true for every configuration option not marked as an everyday
+`advanced` is true for every configuration option not marked as a basic
 setting; the dashboard hides those unless asked. Server options are never
 advanced.
 
@@ -456,12 +456,12 @@ capability record (`state/capabilities/<id>.json`, made once per build from
 
 ```json
 {
-  "flags_seen": 72,
-  "catalog": 67,
+  "flags_seen": 94,
+  "catalog": 81,
   "missing_from_catalog": [],
   "not_in_this_build": [],
-  "handled_by_easy_ares": ["--config", "--help", "--models-preset", "--version"]
-  "build": { "id": "7f4937ccfc16", "commit": "0a8ffef", "date": "2026-11-28", ... },
+  "handled_by_easy_ares": ["--config", "--help", "--models-preset", "--version"],
+  "build": { "id": "cf1823e334ff", "commit": "627bb15", "date": "2026-12-29", ... },
   "parse_warnings": [],
   "unknown_env": [],
   "configs_with_unsupported_options": []
@@ -519,7 +519,7 @@ makers publish it (architecture `qwen4exp`, holding only the block) is a
 `drafter`.
 
 `ares_runs` is true for a `model` whose architecture Ares runs (`qwen35`,
-`qwen4exp`); false for other models and for drafters and projectors.
+`qwen4exp`, `muse-glimmer`); false for other models and for drafters and projectors.
 
 ### `PUT /models/directories`
 
@@ -587,8 +587,8 @@ model folders, each marked whether Ares would take it for this model.
   does not run its architecture); `null` otherwise.
 - `mtp_block`: the block inside the model file, `null` when it has none.
 - `dflash_download`: whether Ares has a DFlash2 drafter of this model to
-  download (`drafters = dflash`), by the model's name: Qwen3.8 27B and
-  Flash-Next, not Qwen4-35B-A3B.
+  download (`drafters = dflash`), by the model's name: Qwen3.8 27B,
+  Flash-Next and Muse Glimmer, not Qwen4-35B-A3B.
 - `kind`: `mtp`, `dflash` or `projector`.
 - `matches` is true when Ares would take the file for this model; `reason`
   says why it would refuse it otherwise. Matching files come first.
@@ -601,7 +601,7 @@ The checks are the ones Ares makes when it loads the model
 | MTP block of a `qwen35` model | architecture `qwen35-mtp`, `block_count` the model's layers and one, `embedding_length` the model's |
 | MTP block of a `qwen4exp` model | architecture `qwen4exp-mtp` with the model's shapes (width, attention heads, experts), or architecture `qwen4exp` holding only the block, at the model's layer count |
 | DFlash drafter | architecture `dflash`, the variant Ares runs, the model's width and vocabulary, and only layers the model has |
-| Image projector | architecture `clip`, projector type `qwen3vl_merger`, `clip.vision.projection_dim` = the model's `embedding_length` |
+| Image projector | architecture `clip`, projector type `qwen3vl_merger` (Muse Glimmer: `muse-glimmer-1.5`), `clip.vision.projection_dim` = the model's `embedding_length` |
 
 ### `GET /fs/browse?path=/models&hidden=false`
 
@@ -622,8 +622,7 @@ entries returned. Of a folder with more than 100,000 entries, only the first
 ### Ares releases
 
 Easy-Ares runs only the Ares it installed itself, from the official
-releases on GitHub; see [simple-mode.md](simple-mode.md) §7 and
-[updates.md](updates.md). One check or download runs at a time (409
+releases on GitHub; see [updates.md](updates.md). One check or download runs at a time (409
 otherwise). Nothing is checked or downloaded unless asked.
 
 | Method | Path | Purpose |
@@ -657,7 +656,7 @@ SSE `update` events (`kind`, `status`, `step`, `restarting`) mark each step.
 
 Ares runs from a copy in the build store (`~/.local/share/easy-ares/builds`,
 or `<home>/builds` with `--home` or `EASY_ARES_HOME`). See
-[ares-builds.md](ares-builds.md) Phase B.
+[ares-builds.md](ares-builds.md).
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -671,14 +670,14 @@ or `<home>/builds` with `--home` or `EASY_ARES_HOME`). See
 
 A build is proven once a configuration has run on it without a crash (5
 minutes loaded, or a requested stop after a load). SSE `builds` events
-announce changes to the store (`built` after a build from the updates card).
+announce changes to the store (`built` after a release was installed).
 
 ## Doctor and version
 
 ### `GET /doctor`
 
 Runs checks for the Ares build (the active stored build; none before
-Easy-Ares has made one), `ares --version`, NVIDIA GPUs, model
+Easy-Ares has installed one), `ares --version`, NVIDIA GPUs, model
 directories, configuration validity, applied preset, internal address, and
 process state.
 
@@ -738,8 +737,7 @@ Only runtime options are recommended (`context`, `parallel`, `drafters`,
 for a mixture, and `kv` only as the default q8); never sampling, chat or
 `expert-prune`. A mixture gets a micro-batch of 2,048 rows, else 1,024 (Flash-Next 1,024),
 when it costs neither context nor the drafter; on the Vulkan backend
-(Settings) it is left to Ares and named in `omitted`, because Ares refuses
-more than 8 rows for a mixture there. The request may
+(Settings) it is left to Ares and named in `omitted`. The request may
 carry `parallel` (requests at a time, 1 without it) and `longest` (the
 longest context wanted; without it all that fits, or 131,072 tokens of a
 mixture): the settings are sized for them, with as much of `longest` as

@@ -1,4 +1,4 @@
-//! One click (`docs/simple-mode.md` section 5): a configuration applied, and
+//! One click (`docs/recommendations.md` §5): a configuration applied, and
 //! its model loaded, before anything says it is ready.
 //!
 //! The settings come from the recommendation, sized by an estimate. Where

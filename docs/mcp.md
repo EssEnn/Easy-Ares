@@ -142,8 +142,8 @@ Details:
   `tests.max_gpu_temp`, may be changed)
 
 These stay dashboard-only. There is no tool to rotate the admin token or to
-browse the filesystem. An agent can switch Ares between stored builds and the
-program the user configured, but cannot disable or delete builds.
+browse the filesystem. An agent can switch Ares between stored builds, but
+cannot disable or delete them.
 `create_config` and `update_config` take `ares_build`, the kept build a
 configuration runs on (empty to follow Settings; left out, a new
 configuration takes the build Ares runs); `activate_config` on a

@@ -1,4 +1,4 @@
-//! Kept Ares builds (`docs/ares-builds.md` Phase B).
+//! Kept Ares builds (`docs/ares-builds.md`).
 //!
 //! Ares always runs from a copy in the build store, and only from a build
 //! Easy-Ares stored itself (a release it downloaded, `src/releases.rs`): an

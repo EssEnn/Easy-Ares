@@ -2774,7 +2774,7 @@ function bindConfigsPage() {
     renderConfigs();
   });
   $('#update-moved')?.addEventListener('click', updateMoved);
-  // Every new configuration is made with the wizard (docs/simple-mode.md §5).
+  // Every new configuration is made with the wizard (docs/simple-mode.md).
   $('#new-config')?.addEventListener('click', () => startWizard('new'));
   $('#use-recommended')?.addEventListener('click', () => applyRecommendation({ ask: true }));
   $('#reset-runtime')?.addEventListener('click', resetRuntimeToRecommended);
@@ -5176,7 +5176,7 @@ new MutationObserver(() => {
 }).observe(document.body, { childList: true, subtree: true });
 
 // ---------------------------------------------------------------------------
-// Ares from its releases (docs/simple-mode.md §7): check, download, switch.
+// Ares from its releases (docs/updates.md): check, download, switch.
 // Every mode shows the release Ares runs and one Update button; Advanced
 // also shows every release and where they come from.
 
@@ -5438,7 +5438,7 @@ async function loadUpdate() {
 }
 
 // ---------------------------------------------------------------------------
-// Setup wizard (/welcome, docs/simple-mode.md §5): one button. It finds the
+// Setup wizard (/welcome, docs/simple-mode.md): one button. It finds the
 // models, picks the one that suits this computer best with settings made for
 // it, and the button installs Ares if it is missing, saves the configuration
 // and loads the model. Every step uses the same admin API as the rest of the
@@ -5466,7 +5466,7 @@ const WIZARD_PRESETS = [
 ];
 
 // The fourth choice: the user's own context, parallel requests and K/V
-// format, asked for in every mode (docs/simple-mode.md §5).
+// format, asked for in every mode (docs/simple-mode.md).
 const WIZARD_CUSTOM = { id: 'custom', name: 'Custom', detail: 'Your own settings', blurb: 'Choose the context length, parallel requests and the quantization of the K/V cache.' };
 
 // What the wizard keeps between visits.

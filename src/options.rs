@@ -1504,7 +1504,7 @@ OPTIONS:
 
     #[test]
     fn only_the_basic_mode_options_are_basic() {
-        // The settings Basic mode shows (docs/simple-mode.md §6).
+        // The settings Basic mode shows (docs/simple-mode.md).
 
         let mut basic: Vec<_> = OPTIONS
             .iter()

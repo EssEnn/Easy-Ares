@@ -252,7 +252,7 @@ pub const ARES_REPOSITORY: &str = "prometheion/ares";
 /// GitHub's API.
 pub const GITHUB_API: &str = "https://api.github.com";
 
-/// Where Easy-Ares gets Ares releases from (docs/simple-mode.md §7).
+/// Where Easy-Ares gets Ares releases from (docs/updates.md).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AresReleaseSettings {
