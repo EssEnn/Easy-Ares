@@ -52,7 +52,7 @@ them:
 | Indexer keys of every page of context, the model's and its MTP block's: one key of 128 values per 4 tokens, in `f16` whatever the K/V format | VRAM |
 | K and V of page 0 (128 tokens) | VRAM |
 | K and V of every other page, the model's and its MTP block's | RAM, booked before the expert tier |
-| Step buffers: a base that grows with the model's width, and 256 bytes per token of context | VRAM |
+| Step buffers: a base that grows with the model's width, for at most 512 rows (a larger `ubatch-size` borrows from the expert slots while a prompt is read), and 256 bytes per token of context | VRAM |
 | Expert tier floor: the experts a decode step can pick (8 rows of a row's picks, and 8 free slots a layer) that the VRAM slots do not hold | RAM, never given back (Ares `expert_store::Floors`); on a 12 GB card 6 to 8 GiB |
 | Experts | VRAM slots of an average expert each with what the GPU has left, then the RAM tier with what the RAM budget has left, then read from the model file on the SSD while it runs |
 | N-gram embedding table (`per_layer_token_embd`, 26.8 GiB for Flash-Next IQ4_XS) | read from the SSD row by row through a cache; neither VRAM nor locked RAM |
