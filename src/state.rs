@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::Serialize;
-use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::events::EventBus;
@@ -188,10 +187,6 @@ impl AppState {
         let mut all: Vec<_> = self.operations.read().unwrap().values().cloned().collect();
         all.sort_by_key(|a| std::cmp::Reverse(a.started_at));
         all
-    }
-
-    pub fn emit(&self, kind: &str, data: Value) {
-        self.events.send(kind, data);
     }
 }
 

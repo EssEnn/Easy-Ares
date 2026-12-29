@@ -23,8 +23,10 @@
 //!   architecture `dflash`, of the variant Ares runs, with the model's width
 //!   and vocabulary, reading only layers the model has.
 //! - **Image projector** (`crates/server/src/load/files.rs`, `open_projector`,
-//!   and `crates/model/src/qwen3vl/config.rs`): architecture `clip`,
-//!   projector type `qwen3vl_merger`, rows as wide as the model's
+//!   `crates/model/src/qwen3vl/config.rs` and
+//!   `crates/model/src/muse_glimmer/vision/config.rs`): architecture `clip`,
+//!   projector type `qwen3vl_merger` or, for Muse Glimmer,
+//!   `muse-glimmer-1.5`, rows as wide as the model's
 //!   (`clip.vision.projection_dim` = the model's `embedding_length`).
 
 use std::collections::HashMap;
@@ -38,16 +40,16 @@ use crate::gguf::{GgufLayout, ScannedModel};
 /// The architectures of models Ares runs.
 const QWEN35: &str = "qwen35";
 const QWEN4EXP: &str = "qwen4exp";
-/// Muse Glimmer 1.5 30B, from Ares PR 431 (text only: Ares reads no images
-/// for it yet).
-const MUSE_GLIMMER: &str = "muse-glimmer";
+/// Muse Glimmer 1.5 30B.
+pub(crate) const MUSE_GLIMMER: &str = "muse-glimmer";
 /// The architectures of models Ares runs, in the order messages name them.
 const ARCHITECTURES: &[&str] = &[QWEN35, QWEN4EXP, MUSE_GLIMMER];
 const QWEN35_MTP: &str = "qwen35-mtp";
 const QWEN4EXP_MTP: &str = "qwen4exp-mtp";
 const DFLASH: &str = "dflash";
 const CLIP: &str = "clip";
-const PROJECTOR_TYPE: &str = "qwen3vl_merger";
+const QWEN_PROJECTOR: &str = "qwen3vl_merger";
+const MUSE_PROJECTOR: &str = "muse-glimmer-1.5";
 
 /// Whether Ares runs models of `architecture` (a GGUF `general.architecture`).
 pub fn ares_runs(architecture: &str) -> bool {
@@ -74,8 +76,8 @@ pub struct Companions {
     /// The MTP block inside the model file, when it has one.
     pub mtp_block: Option<MtpBlock>,
     /// Whether Ares can download a DFlash2 drafter of this model
-    /// (`drafters = dflash`): it has one of Qwen3.8 27B and Flash-Next, not
-    /// of Qwen4-35B-A3B (Ares `hub::table`).
+    /// (`drafters = dflash`): it has one of Qwen3.8 27B, Flash-Next and Muse
+    /// Glimmer 1.5 30B, not of Qwen4-35B-A3B (Ares `hub::table`).
     pub dflash_download: bool,
     /// Drafter files in the model folders, matching ones first.
     pub drafters: Vec<Candidate>,
@@ -377,26 +379,32 @@ fn dflash_fit(model: &ModelShape, file: &GgufLayout) -> Result<(), String> {
     Ok(())
 }
 
+/// The projector type Ares runs for models of `architecture`.
+fn projector_type(architecture: &str) -> &'static str {
+    match architecture {
+        MUSE_GLIMMER => MUSE_PROJECTOR,
+        _ => QWEN_PROJECTOR,
+    }
+}
+
 /// Whether Ares would take the projector file `file` for the model `model`.
 pub fn projector_fit(model: &ModelShape, file: &GgufLayout) -> Result<(), String> {
     if !model.runs() {
         return Err(format!("Ares does not run {} models", model.architecture));
     }
-    if model.architecture == MUSE_GLIMMER {
-        return Err("Ares reads no images for muse-glimmer models yet (text only)".into());
-    }
     let arch = file.architecture().unwrap_or("none");
     if arch != CLIP {
         return Err(format!("not a projector (architecture {arch})"));
     }
-    match file
-        .metadata
-        .get("clip.projector_type")
-        .and_then(|v| v.as_str())
-    {
-        Some(PROJECTOR_TYPE) => {}
-        Some(ty) => return Err(format!("a {ty} projector; Ares runs {PROJECTOR_TYPE}")),
-        None => return Err(format!("no projector type; Ares runs {PROJECTOR_TYPE}")),
+    // Muse Glimmer's files name the type under `vision.`.
+    let ty = ["clip.projector_type", "clip.vision.projector_type"]
+        .iter()
+        .find_map(|key| file.metadata.get(*key)?.as_str());
+    let needed = projector_type(&model.architecture);
+    match ty {
+        Some(ty) if ty == needed => {}
+        Some(ty) => return Err(format!("a {ty} projector; this model needs {needed}")),
+        None => return Err(format!("no projector type; this model needs {needed}")),
     }
     let width = file.u64_key("clip.vision.projection_dim").unwrap_or(0);
     if width != model.n_embd {
@@ -437,8 +445,9 @@ pub fn layout(path: &Path) -> anyhow::Result<Arc<GgufLayout>> {
 }
 
 /// The models Ares has a DFlash2 drafter of to download, by name (as
-/// `sampling::names_model` matches them): Qwen3.8 27B and Flash-Next.
-const ARES_DFLASH_MODELS: &[&str] = &["qwen3827b", "qwen38flashnext"];
+/// `sampling::names_model` matches them): Qwen3.8 27B, Flash-Next and Muse
+/// Glimmer 1.5 30B.
+const ARES_DFLASH_MODELS: &[&str] = &["qwen3827b", "qwen38flashnext", "museglimmer1530b"];
 
 /// The drafters and projectors for the model at `model`, from the files
 /// the model folders hold.
@@ -544,10 +553,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ares_downloads_a_dflash_drafter_of_the_27b_and_flash_next_only() {
+    fn ares_downloads_a_dflash_drafter_of_the_models_it_has_one_for() {
         let has = |file: &str| crate::sampling::names_model(None, file, ARES_DFLASH_MODELS);
         assert!(has("Qwen3.8-27B-UD-Q4_K_XL.gguf"));
         assert!(has("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"));
+        assert!(has("Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf"));
         assert!(!has("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"));
         assert!(!has("Qwen3.8-270B.gguf"));
         // The metadata name counts too, whatever the file is called.
@@ -910,7 +920,7 @@ mod tests {
     }
 
     #[test]
-    fn muse_glimmer_runs_with_a_dflash_drafter_and_no_images() {
+    fn muse_glimmer_takes_its_dflash_drafter_and_its_own_projector() {
         assert!(ares_runs("muse-glimmer"));
         assert_eq!(architectures_text(), "qwen35, qwen4exp and muse-glimmer");
         let m = ModelShape::from_layout(&muse_glimmer());
@@ -921,9 +931,23 @@ mod tests {
             Ok(())
         );
         assert!(drafter_fit(&m, &qwen35_mtp(65, 5120)).is_err());
-        // Ares reads no images for it yet.
         let err = projector_fit(&m, &projector("qwen3vl_merger", 6656)).unwrap_err();
-        assert!(err.contains("no images"), "{err}");
+        assert!(err.contains("muse-glimmer-1.5"), "{err}");
+        let own = |width: u64| {
+            layout(
+                &[
+                    ("general.architecture", json!("clip")),
+                    ("clip.vision.projector_type", json!("muse-glimmer-1.5")),
+                    ("clip.vision.projection_dim", json!(width)),
+                ],
+                &[],
+                &[],
+            )
+        };
+        assert_eq!(projector_fit(&m, &own(6656)), Ok(()));
+        assert!(projector_fit(&m, &own(5120)).is_err());
+        let qwen = ModelShape::from_layout(&qwen27b());
+        assert!(projector_fit(&qwen, &own(5120)).is_err());
     }
 
     #[test]

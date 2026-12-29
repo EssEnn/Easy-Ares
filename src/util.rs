@@ -10,14 +10,6 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Milliseconds since the Unix epoch.
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 /// A random 128-bit token, written as 32 hex characters.
 pub fn random_token() -> String {
     format!("{:032x}", rand::random::<u128>())

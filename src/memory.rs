@@ -737,8 +737,9 @@ impl Inputs {
         let mut dflash = None;
         match drafters.as_deref() {
             None => {
-                // Ares' default: the 27B drafts with its MTP block when the
-                // file has one; Flash-Next only with a drafter named here.
+                // Ares measures at the first load what drafts. Which one wins
+                // is not known here: a dense model is counted with the block
+                // in its file, a mixture without a drafter.
                 mtp = facts.mtp_bytes > 0 && !facts.moe();
                 model_drafter = mtp;
             }
@@ -836,7 +837,11 @@ impl Inputs {
             context: number_option(options, "context").filter(|c| *c > 0),
             parallel: number_option(options, "parallel").unwrap_or(4).max(1),
             kv,
-            keys: text_option(options, "keys").unwrap_or_else(|| "f32".into()),
+            // Ares keeps a mixture's in f16 since f30e04b, where the option
+            // went; a dense model's stay in f32. A configuration on an older
+            // build may still name them.
+            keys: text_option(options, "keys")
+                .unwrap_or_else(|| if facts.moe() { "f16" } else { "f32" }.into()),
             mtp,
             drafter_file_bytes,
             drafter_expert_bytes,
@@ -847,7 +852,13 @@ impl Inputs {
             ubatch: number_option(options, "ubatch-size").unwrap_or(512).max(8),
             window,
             projector_bytes,
-            image_max_tokens: number_option(options, "image-max-tokens").unwrap_or(4096),
+            image_max_tokens: number_option(options, "image-max-tokens").unwrap_or(
+                if facts.architecture == crate::companions::MUSE_GLIMMER {
+                    1024
+                } else {
+                    4096
+                },
+            ),
             projector_in_vram: text_option(options, "mmproj-weights").as_deref() == Some("vram"),
             cache: text_option(options, "cache").is_some(),
             ram_limit: text_option(options, "ram").and_then(|s| parse_size(&s)),
@@ -860,26 +871,13 @@ impl Inputs {
 
 /// Bytes per token and key value of an indexer's pooled keys: Ares pools one
 /// key of 128 values per block of 4 tokens (`IndexerShape::block`), in f32
-/// (4 bytes a value) unless `--keys f16` (2), whatever the K/V format; the
-/// MTP block's keys follow the same format.
+/// (4 bytes a value) for a dense model and f16 (2) for a mixture, whatever
+/// the K/V format; the MTP block's keys follow the same format.
 pub fn indexer_key_bytes(keys: &str) -> f64 {
     const BLOCK_TOKENS: f64 = 4.0;
     match keys {
         "f16" => 2.0 / BLOCK_TOKENS,
         _ => 4.0 / BLOCK_TOKENS,
-    }
-}
-
-/// Why Ares would refuse `keys` for this model, if it would: a model
-/// without an indexer (the 27B) refuses the setting, and a dense one with
-/// an indexer (a dense Qwen4) takes only f32.
-pub fn keys_refusal(facts: &ModelFacts, keys: &str) -> Option<&'static str> {
-    if facts.indexer_layers == 0 {
-        Some("this model has no indexer, so Ares refuses the setting; leave keys empty")
-    } else if !facts.moe() && keys != "f32" {
-        Some("a dense model with an indexer takes only f32; set keys to f32 or leave it empty")
-    } else {
-        None
     }
 }
 
@@ -956,8 +954,8 @@ const MOE_LEAST_CONTEXT: u64 = 8192;
 /// A mixture's MTP block per token: K, V and indexer keys, of which only the
 /// keys stay in VRAM. Ares measured 90.1 MiB at 131072 tokens for Flash-Next
 /// and 720 MiB at 1048576 for Qwen4-35B-A3B, which fell to 128 MiB once K and
-/// V moved to RAM (prometheion/ares#201); the keys were in f32, and `--keys
-/// f16` halves them (`indexer_key_bytes`).
+/// V moved to RAM (prometheion/ares#201); the keys were in f32, and f16
+/// halves them (`indexer_key_bytes`).
 const MOE_MTP_STATE_PER_TOKEN: f64 = 720.0;
 const MOE_MTP_KEYS_PER_TOKEN: f64 = 128.0;
 /// What Ares books as "the step record and read-back" for Flash-Next: the
@@ -1151,9 +1149,15 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
             }
     };
     let images = if inputs.projector_bytes > 0 {
-        // 190.9 MiB at 1024 rows (measured), about 340 MiB at 4096 (Ares docs).
-        141.2 * mib
-            + 0.0485 * mib * inputs.image_max_tokens as f64
+        // Qwen's tower: 190.9 MiB at 1024 rows (measured), about 340 MiB at
+        // 4096; Muse Glimmer's 267 and 525 MiB (Ares docs).
+        let (fixed, per_row) = if facts.architecture == crate::companions::MUSE_GLIMMER {
+            (181.0, 0.084)
+        } else {
+            (141.2, 0.0485)
+        };
+        fixed * mib
+            + per_row * mib * inputs.image_max_tokens as f64
             + if inputs.projector_in_vram {
                 inputs.projector_bytes as f64
             } else {
@@ -3618,23 +3622,6 @@ mod tests {
         let inputs = Inputs::from_options(&options, &facts, None, &mut notes);
         assert!(inputs.model_drafter);
         assert_eq!(inputs.drafter_file_bytes, facts.mtp_bytes);
-    }
-
-    #[test]
-    fn keys_is_refused_where_ares_refuses_it() {
-        // A mixture with an indexer takes both formats.
-        let mixture = qwen4_35b();
-        assert_eq!(keys_refusal(&mixture, "f16"), None);
-        assert_eq!(keys_refusal(&mixture, "f32"), None);
-        // A dense model with an indexer takes only f32.
-        let mut dense = mixture.clone();
-        dense.expert_bytes = 0;
-        assert_eq!(keys_refusal(&dense, "f32"), None);
-        assert!(keys_refusal(&dense, "f16").is_some());
-        // A model without an indexer refuses the setting.
-        let mut plain = dense.clone();
-        plain.indexer_layers = 0;
-        assert!(keys_refusal(&plain, "f32").is_some());
     }
 
     #[test]

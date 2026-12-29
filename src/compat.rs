@@ -24,13 +24,6 @@ pub enum Status {
     Failed,
 }
 
-impl Status {
-    /// Whether the build can run the configuration as it is saved.
-    pub fn runs(self) -> bool {
-        matches!(self, Status::Verified | Status::Compatible | Status::Failed)
-    }
-}
-
 /// One proposed change of a configuration, accepted or not by the user.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Migration {
@@ -226,7 +219,6 @@ mod tests {
         let compat = check(&fixable, "b", &lacking, true, None, CHANGES);
         assert_eq!(compat.status, Status::NeedsMigration);
         assert_eq!(compat.migrations.len(), 2);
-        assert!(!compat.status.runs());
 
         let unknown = config(&[("window", json!(4)), ("queue", json!(8))]);
         let compat = check(&unknown, "b", &lacking, false, None, CHANGES);

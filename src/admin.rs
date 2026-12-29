@@ -1445,14 +1445,7 @@ async fn put_settings(
         return json_error(StatusCode::BAD_REQUEST, "vram must be a size such as 10G");
     }
     match payload.ares.server.backend.trim() {
-        "" | "cuda" => {}
-        "vulkan" if !payload.ares.server.vram.trim().is_empty() => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "vram is for CUDA devices: Ares refuses a load on the Vulkan backend with a VRAM limit; clear it or choose CUDA",
-            );
-        }
-        "vulkan" => {}
+        "" | "cuda" | "vulkan" => {}
         other => {
             return json_error(
                 StatusCode::BAD_REQUEST,

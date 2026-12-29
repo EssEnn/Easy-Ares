@@ -88,11 +88,7 @@ fn enabled_default() -> bool {
 impl BuildRecord {
     /// "Ares 0a8ffef (7f4937ccfc16)", as the rest of the dashboard names a build.
     pub fn name(&self) -> String {
-        let what = self
-            .commit
-            .clone()
-            .or_else(|| self.version.clone())
-            .unwrap_or_else(|| "build".into());
+        let what = crate::capabilities::build_name(self.version.as_deref(), self.commit.as_deref());
         format!("Ares {what} ({})", self.id)
     }
 }

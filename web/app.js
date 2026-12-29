@@ -42,7 +42,6 @@ function writePref(key, value) {
 }
 
 const SPECIAL_KEYS = new Set(['model', 'aliases', 'load-on-startup', 'idle-unload', 'exclusive_vram']);
-const SERVER_KEYS = new Set(['host', 'port', 'timeout', 'api-key', 'api-key-file', 'allowed-hosts', 'cors-origins', 'log-format', 'log-file', 'log-text', 'vram']);
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (c) => ({
@@ -331,7 +330,7 @@ function updateSideStatus() {
     const served = state.stats ? servedModel(state.stats) : null;
     const active = served?.id || state.stats?.active_config || state.status?.active;
     const loaded = (state.stats?.models || []).find((m) => m.id === active);
-    const build = (process.version || '').match(/\(([0-9a-f]{6,})/)?.[1];
+    const build = (process.version || '').match(/^ares (v\S+|[0-9a-f]{7,})/)?.[1] || (process.version || '').match(/\(([0-9a-f]{6,})/)?.[1];
     const detail = $('#side-detail');
     if (detail) {
       detail.textContent = [
@@ -2043,12 +2042,6 @@ function applyOptionFilter(text) {
   if (empty) empty.hidden = !query || shown > 0;
 }
 
-// Advanced settings are hidden unless "Everyday + advanced" is on. Hidden
-// fields stay in the page, so saving keeps their values.
-function isAdvanced(key) {
-  return state.options.find((spec) => spec.key === key)?.advanced === true;
-}
-
 function optionIsSet(value) {
   if (value === undefined || value === null) return false;
   if (typeof value === 'string') return value !== '';
@@ -2066,7 +2059,12 @@ function configOptionSpecs() {
 
 function buildLabel(build) {
   if (!build) return '';
-  return `Ares ${build.commit || build.version || 'build'} (${build.id})`;
+  return `Ares ${buildName(build)} (${build.id})`;
+}
+
+// A release by its version (v0.1.0), any other build by its commit.
+function buildName(build) {
+  return build.version?.startsWith('v') ? build.version : build.commit || build.version || 'build';
 }
 
 // ---------------------------------------------------------------------------
@@ -2101,7 +2099,8 @@ const SWITCHES = {
       if (on(o.drafters)) return { drafters: o.drafters, 'draft-vocab': o['draft-vocab'] };
       if (on(rec.drafters)) return { drafters: rec.drafters, 'draft-vocab': rec['draft-vocab'] };
       const made = state.companions?.drafters?.find((f) => f.matches);
-      return { drafters: state.companions?.mtp_block || !made ? ['mtp'] : [made.path], 'draft-vocab': undefined };
+      const pick = state.companions?.mtp_block ? 'mtp' : made ? made.path : state.companions?.dflash_download ? 'dflash' : 'mtp';
+      return { drafters: [pick], 'draft-vocab': undefined };
     },
     no: () => ({ drafters: ['none'], 'draft-vocab': undefined }),
   },
@@ -2646,14 +2645,14 @@ function hardwareCardHtml() {
   const summary = [
     gpu ? `${gpu.name}, ${bytes(gpu.vram_total)}` : 'no GPU reading',
     `${bytes(hw.ram?.total)} RAM`,
-    hw.ares?.build ? `Ares ${hw.ares.build.commit || hw.ares.build.version}` : 'Ares not checked',
+    hw.ares?.build ? `Ares ${buildName(hw.ares.build)}` : 'Ares not checked',
   ].join(' · ');
   const rows = [
-    ...(hw.gpus || []).map((g) => [`GPU ${g.index}`, `${g.name}, ${bytes(g.vram_total)}, compute ${g.compute_capability}${g.ares_supported ? '' : ' (Ares does not run on it)'}, driver ${g.driver}${g.display_active ? ', drives a display' : ''}${g.pcie_gen ? `, PCIe ${g.pcie_gen} ×${g.pcie_width}` : ''}`]),
+    ...(hw.gpus || []).map((g) => [`GPU ${g.index}`, `${g.name}, ${bytes(g.vram_total)}, compute ${g.compute_capability}${g.ares_supported ? '' : ' (no CUDA code for it in Ares)'}, driver ${g.driver}${g.display_active ? ', drives a display' : ''}${g.pcie_gen ? `, PCIe ${g.pcie_gen} ×${g.pcie_width}` : ''}`]),
     ['CPU', `${hw.cpu?.model || 'unknown'}, ${hw.cpu?.logical_cores || '?'} threads${hw.cpu?.avx2 ? ', AVX2' : ''}${hw.cpu?.vnni ? ', VNNI' : ''}`],
     ['RAM', `${bytes(hw.ram?.total)}, ${bytes(hw.ram?.available)} free now${hw.ram?.swap_total ? `, ${bytes(hw.ram.swap_total)} swap` : ''}`],
     ['Prompt cache drive', `${hw.storage?.path || ''}: ${hw.storage?.free != null ? `${bytes(hw.storage.free)} free` : 'free space unknown'}${hw.storage?.rotational === false ? ', SSD' : hw.storage?.rotational ? ', spinning disk' : ''}`],
-    ['Ares', hw.ares?.build ? `${buildLabel(hw.ares.build)}${hw.ares.build.date ? `, built ${hw.ares.build.date}` : ''}${hw.ares.supported ? '' : ', no supported GPU'}` : (hw.ares?.error || 'not checked')],
+    ['Ares', hw.ares?.build ? `${buildLabel(hw.ares.build)}${hw.ares.build.date ? `, built ${hw.ares.build.date}` : ''}${hw.ares.supported ? '' : ', no GPU it runs through CUDA'}` : (hw.ares?.error || 'not checked')],
   ];
   return `<details id="hardware-card" class="card hardware-card">
     <summary><strong>This machine</strong> <span class="muted small">${esc(summary)}</span></summary>
@@ -3771,7 +3770,7 @@ function renderSetupPage() {
     <div class="card">
       <h2>Getting started</h2>
       <ol class="steps">
-        <li>Install Ares below: Easy-Ares downloads the official release for this machine. It runs only the Ares it installed itself, never one installed elsewhere. Ares needs Linux and an NVIDIA card with CUDA 13, or a Vulkan card.</li>
+        <li>Install Ares below: Easy-Ares downloads the official release for this machine. It runs only the Ares it installed itself, never one installed elsewhere. Ares needs Linux and an NVIDIA card with a driver for CUDA 13, or an AMD card with Vulkan.</li>
         <li>Add your model folders, then press <strong>New configuration</strong> under <a href="/configs" data-link>Configurations</a>: the wizard picks settings for this machine and starts Ares.</li>
         <li>Favorite configurations appear in <code>/v1/models</code>.</li>
       </ol>
@@ -3939,7 +3938,7 @@ async function loadBuilds() {
       : '<p class="muted small">No build stored yet. Install Ares in the Ares card above; the first release installed becomes the one Ares runs.</p>'}
       <div id="compat-matrix"></div>
       <p class="muted small">Stored in <code>${esc(result.dir)}</code>.</p>`;
-    const columns = result.builds.filter((b) => b.enabled).map((b) => ({ id: b.id, name: b.commit || b.id, newer: b.id === newer?.id }));
+    const columns = result.builds.filter((b) => b.enabled).map((b) => ({ id: b.id, name: b.commit || b.version ? buildName(b) : b.id, newer: b.id === newer?.id }));
     loadCompatMatrix(columns);
     $$('[data-switch-build]', box).forEach((b) => b.addEventListener('click', () => switchBuild(b.dataset.switchBuild, b.dataset.name)));
     $$('[data-label-build]', box).forEach((b) => b.addEventListener('click', () => labelBuild(b.dataset.labelBuild, b.dataset.label)));
@@ -4843,7 +4842,7 @@ function detailsHtml(results, label) {
       return `<details class="test-detail"><summary>${label(item)} <span class="status ${testStatusClass(r.status)}"${errorTip(r.error)}>${esc(r.status)}</span></summary>
         <dl class="hardware-list">
           <dt>Model</dt><dd>${esc(r.model)}${r.model_size ? ` (${esc(bytes(r.model_size))})` : ''}${r.quant ? ` · ${esc(r.quant)}` : ''}${r.architecture ? ` · ${esc(r.architecture)}` : ''}</dd>
-          <dt>Ares build</dt><dd>${r.build ? `${esc(r.build.version || r.build.commit || '')} <code>${esc((r.build.sha256 || '').slice(0, 16))}</code>` : ''}</dd>
+          <dt>Ares build</dt><dd>${r.build ? `${esc(buildName(r.build))} <code>${esc((r.build.sha256 || '').slice(0, 16))}</code>` : ''}</dd>
           <dt>Context</dt><dd>${r.context ? Number(r.context).toLocaleString() : ''}${r.parallel > 1 ? ` · ${r.parallel} in parallel` : ''}</dd>
           <dt>Load</dt><dd>${r.load_seconds ? secs(r.load_seconds) : ''}${m.taken ? ` · Ares took ${esc(bytes(m.taken))} of VRAM` : ''}${r.vram_after_load ? ` · ${esc(bytes(r.vram_after_load))} in use after the load` : ''}${r.ram_after_load ? ` · ${esc(bytes(r.ram_after_load))} RAM` : ''}</dd>
           <dt>Peaks</dt><dd>${[p.temperature ? `${num(p.temperature)} °C` : '', p.power_w ? `${num(p.power_w)} W` : '', p.vram_used ? `${esc(bytes(p.vram_used))} VRAM` : '', p.ares_ram ? `${esc(bytes(p.ares_ram))} RAM` : ''].filter(Boolean).join(' · ')}</dd>

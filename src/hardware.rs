@@ -25,7 +25,8 @@ pub struct Gpu {
     pub display_active: bool,
     pub pcie_gen: Option<u32>,
     pub pcie_width: Option<u32>,
-    /// Ares runs on Ampere (8.6) and Ada (8.9) cards.
+    /// Ares has CUDA code for this card's class ([`CUDA_CLASSES`]); any other
+    /// card runs through Vulkan.
     pub ares_supported: bool,
 }
 
@@ -87,7 +88,10 @@ impl Hardware {
     }
 }
 
-const SUPPORTED_COMPUTE: &[&str] = &["8.6", "8.9"];
+/// The classes an Ares release has CUDA code for (`RELEASE_CUDA_ARCHS` in its
+/// release workflow): Turing (RTX 20, GTX 16), A100, Ampere (RTX 30), Ada
+/// (RTX 40) and Blackwell (RTX 50).
+const CUDA_CLASSES: &[&str] = &["7.5", "8.0", "8.6", "8.9", "12.0"];
 
 /// The share of a GPU's memory Ares may use when Settings sets no VRAM limit.
 /// Without a limit Ares plans by its own rules, which keep a sixteenth of the
@@ -162,7 +166,7 @@ pub fn parse_gpus(csv: &str) -> Vec<Gpu> {
                 vram_total: mib(f[3]),
                 vram_reserved: mib(f[4]),
                 vram_used: mib(f[5]),
-                ares_supported: SUPPORTED_COMPUTE.contains(&compute.as_str()),
+                ares_supported: CUDA_CLASSES.contains(&compute.as_str()),
                 compute_capability: compute,
                 driver: f[7].to_owned(),
                 display_active: f[8].eq_ignore_ascii_case("enabled"),
@@ -362,7 +366,7 @@ pub fn warnings(hw: &Hardware) -> Vec<String> {
     }
     for gpu in hw.gpus.iter().filter(|g| !g.ares_supported) {
         out.push(format!(
-            "{} (compute capability {}) is not a card Ares runs on: it supports Ampere (8.6) and Ada (8.9).",
+            "{} (compute capability {}) is not a card Ares runs through CUDA (RTX 20 to RTX 50, GTX 16, A100): Ares runs it through Vulkan, or leaves it out beside a card it has CUDA code for.",
             gpu.name, gpu.compute_capability
         ));
     }
@@ -407,9 +411,11 @@ mod tests {
     fn nvidia_smi_lines_parse() {
         let gpus = parse_gpus(
             "0, GPU-1d1d, NVIDIA GeForce RTX 4080, 16376, 381, 15606, 8.9, 620.73.04, Enabled, 4, 16\n\
-             1, GPU-2e2e, Tesla T4, 15360, 0, 0, 7.5, 620.73.04, Disabled, [N/A], [N/A]\n",
+             1, GPU-2e2e, Tesla V100, 16384, 0, 0, 7.0, 620.73.04, Disabled, [N/A], [N/A]\n\
+             2, GPU-3f3f, NVIDIA GeForce RTX 5060 Ti, 16311, 0, 0, 12.0, 620.73.04, Disabled, 5, 8\n",
         );
-        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus.len(), 3);
+        assert!(gpus[2].ares_supported);
         assert_eq!(gpus[0].vram_total, 16376 << 20);
         assert!(gpus[0].ares_supported && gpus[0].display_active);
         assert_eq!(gpus[0].pcie_gen, Some(4));
@@ -419,7 +425,7 @@ mod tests {
             gpus,
             ..Default::default()
         };
-        assert!(warnings(&hw).iter().any(|w| w.contains("Tesla T4")));
+        assert!(warnings(&hw).iter().any(|w| w.contains("Tesla V100")));
     }
 
     #[test]
