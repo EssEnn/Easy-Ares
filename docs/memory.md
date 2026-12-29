@@ -30,11 +30,11 @@ drafters or the image settings. The panel says which source it rests on.
 Mixtures of experts (Flash-Next, Qwen4-35B-A3B) are worked out from Ares'
 placement rules instead, checked against six real loads on Ares `e67c0cd`
 ([research/memory-measurements.md](research/memory-measurements.md)) and
-marked *rough*. A mixture does not log what it took, only its plan; the
-recorder keeps that plan (dense weights, K/V per 1000 tokens, the room for
-expert slots, the step rows) when Ares says the model loaded. A later
+marked *rough*. For a mixture the recorder keeps Ares' plan (dense weights,
+K/V per 1000 tokens, the room for expert slots, the step rows) when Ares says
+the model loaded, and then the slots Ares made and the bytes they take. A later
 estimate with the same K/V format, parallel requests, drafter and step rows
-takes that room for expert slots, moved by the change in the VRAM budget
+takes those slots, moved by the change in the VRAM budget
 ("a plan may take") and in the context's share of VRAM, and is marked
 *measured*; see below.
 
@@ -49,10 +49,10 @@ them:
 |---|---|
 | Dense layers (attention, routers, shared experts, token table, output) | VRAM |
 | Drafter (an MTP block file, or the model's own block such as Qwen4-35B-A3B's layer 40, and the head rows it drafts from); its experts take slots of their own. The DFlash drafter Ares downloads (`drafters = dflash`) is not counted, as its size is known only once it is there, and a drafter on a GPU of its own (`draft-device`) is counted on neither GPU; the panel's notes say so | VRAM |
-| Indexer keys of every page of context, the model's and its MTP block's: one key of 128 values per 4 tokens, in `f32` whatever the K/V format, or `f16` with `keys = f16` (half) | VRAM |
+| Indexer keys of every page of context, the model's and its MTP block's: one key of 128 values per 4 tokens, in `f16` whatever the K/V format | VRAM |
 | K and V of page 0 (128 tokens) | VRAM |
 | K and V of every other page, the model's and its MTP block's | RAM, booked before the expert tier |
-| Step buffers: a base that grows with the model's width, and 256 bytes per token of context | VRAM |
+| Step buffers: a base that grows with the model's width, for at most 512 rows (a larger `ubatch-size` borrows from the expert slots while a prompt is read), and 256 bytes per token of context | VRAM |
 | Expert tier floor: the experts a decode step can pick (8 rows of a row's picks, and 8 free slots a layer) that the VRAM slots do not hold | RAM, never given back (Ares `expert_store::Floors`); on a 12 GB card 6 to 8 GiB |
 | Experts | VRAM slots of an average expert each with what the GPU has left, then the RAM tier with what the RAM budget has left, then read from the model file on the SSD while it runs |
 | N-gram embedding table (`per_layer_token_embd`, 26.8 GiB for Flash-Next IQ4_XS) | read from the SSD row by row through a cache; neither VRAM nor locked RAM |
@@ -67,8 +67,8 @@ which is what decides the speed: *fits* when no expert is read from the
 SSD, *tight* (it loads, slower) when some are, and *won't load* when the
 GPU has no room left for the experts one step needs, or the RAM budget
 cannot hold what the engine needs, the expert tier's floor and the context's
-K and V. The context costs little VRAM (Qwen4-35B-A3B: 1.25 GiB of keys for
-1,048,576 tokens, 0.63 GiB with `keys = f16`) but RAM: every token of K and V in RAM is one less for
+K and V. The context costs little VRAM (Qwen4-35B-A3B: 0.63 GiB of keys for
+1,048,576 tokens) but RAM: every token of K and V in RAM is one less for
 experts. On a small card the floor is large: few slots fit in VRAM, so RAM
 keeps the rest of what a step can pick. Without it the estimate let
 UD-IQ3_XXS and UD-Q3_K_XL run with a 9G budget on a 12 GB card, where Ares
@@ -105,7 +105,7 @@ left of the RAM budget.
 
 ### Sliding-window models (Muse Glimmer)
 
-Muse Glimmer 1.5 30B (`muse-glimmer`, Ares PR 431) has 52 attention layers:
+Muse Glimmer 1.5 30B (`muse-glimmer`) has 52 attention layers:
 13 global ones and 39 that attend only to the newest 2048 cells
 (`attention.sliding_window`, `attention.sliding_window_pattern`). Under a K/V
 format without a tile mean (`f16`, `q8`) Ares keeps a sliding layer's K and
@@ -119,7 +119,7 @@ recurrent state. Under `q7` to `q4` there is no ring and every layer keeps
 the full context, which costs more than `q8`: the estimate does not suggest
 fewer bits for such a model.
 
-Measured on an RTX 4080 with the UD-IQ3_M file (Ares PR 431 at
+Measured on an RTX 4080 with the UD-IQ3_M file (Ares
 `b1d142c5`, q8, one request, no context set): weights 11.72 GiB, a ring of
 54.4 MiB and 6.7 MiB per 1000 tokens, as estimated; Ares chose 225,280
 tokens with 13.97 GiB to plan on, and the calibrated estimate comes within
@@ -186,7 +186,6 @@ Q2 (Ares `b1d142c5`'s copies: 0.97 to 1.00 and 0.16 to 0.19). With the
 IQ3_M file and 14.37 GiB to plan on, it loaded the Q4 copy with 14,336
 tokens; the estimate, calibrated by that load, gives 13,312, a step below.
 
-
 New configurations take the DFlash drafter made for a dense model without
 an MTP block, with the context sized for the smallest form Ares writes of
 it, 512 MiB to spare: named, that context leaves the larger forms no room,
@@ -214,7 +213,7 @@ The budget follows Ares' own rules (Ares `docs/user/hardware.md#vram`), from
   when available);
 - with a cap (`vram` in Settings, else 92% of each GPU when Settings leaves
   it empty, or the configuration's exclusive VRAM limit): the lower of that
-  and the cap; without one (the Vulkan backend, or no GPU reading at
+  and the cap; without one (the Vulkan backend with no limit set, or no GPU reading at
   launch), less a sixteenth of the card for a display and up to a sixteenth
   for other programs;
 - less the 256 MiB Ares leaves unreserved.

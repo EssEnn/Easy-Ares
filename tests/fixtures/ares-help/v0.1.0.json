@@ -1,5 +1,10 @@
 {
-  "ares": "ares 0.0.1 (b85c4346, 2026-12-19)",
+  "ares": "ares v0.1.0 (50820651, 2026-12-29)",
+  "architectures": [
+    "qwen35",
+    "qwen4exp",
+    "muse-glimmer"
+  ],
   "options": [
     {
       "flag": "--config",
@@ -44,7 +49,7 @@
       "scope": "command",
       "repeats": false,
       "group": null,
-      "help": "Print the version, the commit and the date of the build: ares <version> (<commit>, <date>)"
+      "help": "Print what the build is: ares v<version> (<commit>, <date>) for a release, ares <commit> (<date>) for any other build"
     },
     {
       "flag": "--list-devices",
@@ -74,7 +79,7 @@
       "scope": "command",
       "repeats": false,
       "group": null,
-      "help": "Print every option as JSON and exit: its flag, its key in a file, its variable of the environment, the kind of its value, its choices, its default, its scope and its help"
+      "help": "Print every option as JSON and exit: its flag, its key in a file, its variable of the environment, the kind of its value, its choices, its default, its scope and its help, and the model architectures the build loads"
     },
     {
       "flag": "--check-preset",
@@ -287,7 +292,7 @@
       "scope": "model",
       "repeats": false,
       "group": null,
-      "help": "cuda: the devices run through CUDA (the GPU classes it was tested on)\nvulkan: the devices run through the Vulkan backend (every GPU with a Vulkan driver; one device, the 27B and smaller qwen35 models so far)\n[default: cuda where the CUDA driver reports a device of a class this build runs, else vulkan]"
+      "help": "cuda: the devices run through CUDA (the GPU classes it was tested on)\nvulkan: the devices run through the Vulkan backend (every GPU with a Vulkan driver, but Intel and integrated GPUs are not supported yet; one device or --split layer; a mixture of experts runs on one AMD card)\n[default: cuda where the CUDA driver reports a device of a class this build runs, else vulkan]"
     },
     {
       "flag": "--split",
@@ -336,7 +341,7 @@
       "scope": "model",
       "repeats": false,
       "group": "Sequence state.",
-      "help": "Tokens of sequence state held for all sequences together; one request holds at most this or the model's own context. A model with full attention holds them in VRAM; one whose attention has an indexer (the qwen4 models) keeps its K and V in RAM inside --ram and its indexer's keys in VRAM. A context whose K and V take more RAM than the default gives them loads with a warning that says what is left for the experts and the prompt cache [default: the model's own context, as far as VRAM holds it, or the indexer's keys; with an indexer also as far as RAM holds its K and V beside the tier of experts, at least half of the free RAM]"
+      "help": "Tokens of sequence state held for all sequences together; one request holds at most this or the model's own context (--max-request-context may raise that past the model's own, with YaRN). A model with full attention holds them in VRAM; one whose attention has an indexer (the qwen4 models) keeps its K and V in RAM inside --ram and its indexer's keys in VRAM. A context whose K and V take more RAM than the default gives them loads with a warning that says what is left for the experts and the prompt cache [default: the model's own context, as far as VRAM holds it, or the indexer's keys; with an indexer also as far as RAM holds its K and V beside the tier of experts, at least half of the free RAM]"
     },
     {
       "flag": "--parallel",
@@ -366,22 +371,7 @@
       "scope": "model",
       "repeats": false,
       "group": null,
-      "help": "Storage format of K and V: f16, q8, q7, q6, q5 or q4, or two names (K,V); both models take every format. The formats from q7 on store a tile of 128 cells relative to its mean and keep the first tile and the newest cells exact [default: q8]"
-    },
-    {
-      "flag": "--keys",
-      "short": null,
-      "off": null,
-      "key": "keys",
-      "env": "ARES_KEYS",
-      "kind": "text",
-      "value": "<FORMAT>",
-      "choices": [],
-      "default": "f32",
-      "scope": "model",
-      "repeats": false,
-      "group": null,
-      "help": "Storage format of the pooled keys of a sparse attention's indexer (the qwen4 models): f32 or f16. f16 halves their VRAM and the time their scores take at depth and may swap two blocks whose scores are nearly equal; the dense pipeline keeps f32 [default: f32]"
+      "help": "Storage format of K and V: f16, q8, q7, q6, q5 or q4, or two names (K,V); every model takes every format. The formats from q7 on store a tile of 128 cells relative to its mean and keep the first tile and the newest cells exact [default: q8]"
     },
     {
       "flag": "--vram",
@@ -396,7 +386,7 @@
       "scope": "server",
       "repeats": false,
       "group": "Device memory.",
-      "help": "The most VRAM the engine may hold on a device, all loaded models together and everything the driver counts for it there (its context and the kernels' code too): one size for every device it uses (10G), or a size for each device by the driver's number (0:10G,1:11G; a device not named has no cap). Every plan keeps under it: weights, K and V, the expert slots of a mixture of experts, step buffers, drafters and the image tower. A device with a cap keeps no reserve [default: no cap; a device that drives a display, or on which other programs hold memory, keeps a reserve for them, and the engine gives the expert slots of a mixture of experts back when their memory grows]"
+      "help": "The most VRAM the engine may hold on a device, all loaded models together and everything the driver counts for it there (its context and the kernels' code too; on Vulkan devices what the kernel and the driver count for the process): one size for every device it uses (10G), or a size for each device by the driver's number (0:10G,1:11G; a device not named has no cap). Every plan keeps under it: weights, K and V, the expert slots of a mixture of experts, step buffers, drafters and the image tower. A device with a cap keeps no reserve [default: no cap; a device that drives a display, or on which other programs hold memory, keeps a reserve for them, and the engine gives the expert slots of a mixture of experts back when their memory grows]"
     },
     {
       "flag": "--ram",
@@ -411,7 +401,7 @@
       "scope": "model",
       "repeats": false,
       "group": "Host memory.",
-      "help": "The most RAM the whole engine may use, such as 16G or 512M, for all loaded models together; ram in a model's section of a preset file is that model's part of it, and a model without one takes what is left. What the engine needs to run is taken from it first (two checkpoints of recurrent state, the newest and the one its request resumed from, and with --cache the pages and checkpoints state passes through on its way to the drive and back); the rest is for the experts of a mixture of experts that have no slot in VRAM, and then for the prompt cache in RAM: the K and V that left the devices and the checkpoints of recurrent state that let a conversation continue from what was computed. Below the limit the engine holds what the machine has available less a small headroom, and gives memory back when other programs need it, the prompt cache first [default: all the machine has, or the memory limit of the server's control group where that is lower]"
+      "help": "The most RAM the whole engine may use, such as 16G or 512M, for all loaded models together; ram in a model's section of a preset file is that model's part of it, and a model without one takes what is left. What the engine needs to run is taken from it first (checkpoints of recurrent state, one for each request that can run at once and two more; with --cache three, and the pages that state passes through on its way to the drive and back); the rest is for the experts of a mixture of experts that have no slot in VRAM, and then for the prompt cache in RAM: the K and V that left the devices and the checkpoints of recurrent state that let a conversation continue from what was computed. Below the limit the engine holds what the machine has available less a small headroom, and gives memory back when other programs need it, the prompt cache first [default: all the machine has, or the memory limit of the server's control group where that is lower]"
     },
     {
       "flag": "--cache",
@@ -426,7 +416,7 @@
       "scope": "model",
       "repeats": false,
       "group": "Prompt cache on SSD, below the one in RAM.",
-      "help": "A directory in which the engine keeps the state of what it has computed (K and V, and checkpoints of recurrent state), so that a prompt that starts with it resumes from there after the state has left RAM, after the model was unloaded and after a restart. Texts of 2048 tokens and more are written when they leave RAM, and what RAM and the devices hold when the model is unloaded or the server stops; a store fits one model file with its formats and split, and the directory may be shared by all models. A mixture of experts keeps the usage profile of its experts there, which fills its tiers at the next start [default: none, and nothing is written; the profiles are then kept in $XDG_CACHE_HOME/ares, else in ~/.cache/ares]"
+      "help": "A directory in which the engine keeps the state of what it has computed (K and V, and checkpoints of recurrent state), so that a prompt that starts with it resumes from there after the state has left RAM, after the model was unloaded and after a restart: recommended for agents and long conversations, on a drive with room. Texts of 2048 tokens and more are written when they leave RAM, and what RAM and the devices hold when the model is unloaded or the server stops; a store fits one model file with its formats and split, and the directory may be shared by all models. A mixture of experts keeps the usage profile of its experts there, which fills its tiers at the next start [default: none, and nothing is written; the profiles are then kept in $XDG_CACHE_HOME/ares, else in ~/.cache/ares]"
     },
     {
       "flag": "--cache-size",
@@ -459,6 +449,51 @@
       "help": "The most the prompt cache writes to SSD in a day, such as 20G, to spare a drive that wears: the day counts what every model wrote to the --cache directory, over unloads and restarts; once written, it keeps only what RAM holds until the oldest of it is a day old, and still reads what the drive has [default: no limit]"
     },
     {
+      "flag": "--lora",
+      "short": null,
+      "off": null,
+      "key": "lora",
+      "env": "ARES_LORA",
+      "kind": "path",
+      "value": "<FILE>",
+      "choices": [],
+      "default": "none",
+      "scope": "model",
+      "repeats": true,
+      "group": "LoRA adapters.",
+      "help": "A LoRA adapter in llama.cpp's GGUF format (general.type = adapter, adapter.type = lora, tensors named after the model's with .lora_a and .lora_b). May be given several times or as a comma-separated list; each adapter starts with scale 1 and can be scaled per request in the lora field or changed at /lora-adapters [default: none]"
+    },
+    {
+      "flag": "--lora-scaled",
+      "short": null,
+      "off": null,
+      "key": "lora-scaled",
+      "env": "ARES_LORA_SCALED",
+      "kind": "text",
+      "value": "<FILE:SCALE>",
+      "choices": [],
+      "default": "none",
+      "scope": "model",
+      "repeats": true,
+      "group": null,
+      "help": "A LoRA adapter with its starting scale, as FILE:SCALE; several separated by commas or given by repeating the option [default: none]"
+    },
+    {
+      "flag": "--lora-init-without-apply",
+      "short": null,
+      "off": null,
+      "key": "lora-init-without-apply",
+      "env": "ARES_LORA_INIT_WITHOUT_APPLY",
+      "kind": "switch",
+      "value": null,
+      "choices": [],
+      "default": "off",
+      "scope": "model",
+      "repeats": false,
+      "group": null,
+      "help": "Load the LoRA adapters with scale 0, without applying them until a request or /lora-adapters sets a scale [default: off]"
+    },
+    {
       "flag": "--drafters",
       "short": null,
       "off": null,
@@ -467,11 +502,11 @@
       "kind": "list",
       "value": "<LIST>",
       "choices": [],
-      "default": "mtp where the table's model drafts with it, or a file the table does not know carries an MTP block; a mixture's block is weighed at the first load and left out where it does not pay; a file whose block is older drafts with none; dflash is never a default",
+      "default": "what the model has. The first load with the devices and options at hand measures the MTP block, the DFlash2 drafter, both together and none, for at most 8 minutes, and keeps what is fastest; a model that has one drafter drafts with it where it pays; a file whose MTP block is older does not draft with it",
       "scope": "model",
       "repeats": false,
       "group": "Drafts and steps.",
-      "help": "The model drafters that take part, by their kind: mtp (the model's MTP block, from the model file or fetched), dflash (the model's DFlash2 drafter, fetched) or none; a file name is a drafter from a file of its own, an MTP block or a DFlash2 drafter, by the architecture the file names. A drafter is written in 4 and in 2 bits at its first load, the one that is kept is chosen by the acceptance measured, and kept in --models-dir. The n-gram drafter takes part with them and never alone; with none the server does not speculate. The length of a draft and whose it is are chosen for every step from the price of a step and the acceptance measured [default: mtp where the table's model drafts with it, or a file the table does not know carries an MTP block; a mixture's block is weighed at the first load and left out where it does not pay; a file whose block is older drafts with none; dflash is never a default]"
+      "help": "The model drafters that take part, by their kind: mtp (the model's MTP block, from the model file or fetched), dflash (the model's DFlash2 drafter, fetched) or none; a file name is a drafter from a file of its own, an MTP block or a DFlash2 drafter, by the architecture the file names. What is named drafts. A drafter is written in 4 and in 2 bits at its first load, the one that is kept is chosen by the acceptance measured, and kept in --models-dir. The n-gram drafter takes part with them and never alone; with none the server does not speculate. The length of a draft and whose it is are chosen for every step from the price of a step and the acceptance measured [default: what the model has. The first load with the devices and options at hand measures the MTP block, the DFlash2 drafter, both together and none, for at most 8 minutes, and keeps what is fastest; a model that has one drafter drafts with it where it pays; a file whose MTP block is older does not draft with it]"
     },
     {
       "flag": "--batch-size",
@@ -482,11 +517,11 @@
       "kind": "number",
       "value": "<ROWS>",
       "choices": [],
-      "default": "for a mixture of experts 32768 layer by layer, else 8192, as far as the slots can lend the room; for the 27B --ubatch-size",
+      "default": "for a mixture of experts 32768 layer by layer, else 8192, as far as the slots can lend the room; for a dense model --ubatch-size",
       "scope": "model",
       "repeats": false,
       "group": null,
-      "help": "Most rows of prompt in one step while a prompt is read alone. Above --ubatch-size only for a mixture of experts (Qwen3.8-Flash-Next, Qwen4-35B-A3B): its expert slots in VRAM lend the room for the step's rows for its time, and every expert is read once a step, not once per --ubatch-size rows. With K and V in f16 or q8 and no DFlash drafter such a step is read layer by layer, and a request that arrives waits for a piece of it; otherwise it waits for the step in flight [default: for a mixture of experts 32768 layer by layer, else 8192, as far as the slots can lend the room; for the 27B --ubatch-size]"
+      "help": "Most rows of prompt in one step while a prompt is read alone. Above --ubatch-size only for a mixture of experts (Qwen3.8-Flash-Next, Qwen4-35B-A3B): its expert slots in VRAM lend the room for the step's rows for its time, and every expert is read once a step, not once per --ubatch-size rows. With K and V in f16 or q8 and no DFlash drafter such a step is read layer by layer, and a request that arrives waits for a piece of it; otherwise it waits for the step in flight [default: for a mixture of experts 32768 layer by layer, else 8192, as far as the slots can lend the room; for a dense model --ubatch-size]"
     },
     {
       "flag": "--ubatch-size",
@@ -497,11 +532,11 @@
       "kind": "number",
       "value": "<ROWS>",
       "choices": [],
-      "default": "what a thirty-second of the smaller device's memory holds for a mixture of experts, 512 for the 27B",
+      "default": "what a thirty-second of the smaller device's memory holds for a mixture of experts, 512 for a dense model",
       "scope": "model",
       "repeats": false,
       "group": null,
-      "help": "Most rows of a step in the memory the model keeps for good, and of a piece of prompt while another request waits [default: what a thirty-second of the smaller device's memory holds for a mixture of experts, 512 for the 27B]"
+      "help": "Most rows of a step in the memory the model keeps for good, and of a piece of prompt while another request waits. For a mixture of experts, more than the devices would give does not raise either: it asks for the width of the micro-batches a prompt read alone runs in (no wider than --batch-size), whose scratch is VRAM the expert slots lend for the prompt and give back after it, and the model keeps the devices' rows [default: what a thirty-second of the smaller device's memory holds for a mixture of experts, 512 for a dense model]"
     },
     {
       "flag": "--window",
@@ -512,11 +547,11 @@
       "kind": "number",
       "value": "<ROWS>",
       "choices": [],
-      "default": "8 for the 27B, the rows one launch of the few-row weight kernels takes; 4 for Qwen3.8-Flash-Next, where a rejected draft costs what a token costs",
+      "default": "8 for a dense model, the rows one launch of the few-row weight kernels takes; 4 for a mixture of experts, where a rejected draft costs what a token costs",
       "scope": "model",
       "repeats": false,
       "group": null,
-      "help": "Most rows of one sequence's window, its newest token and the drafts verified with it, at least 2; Qwen3.8-Flash-Next takes at most 8. The room for them is VRAM (about 5 MiB a row for the 27B, for every sequence) [default: 8 for the 27B, the rows one launch of the few-row weight kernels takes; 4 for Qwen3.8-Flash-Next, where a rejected draft costs what a token costs]"
+      "help": "Most rows of one sequence's window, its newest token and the drafts verified with it, at least 2; a mixture of experts takes at most 8. The room for them is VRAM (about 5 MiB a row for the 27B, for every sequence) [default: 8 for a dense model, the rows one launch of the few-row weight kernels takes; 4 for a mixture of experts, where a rejected draft costs what a token costs]"
     },
     {
       "flag": "--draft-vocab",
@@ -638,11 +673,11 @@
       "kind": "number",
       "value": "<ROWS>",
       "choices": [],
-      "default": "4096, as llama.cpp",
+      "default": "the projector's, as llama.cpp: 4096 for Qwen's, 1024 for Muse Glimmer's",
       "scope": "model",
       "repeats": false,
       "group": null,
-      "help": "The most rows (tokens) one image becomes, 8 to 4096; a larger image is shrunk to fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096) [default: 4096, as llama.cpp]"
+      "help": "The most rows (tokens) one image becomes, 8 to 4096; a larger image is shrunk to fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096 for Qwen's projector) [default: the projector's, as llama.cpp: 4096 for Qwen's, 1024 for Muse Glimmer's]"
     },
     {
       "flag": "--chat-var",
@@ -698,11 +733,11 @@
       "kind": "number",
       "value": "<TOKENS/S>",
       "choices": [],
-      "default": "20",
+      "default": "15",
       "scope": "model",
       "repeats": false,
       "group": null,
-      "help": "The rate every generating request keeps while a prompt is read beside it; the prompt gets the rest of the devices' time, and at least half. 0 reads prompts at once (a request that generates then gets a token per step of prompt), except behind a better priority: a prompt of a worse priority than a generating request gets a third of the time at most, whatever this says [default: 20]"
+      "help": "The rate every generating request keeps while a prompt is read beside it; the prompt gets the rest of the devices' time, and at least half. 0 reads prompts at once (a request that generates then gets a token per step of prompt), except behind a better priority: a prompt of a worse priority than a generating request gets a third of the time at most, whatever this says [default: 15]"
     },
     {
       "flag": "--watchdog",
@@ -717,7 +752,7 @@
       "scope": "model",
       "repeats": false,
       "group": null,
-      "help": "The longest one step may take, the warm-up's too, before the engine is taken for stuck: its requests end with the reason and the model is taken down; 0 watches nothing [default: 600]"
+      "help": "The longest one step may take, the warm-up's too, before the engine is taken for stuck: every request gets 503 with the reason and the server restarts in place; 0 watches nothing [default: 600]"
     },
     {
       "flag": "--step-profile",
@@ -1298,7 +1333,7 @@
       "scope": "model",
       "repeats": false,
       "group": null,
-      "help": "The most context one request may hold, its prompt and reply together, whatever its max_tokens says: a bound of the server that requests do not set and that never raises what the model and the pool allow. A prompt of this many tokens or more is refused (400, context_length_exceeded, naming it), a reply ends with length when prompt and reply reach it, and truncation auto cuts to it. It reserves nothing: --context divided by the agents that must run side by side keeps that many requests inside the pool, as one long conversation cannot take it all. /v1/models and /props tell it as the context length [default: none, a request may hold the whole context]"
+      "help": "The most context one request may hold, its prompt and reply together, whatever its max_tokens says: a bound of the server that requests do not set and that never raises what the pool allows. Past the model's own context it turns YaRN on: a request may then hold up to it, within --context, under positions scaled by the factor that reaches it, which the load warns of. A prompt of this many tokens or more is refused (400, context_length_exceeded, naming it), a reply ends with length when prompt and reply reach it, and truncation auto cuts to it. It reserves nothing: --context divided by the agents that must run side by side keeps that many requests inside the pool, as one long conversation cannot take it all. /v1/models and /props tell it as the context length [default: none, a request may hold the whole context]"
     },
     {
       "flag": "--log-format",
@@ -1316,7 +1351,7 @@
       "scope": "server",
       "repeats": false,
       "group": "The log.",
-      "help": "text: a line for people\njson: one JSON object for every line, for collectors\n[default: text]"
+      "help": "text: lines for people\njson: the full log, one JSON object a line, for collectors\n[default: text]"
     },
     {
       "flag": "--log-file",
@@ -1327,11 +1362,11 @@
       "kind": "path",
       "value": "<FILE>",
       "choices": [],
-      "default": "standard error",
+      "default": "none",
       "scope": "server",
       "repeats": false,
       "group": null,
-      "help": "Append the log to this file [default: standard error]"
+      "help": "Append the full log to this file, with every detail, for a report of a problem; standard error keeps the short form [default: none]"
     },
     {
       "flag": "--log-text",

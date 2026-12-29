@@ -1,4 +1,4 @@
-//! Ares from its published releases (docs/simple-mode.md §7): the only way
+//! Ares from its published releases (docs/updates.md): the only way
 //! Easy-Ares gets Ares. A check lists the releases on GitHub; a download
 //! takes the asset made for this machine, checks its SHA-256, unpacks it and
 //! stores the program in the build store (`src/builds.rs`) like any other

@@ -12,8 +12,8 @@ with only page 0 and the indexer keys in VRAM (prometheion/ares#201).
 
 ## How it was measured
 
-The runs are the ones used for the 27B and Flash-Next
-([flash-next-ram-levels.md](flash-next-ram-levels.md)): prompts with a
+The runs are the ones used for the 27B and Flash-Next:
+prompts with a
 unique first line, 256 tokens out, temperature 0.6, top-p 0.95, top-k 20,
 seed 42. Reading is prompt tokens over the time to the first token;
 writing is the tokens after the first over the time to the last; the next

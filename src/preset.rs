@@ -135,8 +135,8 @@ fn render_value(key: &str, value: &Value, base: &Path) -> Result<String> {
             {
                 return ini_value(&absolute_path(&text, base));
             }
-            if key == "drafters" {
-                return Ok(abbreviate_drafters(&text, base));
+            if FILE_LISTS.contains(&key) {
+                return Ok(absolute_files(&text, base));
             }
             Ok(text)
         }
@@ -152,8 +152,8 @@ fn render_value(key: &str, value: &Value, base: &Path) -> Result<String> {
                     )),
                 })
                 .collect::<std::result::Result<_, _>>()?;
-            if key == "drafters" {
-                return Ok(abbreviate_drafters(&parts.join(","), base));
+            if FILE_LISTS.contains(&key) {
+                return Ok(absolute_files(&parts.join(","), base));
             }
             if matches!(control, Some(options::Control::ChatVar)) {
                 // The caller writes one line per item for chat-var; see below.
@@ -167,7 +167,12 @@ fn render_value(key: &str, value: &Value, base: &Path) -> Result<String> {
     }
 }
 
-fn abbreviate_drafters(text: &str, base: &Path) -> String {
+/// Options that list files; `lora-scaled` has a scale after each file, which
+/// an absolute path leaves in place.
+const FILE_LISTS: &[&str] = &["drafters", "lora", "lora-scaled"];
+
+/// A list of files with absolute paths; the words `drafters` takes stay.
+fn absolute_files(text: &str, base: &Path) -> String {
     text.split(',')
         .map(|part| {
             let part = part.trim();
@@ -433,8 +438,8 @@ pub const DEFAULT_VRAM_SOURCE: &str = "the default (92% of each GPU)";
 
 /// The VRAM limit Ares runs with when no configuration sets an exclusive
 /// one, and where it comes from: Settings, else 92% of each GPU
-/// (`hardware::default_vram`). None on the Vulkan backend, where Ares refuses
-/// a limit, and without an NVIDIA GPU.
+/// (`hardware::default_vram`). None without an NVIDIA GPU and on the Vulkan
+/// backend, where the numbers of the devices are not nvidia-smi's.
 pub fn server_vram(data: &FileData) -> Option<(String, &'static str)> {
     pick_server_vram(data, crate::hardware::default_vram())
 }
@@ -589,14 +594,20 @@ mod tests {
     }
 
     #[test]
-    fn keys_and_draft_device_are_written_as_ares_reads_them() {
+    fn lora_and_draft_device_are_written_as_ares_reads_them() {
         let mut data = data();
         let options = &mut data.configs[0].options;
-        options.insert("keys".into(), serde_json::json!("f16"));
+        options.insert("lora".into(), serde_json::json!(["/l/a.gguf", "/l/b.gguf"]));
+        options.insert("lora-scaled".into(), serde_json::json!("/l/c.gguf:-0.5"));
         options.insert("drafters".into(), serde_json::json!(["dflash"]));
         options.insert("draft-device".into(), serde_json::json!("CUDA1"));
         let preset = render_preset_for_ares(&data).unwrap();
-        for line in ["keys = f16", "draft-device = CUDA1", "drafters = dflash"] {
+        for line in [
+            "lora = /l/a.gguf,/l/b.gguf",
+            "lora-scaled = /l/c.gguf:-0.5",
+            "draft-device = CUDA1",
+            "drafters = dflash",
+        ] {
             assert!(preset.lines().any(|l| l == line), "{line}:\n{preset}");
         }
     }
@@ -626,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn the_vram_limit_is_settings_else_the_default_except_on_vulkan() {
+    fn the_vram_limit_is_settings_else_the_default() {
         let mut data = data();
         assert_eq!(
             pick_server_vram(&data, Some("15065M")),
@@ -638,7 +649,7 @@ mod tests {
             pick_server_vram(&data, Some("15065M")).map(|(vram, _)| vram),
             Some("15065M".into())
         );
-        // Ares refuses a load on Vulkan with a limit.
+        // On Vulkan the numbers of the devices are others: no default.
         data.ares.server.backend = "vulkan".into();
         assert_eq!(pick_server_vram(&data, Some("15065M")), None);
         data.ares.server.backend.clear();

@@ -19,8 +19,9 @@ OPTIONS:
                                value; lines that begin with # or ; are comments
                                [default: ARES_CONFIG, else none]
     -h, --help                 Print this help
-    -V, --version              Print the version, the commit and the date of the
-                               build: ares <version> (<commit>, <date>)
+    -V, --version              Print what the build is: ares v<version>
+                               (<commit>, <date>) for a release, ares <commit>
+                               (<date>) for any other build
         --list-devices         Print the devices of this machine and exit: the
                                name --devices takes (CUDA0, Vulkan0), the
                                backend, the GPU, its memory, whether it is its
@@ -29,7 +30,8 @@ OPTIONS:
         --help-json            Print every option as JSON and exit: its flag,
                                its key in a file, its variable of the
                                environment, the kind of its value, its choices,
-                               its default, its scope and its help
+                               its default, its scope and its help, and the
+                               model architectures the build loads
         --check-preset <FILE>  Check a preset file and exit, loading nothing and
                                touching no device, so it can run while another
                                Ares serves: the file's keys and values, the
@@ -112,8 +114,10 @@ OPTIONS:
         --backend <NAME>       cuda: the devices run through CUDA (the GPU
                                classes it was tested on)
                                vulkan: the devices run through the Vulkan
-                               backend (every GPU with a Vulkan driver; one
-                               device, the 27B and smaller qwen35 models so far)
+                               backend (every GPU with a Vulkan driver, but
+                               Intel and integrated GPUs are not supported yet;
+                               one device or --split layer; a mixture of experts
+                               runs on one AMD card)
                                [default: cuda where the CUDA driver reports a
                                device of a class this build runs, else vulkan]
         --split <KIND>         single: one device holds the model
@@ -142,48 +146,45 @@ OPTIONS:
     Sequence state.
         --context <TOKENS>     Tokens of sequence state held for all sequences
                                together; one request holds at most this or the
-                               model's own context. A model with full attention
-                               holds them in VRAM; one whose attention has an
-                               indexer (the qwen4 models) keeps its K and V in
-                               RAM inside --ram and its indexer's keys in VRAM.
-                               A context whose K and V take more RAM than the
-                               default gives them loads with a warning that says
-                               what is left for the experts and the prompt cache
-                               [default: the model's own context, as far as VRAM
-                               holds it, or the indexer's keys; with an indexer
-                               also as far as RAM holds its K and V beside the
-                               tier of experts, at least half of the free RAM]
+                               model's own context (--max-request-context may
+                               raise that past the model's own, with YaRN). A
+                               model with full attention holds them in VRAM; one
+                               whose attention has an indexer (the qwen4 models)
+                               keeps its K and V in RAM inside --ram and its
+                               indexer's keys in VRAM. A context whose K and V
+                               take more RAM than the default gives them loads
+                               with a warning that says what is left for the
+                               experts and the prompt cache [default: the
+                               model's own context, as far as VRAM holds it, or
+                               the indexer's keys; with an indexer also as far
+                               as RAM holds its K and V beside the tier of
+                               experts, at least half of the free RAM]
         --parallel <N>         Sequences that run at once; each takes memory for
                                its recurrent state, further requests wait
                                [default: 4]
         --kv <FORMAT>          Storage format of K and V: f16, q8, q7, q6, q5 or
-                               q4, or two names (K,V); both models take every
+                               q4, or two names (K,V); every model takes every
                                format. The formats from q7 on store a tile of
                                128 cells relative to its mean and keep the first
                                tile and the newest cells exact [default: q8]
-        --keys <FORMAT>        Storage format of the pooled keys of a sparse
-                               attention's indexer (the qwen4 models): f32 or
-                               f16. f16 halves their VRAM and the time their
-                               scores take at depth and may swap two blocks
-                               whose scores are nearly equal; the dense pipeline
-                               keeps f32 [default: f32]
 
     Device memory.
         --vram <SIZE>          The most VRAM the engine may hold on a device,
                                all loaded models together and everything the
                                driver counts for it there (its context and the
-                               kernels' code too): one size for every device it
-                               uses (10G), or a size for each device by the
-                               driver's number (0:10G,1:11G; a device not named
-                               has no cap). Every plan keeps under it: weights,
-                               K and V, the expert slots of a mixture of
-                               experts, step buffers, drafters and the image
-                               tower. A device with a cap keeps no reserve
-                               [default: no cap; a device that drives a display,
-                               or on which other programs hold memory, keeps a
-                               reserve for them, and the engine gives the expert
-                               slots of a mixture of experts back when their
-                               memory grows]
+                               kernels' code too; on Vulkan devices what the
+                               kernel and the driver count for the process): one
+                               size for every device it uses (10G), or a size
+                               for each device by the driver's number
+                               (0:10G,1:11G; a device not named has no cap).
+                               Every plan keeps under it: weights, K and V, the
+                               expert slots of a mixture of experts, step
+                               buffers, drafters and the image tower. A device
+                               with a cap keeps no reserve [default: no cap; a
+                               device that drives a display, or on which other
+                               programs hold memory, keeps a reserve for them,
+                               and the engine gives the expert slots of a
+                               mixture of experts back when their memory grows]
 
     Host memory.
         --ram <SIZE>           The most RAM the whole engine may use, such as
@@ -191,19 +192,19 @@ OPTIONS:
                                in a model's section of a preset file is that
                                model's part of it, and a model without one takes
                                what is left. What the engine needs to run is
-                               taken from it first (two checkpoints of recurrent
-                               state, the newest and the one its request resumed
-                               from, and with --cache the pages and checkpoints
-                               state passes through on its way to the drive and
-                               back); the rest is for the experts of a mixture
-                               of experts that have no slot in VRAM, and then
-                               for the prompt cache in RAM: the K and V that
-                               left the devices and the checkpoints of recurrent
-                               state that let a conversation continue from what
-                               was computed. Below the limit the engine holds
-                               what the machine has available less a small
-                               headroom, and gives memory back when other
-                               programs need it, the prompt cache first
+                               taken from it first (checkpoints of recurrent
+                               state, one for each request that can run at once
+                               and two more; with --cache three, and the pages
+                               that state passes through on its way to the drive
+                               and back); the rest is for the experts of a
+                               mixture of experts that have no slot in VRAM, and
+                               then for the prompt cache in RAM: the K and V
+                               that left the devices and the checkpoints of
+                               recurrent state that let a conversation continue
+                               from what was computed. Below the limit the
+                               engine holds what the machine has available less
+                               a small headroom, and gives memory back when
+                               other programs need it, the prompt cache first
                                [default: all the machine has, or the memory
                                limit of the server's control group where that is
                                lower]
@@ -214,17 +215,18 @@ OPTIONS:
                                of recurrent state), so that a prompt that starts
                                with it resumes from there after the state has
                                left RAM, after the model was unloaded and after
-                               a restart. Texts of 2048 tokens and more are
-                               written when they leave RAM, and what RAM and the
-                               devices hold when the model is unloaded or the
-                               server stops; a store fits one model file with
-                               its formats and split, and the directory may be
-                               shared by all models. A mixture of experts keeps
-                               the usage profile of its experts there, which
-                               fills its tiers at the next start [default: none,
-                               and nothing is written; the profiles are then
-                               kept in $XDG_CACHE_HOME/ares, else in
-                               ~/.cache/ares]
+                               a restart: recommended for agents and long
+                               conversations, on a drive with room. Texts of
+                               2048 tokens and more are written when they leave
+                               RAM, and what RAM and the devices hold when the
+                               model is unloaded or the server stops; a store
+                               fits one model file with its formats and split,
+                               and the directory may be shared by all models. A
+                               mixture of experts keeps the usage profile of its
+                               experts there, which fills its tiers at the next
+                               start [default: none, and nothing is written; the
+                               profiles are then kept in $XDG_CACHE_HOME/ares,
+                               else in ~/.cache/ares]
         --cache-size <SIZE>    The most that directory may take, such as 64G;
                                what was used least recently goes first [default:
                                32G]
@@ -237,27 +239,46 @@ OPTIONS:
                                oldest of it is a day old, and still reads what
                                the drive has [default: no limit]
 
+    LoRA adapters.
+        --lora <FILE>          A LoRA adapter in llama.cpp's GGUF format
+                               (general.type = adapter, adapter.type = lora,
+                               tensors named after the model's with .lora_a and
+                               .lora_b). May be given several times or as a
+                               comma-separated list; each adapter starts with
+                               scale 1 and can be scaled per request in the lora
+                               field or changed at /lora-adapters [default:
+                               none]
+        --lora-scaled <FILE:SCALE>
+                               A LoRA adapter with its starting scale, as
+                               FILE:SCALE; several separated by commas or given
+                               by repeating the option [default: none]
+        --lora-init-without-apply
+                               Load the LoRA adapters with scale 0, without
+                               applying them until a request or /lora-adapters
+                               sets a scale [default: off]
+
     Drafts and steps.
         --drafters <LIST>      The model drafters that take part, by their kind:
                                mtp (the model's MTP block, from the model file
                                or fetched), dflash (the model's DFlash2 drafter,
                                fetched) or none; a file name is a drafter from a
                                file of its own, an MTP block or a DFlash2
-                               drafter, by the architecture the file names. A
-                               drafter is written in 4 and in 2 bits at its
-                               first load, the one that is kept is chosen by the
-                               acceptance measured, and kept in --models-dir.
-                               The n-gram drafter takes part with them and never
-                               alone; with none the server does not speculate.
-                               The length of a draft and whose it is are chosen
-                               for every step from the price of a step and the
-                               acceptance measured [default: mtp where the
-                               table's model drafts with it, or a file the table
-                               does not know carries an MTP block; a mixture's
-                               block is weighed at the first load and left out
-                               where it does not pay; a file whose block is
-                               older drafts with none; dflash is never a
-                               default]
+                               drafter, by the architecture the file names. What
+                               is named drafts. A drafter is written in 4 and in
+                               2 bits at its first load, the one that is kept is
+                               chosen by the acceptance measured, and kept in
+                               --models-dir. The n-gram drafter takes part with
+                               them and never alone; with none the server does
+                               not speculate. The length of a draft and whose it
+                               is are chosen for every step from the price of a
+                               step and the acceptance measured [default: what
+                               the model has. The first load with the devices
+                               and options at hand measures the MTP block, the
+                               DFlash2 drafter, both together and none, for at
+                               most 8 minutes, and keeps what is fastest; a
+                               model that has one drafter drafts with it where
+                               it pays; a file whose MTP block is older does not
+                               draft with it]
     -b, --batch-size <ROWS>    Most rows of prompt in one step while a prompt is
                                read alone. Above --ubatch-size only for a
                                mixture of experts (Qwen3.8-Flash-Next,
@@ -270,20 +291,28 @@ OPTIONS:
                                piece of it; otherwise it waits for the step in
                                flight [default: for a mixture of experts 32768
                                layer by layer, else 8192, as far as the slots
-                               can lend the room; for the 27B --ubatch-size]
+                               can lend the room; for a dense model
+                               --ubatch-size]
     -ub, --ubatch-size <ROWS>  Most rows of a step in the memory the model keeps
                                for good, and of a piece of prompt while another
-                               request waits [default: what a thirty-second of
-                               the smaller device's memory holds for a mixture
-                               of experts, 512 for the 27B]
+                               request waits. For a mixture of experts, more
+                               than the devices would give does not raise
+                               either: it asks for the width of the
+                               micro-batches a prompt read alone runs in (no
+                               wider than --batch-size), whose scratch is VRAM
+                               the expert slots lend for the prompt and give
+                               back after it, and the model keeps the devices'
+                               rows [default: what a thirty-second of the
+                               smaller device's memory holds for a mixture of
+                               experts, 512 for a dense model]
         --window <ROWS>        Most rows of one sequence's window, its newest
                                token and the drafts verified with it, at least
-                               2; Qwen3.8-Flash-Next takes at most 8. The room
+                               2; a mixture of experts takes at most 8. The room
                                for them is VRAM (about 5 MiB a row for the 27B,
-                               for every sequence) [default: 8 for the 27B, the
-                               rows one launch of the few-row weight kernels
-                               takes; 4 for Qwen3.8-Flash-Next, where a rejected
-                               draft costs what a token costs]
+                               for every sequence) [default: 8 for a dense
+                               model, the rows one launch of the few-row weight
+                               kernels takes; 4 for a mixture of experts, where
+                               a rejected draft costs what a token costs]
         --draft-vocab <FILE>   Token ids (one per line) the model drafters (mtp
                                and dflash) may propose: a shorter list makes a
                                draft cheaper [default: every token whose head
@@ -351,7 +380,9 @@ OPTIONS:
                                The most rows (tokens) one image becomes, 8 to
                                4096; a larger image is shrunk to fit. The VRAM
                                of the tower's scratch follows it (about 340 MiB
-                               at 4096) [default: 4096, as llama.cpp]
+                               at 4096 for Qwen's projector) [default: the
+                               projector's, as llama.cpp: 4096 for Qwen's, 1024
+                               for Muse Glimmer's]
 
     Prompts.
         --chat-var <NAME=VALUE>
@@ -377,11 +408,12 @@ OPTIONS:
                                behind a better priority: a prompt of a worse
                                priority than a generating request gets a third
                                of the time at most, whatever this says [default:
-                               20]
+                               15]
         --watchdog <SECONDS>   The longest one step may take, the warm-up's too,
-                               before the engine is taken for stuck: its
-                               requests end with the reason and the model is
-                               taken down; 0 watches nothing [default: 600]
+                               before the engine is taken for stuck: every
+                               request gets 503 with the reason and the server
+                               restarts in place; 0 watches nothing [default:
+                               600]
         --step-profile <STEPS> Log a profile of the steps every STEPS steps of a
                                device: the host's time recording and waiting; on
                                Vulkan also the device's time in commands and
@@ -509,26 +541,31 @@ OPTIONS:
                                The most context one request may hold, its prompt
                                and reply together, whatever its max_tokens says:
                                a bound of the server that requests do not set
-                               and that never raises what the model and the pool
-                               allow. A prompt of this many tokens or more is
-                               refused (400, context_length_exceeded, naming
-                               it), a reply ends with length when prompt and
-                               reply reach it, and truncation auto cuts to it.
-                               It reserves nothing: --context divided by the
-                               agents that must run side by side keeps that many
-                               requests inside the pool, as one long
-                               conversation cannot take it all. /v1/models and
-                               /props tell it as the context length [default:
-                               none, a request may hold the whole context]
+                               and that never raises what the pool allows. Past
+                               the model's own context it turns YaRN on: a
+                               request may then hold up to it, within --context,
+                               under positions scaled by the factor that reaches
+                               it, which the load warns of. A prompt of this
+                               many tokens or more is refused (400,
+                               context_length_exceeded, naming it), a reply ends
+                               with length when prompt and reply reach it, and
+                               truncation auto cuts to it. It reserves nothing:
+                               --context divided by the agents that must run
+                               side by side keeps that many requests inside the
+                               pool, as one long conversation cannot take it
+                               all. /v1/models and /props tell it as the context
+                               length [default: none, a request may hold the
+                               whole context]
 
     The log.
         --log-format <text|json>
-                               text: a line for people
-                               json: one JSON object for every line, for
+                               text: lines for people
+                               json: the full log, one JSON object a line, for
                                collectors
                                [default: text]
-        --log-file <FILE>      Append the log to this file [default: standard
-                               error]
+        --log-file <FILE>      Append the full log to this file, with every
+                               detail, for a report of a problem; standard error
+                               keeps the short form [default: none]
         --log-text             The prompt and the reply of every request go into
                                the log as well; without it the log holds neither
 
@@ -554,6 +591,7 @@ OPTIONS:
                                goes beside it with .md [default:
                                ares-self-check-<date>-<time>.json]
 
-The log level is set with the RUST_LOG environment variable (default: info).
+RUST_LOG=info or debug writes the full log to standard error, or sets its level
+in the file of --log-file. Without it, standard error has the short form.
 ARES_LIBCUDA names the driver library to load instead of the system's
 libcuda.so.1.

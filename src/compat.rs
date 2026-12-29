@@ -1,6 +1,6 @@
 //! Whether a configuration runs on an Ares build, and the migration that
 //! makes it run when Ares renamed or removed an option it uses
-//! (docs/ares-builds.md §8).
+//! (docs/ares-builds.md).
 
 use serde::Serialize;
 use serde_json::Value;
@@ -22,13 +22,6 @@ pub enum Status {
     Incompatible,
     /// It failed to load on the build, and has not loaded there since.
     Failed,
-}
-
-impl Status {
-    /// Whether the build can run the configuration as it is saved.
-    pub fn runs(self) -> bool {
-        matches!(self, Status::Verified | Status::Compatible | Status::Failed)
-    }
 }
 
 /// One proposed change of a configuration, accepted or not by the user.
@@ -226,7 +219,6 @@ mod tests {
         let compat = check(&fixable, "b", &lacking, true, None, CHANGES);
         assert_eq!(compat.status, Status::NeedsMigration);
         assert_eq!(compat.migrations.len(), 2);
-        assert!(!compat.status.runs());
 
         let unknown = config(&[("window", json!(4)), ("queue", json!(8))]);
         let compat = check(&unknown, "b", &lacking, false, None, CHANGES);

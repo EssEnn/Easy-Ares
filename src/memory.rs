@@ -737,8 +737,9 @@ impl Inputs {
         let mut dflash = None;
         match drafters.as_deref() {
             None => {
-                // Ares' default: the 27B drafts with its MTP block when the
-                // file has one; Flash-Next only with a drafter named here.
+                // Ares measures at the first load what drafts. Which one wins
+                // is not known here: a dense model is counted with the block
+                // in its file, a mixture without a drafter.
                 mtp = facts.mtp_bytes > 0 && !facts.moe();
                 model_drafter = mtp;
             }
@@ -836,7 +837,11 @@ impl Inputs {
             context: number_option(options, "context").filter(|c| *c > 0),
             parallel: number_option(options, "parallel").unwrap_or(4).max(1),
             kv,
-            keys: text_option(options, "keys").unwrap_or_else(|| "f32".into()),
+            // Ares keeps a mixture's in f16 since f30e04b, where the option
+            // went; a dense model's stay in f32. A configuration on an older
+            // build may still name them.
+            keys: text_option(options, "keys")
+                .unwrap_or_else(|| if facts.moe() { "f16" } else { "f32" }.into()),
             mtp,
             drafter_file_bytes,
             drafter_expert_bytes,
@@ -847,7 +852,13 @@ impl Inputs {
             ubatch: number_option(options, "ubatch-size").unwrap_or(512).max(8),
             window,
             projector_bytes,
-            image_max_tokens: number_option(options, "image-max-tokens").unwrap_or(4096),
+            image_max_tokens: number_option(options, "image-max-tokens").unwrap_or(
+                if facts.architecture == crate::companions::MUSE_GLIMMER {
+                    1024
+                } else {
+                    4096
+                },
+            ),
             projector_in_vram: text_option(options, "mmproj-weights").as_deref() == Some("vram"),
             cache: text_option(options, "cache").is_some(),
             ram_limit: text_option(options, "ram").and_then(|s| parse_size(&s)),
@@ -860,26 +871,13 @@ impl Inputs {
 
 /// Bytes per token and key value of an indexer's pooled keys: Ares pools one
 /// key of 128 values per block of 4 tokens (`IndexerShape::block`), in f32
-/// (4 bytes a value) unless `--keys f16` (2), whatever the K/V format; the
-/// MTP block's keys follow the same format.
+/// (4 bytes a value) for a dense model and f16 (2) for a mixture, whatever
+/// the K/V format; the MTP block's keys follow the same format.
 pub fn indexer_key_bytes(keys: &str) -> f64 {
     const BLOCK_TOKENS: f64 = 4.0;
     match keys {
         "f16" => 2.0 / BLOCK_TOKENS,
         _ => 4.0 / BLOCK_TOKENS,
-    }
-}
-
-/// Why Ares would refuse `keys` for this model, if it would: a model
-/// without an indexer (the 27B) refuses the setting, and a dense one with
-/// an indexer (a dense Qwen4) takes only f32.
-pub fn keys_refusal(facts: &ModelFacts, keys: &str) -> Option<&'static str> {
-    if facts.indexer_layers == 0 {
-        Some("this model has no indexer, so Ares refuses the setting; leave keys empty")
-    } else if !facts.moe() && keys != "f32" {
-        Some("a dense model with an indexer takes only f32; set keys to f32 or leave it empty")
-    } else {
-        None
     }
 }
 
@@ -910,6 +908,16 @@ fn moe_step_buffers(k_format: &str) -> f64 {
         "q7" | "q6" | "q5" | "q4" => base * 2.11,
         _ => base,
     }
+}
+
+/// The most rows a mixture's steps take in memory it keeps: Ares' default on
+/// the cards measured. A larger `ubatch-size` borrows its scratch from the
+/// expert slots while a prompt is read (prometheion/ares#410).
+const MOE_OWN_ROWS: u64 = 512;
+
+/// The rows of a mixture's own step buffers for this `ubatch-size`.
+fn moe_own_rows(ubatch: u64) -> u64 {
+    ubatch.clamp(64, MOE_OWN_ROWS)
 }
 
 /// A mixture's step buffers grow by this much per token of context: Ares
@@ -956,8 +964,8 @@ const MOE_LEAST_CONTEXT: u64 = 8192;
 /// A mixture's MTP block per token: K, V and indexer keys, of which only the
 /// keys stay in VRAM. Ares measured 90.1 MiB at 131072 tokens for Flash-Next
 /// and 720 MiB at 1048576 for Qwen4-35B-A3B, which fell to 128 MiB once K and
-/// V moved to RAM (prometheion/ares#201); the keys were in f32, and `--keys
-/// f16` halves them (`indexer_key_bytes`).
+/// V moved to RAM (prometheion/ares#201); the keys were in f32, and f16
+/// halves them (`indexer_key_bytes`).
 const MOE_MTP_STATE_PER_TOKEN: f64 = 720.0;
 const MOE_MTP_KEYS_PER_TOKEN: f64 = 128.0;
 /// What Ares books as "the step record and read-back" for Flash-Next: the
@@ -1129,7 +1137,10 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
     // draft-window row and sequence, and small buffers. Flash-Next: 495.7 MiB
     // of step buffers at 512 rows.
     let buffers = if facts.moe() {
-        moe_step_buffers(&inputs.kv.0) * facts.step_scale() * mib * inputs.ubatch.max(64) as f64
+        moe_step_buffers(&inputs.kv.0)
+            * facts.step_scale()
+            * mib
+            * moe_own_rows(inputs.ubatch) as f64
             / 512.0
     } else {
         25.0 * mib
@@ -1151,9 +1162,15 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
             }
     };
     let images = if inputs.projector_bytes > 0 {
-        // 190.9 MiB at 1024 rows (measured), about 340 MiB at 4096 (Ares docs).
-        141.2 * mib
-            + 0.0485 * mib * inputs.image_max_tokens as f64
+        // Qwen's tower: 190.9 MiB at 1024 rows (measured), about 340 MiB at
+        // 4096; Muse Glimmer's 267 and 525 MiB (Ares docs).
+        let (fixed, per_row) = if facts.architecture == crate::companions::MUSE_GLIMMER {
+            (181.0, 0.084)
+        } else {
+            (141.2, 0.0485)
+        };
+        fixed * mib
+            + per_row * mib * inputs.image_max_tokens as f64
             + if inputs.projector_in_vram {
                 inputs.projector_bytes as f64
             } else {
@@ -1224,6 +1241,13 @@ pub struct MeasuredLoad {
     /// context has its share ("room for expert slots").
     #[serde(default)]
     pub moe_slot_room: Option<u64>,
+    /// A mixture: the slots for experts Ares made, and the bytes they take
+    /// ("8480 slots for experts in 9.69 GiB"). Fewer than the average expert
+    /// fits in the room: a slot holds the largest expert of its layer.
+    #[serde(default)]
+    pub moe_slots: Option<u64>,
+    #[serde(default)]
+    pub moe_slot_bytes: Option<u64>,
     /// Flash-Next: rows of a step ("steps of up to N rows").
     #[serde(default)]
     pub moe_ubatch: Option<u64>,
@@ -1614,6 +1638,9 @@ pub struct LoadRecorder {
     /// A load whose device has given its account and that waits for the
     /// ledger's line after it, for the DFlash drafter's reservations.
     awaiting_ledger: Option<MeasuredLoad>,
+    /// The mixture loaded last: Ares says which slots it made after it says
+    /// that the model is loaded.
+    mixture: Option<MeasuredLoad>,
 }
 
 impl LoadRecorder {
@@ -1661,12 +1688,24 @@ impl LoadRecorder {
         if m.starts_with("opened the model file") {
             let path = path?;
             let file_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            self.mixture = None;
             self.pending = Some(MeasuredLoad {
                 model_path: path,
                 file_bytes,
                 ..Default::default()
             });
             return None;
+        }
+        if m.starts_with("device ") && m.contains(" slots for experts in ") {
+            // "device 0 (…): Whole of layers 0..40, dense weights …, 8480 slots
+            // for experts in 9.69 GiB, …; taken …": a mixture's account.
+            let slots = number_before(m, " slots for experts in ");
+            let bytes = size_after(m, " slots for experts in ");
+            let pending = self.pending.is_some();
+            let load = self.pending.as_mut().or(self.mixture.as_mut())?;
+            load.moe_slots = slots;
+            load.moe_slot_bytes = bytes;
+            return (!pending).then(|| load.clone());
         }
         let load = self.pending.as_mut()?;
         if m.starts_with("device ") && m.contains("a plan may take") && load.plan_may_take.is_none()
@@ -1737,7 +1776,8 @@ impl LoadRecorder {
             && load.moe_slot_room.is_some()
         {
             load.measured_at = now_secs();
-            return self.pending.take();
+            self.mixture = self.pending.take();
+            return self.mixture.clone();
         } else if m.starts_with("device ") && m.contains("; taken ") {
             load.weights = size_after(m, "): weights ");
             // "recurrent state 149.6 MiB (149.6 MiB per sequence)", or since Ares
@@ -2786,13 +2826,18 @@ fn estimate_moe(
     let step_context = MOE_STEP_PER_TOKEN * ctx;
     let mut slot_bytes = room.map_or(0.0, |r| (r - keys_per_token * ctx - step_context).max(0.0));
     // A load of this file with the same K/V format, parallel requests,
-    // drafter and step rows: Ares' own room for slots, moved by what the
-    // budget and the context's share in VRAM changed since.
+    // drafter and step rows: the slots Ares made, or its own room for them,
+    // moved by what the budget and the context's share in VRAM changed since.
+    // With the bytes comes the size of a slot.
     let calibrated = measured.and_then(|m| {
         let same = m.kv.as_ref() == Some(&inputs.kv)
             && m.parallel.unwrap_or(1) == inputs.parallel
             && m.mtp.unwrap_or(false) == (inputs.mtp || inputs.drafter_expert_bytes > 0)
-            && m.moe_ubatch.unwrap_or(512) == inputs.ubatch.max(64);
+            && {
+                // A card whose own default is wider than 512 says so in its load.
+                let then = m.moe_ubatch.unwrap_or(MOE_OWN_ROWS);
+                then == inputs.ubatch.clamp(64, then.max(MOE_OWN_ROWS))
+            };
         let (room_then, may_take, u, near_then) = (
             m.moe_slot_room?,
             m.plan_may_take?,
@@ -2819,14 +2864,21 @@ fn estimate_moe(
         // The MoE budget already has the unreserved part back: it is what
         // Ares calls "a plan may take".
         let budget_now = u as f64;
-        Some(
-            (room_then as f64 + (budget_now - may_take as f64) - (share_now - share_then)).max(0.0),
-        )
+        let change = (budget_now - may_take as f64) - (share_now - share_then);
+        let (bytes_then, size) = match (m.moe_slots, m.moe_slot_bytes) {
+            (Some(slots), Some(bytes)) if slots > 0 => (bytes, bytes as f64 / slots as f64),
+            _ => (room_then, slot_size),
+        };
+        Some(((bytes_then as f64 + change).max(0.0), size))
     });
-    if let Some(bytes) = calibrated {
+    let mut made_size = slot_size;
+    if let Some((bytes, size)) = calibrated {
         slot_bytes = bytes;
+        made_size = size;
     }
-    let slot_count = (slot_bytes / slot_size.max(1.0)) as u64;
+    // Rounded, so that an unchanged load gives the very slots Ares made.
+    let slot_count = ((slot_bytes / made_size.max(1.0) + 0.01) as u64)
+        .min(facts.expert_count * facts.moe_layers);
     let in_vram = ((slot_count as f64 * expert_size) as u64).min(facts.expert_bytes);
     let experts_left = facts.expert_bytes.saturating_sub(in_vram);
     let fixed = parts.weights + drafter + parts.buffers + parts.images + state + indexer;
@@ -2990,7 +3042,7 @@ fn estimate_moe(
             bytes: (parts.buffers + step_context + overhead) as u64,
             detail: format!(
                 "step buffers for {} rows and the plan's own scratch",
-                inputs.ubatch
+                moe_own_rows(inputs.ubatch)
             ),
             elastic: false,
         },
@@ -3159,7 +3211,7 @@ fn estimate_moe(
         (Some(_), Some(m)) => (
             "measured",
             format!(
-                "Calibrated by the room for expert slots Ares planned when it loaded this file with these settings{}, moved by what the VRAM budget and context changed since.",
+                "Calibrated by the expert slots Ares made when it loaded this file with these settings{}, moved by what the VRAM budget and context changed since.",
                 if m.measured_at > 0 { format!(" ({})", ago(m.measured_at)) } else { String::new() }
             ),
         ),
@@ -3618,23 +3670,6 @@ mod tests {
         let inputs = Inputs::from_options(&options, &facts, None, &mut notes);
         assert!(inputs.model_drafter);
         assert_eq!(inputs.drafter_file_bytes, facts.mtp_bytes);
-    }
-
-    #[test]
-    fn keys_is_refused_where_ares_refuses_it() {
-        // A mixture with an indexer takes both formats.
-        let mixture = qwen4_35b();
-        assert_eq!(keys_refusal(&mixture, "f16"), None);
-        assert_eq!(keys_refusal(&mixture, "f32"), None);
-        // A dense model with an indexer takes only f32.
-        let mut dense = mixture.clone();
-        dense.expert_bytes = 0;
-        assert_eq!(keys_refusal(&dense, "f32"), None);
-        assert!(keys_refusal(&dense, "f16").is_some());
-        // A model without an indexer refuses the setting.
-        let mut plain = dense.clone();
-        plain.indexer_layers = 0;
-        assert!(keys_refusal(&plain, "f32").is_some());
     }
 
     #[test]
@@ -4209,7 +4244,7 @@ mod tests {
 
         // The same settings and budget: the slots fill what Ares planned.
         let facts = qwen4_35b();
-        let measured = |m: Option<&MeasuredLoad>, context: u64| {
+        let estimate_with = |m: Option<&MeasuredLoad>, context: u64, ubatch: u64| {
             let inputs = Inputs {
                 context: Some(context),
                 parallel: 1,
@@ -4222,7 +4257,7 @@ mod tests {
                 dflash: None,
                 dflash_form: DraftForm::AsIs,
                 draft_rows: 0,
-                ubatch: 512,
+                ubatch,
                 window: 0,
                 projector_bytes: 899_283_200,
                 image_max_tokens: 1024,
@@ -4244,12 +4279,47 @@ mod tests {
                 Vec::new(),
             )
         };
+        let measured = |m: Option<&MeasuredLoad>, context: u64| estimate_with(m, context, 512);
         let e = measured(Some(&load), 90_112);
         assert_eq!(e.source, "measured");
+        // A wider micro-batch borrows its scratch from the slots only while a
+        // prompt is read (prometheion/ares#410), so the load still counts and
+        // the slots stay. A narrower one keeps smaller buffers.
+        let wider = estimate_with(Some(&load), 90_112, 2048);
+        assert_eq!(wider.source, "measured");
+        assert_eq!(
+            wider.experts.as_ref().unwrap().in_vram,
+            e.experts.as_ref().unwrap().in_vram
+        );
+        assert_ne!(estimate_with(Some(&load), 90_112, 256).source, "measured");
+        let rough = estimate_with(None, 90_112, 512);
+        let rough_wider = estimate_with(None, 90_112, 2048);
+        assert_eq!(
+            rough_wider.experts.as_ref().unwrap().in_vram,
+            rough.experts.as_ref().unwrap().in_vram
+        );
         let slot = facts.expert_size();
         let room = load.moe_slot_room.unwrap() as f64;
         let slots = e.experts.as_ref().unwrap().in_vram as f64 / slot;
         assert!((slots - (room / slot).floor()).abs() <= 3.0, "{slots}");
+        // Then Ares says which slots it made, and the estimate gives those.
+        let made = recorder
+            .observe(&line(
+                "device 0 (NVIDIA GeForce RTX 4080): Whole of layers 0..40, dense weights 2.38 GiB in 0.4 s, 6000 slots for experts in 11.21 GiB, recurrent state 63.1 MiB per sequence, K and V 1.2 MiB per 1000 tokens, step buffers 340.5 MiB; taken 14.30 GiB, free 212.0 MiB",
+            ))
+            .expect("the load with its slots");
+        assert_eq!(made.moe_slots, Some(6000));
+        assert_eq!(made.model_path, load.model_path);
+        let count = |m: &MeasuredLoad, context: u64| {
+            let e = estimate_with(Some(m), context, 2048);
+            assert_eq!(e.source, "measured");
+            (e.experts.unwrap().in_vram as f64 / slot).round()
+        };
+        // The test machine's budget is in whole MiB, a slot off at most.
+        assert!((count(&made, 90_112) - 6000.0).abs() <= 1.0);
+        // A longer context still takes slots, of the size Ares made.
+        let fewer = 6000.0 - count(&made, 1_048_576);
+        assert!((600.0..800.0).contains(&fewer), "{fewer} slots fewer");
         // A longer context takes only its indexer keys from the slots.
         let longer = measured(Some(&load), 1_048_576);
         let fewer = slots - longer.experts.as_ref().unwrap().in_vram as f64 / slot;

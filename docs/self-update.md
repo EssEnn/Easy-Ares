@@ -1,9 +1,9 @@
 # Easy-Ares updates itself
 
-> Started 2026-12-26. Updates of Easy-Ares itself, from its own GitHub
-> releases. Ares' updates are another matter: [updates.md](updates.md).
+Updates of Easy-Ares itself, from its own GitHub releases. Ares' updates
+are another matter: [updates.md](updates.md).
 
-## What the owner asked for
+## Locked decisions (owner)
 
 | Decision | Value |
 |---|---|
@@ -103,7 +103,6 @@ made it: trust rests on HTTPS and the GitHub repository, as for Ares.
 
 ## Next
 
-1. The first release: publish 0.1.0 with Ares' 0.1.0, then check an update
-   from it to the next one.
+1. Check an update from the first release to the next one.
 2. Release files for `aarch64`.
 3. Signed releases.

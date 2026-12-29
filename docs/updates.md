@@ -1,23 +1,16 @@
 # Ares updates: Easy-Ares owns Ares
 
-> Started 2026-12-15 (EssEnn/Easy-Ares#5): Easy-Ares runs only the Ares it
-> got itself. Since 2026-12-21 (branch `simple-mode`, [simple-mode.md](simple-mode.md)
-> §7) that is the official Ares releases; building from source was removed.
+Easy-Ares installs Ares itself, from the official releases on GitHub, and
+runs nothing else. Its own updates are in [self-update.md](self-update.md).
 
-## What the owner asked for
-
-Easy-Ares handles all of Ares. Ares is not an installation of its own that
-Easy-Ares points at: the program lives with Easy-Ares, and Easy-Ares
-installs it when the user asks. Easy-Ares does not touch any other Ares
-installation.
+## Locked decisions (owner)
 
 | Decision | Value |
 |---|---|
-| Where Ares comes from | Only the official releases on GitHub, downloaded by Easy-Ares (owner, 2026-12-21: releases only; building from source is removed) |
-| The program path (`ares.binary`) | **Removed.** No fallback, no import at first start, no watching for rebuilds |
-| Another Ares on the machine (`PATH`, `~/ares/target/release`, `/usr/local/bin` …) | Never run, read or watched |
-| When Ares is updated | Only when the user asks: *Check for updates* lists the releases, *Install* / *Update* downloads one |
-| A new release | Stored in the build store; the first becomes the one Ares runs, later ones wait for a switch ([ares-builds.md](ares-builds.md) §3, unchanged). *Update* downloads and then asks to switch |
+| Where Ares comes from | Only the releases on GitHub, downloaded by Easy-Ares. Nothing is built from source |
+| Another Ares on the machine (`PATH`, a checkout) | Never run, read, watched or changed. There is no setting for a program path |
+| When Ares is updated | Only when the user asks. *Check for updates* lists the releases, *Install* or *Update* downloads one |
+| A new release | Goes to the build store. The first becomes the one Ares runs; later ones wait for a switch ([ares-builds.md](ares-builds.md#locked-decisions-owner)). *Update* downloads and then asks to switch |
 
 ## How it works
 
@@ -45,15 +38,11 @@ Everything Easy-Ares needs for Ares is under its data folder
   and a test run say `Ares is not installed yet: install it in
   Settings → Ares`. The dashboard's setup banner links to the Setup page;
   `easy-ares doctor` and `GET /doctor` report the same.
-- **Builds stored before releases** (built from source) stay and keep
-  working; the old `[ares.source]` table is ignored when read and dropped at
-  the next save. At start, Easy-Ares cleans up the old checkout
-  (`<data>/source/ares`), and only when its own record of it,
-  `<state>/source.json`, is there too: with `--home`, `<data>/source` may
-  be a folder of the user's. Its build output (`target/`, often gigabytes)
-  is removed, as the builds are copies in the build store, and the whole
-  checkout with its record once no stored build came from it. While one
-  does, its sources stay for that build's draft vocabulary.
+- **Builds from before releases** (Easy-Ares once built Ares from source)
+  stay and keep working. At start the old checkout under `<data>/source/ares`
+  is cleaned up, only when Easy-Ares' own record of it (`<state>/source.json`)
+  is there: its build output first, and all of it once no stored build came
+  from it.
 - **A newer stored release** (installed, not switched to): `GET
   /ares/builds` gives it as `newer`; the dashboard shows a banner, and the
   Ares card in Settings a *Switch to* button.
@@ -76,14 +65,13 @@ bare program; other archives and packages (`.zip`, `.tar.xz`, `.deb`,
 A server that stops sending fails the request after a minute, and Stop ends
 a check or download at any step that waits on the network.
 
-Ares has published no release yet. Its release workflow (`release.yml` and
-`docs/dev/releases.md` at Ares `e5c733a`) says what one will hold, and the
-tests use the same names and layout:
+What Ares' release workflow publishes (its `docs/dev/releases.md`), and what
+the tests use:
 
 | | |
 |---|---|
 | Tag | `v<version>`, such as `v0.1.0` |
-| Files | `ares-linux-x86_64.tar.gz` (CUDA and Vulkan in one program; no other system or architecture) and `SHA256SUMS` |
+| Files | `ares-linux-x86_64.tar.gz` (CUDA and Vulkan in one program, glibc 2.28 or newer; no other system or architecture) and `SHA256SUMS` |
 | Archive | the folder `ares-linux-x86_64/` with `ares`, `LICENSE` and `THIRD-PARTY-NOTICES` |
 
 The archive has no draft vocabularies. When a release brings none, the
@@ -113,22 +101,11 @@ reqwest uses rustls with the `ring` provider (`rustls-no-provider` plus
 build. `util::install_tls_provider` installs it once; everything that builds
 an HTTP client calls it first, the e2e tests through `http_client()`.
 
-### What was removed
-
-| Removed | Was |
-|---|---|
-| `src/source.rs`, `[ares.source]`, `/ares/source/*` | Building Ares from a branch with the user's `git` and `cargo` (the `experimental` channel) |
-| `ares.binary` | The Ares program to run, default `ares` on `PATH` |
-| `GET /ares/detect`, `POST /ares/validate` | Looking for Ares on `PATH` and in build folders |
-| The `source` build id | The program at the path as a build |
-
 ## Next
 
-1. **Install the first real release**: the file names and layout above are
-   read from Ares' workflow, not from a published release.
-2. **An update notice.** An opt-in check at start (or daily), shown like the
-   newer-build banner. Still never downloads on its own.
-3. **MCP tools** for releases (check, install, status), with the repository
+1. **An update notice.** An opt-in check at start or daily, shown like the
+   newer-build banner. It would still never download on its own.
+2. **MCP tools** for releases (check, install, status), with the repository
    still dashboard-only.
-4. **Clean up old releases**: delete `releases/<tag>/` when its build is
-   pruned from the build store.
+3. **Clean up old releases**: delete `releases/<tag>/` when its build leaves
+   the build store.

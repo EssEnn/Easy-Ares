@@ -561,7 +561,6 @@ html[data-density="compact"] .topbar { padding-top: 14px; padding-bottom: 8px; }
 .compat-table td, .compat-table th { white-space: nowrap; }
 .small-heading { font-size: 14px; margin: 14px 0 4px; }
 .field.wide { grid-column: 1 / -1; }
-.profiles-table td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 220px; }
 
 /* Models Ares cannot run, in the Model menu. */
 #model-select option.unsupported { color: var(--faint); }
@@ -646,9 +645,6 @@ body:not(.mode-advanced) #config-fields:not(.filtering) #options-root > .option-
 
 /* Ares updates */
 .source-log { max-height: 320px; overflow: auto; white-space: pre-wrap; font-size: 12px; }
-.source-commits { margin: 6px 0 0; padding-left: 18px; max-height: 240px; overflow: auto; }
-/* name, badge and version on one line; as grid items the badge stretched to the version's width */
-.source-settings { margin-top: 12px; }
 .source-job { margin-top: 8px; }
 
 /* Setup wizard (/welcome): full width, no sidebar or top bar. */
@@ -686,7 +682,6 @@ body:not(.mode-advanced) #config-fields:not(.filtering) #options-root > .option-
 .wizard-tasks li.on { color: var(--text); }
 .wizard-tasks li.on .wizard-dot { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .wizard-tasks li.done .wizard-dot { background: var(--ok-bg); border-color: var(--ok-border); color: var(--ok-fg); }
-.wizard-log pre { max-height: 240px; }
 .wizard-folder-list { display: grid; gap: 8px; }
 .wizard-folder input { font-family: var(--mono); }
 .wizard-models { display: grid; gap: 8px; }

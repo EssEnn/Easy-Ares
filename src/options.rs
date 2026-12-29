@@ -178,8 +178,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         List,
         "all GPUs",
-        "Which GPUs to use, by the driver's index as nvidia-smi shows it.",
-        "A comma-separated list such as 0,1. A GPU this Ares build cannot run on is skipped."
+        "Which GPUs to use, by the driver's number or by name.",
+        "A comma-separated list of numbers (0,1) or of names (CUDA0,CUDA1 or Vulkan0). A GPU this Ares build cannot run on is skipped."
     ),
     select!(
         "split",
@@ -199,9 +199,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "GPU placement",
         Model,
         List,
-        "by memory bandwidth",
+        "by each GPU's measured speed",
         "How much of the model each GPU takes when it is split.",
-        "Fractions in GPU order, for example 0.625,0.375. By default each GPU's share follows its memory bandwidth, reduced where its memory is too small. Not accepted for Qwen3.8 Flash-Next, which measures its own split at load."
+        "Fractions in GPU order, for example 0.625,0.375. By default each GPU's share follows its speed, measured at load, reduced where its memory is too small. Mixtures of experts (Flash-Next, Qwen4-35B-A3B) take shares only with the layer split, as shares of the layers; without them they measure a few splits at load."
     ),
     // Context and parallel requests.
     basic!(opt!(
@@ -213,7 +213,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Number,
         "the model's own, as far as VRAM allows",
         "Total tokens of context, shared by all parallel requests.",
-        "One request can use at most this, or the model's own limit if that is smaller. For a dense model such as the 27B the context must fit in VRAM or the load fails; Flash-Next keeps what does not fit in RAM."
+        "One request can use at most this, or the model's own limit if that is smaller. For a dense model such as the 27B the context must fit in VRAM or the load fails; Flash-Next and the Qwen4 models keep what does not fit in RAM."
     )),
     basic!(opt!(
         "parallel",
@@ -224,7 +224,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Number,
         "4",
         "How many requests run at the same time; further requests wait.",
-        "Each one needs extra VRAM for its state, so fewer leaves more room for context. 1 suits a single user. At least 1; Flash-Next allows at most 8."
+        "Each one needs extra VRAM for its state, so fewer leaves more room for context. 1 suits a single user. At least 1; a mixture of experts allows at most 8."
     )),
     basic!(select!(
         "kv",
@@ -237,17 +237,6 @@ pub static OPTIONS: &[OptionSpec] = &[
         "f16 is exact. q8 down to q4 use fewer bits, so more context fits in the same memory, with a small loss of accuracy at each step down.",
         ["", "f16", "q8", "q7", "q6", "q5", "q4"]
     )),
-    select!(
-        "keys",
-        "--keys",
-        "Indexer key precision",
-        "Context and parallel requests",
-        Model,
-        "f32",
-        "How precisely a sparse-attention model's indexer stores the keys it picks context with.",
-        "The indexer keeps one key per block of the whole context in VRAM and scores them all at every step to choose which blocks of K/V to read. f16 halves their VRAM and the time spent scoring them at depth, and may swap two blocks whose scores are nearly equal. In Ares' measurements on Qwen4-35B-A3B, f16 changed the next token at 128K tokens about as much as f16 context instead of q8 does, and decoded 10 to 13 % faster at 512K tokens; it is not measured on Flash-Next. f16 is for mixture-of-experts models with an indexer (Qwen4-35B-A3B, Flash-Next): a dense Qwen4 takes only f32, and a model without an indexer, such as the 27B, refuses the setting.",
-        ["", "f32", "f16"]
-    ),
     // Memory and prompt cache.
     opt!(
         "ram",
@@ -269,7 +258,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Path,
         "none (nothing is saved)",
         "A folder where Ares saves processed prompts so they can be reused.",
-        "Lets a long conversation continue without being processed again after it left memory, after the model was unloaded, or after Ares restarted. Prompts of 2048 tokens or more are saved. Several models can share one folder."
+        "Lets a long conversation continue without being processed again after it left memory, after the model was unloaded, or after Ares restarted. Ares recommends it for agents and long conversations. Prompts of 2048 tokens or more are saved. Several models can share one folder."
     ),
     opt!(
         "cache-size",
@@ -319,7 +308,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         List,
         "Ares decides",
         "Draft models that guess ahead so replies are generated faster.",
-        "mtp uses the MTP block built into the model file; dflash uses the model's own DFlash2 drafter, which Ares downloads; a file name uses a separate drafter (MTP or DFlash2); none turns drafting off. Separate several with commas. A cheap n-gram drafter always runs alongside them. By default Ares uses the MTP block made for the model; for Flash-Next and Qwen4-35B-A3B it first measures whether that pays, which makes the first load a minute or more longer."
+        "mtp uses the MTP block built into the model file; dflash uses the model's own DFlash2 drafter, which Ares downloads; a file name uses a separate drafter (MTP or DFlash2); none turns drafting off. Separate several with commas. A cheap n-gram drafter always runs alongside them. Left empty, Ares downloads the drafters it knows for the model, measures at the first load which is fastest, for up to 8 minutes, and keeps the answer."
     ),
     opt!(
         "draft-vocab",
@@ -352,7 +341,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Number,
         "Ares decides",
         "The most prompt tokens processed in one step when no other request is running.",
-        "At least 8. Only mixture-of-experts models such as Flash-Next can go above the micro-batch size; for the 27B it equals the micro-batch size."
+        "At least 8. Only mixture-of-experts models can go above the micro-batch size; for a dense model it equals the micro-batch size."
     ),
     opt!(
         "ubatch-size",
@@ -362,8 +351,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         Number,
         "Ares decides",
-        "The most tokens in one step of the model's fixed working memory.",
-        "Also the size of each piece of a prompt while another request is waiting. At least 8. The 27B uses 512; Flash-Next sizes it from GPU memory."
+        "The most prompt tokens in one step while other requests wait or run.",
+        "At least 8. Dense models use 512; a mixture of experts sizes it from GPU memory. A larger value for a mixture sets how wide a prompt read alone runs, in VRAM its expert slots lend for it."
     ),
     opt!(
         "window",
@@ -372,9 +361,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Speculative decoding and batching",
         Model,
         Number,
-        "8 (27B), 4 (Flash-Next)",
+        "8 (dense models), 4 (mixtures of experts)",
         "The most tokens checked per request in one step: the new token plus its drafts.",
-        "Each extra token costs VRAM for every parallel request (about 5 MiB for the 27B). At least 2; Flash-Next allows at most 8. Only used with a model drafter."
+        "Each extra token costs VRAM for every parallel request (about 5 MiB for the 27B). At least 2; a mixture allows at most 8, and a context precision of q7 at most 32. Only used with a model drafter."
     ),
     opt!(
         "expert-prune",
@@ -409,6 +398,40 @@ pub static OPTIONS: &[OptionSpec] = &[
         "For mixture-of-experts models with an MTP block (Qwen4-35B-A3B, Flash-Next). On, the MTP block's drafts past the first 2,051 tokens attend over a window of the newest tokens instead of the indexer's picks, as wide as the load measures to cost no more. In Ares' measurements the 35B drafted no faster with it from 128K to 508K tokens.",
         ["on", "off"]
     ),
+    // LoRA adapters.
+    opt!(
+        "lora",
+        "--lora",
+        "LoRA adapters",
+        "LoRA adapters",
+        Model,
+        List,
+        "none",
+        "LoRA adapter files applied to the model, each at scale 1.",
+        "GGUF files in llama.cpp's LoRA format, made for this model, separated by commas. A request can choose adapters and scales of its own with its lora field."
+    ),
+    opt!(
+        "lora-scaled",
+        "--lora-scaled",
+        "Scaled LoRA adapters",
+        "LoRA adapters",
+        Model,
+        List,
+        "none",
+        "LoRA adapter files, each with a scale of its own.",
+        "Written FILE:SCALE, for example /models/style.gguf:0.5, separated by commas. The scale may be negative."
+    ),
+    opt!(
+        "lora-init-without-apply",
+        "--lora-init-without-apply",
+        "Load adapters unapplied",
+        "LoRA adapters",
+        Model,
+        Toggle,
+        "off",
+        "Load the LoRA adapters with scale 0, so only requests that ask use them.",
+        "A request turns one on with its lora field."
+    ),
     // Images.
     opt!(
         "mmproj",
@@ -429,7 +452,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         "ram",
         "Keep the image projector in RAM or in VRAM between images.",
-        "ram uses no VRAM, but the projector is uploaded again for every new image. vram makes images faster but takes about 0.9 GiB of VRAM away from the context.",
+        "ram uses no VRAM, but the projector is uploaded again for every new image. vram makes images faster but takes VRAM from the context: about 0.9 GiB for the Qwen3.8 projector, 1.75 GiB for Muse Glimmer's in Q4_K_M.",
         ["", "ram", "vram"]
     ),
     opt!(
@@ -439,9 +462,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Images",
         Model,
         Number,
-        "4096",
+        "4096 (Qwen), 1024 (Muse Glimmer)",
         "The most tokens a single image is turned into.",
-        "From 8 to 4096. A larger image is scaled down to fit. Fewer tokens use less context and less VRAM (about 340 MiB at 4096)."
+        "From 8 to 4096. A larger image is scaled down to fit. Fewer tokens use less context and less VRAM (at 4096 about 340 MiB for Qwen, 525 MiB for Muse Glimmer)."
     ),
     // Chat template.
     opt!(
@@ -485,7 +508,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Request queue",
         Model,
         Number,
-        "20",
+        "15",
         "Tokens per second that replies in progress keep while a new prompt is read.",
         "Keeps streaming replies moving when a long prompt arrives. The new prompt gets the rest of the GPU time, and at least half of it. 0 reads new prompts first, at full speed."
     ),
@@ -908,7 +931,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Number,
         "none (the whole context)",
         "The most context one request may hold, its prompt and reply together.",
-        "At least 2. A prompt this long or longer is refused with 400 (context_length_exceeded), and a reply ends with length when prompt and reply reach it. It reserves nothing: set it to the context length divided by the agents that must run side by side, so one long conversation cannot take the whole context. Ares reports it as the model's context length in /v1/models and /props."
+        "At least 2. A prompt this long or longer is refused with 400 (context_length_exceeded), and a reply ends with length when prompt and reply reach it. It reserves nothing: set it to the context length divided by the agents that must run side by side, so one long conversation cannot take the whole context. Ares reports it as the model's context length in /v1/models and /props. Set above the length the model was trained for, it lets one request go past it, with positions scaled by YaRN."
     ),
     opt!(
         "repeat-run-tokens",
@@ -1008,7 +1031,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Server,
         "text",
         "The format of the Ares log.",
-        "text is for reading; json gives one JSON object per line, for log collectors.",
+        "text is a short form for reading; json is the full log, one JSON object per line.",
         ["", "text", "json"]
     ),
     opt!(
@@ -1042,7 +1065,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Size,
         "92% of each GPU's memory",
         "The most VRAM Ares may use on each GPU, for all models together.",
-        "One size for every GPU (10G) or one per GPU (0:10G,1:11G). Left empty, Easy-Ares gives Ares 92% of each GPU's memory; with a limit Ares keeps no reserve for a display or other programs, so lower it if they need more. On the Vulkan backend Ares takes no limit. A configuration can set an exclusive limit instead."
+        "One size for every GPU (10G) or one per GPU (0:10G,1:11G). Left empty, Easy-Ares gives Ares 92% of each GPU's memory; with a limit Ares keeps no reserve for a display or other programs, so lower it if they need more. On the Vulkan backend there is no limit unless you set one. A configuration can set an exclusive limit instead."
     ),
     select!(
         "backend",
@@ -1052,7 +1075,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Server,
         "CUDA where there is an NVIDIA GPU this build runs, else Vulkan",
         "How Ares runs the GPUs: CUDA for NVIDIA cards, Vulkan for others.",
-        "Vulkan runs one device and the 27B-class models only, without images so far, and takes no VRAM limit. Leave it empty unless Ares picks the wrong one.",
+        "Both run every model Ares knows, with images. Vulkan is for AMD cards; Intel and integrated GPUs are not supported yet. Leave it empty unless Ares picks the wrong one.",
         ["cuda", "vulkan"]
     ),
 ];
@@ -1089,9 +1112,14 @@ pub struct OptionChange {
     pub note: &'static str,
 }
 
-/// Known option changes, oldest first. Between Ares 0a8ffef and 192928b
-/// options were only added, so the list is empty for real builds.
+/// Known option changes, oldest first.
 pub static OPTION_CHANGES: &[OptionChange] = &[
+    OptionChange {
+        key: "keys",
+        since_commit: "f30e04b",
+        kind: ChangeKind::Removed,
+        note: "Ares always keeps a mixture's indexer keys in f16 now, which takes half the VRAM of f32; there is nothing left to choose",
+    },
     // Only for the end-to-end tests, which run a fake Ares without --window.
     #[cfg(feature = "test-fixture")]
     OptionChange {
@@ -1121,6 +1149,10 @@ pub static GROUPS: &[(&str, &str)] = &[
     (
         "Speculative decoding and batching",
         "Drafting guesses ahead to make replies faster; batch sizes trade memory for prompt speed. Ares picks values that suit the model when these are empty.",
+    ),
+    (
+        "LoRA adapters",
+        "Small files that adjust a model without changing it.",
     ),
     (
         "Images",
@@ -1158,16 +1190,6 @@ pub fn group_notes() -> std::collections::BTreeMap<&'static str, &'static str> {
         .filter(|(_, note)| !note.is_empty())
         .copied()
         .collect()
-}
-
-pub fn model_options() -> impl Iterator<Item = &'static OptionSpec> {
-    OPTIONS
-        .iter()
-        .filter(|o| matches!(o.scope, Scope::Model | Scope::Preset | Scope::Easy))
-}
-
-pub fn server_options() -> impl Iterator<Item = &'static OptionSpec> {
-    OPTIONS.iter().filter(|o| o.scope == Scope::Server)
 }
 
 /// Validate one option value. Unknown keys are accepted but held to the common
@@ -1482,7 +1504,7 @@ OPTIONS:
 
     #[test]
     fn only_the_basic_mode_options_are_basic() {
-        // The settings Basic mode shows (docs/simple-mode.md §6).
+        // The settings Basic mode shows (docs/simple-mode.md).
 
         let mut basic: Vec<_> = OPTIONS
             .iter()
@@ -1502,7 +1524,11 @@ OPTIONS:
             ]
         );
         // Server options are edited in Settings and never hidden.
-        assert!(server_options().all(|o| !o.advanced));
+        assert!(
+            OPTIONS
+                .iter()
+                .all(|o| o.scope != Scope::Server || !o.advanced)
+        );
     }
 
     #[test]
@@ -1539,14 +1565,6 @@ OPTIONS:
         let mut dedup = keys.clone();
         dedup.dedup();
         assert_eq!(keys, dedup);
-    }
-
-    #[test]
-    fn model_options_cover_the_expected_groups() {
-        assert!(model_options().any(|o| o.key == "context"));
-        assert!(model_options().any(|o| o.key == "ram"));
-        assert!(model_options().any(|o| o.key == "exclusive_vram"));
-        assert!(server_options().any(|o| o.key == "vram"));
     }
 
     #[test]
@@ -1609,12 +1627,8 @@ OPTIONS:
     }
 
     #[test]
-    fn keys_and_draft_device_keep_to_what_ares_takes() {
+    fn draft_device_keeps_to_what_ares_takes() {
         use serde_json::json;
-        assert!(validate_value("keys", &json!("f16")).is_ok());
-        assert!(validate_value("keys", &json!("f32")).is_ok());
-        assert!(validate_value("keys", &json!("q8")).is_err());
-        assert!(validate_value("keys", &json!("f32,f16")).is_err());
         for good in ["1", "CUDA1", "cuda1", "Vulkan0", "head", "Head"] {
             assert!(
                 validate_value("draft-device", &json!(good)).is_ok(),
@@ -1628,10 +1642,8 @@ OPTIONS:
                 "{bad}"
             );
         }
-        for key in ["keys", "draft-device"] {
-            let spec = find(key).unwrap();
-            assert_eq!(spec.scope, Scope::Model, "{key}");
-            assert!(spec.advanced, "{key}");
-        }
+        let spec = find("draft-device").unwrap();
+        assert_eq!(spec.scope, Scope::Model);
+        assert!(spec.advanced);
     }
 }

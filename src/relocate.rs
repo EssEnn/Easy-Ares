@@ -15,6 +15,8 @@ use walkdir::WalkDir;
 use crate::store::{Config, FileData, ModelSettings};
 use crate::util::expand_path;
 
+/// Options that list files.
+const FILE_LISTS: &[&str] = &["drafters", "lora"];
 /// Option keys that hold one file path.
 const FILE_OPTIONS: &[&str] = &["mmproj", "draft-vocab", "ngram-table", "chat-template-file"];
 
@@ -78,7 +80,7 @@ pub fn apply(config: &mut Config, moves: &[Moved]) -> bool {
                 config.model = to.clone();
                 changed = true;
             }
-            "drafters" => match config.options.get_mut("drafters") {
+            key if FILE_LISTS.contains(&key) => match config.options.get_mut(key) {
                 Some(Value::Array(items)) => {
                     for item in items.iter_mut() {
                         if item.as_str() == Some(moved.from.as_str()) {
@@ -127,17 +129,19 @@ fn file_fields(config: &Config) -> Vec<(String, String)> {
             out.push((key.to_string(), value.to_string()));
         }
     }
-    let drafters: Vec<String> = match config.options.get("drafters") {
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
-        Some(Value::String(text)) => text.split(',').map(|s| s.trim().to_string()).collect(),
-        _ => Vec::new(),
-    };
-    for drafter in drafters {
-        if !drafter.is_empty() && !crate::options::is_drafter_kind(&drafter) {
-            out.push(("drafters".to_string(), drafter));
+    for key in FILE_LISTS {
+        let files: Vec<String> = match config.options.get(*key) {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            Some(Value::String(text)) => text.split(',').map(|s| s.trim().to_string()).collect(),
+            _ => Vec::new(),
+        };
+        for file in files {
+            if !file.is_empty() && !crate::options::is_drafter_kind(&file) {
+                out.push((key.to_string(), file));
+            }
         }
     }
     out

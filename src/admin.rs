@@ -554,7 +554,7 @@ async fn update_config(
 }
 
 // ---------------------------------------------------------------------------
-// Compatibility of configurations with Ares builds (docs/ares-builds.md §8)
+// Compatibility of configurations with Ares builds (docs/ares-builds.md)
 
 /// A stored build by id. Returns its id and what it accepts.
 async fn probe_build(
@@ -1445,14 +1445,7 @@ async fn put_settings(
         return json_error(StatusCode::BAD_REQUEST, "vram must be a size such as 10G");
     }
     match payload.ares.server.backend.trim() {
-        "" | "cuda" => {}
-        "vulkan" if !payload.ares.server.vram.trim().is_empty() => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "vram is for CUDA devices: Ares refuses a load on the Vulkan backend with a VRAM limit; clear it or choose CUDA",
-            );
-        }
-        "vulkan" => {}
+        "" | "cuda" | "vulkan" => {}
         other => {
             return json_error(
                 StatusCode::BAD_REQUEST,
@@ -2618,7 +2611,7 @@ pub async fn memory_estimate(
 }
 
 // ---------------------------------------------------------------------------
-// Ares builds (docs/ares-builds.md Phase B)
+// Ares builds (docs/ares-builds.md)
 
 /// Sets the configurations' own build to `build`, saved as a revision each.
 fn keep_on_build(state: &AppState, ids: &[String], build: &str) -> anyhow::Result<()> {

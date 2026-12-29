@@ -1,4 +1,4 @@
-//! One click (`docs/simple-mode.md` section 5): a configuration applied, and
+//! One click (`docs/recommendations.md` §5): a configuration applied, and
 //! its model loaded, before anything says it is ready.
 //!
 //! The settings come from the recommendation, sized by an estimate. Where
@@ -23,7 +23,9 @@ use crate::util::now_secs;
 /// Loads of one setup: the first, and shorter contexts after it.
 const MAX_LOADS: usize = 5;
 /// The longest wait for one load: a large model read from a slow disk.
-const LOAD_TIMEOUT: Duration = Duration::from_secs(900);
+/// A first load may download a drafter and measure for 8 minutes which one is
+/// fastest, beside loading the model.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Crashes of Ares while it loads the model before the setup gives up: each
 /// restart would load it again, tens of GB at a time.
 const MAX_CRASHES: u32 = 2;

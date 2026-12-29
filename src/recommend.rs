@@ -27,7 +27,8 @@ const MIB: u64 = 1 << 20;
 
 /// The runtime options a recommendation may set. Everything else (sampling,
 /// chat, thinking, identity) is left as it is.
-pub const RUNTIME_KEYS: &[&str] = &[
+#[cfg(test)]
+const RUNTIME_KEYS: &[&str] = &[
     "context",
     "kv",
     "parallel",
@@ -203,7 +204,7 @@ const MOE_LONGEST_CONTEXT: u64 = 131_072;
 /// The micro-batch sizes a mixture is given on CUDA, the first that keeps
 /// its context. Against Ares' default (512 rows on a 16 GB card), measured
 /// on the RTX 4080: Flash-Next read prompts 15 % faster at 1,024 and 11 %
-/// at 2,048 (`docs/research/auto-tune-small-machines.md`), so it gets
+/// at 2,048 (Ares `0a8ffef`), so it gets
 /// 1,024; the 35B 21 % at 1,024 and 25 % at 2,048, writing no slower
 /// (`docs/research/qwen4-35b.md`).
 fn moe_ubatch(model: &Path) -> &'static [u64] {
@@ -461,7 +462,12 @@ pub fn recommend_facts(
         if moe {
             omitted.insert(
                 "drafters".into(),
-                "No MTP block made for this model was found in the model file or the model folders; a mixture of experts drafts only with one, so name one to draft.".into(),
+                "No MTP block made for this model was found in the model file or the model folders; Ares measures at the first load, for up to 8 minutes, whether a drafter it downloads makes replies faster, and keeps the answer.".into(),
+            );
+        } else if inputs.companions.dflash_download {
+            omitted.insert(
+                "drafters".into(),
+                "No drafter made for this model was found in the model file or the model folders: Ares downloads its own and measures at the first load, for up to 8 minutes, whether it makes replies faster, and keeps the answer.".into(),
             );
         }
         false
@@ -584,10 +590,10 @@ pub fn recommend_facts(
         let mut trial = plan.options.clone();
         trial.insert("kv".into(), json!(kv));
         let mut sized = moe_context(facts, moe_longest, &mut trial, &estimate_with);
-        // A larger micro-batch reads prompts faster; its step buffers come
-        // from the expert slots in VRAM. Taken only where it costs neither
-        // context nor the drafter. Ares on Vulkan takes 8 rows at most for
-        // a mixture and refuses more, so there it is left to Ares.
+        // A larger micro-batch reads prompts faster; the expert slots lend it
+        // the VRAM while a prompt is read. Taken only where it costs neither
+        // context nor the drafter. It was measured on CUDA only: on Vulkan it
+        // is left to Ares.
         let cuda = inputs.backend.trim() != "vulkan";
         if cuda && let Ok((context, _)) = &sized {
             let context = *context;
@@ -606,7 +612,7 @@ pub fn recommend_facts(
                         "ubatch-size",
                         json!(rows),
                         format!(
-                            "Reads a prompt in steps of {} rows: on the RTX 4080 a mixture read prompts 15 to 25 % faster than with Ares' default of 512, writing no slower. The step takes VRAM from the expert slots, not from the context.",
+                            "Reads a prompt in steps of {} rows: on the RTX 4080 a mixture read prompts 15 to 25 % faster than with Ares' default of 512, writing no slower. The expert slots lend the VRAM for it while a prompt is read.",
                             tokens(rows)
                         ),
                     );
@@ -618,7 +624,8 @@ pub fn recommend_facts(
         } else if !cuda {
             omitted.insert(
                 "ubatch-size".into(),
-                "On Vulkan Ares takes a micro-batch of 8 rows at most for a mixture and refuses more, so it is left to Ares.".into(),
+                "A larger micro-batch was measured on CUDA only, so on Vulkan it is left to Ares."
+                    .into(),
             );
         }
         match sized {
@@ -1518,7 +1525,7 @@ mod tests {
         assert_eq!(plan.options["ubatch-size"], json!(1024));
         assert!(plan.reasons["ubatch-size"].contains("1,024 rows"));
         assert_eq!(plan.options["context"], json!(131_072));
-        // On Vulkan Ares refuses more than 8 rows for a mixture: left out.
+        // Not measured on Vulkan: left to Ares.
         let vulkan = flash_plan_on(15, 64, &none, "vulkan");
         assert!(!vulkan.options.contains_key("ubatch-size"));
         assert!(vulkan.omitted["ubatch-size"].contains("Vulkan"));

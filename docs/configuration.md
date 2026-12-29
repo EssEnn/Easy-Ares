@@ -43,7 +43,7 @@ max_restarts = 10                 # unexpected exits in a row; reset after 5 hea
 preload_active = true
 start_on_launch = true          # not while no configuration is saved
 
-[ares.releases]                   # where Easy-Ares installs Ares from (docs/simple-mode.md §7)
+[ares.releases]                   # where Easy-Ares installs Ares from (docs/updates.md)
 repository = "prometheion/ares"   # owner/name on GitHub
 prereleases = false               # turned off, pre-releases found earlier are not offered
 api_url = "https://api.github.com" # only in this file; https, or http on 127.0.0.1, localhost or [::1] (tests)
@@ -106,7 +106,7 @@ batch-size = 2048
 ubatch-size = 512
 window = 8
 queue = 64
-generation-floor = 20
+generation-floor = 15
 watchdog = 600
 temperature = 0.6
 top-p = 0.95
@@ -131,11 +131,12 @@ After that, the values are copied and independent.
 
 | Setting | Scope | Where |
 |---|---|---|
-| `context`, `parallel`, `kv`, `keys` | model | configuration |
+| `context`, `parallel`, `kv` | model | configuration |
 | `devices`, `split`, `shares` | model | configuration |
 | `ram`, `cache`, `cache-size`, `cache-write-budget` | model | configuration |
 | `queue`, `generation-floor`, `watchdog`, `step-profile` | model | configuration |
 | `drafters`, `draft-vocab`, `draft-device`, `batch-size`, `ubatch-size`, `window`, `expert-prune`, `ngram-table`, `mtp-window` | model | configuration |
+| `lora`, `lora-scaled`, `lora-init-without-apply` | model | configuration |
 | `mmproj`, `mmproj-weights`, `image-max-tokens` | model | configuration |
 | `chat-var`, `chat-template-file` | model | configuration |
 | all sampling fields | model | configuration |
@@ -215,8 +216,8 @@ that only Ares knows is caught at apply time and triggers rollback.
 - `vram` is global. Left empty, Easy-Ares starts Ares with `--vram` at 92% of
   each GPU's memory (read once at launch; one size when the GPUs are alike,
   else one per GPU), so a 16 GB card gives Ares about 14.7 GiB instead of the
-  about 12 GiB Ares plans by its own rules. On the Vulkan backend, which takes
-  no limit, empty means none. Use an exclusive per-config cap only when a
+  about 12 GiB Ares plans by its own rules. On the Vulkan backend empty means
+  no limit; a limit you set applies there too. Use an exclusive per-config cap only when a
   model must be isolated.
 
 ## Model discovery
@@ -228,7 +229,7 @@ bounded GGUF metadata header for architecture, name, context length and block
 count, and tags projector/drafter files. It is a convenience, not a model
 validator.
 
-## Everyday and advanced settings
+## Basic and advanced settings
 
 Most Ares options are best left at their defaults. The catalog marks a short
 list as basic settings (`basic!` in `src/options.rs`); every other
@@ -264,8 +265,7 @@ Server options are edited in Settings and are never hidden.
   `<home>/builds/` with `--home` or `EASY_ARES_HOME`): a read-only copy per
   build, and `index.json` with the build Ares runs. Ares runs only from
   these: Easy-Ares installs them itself (Settings → Ares) and never runs
-  an Ares installed elsewhere. An `ares.binary` key from an earlier version
-  is ignored.
+  an Ares installed elsewhere.
 - The settings file can be exported/imported through the API. Treat it as a
   secret because it contains tokens and API keys.
 
@@ -290,6 +290,6 @@ kv = "q8"
 context = "The most context that fits with 512 MiB to spare: ..."
 ```
 
-A file from an earlier Easy-Ares still loads: its `[tuning]` section is read
-as `[tests]`, and the `[configs.tuned]` record of a configuration made by
-the auto-tuner is ignored.
+A file from an earlier Easy-Ares still loads: `[tuning]` is read as
+`[tests]`, and sections that are gone (`[configs.tuned]`, `[ares.source]`,
+`ares.binary`) are ignored.

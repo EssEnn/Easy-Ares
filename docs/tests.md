@@ -88,8 +88,8 @@ step also computes again up to 8,192 tokens it had read; it reports them
 (replayed tokens), and they are taken out of the step. The longest prompt
 is then read once in all, where reading every size from nothing reads the
 sum of the sizes. My own test can read each size from nothing instead.
-The two were checked against each other on a real Ares; see
-[research/test-reading-once.md](research/test-reading-once.md).
+Checked against each other on a real Ares, the two agree within 5 % at 4K
+and 1 % from 64K up.
 
 Answer, recall and challenge replies are kept, but the prompts are Easy-Ares' own
 synthetic text, so nothing a user wrote is logged. Ares' `--log-text` stays
@@ -170,12 +170,9 @@ with it, and a comparison of runs from different versions says so.
 - **Coding challenge:** only when ticked; one attempt, each configuration's
   own sampling, thinking up to 16,384 tokens.
 
-`standard-v1` (before 20 December 2026) read every size three times (once
-over 128K), each from nothing with a text of its own, forced each reply to
-its full length (`ignore_eos`), read the recall prompt once per depth with
-one fact in it, and left out a recall size the context did not hold. The
-challenge had no thinking budget. Its runs stay readable, and a comparison
-with `standard-v2` runs says the plans differ.
+`standard-v1` read every size several times and forced replies past their
+end. Its runs stay readable, and a comparison with `standard-v2` runs says
+the plans differ.
 
 You can still choose which tests a standard run does.
 

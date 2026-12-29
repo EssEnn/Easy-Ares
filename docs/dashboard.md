@@ -24,8 +24,7 @@ MCP can still change everything ([simple-mode.md](simple-mode.md)).
 | **Advanced** | Everything this page describes: every Ares option, drafts, history, trash, Ares builds, the Tests page |
 
 The sections below describe Advanced; what Auto and Basic hide is listed in
-[simple-mode.md](simple-mode.md) §4. The screenshots show the dashboard
-before the modes.
+[simple-mode.md](simple-mode.md).
 
 The card at the bottom of the sidebar always shows whether Ares is running,
 which configuration is active and the Ares build. The **◐** button beside the
@@ -196,7 +195,7 @@ its **Apply & restart** applies them.
 
 - **Model** narrows the **Configuration** list to the configurations of one
   model file. **All models** shows every configuration. Model files whose
-  architecture Ares does not run (for example `inkling2`) are listed last,
+  architecture Ares does not run (for example `llama`) are listed last,
   grey and struck through, and cannot be picked.
 - **New configuration** (beside the title) opens the [configuration
   wizard](#the-configuration-wizard); in Advanced its **Open in the editor**
@@ -248,8 +247,7 @@ it nearest the model), or for a dense model without
 an MTP block the DFlash drafter made for it (with the context sized for the
 smallest form Ares writes of it, often Q2, and left out when that leaves
 less than 8,192 tokens with 512 MiB to spare), with Ares' ready general
-draft vocabulary for the model's tokenizer (Qwen3.5 and Qwen3.8 models, and
-Muse Glimmer since Ares `b85c4346`), an image projector made for it,
+draft vocabulary for the model's tokenizer, an image projector made for it,
 the shared prompt cache, a mixture's RAM budget and micro-batch (1,024
 rows for Flash-Next and 2,048 for the 35B on CUDA, which reads prompts 15–25 % faster than Ares' default), the
 request queue and the reply length (a quarter of the context). Sampling comes from the model's
@@ -370,8 +368,8 @@ The switches stand for a few advanced settings each, and set them:
   the others, each with the reason Ares would refuse it.
   - **Drafters**: **Ares decides** (the default), **Off**, the **Built-in MTP
     block** (listed when the model file has one), the **DFlash drafter from
-    Ares** (listed for Qwen3.8 27B and Flash-Next, which Ares has one of to
-    download at the first load), or one drafter file. A configuration that
+    Ares** (listed for Qwen3.8 27B, Flash-Next and Muse Glimmer, which Ares has one
+    of to download at the first load), or one drafter file. A configuration that
     names several drafters keeps them until you pick one.
   - **Image projector**: **No projector** (requests with images are refused)
     or one projector file.
@@ -411,7 +409,7 @@ RAM the configuration needs and whether Ares can load it:
   file alone; **rough** marks a mixture-of-experts model (Flash-Next)
   worked out from Ares' placement rules and checked against real loads. A
   Flash-Next load with the same K/V format, parallel requests, drafter and
-  step rows makes it **measured**: the room for expert slots Ares planned,
+  step rows makes it **measured**: the expert slots Ares made,
   moved by what the VRAM budget and context changed since.
 - **Flash-Next:** an **Experts** block shows how much of the experts sit
   in VRAM slots, in the RAM tier and are read from the SSD, and the n-gram
@@ -503,7 +501,7 @@ effect.
 | **Easy-Ares updates** | The version of Easy-Ares, **Check for updates**, **Update to …** and **Automatic updates** | every mode |
 | **Running Ares** | The folder Ares runs in, extra arguments and environment | Advanced |
 | **Ares builds** | The Ares builds kept to run and switch between | Advanced |
-| **Memory limits** | The RAM and VRAM limits for Ares as a whole; in Advanced also the GPU backend (CUDA or Vulkan; empty lets Ares choose, and Vulkan takes no VRAM limit) | Basic, Advanced |
+| **Memory limits** | The RAM and VRAM limits for Ares as a whole; in Advanced also the GPU backend (CUDA or Vulkan; empty lets Ares choose) | Basic, Advanced |
 | **Ares network** | The private address Easy-Ares uses for Ares, client timeout, CORS and host names | Advanced |
 | **Logging** | Ares log level, format and file; prompts and replies are not logged unless you turn it on | Advanced |
 | **Ares process** | Start with Easy-Ares, load the active model; in Advanced also timeouts and crash restarts | Basic, Advanced |
@@ -556,7 +554,7 @@ source, or in a folder you may not write to), the card says why.
 
 ![Settings → Ares builds](assets/builds.jpg)
 
-Ares runs from a copy of a program Easy-Ares built and keeps, so a new
+Ares runs from a copy of a program Easy-Ares installed and keeps, so a new
 build does not change what runs until you switch.
 
 - When a build newer than the one Ares runs is stored, a banner says so and

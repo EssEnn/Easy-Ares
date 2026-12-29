@@ -6,7 +6,7 @@
 //! An older build has no `--help-json`; its options come from parsing
 //! `ares --help` (the format of Ares `0a8ffef`). Both parses are tolerant: an
 //! entry or line they do not understand is a warning, never an error. See
-//! `docs/ares-builds.md`, sections 6 and 7.
+//! `docs/ares-builds.md`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -81,13 +81,6 @@ impl Capabilities {
         self.flags.contains_key("check-preset")
     }
 
-    /// Whether `--name` holds for a model: `scope = "model"` in
-    /// `--help-json`. Unknown (`--help`) counts as no.
-    pub fn is_model_option(&self, name: &str) -> bool {
-        self.find(name)
-            .is_some_and(|f| f.scope.as_deref() == Some("model"))
-    }
-
     /// The option spelled `--name`, `--no-name` (its off form) or `-n`.
     pub fn find(&self, name: &str) -> Option<&Flag> {
         let name = name.trim_start_matches('-');
@@ -126,11 +119,7 @@ pub struct BuildIdentity {
 impl BuildIdentity {
     /// "Ares 0a8ffef (b3f1c2d4e5f6)", for messages.
     pub fn label(&self) -> String {
-        let name = self
-            .commit
-            .clone()
-            .or_else(|| self.version.clone())
-            .unwrap_or_else(|| "build".into());
+        let name = build_name(self.version.as_deref(), self.commit.as_deref());
         format!("Ares {name} ({})", self.id)
     }
 }
@@ -283,11 +272,13 @@ pub fn unknown_env(env: &BTreeMap<String, String>, build: &Build) -> Vec<String>
 // ---------------------------------------------------------------------------
 // --version
 
-/// `ares 0.0.1 (0a8ffef, 2026-11-28)` → version, commit, date. Each part is
-/// optional; anything else is kept only as the raw string.
+/// `ares v0.1.0 (3f2a1bc, 2026-12-29)` for a release and
+/// `ares 3f2a1bc (2026-12-29)` for any other build → version, commit, date.
+/// Each part is optional; anything else is kept only as the raw string.
 pub fn parse_version(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
     let raw = raw.trim();
-    let version = raw.split_whitespace().nth(1).map(str::to_owned);
+    let is_commit = |text: &str| text.len() >= 7 && text.chars().all(|c| c.is_ascii_hexdigit());
+    let mut version = raw.split_whitespace().nth(1).map(str::to_owned);
     let inside = raw
         .split_once('(')
         .and_then(|(_, rest)| rest.split_once(')'))
@@ -295,13 +286,27 @@ pub fn parse_version(raw: &str) -> (Option<String>, Option<String>, Option<Strin
     let mut commit = None;
     let mut date = None;
     for part in inside.into_iter().flat_map(|s| s.split(',')).map(str::trim) {
-        if part.len() >= 7 && part.chars().all(|c| c.is_ascii_hexdigit()) {
+        if is_commit(part) {
             commit = Some(part.to_owned());
         } else if part.len() == 10 && part.chars().filter(|c| *c == '-').count() == 2 {
             date = Some(part.to_owned());
         }
     }
+    if commit.is_none() {
+        commit = version.take_if(|v| is_commit(v));
+    }
     (version, commit, date)
+}
+
+/// What to call a build: a release by its version (`v0.1.0`), any other by its
+/// commit.
+pub fn build_name(version: Option<&str>, commit: Option<&str>) -> String {
+    version
+        .filter(|v| v.starts_with('v'))
+        .or(commit)
+        .or(version)
+        .unwrap_or("build")
+        .to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -751,16 +756,6 @@ pub async fn probe(binary: &str, working_dir: &str, state_dir: &Path) -> Result<
     Ok(build)
 }
 
-/// The raw help text kept for a build, if any.
-pub fn stored_help(state_dir: &Path, id: &str) -> Option<String> {
-    std::fs::read_to_string(
-        state_dir
-            .join("capabilities")
-            .join(format!("{id}.help.txt")),
-    )
-    .ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,72 +777,23 @@ mod tests {
             (Some("0.0.1-fake".into()), None, Some("2026-01-01".into()))
         );
         assert_eq!(parse_version("ares"), (None, None, None));
-    }
-
-    #[test]
-    fn the_help_of_192928b_parses_with_its_new_options() {
-        let caps = parse_help(include_str!("../tests/fixtures/ares-help/192928b.txt"));
-        assert!(caps.parse_warnings.is_empty(), "{:?}", caps.parse_warnings);
-        for option in [
-            "--backend",
-            "--reasoning-loop-tokens",
-            "--reasoning-loop-period",
-            "--reasoning-loop-passages",
-            "--repeat-run-tokens",
-        ] {
-            assert!(caps.accepts(option), "{option}");
-        }
-        // Everything 0a8ffef took is still there.
-        let old = parse_help(HELP);
-        for name in old.flags.keys() {
-            assert!(caps.flags.contains_key(name), "{name} is gone");
-        }
-    }
-
-    #[test]
-    fn the_help_of_fc3b54d_parses_and_the_catalog_covers_it() {
-        let caps = parse_help(include_str!("../tests/fixtures/ares-help/fc3b54d.txt"));
-        assert!(caps.parse_warnings.is_empty(), "{:?}", caps.parse_warnings);
-        for option in [
-            "--cache-write-budget",
-            "--max-request-context",
-            "--mtp-window",
-            "--ngram-table",
-            "--step-profile",
-        ] {
-            assert!(caps.accepts(option), "{option}");
-        }
-        let old = parse_help(include_str!("../tests/fixtures/ares-help/192928b.txt"));
-        for name in old.flags.keys() {
-            assert!(caps.flags.contains_key(name), "{name} is gone");
-        }
-        let report = crate::options::flag_coverage(
-            include_str!("../tests/fixtures/ares-help/fc3b54d.txt"),
-            crate::preset::MANAGED_FLAGS,
-        );
-        assert_eq!(report["missing_from_catalog"], serde_json::json!([]));
-        // Added in 31ab584; the catalog merged with this build hides them.
+        // A release, and a build of any other commit (Ares #478).
+        let (version, commit, date) = parse_version("ares v0.1.0 (50820651, 2026-12-29)");
+        assert_eq!(build_name(version.as_deref(), commit.as_deref()), "v0.1.0");
+        assert_eq!(commit.as_deref(), Some("50820651"));
+        assert_eq!(date.as_deref(), Some("2026-12-29"));
         assert_eq!(
-            report["not_in_this_build"],
-            serde_json::json!(["--draft-device", "--keys"])
+            parse_version("ares 627bb15 (2026-12-29)"),
+            (None, Some("627bb15".into()), Some("2026-12-29".into()))
         );
     }
 
+    /// The catalog describes every option of the Ares it is made for, and
+    /// none that Ares does not have.
     #[test]
-    fn the_help_of_31ab584_parses_and_the_catalog_covers_it() {
-        let caps = parse_help(include_str!("../tests/fixtures/ares-help/31ab584.txt"));
-        assert!(caps.parse_warnings.is_empty(), "{:?}", caps.parse_warnings);
-        for option in ["--keys", "--draft-device"] {
-            assert!(caps.accepts(option), "{option}");
-        }
-        let old = parse_help(include_str!("../tests/fixtures/ares-help/fc3b54d.txt"));
-        for name in old.flags.keys() {
-            assert!(caps.flags.contains_key(name), "{name} is gone");
-        }
-        let report = crate::options::flag_coverage(
-            include_str!("../tests/fixtures/ares-help/31ab584.txt"),
-            crate::preset::MANAGED_FLAGS,
-        );
+    fn the_catalog_covers_the_ares_it_is_made_for() {
+        assert!(crate::ares::TESTED_ARES_COMMIT.starts_with("50820651"));
+        let report = crate::options::flag_coverage(HELP_TEXT, crate::preset::MANAGED_FLAGS);
         assert_eq!(report["missing_from_catalog"], serde_json::json!([]));
         assert_eq!(report["not_in_this_build"], serde_json::json!([]));
     }
@@ -891,14 +837,15 @@ mod tests {
         assert!(!caps.accepts("--kv-swap"));
     }
 
-    const HELP_JSON: &str = include_str!("../tests/fixtures/ares-help/b85c4346.json");
+    const HELP_JSON: &str = include_str!("../tests/fixtures/ares-help/v0.1.0.json");
+    const HELP_TEXT: &str = include_str!("../tests/fixtures/ares-help/v0.1.0.txt");
 
     #[test]
-    fn the_help_json_of_b85c4346_parses() {
+    fn the_help_json_parses() {
         let caps = parse_help_json(HELP_JSON).unwrap();
         assert!(caps.parse_warnings.is_empty(), "{:?}", caps.parse_warnings);
         assert_eq!(caps.source, SOURCE_JSON);
-        assert_eq!(caps.flags.len(), 91);
+        assert_eq!(caps.flags.len(), 93);
         assert_eq!(
             caps.preset_keys,
             ["aliases", "load-on-startup", "idle-unload"]
@@ -970,10 +917,9 @@ mod tests {
         );
 
         // Scope: what `--check-preset` is given from a start's command line.
-        assert!(caps.is_model_option("--ram"));
-        assert!(caps.is_model_option("-ub"));
-        assert!(!caps.is_model_option("--vram"));
-        assert!(!caps.is_model_option("--api-key-file"));
+        for (name, scope) in [("ram", "model"), ("vram", "server")] {
+            assert_eq!(caps.flags[name].scope.as_deref(), Some(scope), "{name}");
+        }
         assert_eq!(caps.flags["port"].scope.as_deref(), Some("server"));
         assert_eq!(caps.flags["port"].default.as_deref(), Some("8000"));
         assert_eq!(caps.flags["config"].scope.as_deref(), Some("command"));
@@ -990,7 +936,7 @@ mod tests {
     #[test]
     fn the_help_json_agrees_with_the_help_of_the_same_build() {
         let json = parse_help_json(HELP_JSON).unwrap();
-        let text = parse_help(include_str!("../tests/fixtures/ares-help/b85c4346.txt"));
+        let text = parse_help(HELP_TEXT);
         assert!(text.parse_warnings.is_empty(), "{:?}", text.parse_warnings);
         assert_eq!(
             json.flags.keys().collect::<Vec<_>>(),
@@ -1008,7 +954,7 @@ mod tests {
         }
         assert!(text.checks_presets(), "the text names --check-preset too");
         // The text has no scopes: nothing is passed to --check-preset from it.
-        assert!(!text.is_model_option("--ram"));
+        assert!(text.flags["ram"].scope.is_none());
     }
 
     #[test]
@@ -1046,7 +992,7 @@ mod tests {
             let json = if with_json {
                 format!(
                     "--help-json) cat '{}' ;;",
-                    fixtures.join("ares-help/b85c4346.json").display()
+                    fixtures.join("ares-help/v0.1.0.json").display()
                 )
             } else {
                 "--help-json) echo \"error: unknown option '--help-json'\" >&2; exit 2 ;;"
@@ -1058,7 +1004,7 @@ mod tests {
                     "#!/bin/sh\n# {name}\ncase \"$1\" in\n\
                      --version) echo 'ares 0.0.1 (abcdef1, 2026-12-19)' ;;\n\
                      --help) cat '{}' ;;\n{json}\n*) exit 3 ;;\nesac\n",
-                    fixtures.join("ares-help/b85c4346.txt").display()
+                    fixtures.join("ares-help/v0.1.0.txt").display()
                 ),
             )
             .unwrap();

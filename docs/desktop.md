@@ -1,16 +1,15 @@
 # The desktop app
 
-> Branch `desktop`, started 2026-12-09. Easy-Ares as a stand-alone Linux
-> desktop app (an AppImage) that installs Ares itself.
+Easy-Ares as a stand-alone Linux desktop app: an AppImage with a window, a
+tray icon and everything the server has.
 
-## What the owner asked for
+## Locked decisions (owner)
 
 | Decision | Value |
 |---|---|
 | Form | A Linux AppImage, still all Rust |
 | Window | The existing dashboard (`web/`) in a native window (WebKitGTK through `wry`/`tao`); no browser, no npm |
 | Closing the window | Easy-Ares and Ares keep running behind a tray icon; **Quit** in the tray menu stops both |
-| Getting Ares | Easy-Ares downloads the official Ares release for this machine and stores the program in the build store (since 2026-12-21; it used to build Ares from source) |
 
 ## How it fits together
 
@@ -30,7 +29,6 @@ easy-ares (no command, in a desktop session)
   with `serve`.
 - `src/server.rs`: the listener, Ares at launch and the orderly stop, shared
   by `serve` and the desktop app.
-- `src/releases.rs`: Ares from its releases (below).
 
 ### Commands
 
@@ -67,19 +65,6 @@ easy-ares (no command, in a desktop session)
 - The desktop app logs to `<home>/logs/easy-ares.log` as well as stderr;
   past 10 MB the log is moved to `easy-ares.log.1` at the next start.
 
-## Ares
-
-Easy-Ares installs Ares from its official releases (`src/releases.rs`):
-Settings → **Ares**, the Setup page and the first step of the setup wizard.
-No toolchain is needed. Building from source was removed on 2026-12-21
-([simple-mode.md](simple-mode.md) §7, [updates.md](updates.md)). A download
-under way stops when Easy-Ares quits.
-
-Easy-Ares has no program path: it never runs, imports or watches an Ares
-installed elsewhere. Before the first install, Apply and start say to
-install Ares, and `easy-ares doctor` (which also works while Easy-Ares runs)
-says the same.
-
 ## The AppImage
 
 ```sh
@@ -109,6 +94,5 @@ tray if its window was hidden ([self-update.md](self-update.md)).
 
 ## Next
 
-1. An `easy-ares desktop-entry` command that installs a menu entry for the
-   AppImage, for users without AppImageLauncher or Gear Lever.
-2. What is left for releases is in [updates.md](updates.md) "Next".
+An `easy-ares desktop-entry` command that installs a menu entry for the
+AppImage, for users without AppImageLauncher or Gear Lever.

@@ -7,10 +7,8 @@ server for you. You pick a model and its settings in a web dashboard;
 Easy-Ares starts Ares with them, checks that it came up, and serves the
 models to any OpenAI or Anthropic client on one address.
 
-> **Status: pre-release.** Easy-Ares installs Ares from its official
-> releases; the two projects are developed against each other, so expect
-> changes. As of December 2026 Ares has not published its first release, so
-> a new Easy-Ares has none to install yet.
+> **Early days.** Ares and Easy-Ares are young and change together. An
+> Easy-Ares version goes with the Ares release of the same number.
 
 ![Easy-Ares Overview: what Ares is serving, speed, and GPU and RAM use](docs/assets/dashboard.jpg)
 
@@ -18,15 +16,21 @@ models to any OpenAI or Anthropic client on one address.
 
 ### 1. What you need
 
-- Linux.
-- An NVIDIA RTX 30 or RTX 40 card. Other GPUs only run some models through
-  Vulkan; see Ares' own docs.
-- An NVIDIA driver for CUDA 13, or Vulkan. Easy-Ares downloads Ares itself;
-  no toolchain is needed for it.
+- Linux on x86_64.
+- A GPU [Ares supports](docs/ares-compatibility.md#gpus). NVIDIA RTX 30, 40
+  and 50 cards work best, with driver 580 or newer. RTX 20 and GTX 16 cards
+  should run too, but Ares has not checked them. AMD cards run through
+  Vulkan; Easy-Ares cannot read their memory yet, so it shows no memory fit
+  and suggests no context for them.
+- For the mixture-of-experts models (Qwen4 35B A3B, Flash-Next): Linux 6.0
+  or newer, and RAM for the experts the GPU does not hold.
 - For the desktop app only: WebKitGTK 4.1 (`webkit2gtk-4.1`; most desktops
   have it). The server needs nothing graphical.
-- A model as a GGUF file, such as `Qwen3.8-27B-UD-Q4_K_S.gguf`.
-- To build Easy-Ares from source: Rust 1.95 or newer, <https://rustup.rs>.
+- A model as a GGUF file: Qwen3.8 27B or Flash-Next, Qwen4 35B A3B or Muse
+  Glimmer, such as `Qwen3.8-27B-UD-Q4_K_S.gguf`.
+- To build Easy-Ares from source: a current stable Rust, <https://rustup.rs>.
+
+Easy-Ares downloads Ares itself; you install nothing for it.
 
 ### 2. Start Easy-Ares: desktop app or server
 
@@ -303,11 +307,10 @@ easy-ares systemd-unit    # print a systemd user unit that runs this Easy-Ares
 ## More documentation
 
 [docs/README.md](docs/README.md) lists every document: the dashboard guide,
-settings, API, MCP, memory, the measurements, and the design documents.
+settings, API, MCP, memory and the measurements.
 
 To work on Easy-Ares, read [docs/development.md](docs/development.md) and
-[AGENTS.md](AGENTS.md); to take the project over, start with
-[docs/handoff.md](docs/handoff.md). What is planned next is in
+[AGENTS.md](AGENTS.md). What is planned next is in
 [docs/roadmap.md](docs/roadmap.md).
 
 ## License

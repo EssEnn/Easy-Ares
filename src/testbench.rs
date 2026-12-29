@@ -736,7 +736,7 @@ impl TestBench {
     pub async fn shutdown(&self, state: &AppState) {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_WAIT;
         let mut killed = None;
-        while let Some(run) = self.running() {
+        while let Some(run) = self.running().or_else(|| self.unsaved()) {
             self.cancel(&run.id);
             let pid = state.stats.side_pid();
             if let Some(pid) = pid.filter(|_| pid != killed) {
@@ -749,6 +749,13 @@ impl TestBench {
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+    }
+
+    /// The run that has ended but is not saved as ended yet: closing now would
+    /// leave it on disk as running.
+    fn unsaved(&self) -> Option<Run> {
+        let runs = self.runs.lock().unwrap();
+        runs.values().find(|run| run.status == "running").cloned()
     }
 
     pub fn cancel(&self, id: &str) -> bool {

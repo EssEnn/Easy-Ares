@@ -29,10 +29,6 @@ pub struct Paths {
 }
 
 impl Paths {
-    pub fn discover() -> Result<Self> {
-        Self::discover_from(None)
-    }
-
     pub fn discover_from(explicit_home: Option<PathBuf>) -> Result<Self> {
         let chosen = explicit_home.is_some() || std::env::var_os("EASY_ARES_HOME").is_some();
         let home = if let Some(home) = explicit_home {
@@ -73,15 +69,6 @@ impl Paths {
             home,
         })
     }
-}
-
-pub fn default_cache_dir() -> String {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::util::home_dir().join(".cache"));
-    base.join("easy-ares/prompts")
-        .to_string_lossy()
-        .into_owned()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,7 +252,7 @@ pub const ARES_REPOSITORY: &str = "prometheion/ares";
 /// GitHub's API.
 pub const GITHUB_API: &str = "https://api.github.com";
 
-/// Where Easy-Ares gets Ares releases from (docs/simple-mode.md §7).
+/// Where Easy-Ares gets Ares releases from (docs/updates.md).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AresReleaseSettings {
@@ -504,16 +491,8 @@ impl Store {
         save_data(&self.paths.config_file, &guard)
     }
 
-    pub fn applied_preset_exists(&self) -> bool {
-        self.paths.preset.exists()
-    }
-
     pub fn read_applied_preset(&self) -> Option<String> {
         std::fs::read_to_string(&self.paths.preset).ok()
-    }
-
-    pub fn read_previous_preset(&self) -> Option<String> {
-        std::fs::read_to_string(&self.paths.preset_previous).ok()
     }
 }
 
@@ -727,17 +706,6 @@ impl Config {
         }
         self.check_draft_device()?;
         if check_files {
-            if let Some(keys) = self
-                .options
-                .get("keys")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|k| !k.is_empty())
-                && let Ok(facts) = crate::memory::model_facts(&model)
-                && let Some(problem) = crate::memory::keys_refusal(&facts, keys)
-            {
-                anyhow::bail!("keys {keys} for {}: {problem}", model.display());
-            }
             for key in ["mmproj", "draft-vocab", "ngram-table", "chat-template-file"] {
                 if let Some(value) = self.options.get(key).and_then(|v| v.as_str())
                     && !value.trim().is_empty()
@@ -746,6 +714,12 @@ impl Config {
                     if !path.is_file() {
                         anyhow::bail!("{key} file does not exist: {}", path.display());
                     }
+                }
+            }
+            for adapter in self.list_option("lora").unwrap_or_default() {
+                let path = expand_path(&adapter, Some(Path::new(&data.ares.working_dir)));
+                if !path.is_file() {
+                    anyhow::bail!("lora file does not exist: {}", path.display());
                 }
             }
             if let Some(drafters) = self.list_option("drafters") {

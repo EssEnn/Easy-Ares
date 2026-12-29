@@ -168,7 +168,8 @@ pub fn templates_for_path(path: &std::path::Path) -> Vec<Template> {
 }
 
 /// Every option key a template may set: sampling and thinking only.
-pub const TEMPLATE_KEYS: &[&str] = &[
+#[cfg(test)]
+const TEMPLATE_KEYS: &[&str] = &[
     "reasoning",
     "temperature",
     "top-p",
