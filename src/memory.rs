@@ -1241,6 +1241,13 @@ pub struct MeasuredLoad {
     /// context has its share ("room for expert slots").
     #[serde(default)]
     pub moe_slot_room: Option<u64>,
+    /// A mixture: the slots for experts Ares made, and the bytes they take
+    /// ("8480 slots for experts in 9.69 GiB"). Fewer than the average expert
+    /// fits in the room: a slot holds the largest expert of its layer.
+    #[serde(default)]
+    pub moe_slots: Option<u64>,
+    #[serde(default)]
+    pub moe_slot_bytes: Option<u64>,
     /// Flash-Next: rows of a step ("steps of up to N rows").
     #[serde(default)]
     pub moe_ubatch: Option<u64>,
@@ -1631,6 +1638,9 @@ pub struct LoadRecorder {
     /// A load whose device has given its account and that waits for the
     /// ledger's line after it, for the DFlash drafter's reservations.
     awaiting_ledger: Option<MeasuredLoad>,
+    /// The mixture loaded last: Ares says which slots it made after it says
+    /// that the model is loaded.
+    mixture: Option<MeasuredLoad>,
 }
 
 impl LoadRecorder {
@@ -1678,12 +1688,24 @@ impl LoadRecorder {
         if m.starts_with("opened the model file") {
             let path = path?;
             let file_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            self.mixture = None;
             self.pending = Some(MeasuredLoad {
                 model_path: path,
                 file_bytes,
                 ..Default::default()
             });
             return None;
+        }
+        if m.starts_with("device ") && m.contains(" slots for experts in ") {
+            // "device 0 (…): Whole of layers 0..40, dense weights …, 8480 slots
+            // for experts in 9.69 GiB, …; taken …": a mixture's account.
+            let slots = number_before(m, " slots for experts in ");
+            let bytes = size_after(m, " slots for experts in ");
+            let pending = self.pending.is_some();
+            let load = self.pending.as_mut().or(self.mixture.as_mut())?;
+            load.moe_slots = slots;
+            load.moe_slot_bytes = bytes;
+            return (!pending).then(|| load.clone());
         }
         let load = self.pending.as_mut()?;
         if m.starts_with("device ") && m.contains("a plan may take") && load.plan_may_take.is_none()
@@ -1754,7 +1776,8 @@ impl LoadRecorder {
             && load.moe_slot_room.is_some()
         {
             load.measured_at = now_secs();
-            return self.pending.take();
+            self.mixture = self.pending.take();
+            return self.mixture.clone();
         } else if m.starts_with("device ") && m.contains("; taken ") {
             load.weights = size_after(m, "): weights ");
             // "recurrent state 149.6 MiB (149.6 MiB per sequence)", or since Ares
@@ -2803,8 +2826,9 @@ fn estimate_moe(
     let step_context = MOE_STEP_PER_TOKEN * ctx;
     let mut slot_bytes = room.map_or(0.0, |r| (r - keys_per_token * ctx - step_context).max(0.0));
     // A load of this file with the same K/V format, parallel requests,
-    // drafter and step rows: Ares' own room for slots, moved by what the
-    // budget and the context's share in VRAM changed since.
+    // drafter and step rows: the slots Ares made, or its own room for them,
+    // moved by what the budget and the context's share in VRAM changed since.
+    // With the bytes comes the size of a slot.
     let calibrated = measured.and_then(|m| {
         let same = m.kv.as_ref() == Some(&inputs.kv)
             && m.parallel.unwrap_or(1) == inputs.parallel
@@ -2840,14 +2864,21 @@ fn estimate_moe(
         // The MoE budget already has the unreserved part back: it is what
         // Ares calls "a plan may take".
         let budget_now = u as f64;
-        Some(
-            (room_then as f64 + (budget_now - may_take as f64) - (share_now - share_then)).max(0.0),
-        )
+        let change = (budget_now - may_take as f64) - (share_now - share_then);
+        let (bytes_then, size) = match (m.moe_slots, m.moe_slot_bytes) {
+            (Some(slots), Some(bytes)) if slots > 0 => (bytes, bytes as f64 / slots as f64),
+            _ => (room_then, slot_size),
+        };
+        Some(((bytes_then as f64 + change).max(0.0), size))
     });
-    if let Some(bytes) = calibrated {
+    let mut made_size = slot_size;
+    if let Some((bytes, size)) = calibrated {
         slot_bytes = bytes;
+        made_size = size;
     }
-    let slot_count = (slot_bytes / slot_size.max(1.0)) as u64;
+    // Rounded, so that an unchanged load gives the very slots Ares made.
+    let slot_count = ((slot_bytes / made_size.max(1.0) + 0.01) as u64)
+        .min(facts.expert_count * facts.moe_layers);
     let in_vram = ((slot_count as f64 * expert_size) as u64).min(facts.expert_bytes);
     let experts_left = facts.expert_bytes.saturating_sub(in_vram);
     let fixed = parts.weights + drafter + parts.buffers + parts.images + state + indexer;
@@ -3180,7 +3211,7 @@ fn estimate_moe(
         (Some(_), Some(m)) => (
             "measured",
             format!(
-                "Calibrated by the room for expert slots Ares planned when it loaded this file with these settings{}, moved by what the VRAM budget and context changed since.",
+                "Calibrated by the expert slots Ares made when it loaded this file with these settings{}, moved by what the VRAM budget and context changed since.",
                 if m.measured_at > 0 { format!(" ({})", ago(m.measured_at)) } else { String::new() }
             ),
         ),
@@ -4271,6 +4302,24 @@ mod tests {
         let room = load.moe_slot_room.unwrap() as f64;
         let slots = e.experts.as_ref().unwrap().in_vram as f64 / slot;
         assert!((slots - (room / slot).floor()).abs() <= 3.0, "{slots}");
+        // Then Ares says which slots it made, and the estimate gives those.
+        let made = recorder
+            .observe(&line(
+                "device 0 (NVIDIA GeForce RTX 4080): Whole of layers 0..40, dense weights 2.38 GiB in 0.4 s, 6000 slots for experts in 11.21 GiB, recurrent state 63.1 MiB per sequence, K and V 1.2 MiB per 1000 tokens, step buffers 340.5 MiB; taken 14.30 GiB, free 212.0 MiB",
+            ))
+            .expect("the load with its slots");
+        assert_eq!(made.moe_slots, Some(6000));
+        assert_eq!(made.model_path, load.model_path);
+        let count = |m: &MeasuredLoad, context: u64| {
+            let e = estimate_with(Some(m), context, 2048);
+            assert_eq!(e.source, "measured");
+            (e.experts.unwrap().in_vram as f64 / slot).round()
+        };
+        // The test machine's budget is in whole MiB, a slot off at most.
+        assert!((count(&made, 90_112) - 6000.0).abs() <= 1.0);
+        // A longer context still takes slots, of the size Ares made.
+        let fewer = 6000.0 - count(&made, 1_048_576);
+        assert!((600.0..800.0).contains(&fewer), "{fewer} slots fewer");
         // A longer context takes only its indexer keys from the slots.
         let longer = measured(Some(&load), 1_048_576);
         let fewer = slots - longer.experts.as_ref().unwrap().in_vram as f64 / slot;

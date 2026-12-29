@@ -30,11 +30,11 @@ drafters or the image settings. The panel says which source it rests on.
 Mixtures of experts (Flash-Next, Qwen4-35B-A3B) are worked out from Ares'
 placement rules instead, checked against six real loads on Ares `e67c0cd`
 ([research/memory-measurements.md](research/memory-measurements.md)) and
-marked *rough*. A mixture does not log what it took, only its plan; the
-recorder keeps that plan (dense weights, K/V per 1000 tokens, the room for
-expert slots, the step rows) when Ares says the model loaded. A later
+marked *rough*. For a mixture the recorder keeps Ares' plan (dense weights,
+K/V per 1000 tokens, the room for expert slots, the step rows) when Ares says
+the model loaded, and then the slots Ares made and the bytes they take. A later
 estimate with the same K/V format, parallel requests, drafter and step rows
-takes that room for expert slots, moved by the change in the VRAM budget
+takes those slots, moved by the change in the VRAM budget
 ("a plan may take") and in the context's share of VRAM, and is marked
 *measured*; see below.
 

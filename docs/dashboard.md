@@ -409,7 +409,7 @@ RAM the configuration needs and whether Ares can load it:
   file alone; **rough** marks a mixture-of-experts model (Flash-Next)
   worked out from Ares' placement rules and checked against real loads. A
   Flash-Next load with the same K/V format, parallel requests, drafter and
-  step rows makes it **measured**: the room for expert slots Ares planned,
+  step rows makes it **measured**: the expert slots Ares made,
   moved by what the VRAM budget and context changed since.
 - **Flash-Next:** an **Experts** block shows how much of the experts sit
   in VRAM slots, in the RAM tier and are read from the SSD, and the n-gram
