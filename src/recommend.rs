@@ -590,8 +590,8 @@ pub fn recommend_facts(
         let mut trial = plan.options.clone();
         trial.insert("kv".into(), json!(kv));
         let mut sized = moe_context(facts, moe_longest, &mut trial, &estimate_with);
-        // A larger micro-batch reads prompts faster; its step buffers come
-        // from the expert slots in VRAM. Taken only where it costs neither
+        // A larger micro-batch reads prompts faster; the expert slots lend it
+        // the VRAM while a prompt is read. Taken only where it costs neither
         // context nor the drafter. It was measured on CUDA only: on Vulkan it
         // is left to Ares.
         let cuda = inputs.backend.trim() != "vulkan";
@@ -612,7 +612,7 @@ pub fn recommend_facts(
                         "ubatch-size",
                         json!(rows),
                         format!(
-                            "Reads a prompt in steps of {} rows: on the RTX 4080 a mixture read prompts 15 to 25 % faster than with Ares' default of 512, writing no slower. The step takes VRAM from the expert slots, not from the context.",
+                            "Reads a prompt in steps of {} rows: on the RTX 4080 a mixture read prompts 15 to 25 % faster than with Ares' default of 512, writing no slower. The expert slots lend the VRAM for it while a prompt is read.",
                             tokens(rows)
                         ),
                     );

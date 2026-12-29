@@ -3368,7 +3368,7 @@ async function renderSettingsPage() {
       ${modeCardHtml()}
       <div class="card adv-only">
         <h2>Running Ares</h2>
-        <p class="group-note muted small">How Easy-Ares starts Ares. Ares itself comes from its releases, in the Ares card above: Easy-Ares runs only the Ares it installed itself, never one installed elsewhere.</p>
+        <p class="group-note muted small">How Easy-Ares starts Ares. Ares itself comes from its releases, in the Ares card below: Easy-Ares runs only the Ares it installed itself, never one installed elsewhere.</p>
         <div class="form-grid">
           ${field('Working folder', `<input id="set-working-dir" value="${esc(ares.working_dir || '')}" placeholder="the folder Easy-Ares started in">`, 'The folder Ares runs in.', withEffect('Relative paths to models, caches and the log file are read from this folder.', 'Ares restart'))}
           ${field('Extra arguments', `<textarea id="set-extra-args" rows="3" placeholder="--option value">${esc((ares.extra_args || []).join('\n'))}</textarea>`, 'More Ares command-line options, one per line.', withEffect('For options that have no field here. Options Easy-Ares sets itself, such as --models-preset and --port, are refused, and per-model options belong in a configuration.', 'Ares restart'))}

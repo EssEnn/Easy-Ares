@@ -910,6 +910,16 @@ fn moe_step_buffers(k_format: &str) -> f64 {
     }
 }
 
+/// The most rows a mixture's steps take in memory it keeps: Ares' default on
+/// the cards measured. A larger `ubatch-size` borrows its scratch from the
+/// expert slots while a prompt is read (prometheion/ares#410).
+const MOE_OWN_ROWS: u64 = 512;
+
+/// The rows of a mixture's own step buffers for this `ubatch-size`.
+fn moe_own_rows(ubatch: u64) -> u64 {
+    ubatch.clamp(64, MOE_OWN_ROWS)
+}
+
 /// A mixture's step buffers grow by this much per token of context: Ares
 /// took 471.7 MiB for Flash-Next at 32768 tokens and 495.7 at 131072, and
 /// 362.5 to 586.5 MiB for Qwen4-35B-A3B from 131072 to 1048576: 256 bytes.
@@ -1127,7 +1137,10 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
     // draft-window row and sequence, and small buffers. Flash-Next: 495.7 MiB
     // of step buffers at 512 rows.
     let buffers = if facts.moe() {
-        moe_step_buffers(&inputs.kv.0) * facts.step_scale() * mib * inputs.ubatch.max(64) as f64
+        moe_step_buffers(&inputs.kv.0)
+            * facts.step_scale()
+            * mib
+            * moe_own_rows(inputs.ubatch) as f64
             / 512.0
     } else {
         25.0 * mib
@@ -2796,7 +2809,11 @@ fn estimate_moe(
         let same = m.kv.as_ref() == Some(&inputs.kv)
             && m.parallel.unwrap_or(1) == inputs.parallel
             && m.mtp.unwrap_or(false) == (inputs.mtp || inputs.drafter_expert_bytes > 0)
-            && m.moe_ubatch.unwrap_or(512) == inputs.ubatch.max(64);
+            && {
+                // A card whose own default is wider than 512 says so in its load.
+                let then = m.moe_ubatch.unwrap_or(MOE_OWN_ROWS);
+                then == inputs.ubatch.clamp(64, then.max(MOE_OWN_ROWS))
+            };
         let (room_then, may_take, u, near_then) = (
             m.moe_slot_room?,
             m.plan_may_take?,
@@ -2994,7 +3011,7 @@ fn estimate_moe(
             bytes: (parts.buffers + step_context + overhead) as u64,
             detail: format!(
                 "step buffers for {} rows and the plan's own scratch",
-                inputs.ubatch
+                moe_own_rows(inputs.ubatch)
             ),
             elastic: false,
         },
@@ -4196,7 +4213,7 @@ mod tests {
 
         // The same settings and budget: the slots fill what Ares planned.
         let facts = qwen4_35b();
-        let measured = |m: Option<&MeasuredLoad>, context: u64| {
+        let estimate_with = |m: Option<&MeasuredLoad>, context: u64, ubatch: u64| {
             let inputs = Inputs {
                 context: Some(context),
                 parallel: 1,
@@ -4209,7 +4226,7 @@ mod tests {
                 dflash: None,
                 dflash_form: DraftForm::AsIs,
                 draft_rows: 0,
-                ubatch: 512,
+                ubatch,
                 window: 0,
                 projector_bytes: 899_283_200,
                 image_max_tokens: 1024,
@@ -4231,8 +4248,25 @@ mod tests {
                 Vec::new(),
             )
         };
+        let measured = |m: Option<&MeasuredLoad>, context: u64| estimate_with(m, context, 512);
         let e = measured(Some(&load), 90_112);
         assert_eq!(e.source, "measured");
+        // A wider micro-batch borrows its scratch from the slots only while a
+        // prompt is read (prometheion/ares#410), so the load still counts and
+        // the slots stay. A narrower one keeps smaller buffers.
+        let wider = estimate_with(Some(&load), 90_112, 2048);
+        assert_eq!(wider.source, "measured");
+        assert_eq!(
+            wider.experts.as_ref().unwrap().in_vram,
+            e.experts.as_ref().unwrap().in_vram
+        );
+        assert_ne!(estimate_with(Some(&load), 90_112, 256).source, "measured");
+        let rough = estimate_with(None, 90_112, 512);
+        let rough_wider = estimate_with(None, 90_112, 2048);
+        assert_eq!(
+            rough_wider.experts.as_ref().unwrap().in_vram,
+            rough.experts.as_ref().unwrap().in_vram
+        );
         let slot = facts.expert_size();
         let room = load.moe_slot_room.unwrap() as f64;
         let slots = e.experts.as_ref().unwrap().in_vram as f64 / slot;
