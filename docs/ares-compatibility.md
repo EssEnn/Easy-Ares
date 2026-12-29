@@ -6,7 +6,7 @@ changes.
 
 ## Tested with
 
-Ares `main` at `627bb15` (2026-12-29), just before its 0.1.0 release.
+Ares v0.1.0 (`50820651`, 2026-12-29).
 `ares::TESTED_ARES_COMMIT` holds the commit and `GET /status`
 reports it. A test checks that the option catalog and that build's
 `--help` name the same options.

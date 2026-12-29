@@ -461,7 +461,7 @@ capability record (`state/capabilities/<id>.json`, made once per build from
   "missing_from_catalog": [],
   "not_in_this_build": [],
   "handled_by_easy_ares": ["--config", "--help", "--models-preset", "--version"],
-  "build": { "id": "cf1823e334ff", "commit": "627bb15", "date": "2026-12-29", ... },
+  "build": { "id": "883f6ea459ab", "commit": "50820651", "date": "2026-12-29", ... },
   "parse_warnings": [],
   "unknown_env": [],
   "configs_with_unsupported_options": []

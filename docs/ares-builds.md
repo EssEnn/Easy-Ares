@@ -37,7 +37,7 @@ can differ. `ares --version` gives the name shown:
 
 | Ares says | Shown as |
 |---|---|
-| `ares v0.1.0 (627bb15, 2026-12-29)` | Ares v0.1.0 (a release) |
+| `ares v0.1.0 (50820651, 2026-12-29)` | Ares v0.1.0 (a release) |
 | `ares 627bb15 (2026-12-29)` | Ares 627bb15 (any other commit) |
 | `ares 0.0.1 (0a8ffef, 2026-11-28)` | Ares 0a8ffef (before releases) |
 
