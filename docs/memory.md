@@ -50,8 +50,8 @@ them:
 | Dense layers (attention, routers, shared experts, token table, output) | VRAM |
 | Drafter (an MTP block file, or the model's own block such as Qwen4-35B-A3B's layer 40, and the head rows it drafts from); its experts take slots of their own. The DFlash drafter Ares downloads (`drafters = dflash`) is not counted, as its size is known only once it is there, and a drafter on a GPU of its own (`draft-device`) is counted on neither GPU; the panel's notes say so | VRAM |
 | Indexer keys of every page of context, the model's and its MTP block's: one key of 128 values per 4 tokens, in `f16` whatever the K/V format | VRAM |
-| K and V of page 0 (128 tokens) | VRAM |
-| K and V of every other page, the model's and its MTP block's | RAM, booked before the expert tier |
+| K and V of page 0 (128 tokens), and of as many pages after it as Ares' timing at the load says pay | VRAM |
+| K and V of every other page, the model's and its MTP block's | RAM, booked before the expert tier (the estimate books all but page 0) |
 | Step buffers: a base that grows with the model's width, for at most 512 rows (a larger `ubatch-size` borrows from the expert slots while a prompt is read), and 256 bytes per token of context | VRAM |
 | Expert tier floor: the experts a decode step can pick (8 rows of a row's picks, and 8 free slots a layer) that the VRAM slots do not hold | RAM, never given back (Ares `expert_store::Floors`); on a 12 GB card 6 to 8 GiB |
 | Experts | VRAM slots of an average expert each with what the GPU has left, then the RAM tier with what the RAM budget has left, then read from the model file on the SSD while it runs |
@@ -81,6 +81,25 @@ the context takes within 4 % of what Ares placed. A load recorded before
 Ares moved K and V to RAM still calibrates: the K and V it kept in VRAM are
 added back to its room for slots. The measurements are in
 [research/memory-measurements.md](research/memory-measurements.md).
+
+Checked on Ares v0.1.1 with Qwen4-35B-A3B UD-Q6_K_XL on an RTX 4080 (q8, one
+request, its MTP block, the default 92 % limit), each estimate made just
+before the load:
+
+| Load | Context | Estimated slots | Ares made | Pages of K and V in VRAM |
+|---|---|---|---|---|
+| 1, nothing measured, no usage profile | 131,072 | 4,175 | 4,200 | 308 |
+| 2 | 131,072 | 4,173 | 4,120 | 389 |
+| 3, after five chats | 131,072 | 4,115 | 4,160 | 324 |
+| 4 | 131,072 | 4,163 | 4,360 | 36 |
+| 5 | 262,144 | 4,323 | 4,040 | 453 |
+
+At each load Ares times how much slower K and V are to read from RAM, and
+keeps more or fewer pages in VRAM for it; the slots get the rest. Load 4 read
+1.9 ns where the others read 48 to 70, so it kept few pages and made more
+slots, and the estimate for load 5 started from it. This cannot be known
+before a load, so an estimate may be off by several percent after such a
+reading. Once a load is measured, the panel shows the K and V it kept in VRAM.
 
 Checked on an RTX 4080 with Qwen3.8 27B IQ3_XXS, 90,112 tokens of q8
 context, MTP drafter and image projector: the formula alone came within

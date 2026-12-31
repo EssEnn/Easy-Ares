@@ -2871,6 +2871,16 @@ fn estimate_moe(
         };
         Some(((bytes_then as f64 + change).max(0.0), size))
     });
+    // The K and V Ares kept in VRAM at that load: page 0 and as many more as
+    // its own timing said pay. Its line counts the indexer keys with them.
+    let near_made = calibrated
+        .and(measured)
+        .filter(|m| m.kv_near_tokens == Some(MOE_NEAR_TOKENS))
+        .and_then(|m| {
+            let ctx_then = m.context.unwrap_or(context) as f64;
+            Some((m.kv_per_1000? as f64 / 1000.0 - keys_per_token) * ctx_then)
+        })
+        .map_or(near, |made| made.max(near).min(kv_total));
     let mut made_size = slot_size;
     if let Some((bytes, size)) = calibrated {
         slot_bytes = bytes;
@@ -2986,6 +2996,13 @@ fn estimate_moe(
         );
     }
 
+    let mut buffers = parts.buffers + step_context + overhead;
+    if let (Some(_), Ok((usable, _))) = (calibrated, &budget) {
+        // The slots are Ares' own then and fill its plan; the buffers and the
+        // plan's overhead are worked out, and take no more than is left.
+        let others = parts.weights + near_made + indexer + state + drafter + parts.images;
+        buffers = buffers.min((*usable as f64 - slot_bytes - others).max(0.0));
+    }
     let mut vram_segments = vec![
         Segment {
             key: "weights",
@@ -2997,10 +3014,15 @@ fn estimate_moe(
         Segment {
             key: "context",
             label: "Context (K/V cache)",
-            bytes: (near + indexer) as u64,
+            bytes: (near_made + indexer) as u64,
             detail: format!(
-                "the indexer keys of {} tokens and the K and V of the first page; the rest of the K and V is in RAM",
-                tokens(context)
+                "the indexer keys of {} tokens and the K and V of the first {}; the rest of the K and V is in RAM",
+                tokens(context),
+                if near_made > near {
+                    "pages, as many as Ares kept in VRAM when it loaded this file"
+                } else {
+                    "page"
+                }
             ),
             elastic: false,
         },
@@ -3039,7 +3061,7 @@ fn estimate_moe(
         Segment {
             key: "buffers",
             label: "Working buffers",
-            bytes: (parts.buffers + step_context + overhead) as u64,
+            bytes: buffers as u64,
             detail: format!(
                 "step buffers for {} rows and the plan's own scratch",
                 moe_own_rows(inputs.ubatch)
@@ -3245,7 +3267,7 @@ fn estimate_moe(
             used_per_token: facts.experts_used,
             layers: facts.moe_layers,
             ngram_table: facts.ngram_table_bytes,
-            context_in_vram: near as u64,
+            context_in_vram: near_made as u64,
             context_in_ram: far,
         }),
         context: Some(ContextInfo {
@@ -4317,6 +4339,23 @@ mod tests {
         };
         // The test machine's budget is in whole MiB, a slot off at most.
         assert!((count(&made, 90_112) - 6000.0).abs() <= 1.0);
+        // Ares 0.1.1 keeps the first pages of K and V in VRAM that its timing
+        // says pay (308 of 1,025 at 131,072 tokens): the panel shows them, and
+        // what it adds up stays within what Ares may plan.
+        let mut pages = made.clone();
+        pages.kv_per_1000 = Some(3_909_312);
+        let e = estimate_with(Some(&pages), 90_112, 512);
+        let vram = e.vram.as_ref().unwrap();
+        assert!(vram.used <= vram.budget.unwrap(), "{vram:?}");
+        let keys = (facts.indexer_layers * facts.indexer_key_length) as f64
+            * indexer_key_bytes("f32")
+            * 90_112.0;
+        let shown = e.experts.as_ref().unwrap().context_in_vram as f64;
+        assert!(
+            (shown + keys - 3909.312 * 90_112.0).abs() < MIB as f64,
+            "{shown}"
+        );
+        assert!((count(&pages, 90_112) - 6000.0).abs() <= 1.0);
         // A longer context still takes slots, of the size Ares made.
         let fewer = 6000.0 - count(&made, 1_048_576);
         assert!((600.0..800.0).contains(&fewer), "{fewer} slots fewer");
