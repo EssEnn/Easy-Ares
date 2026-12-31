@@ -321,6 +321,10 @@ const DFLASH_VARIANT_KEYS: &[&str] = &[
     "attention.value_scale",
 ];
 
+/// Those of them that change nothing at 1, as llama.cpp's converter writes
+/// them; Ares takes them so since 0.1.1 (`NEUTRAL_AT_ONE`).
+const DFLASH_NEUTRAL_AT_ONE: &[&str] = &["logit_scale", "embedding_scale"];
+
 /// Tensors of DFlash variants Ares refuses (`VARIANT_TENSORS`).
 const DFLASH_VARIANT_TENSORS: &[&str] = &[
     "markov_w1.weight",
@@ -334,10 +338,13 @@ const DFLASH_VARIANT_TENSORS: &[&str] = &[
 ];
 
 /// A DFlash drafter: of the variant Ares runs, and made for this model
-/// (Ares `Config::from_gguf` and `Config::fits`).
+/// (Ares `Config::from_gguf`, `Config::fits` and `Config::tap_for`).
 fn dflash_fit(model: &ModelShape, file: &GgufLayout) -> Result<(), String> {
-    let variant_key = file.metadata.keys().find_map(|key| {
+    let variant_key = file.metadata.iter().find_map(|(key, value)| {
         let rest = key.strip_prefix("dflash.")?;
+        if DFLASH_NEUTRAL_AT_ONE.contains(&rest) && value.as_f64() == Some(1.0) {
+            return None;
+        }
         DFLASH_VARIANT_KEYS
             .iter()
             .find(|v| rest.starts_with(*v))
@@ -355,6 +362,24 @@ fn dflash_fit(model: &ModelShape, file: &GgufLayout) -> Result<(), String> {
     for needed in ["selector_hidden.weight", "blk.0.attn_conv_proj.weight"] {
         if file.tensor(needed).is_none() {
             return Err(format!("a drafter variant Ares does not run (no {needed})"));
+        }
+    }
+    // What the drafter reads of the model: a dense model has no attention
+    // input apart from its residual.
+    if let Some(tap) = file.metadata.get("dflash.target_feature_tap") {
+        match tap.as_str() {
+            Some("layer_input") => {}
+            Some("attn_input") if model.expert_count > 0 => {}
+            Some("attn_input") => {
+                return Err(
+                    "reads the attention input, which only a mixture of experts has".into(),
+                );
+            }
+            _ => {
+                return Err(format!(
+                    "dflash.target_feature_tap is {tap}, unknown to Ares"
+                ));
+            }
         }
     }
     let width = file.u64_key("dflash.embedding_length").unwrap_or(0);
@@ -856,6 +881,28 @@ mod tests {
                 .unwrap_err()
                 .contains("sample_from_anchor")
         );
+        // Scales of 1 change nothing: llama.cpp's converter writes them.
+        let scaled = |key: &str, by: f64| dflash(5120, &[1], 248320, &[(key, json!(by))]);
+        for key in ["dflash.logit_scale", "dflash.embedding_scale"] {
+            assert_eq!(drafter_fit(&m, &scaled(key, 1.0)), Ok(()));
+            assert!(
+                drafter_fit(&m, &scaled(key, 0.5))
+                    .unwrap_err()
+                    .contains(key)
+            );
+        }
+        assert!(drafter_fit(&m, &scaled("dflash.attention.scale", 1.0)).is_err());
+        // The attention input is a mixture's alone.
+        let tap = |width, tokens, name: &str| {
+            let key = ("dflash.target_feature_tap", json!(name));
+            dflash(width, &[1], tokens, &[key])
+        };
+        assert_eq!(drafter_fit(&m, &tap(5120, 248320, "layer_input")), Ok(()));
+        assert!(drafter_fit(&m, &tap(5120, 248320, "attn_input")).is_err());
+        assert!(drafter_fit(&m, &tap(5120, 248320, "other")).is_err());
+        let mixture = ModelShape::from_layout(&flash_next());
+        let fits = tap(mixture.n_embd, mixture.n_vocab, "attn_input");
+        assert_eq!(drafter_fit(&mixture, &fits), Ok(()));
         let mut markov = dflash(5120, &[1], 248320, &[]);
         markov.tensors.push(crate::gguf::TensorInfo {
             name: "markov_w1.weight".into(),

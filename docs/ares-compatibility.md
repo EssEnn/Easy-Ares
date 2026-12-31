@@ -6,7 +6,7 @@ changes.
 
 ## Tested with
 
-Ares v0.1.0 (`50820651`, 2026-12-29).
+Ares v0.1.1 (`cda5925c`, 2026-12-31).
 `ares::TESTED_ARES_COMMIT` holds the commit and `GET /status`
 reports it. A test checks that the option catalog and that build's
 `--help` name the same options.
@@ -61,7 +61,7 @@ Easy-Ares needs no GPU to build or run. Ares runs on Linux:
 | NVIDIA RTX 30, 40 and 50 | CUDA, with an NVIDIA driver of the 580 series or newer |
 | NVIDIA RTX 20, GTX 16, A100 | CUDA in the release; Ares has not checked it on such cards |
 | AMD, and other discrete GPUs | Vulkan; a mixture of experts on AMD runs on one card |
-| Intel and integrated GPUs | not supported by Ares 0.1.0 |
+| Intel and integrated GPUs | not supported by Ares 0.1.1 |
 
 Mixtures of experts also need Linux 6.0 or newer with io_uring. Ares'
 `docs/user/hardware.md` has the details. Easy-Ares reads GPUs with
