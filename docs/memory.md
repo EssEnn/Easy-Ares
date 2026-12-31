@@ -97,7 +97,8 @@ before the load:
 At each load Ares times how much slower K and V are to read from RAM, and
 keeps more or fewer pages in VRAM for it; the slots get the rest. Load 4 read
 1.9 ns where the others read 48 to 70, so it kept few pages and made more
-slots, and the estimate for load 5 started from it. This cannot be known
+slots, and the estimate for load 5 started from it (from the records of loads
+1 to 3 it would have been 0.9 to 2.1 % too high). This cannot be known
 before a load, so an estimate may be off by several percent after such a
 reading. Once a load is measured, the panel shows the K and V it kept in VRAM.
 

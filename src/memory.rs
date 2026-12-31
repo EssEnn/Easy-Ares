@@ -2872,13 +2872,14 @@ fn estimate_moe(
         Some(((bytes_then as f64 + change).max(0.0), size))
     });
     // The K and V Ares kept in VRAM at that load: page 0 and as many more as
-    // its own timing said pay. Its line counts the indexer keys with them.
+    // its own timing said pay. Its line counts the model's own indexer keys with
+    // them, not the MTP block's.
     let near_made = calibrated
         .and(measured)
         .filter(|m| m.kv_near_tokens == Some(MOE_NEAR_TOKENS))
         .and_then(|m| {
             let ctx_then = m.context.unwrap_or(context) as f64;
-            Some((m.kv_per_1000? as f64 / 1000.0 - keys_per_token) * ctx_then)
+            Some((m.kv_per_1000? as f64 / 1000.0 - parts.indexer_per_token) * ctx_then)
         })
         .map_or(near, |made| made.max(near).min(kv_total));
     let mut made_size = slot_size;
