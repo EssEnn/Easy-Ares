@@ -121,6 +121,9 @@ its rollback then find the problem.
 - A DFlash drafter is sized the way Ares sizes it (as of `b1d142c5` and
   `b85c4346`); each load recorded shows how far the estimate is off
   ([memory.md](memory.md#dflash-drafters-muse-glimmer)).
+- Decisions (`/v1/systemone`) are passed on, with the pictures Ares takes there
+  from 0.1.2 on, but are not listed in Recent requests: Ares words their
+  log line differently and logs no end for them.
 - Easy-Ares knows the architectures `qwen35`, `qwen4exp` and `muse-glimmer`.
   Other GGUF files are listed as ones Ares does not run. The list is not per
   build: a build too old for a model refuses it at load, and the apply rolls

@@ -823,7 +823,31 @@ impl Config {
                 "draft-device {device} is a GPU the model uses (devices); name one that devices leaves out, or head"
             );
         }
+        if self.splits_by_layers(&devices) {
+            anyhow::bail!(
+                "draft-device {device}: Ares keeps the drafter of a model split by layers beside the model's output head; set draft-device to head, or choose another split"
+            );
+        }
         Ok(())
+    }
+
+    /// Whether the options alone say that Ares splits a mixture by layers
+    /// (Ares `load::qwen4exp::split_by_layers`): `split` says so, or is empty
+    /// and the GPUs share no layer, as several on Vulkan or more than two on
+    /// CUDA. Two GPUs named by number alone may be either.
+    fn splits_by_layers(&self, devices: &[String]) -> bool {
+        let split = self
+            .options
+            .get("split")
+            .and_then(|v| options::as_text(v).ok())
+            .unwrap_or_default();
+        match split.trim() {
+            "" => {
+                let vulkan = |d: &String| d.to_ascii_lowercase().starts_with("vulkan");
+                devices.len() > 2 || (devices.len() == 2 && devices.iter().any(vulkan))
+            }
+            split => split == "layer",
+        }
     }
 }
 
@@ -1032,6 +1056,23 @@ mod build_tests {
                 .is_ok()
         );
         // A value Ares cannot read is refused before any of that.
+        // A mixture split by layers keeps its drafter beside the output head.
+        for (devices, split, by_layers) in [
+            ("0,1", "layer", true),
+            ("0,1", "tensor", false),
+            ("0,1", "", false),
+            ("0,1,2", "", true),
+            ("0,1,2", "tensor", false),
+            ("Vulkan0,Vulkan1", "", true),
+        ] {
+            let options = |device: &str| json!({ "draft-device": device, "drafters": "dflash", "devices": devices, "split": split });
+            let own = check(options("3"));
+            assert_eq!(own.is_err(), by_layers, "{devices} {split}: {own:?}");
+            if let Err(error) = own {
+                assert!(error.contains("split by layers"), "{error}");
+            }
+            assert!(check(options("head")).is_ok(), "{devices} {split}");
+        }
         let bad = check(json!({ "draft-device": "gpu1", "drafters": ["dflash"] })).unwrap_err();
         assert!(bad.contains("draft-device"), "{bad}");
     }
