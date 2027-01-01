@@ -258,7 +258,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Path,
         "none (nothing is saved)",
         "A folder where Ares saves processed prompts so they can be reused.",
-        "Lets a long conversation continue without being processed again after it left memory, after the model was unloaded, or after Ares restarted. Ares recommends it for agents and long conversations. Prompts of 2048 tokens or more are saved. Several models can share one folder."
+        "Lets a long conversation continue without being processed again after it left memory, after the model was unloaded, or after Ares restarted. Ares recommends it for agents and long conversations. Prompts of 2048 tokens or more are saved. Stopping Ares or switching models can take up to two minutes longer for each model, while the rest is saved. Several models can share one folder."
     ),
     opt!(
         "cache-size",

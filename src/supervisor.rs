@@ -830,6 +830,7 @@ impl Supervisor {
         };
         let data = self.inner.store.snapshot();
         let grace = Duration::from_secs(data.ares.graceful_stop_seconds.max(1));
+        let caches = self.caches_to_write(data.applied_configs()).await;
         let _ = signal(pid, libc::SIGTERM);
         if wait_exit(self, grace).await {
             self.set_state(|state| {
@@ -837,12 +838,23 @@ impl Supervisor {
             });
             return Ok(());
         }
+        // The second signal ends running requests; the prompt cache is still
+        // written after it. A third would end Ares at once.
+        let patience = Duration::from_secs(10) + CACHE_WRITE * caches;
         self.append_log(
             "easy-ares",
-            "Ares did not stop in time; asking again and then killing".into(),
+            format!(
+                "Ares did not stop in time; asking again, and killing it after {} s{}",
+                patience.as_secs(),
+                if caches > 0 {
+                    " (it may still be saving its prompt cache)"
+                } else {
+                    ""
+                }
+            ),
         );
         let _ = signal(pid, libc::SIGTERM);
-        if wait_exit(self, Duration::from_secs(10)).await {
+        if wait_exit(self, patience).await {
             self.set_state(|state| {
                 state.status = "stopped".into();
             });
@@ -856,6 +868,29 @@ impl Supervisor {
             return Ok(());
         }
         anyhow::bail!("could not stop Ares (pid {pid})")
+    }
+
+    /// How many prompt caches Ares may have to write when it stops: one for
+    /// each loaded model with a cache folder, and at least one when any
+    /// configuration has one, as a model just unloaded may still be written.
+    async fn caches_to_write(&self, configs: &[crate::store::Config]) -> u32 {
+        let cached: Vec<&str> = configs
+            .iter()
+            .filter(|c| has_cache(c))
+            .map(|c| c.id.as_str())
+            .collect();
+        if cached.is_empty() {
+            return 0;
+        }
+        let models = self.client().models().await.unwrap_or_default();
+        let loaded = models["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["status"]["value"] == "loaded")
+            .filter(|m| m["id"].as_str().is_some_and(|id| cached.contains(&id)))
+            .count();
+        loaded.max(1) as u32
     }
 
     pub async fn shutdown(&self) {
@@ -968,6 +1003,19 @@ const STABLE_RUN_SECS: u64 = 300;
 /// How long `ares --check-preset` may run before the apply goes on without
 /// it. It reads each model file's metadata, about a second for a 30B model.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long Ares may write the prompt cache of one model when it stops (its
+/// `docs/user/options.md`); killed before, it loses what was not written.
+pub const CACHE_WRITE: Duration = Duration::from_secs(120);
+
+/// Whether a configuration keeps its prompt cache on a drive.
+fn has_cache(config: &crate::store::Config) -> bool {
+    config
+        .options
+        .get("cache")
+        .and_then(|v| v.as_str())
+        .is_some_and(|folder| !folder.trim().is_empty())
+}
 
 /// The longest a restart waits for a stopped Ares to free the GPU.
 const RELEASE_WAIT: Duration = Duration::from_secs(60);

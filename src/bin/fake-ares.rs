@@ -314,6 +314,18 @@ async fn main() {
             while stop.recv().await.is_some() {}
         });
     }
+    if let Some(folder) = models.iter().find_map(slow_cache) {
+        // Like Ares, which writes its prompt cache after the last answer.
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut stop = signal(SignalKind::terminate()).expect("SIGTERM handler");
+            stop.recv().await;
+            tokio::time::sleep(std::time::Duration::from_secs(14)).await;
+            std::fs::write(std::path::Path::new(&folder).join("written"), "")
+                .expect("write the prompt cache");
+            std::process::exit(0);
+        });
+    }
     for model in &models {
         eprintln!(
             "fake-ares: model {} ({} tokens)",
@@ -383,6 +395,13 @@ async fn want_key(
 /// `parallel = 30`: an answer that never ends, which holds SIGTERM up.
 fn never_ends(model: &Model) -> bool {
     model.options.get("parallel").is_some_and(|n| n == "30")
+}
+
+/// `parallel = 32` with a `cache` folder: a prompt cache that takes longer to
+/// write at the end than a stop without one is given.
+fn slow_cache(model: &Model) -> Option<String> {
+    let slow = model.options.get("parallel").is_some_and(|n| n == "32");
+    model.options.get("cache").filter(|_| slow).cloned()
 }
 
 /// The longest context the fake keeps a model drafter beside; like Ares it

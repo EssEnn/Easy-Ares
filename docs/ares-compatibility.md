@@ -27,7 +27,7 @@ an option.
 | State | `GET /health`, `GET /props`, `GET /metrics?model=<id>` |
 | API passed on | `/v1/*`, `/tokenize`, `/detokenize`, `GET /props` |
 | Log | the JSON log: the lines of a load and of each request |
-| Stop | SIGTERM, a second SIGTERM to end requests, then SIGKILL |
+| Stop | SIGTERM, a second SIGTERM to end requests, then SIGKILL. Ares writes its prompt cache as it stops, for up to 2 minutes a model; the kill waits for that |
 | Releases | the tag, file names and archive layout in [updates.md](updates.md#picking-the-file) |
 
 ## Assumptions
