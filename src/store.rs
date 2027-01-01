@@ -733,18 +733,16 @@ impl Config {
                     if !path.is_file() {
                         anyhow::bail!("drafter file does not exist: {}", path.display());
                     }
-                    // Ares takes an MTP block ("<arch>-mtp", or for qwen4exp
-                    // the model's own MTP file: the block alone under the
-                    // model's architecture) or a DFlash drafter from a file;
-                    // a whole model is refused at load. Some published "MTP"
-                    // files are labelled as the model itself (Unsloth's for
-                    // Qwen3.8), so say it at save.
+                    // Ares takes an MTP block ("<arch>-mtp", or the model's
+                    // own MTP file: the block alone under the model's
+                    // architecture) or a DFlash drafter from a file; a whole
+                    // model is refused at load, so say it at save.
                     if let Ok(layout) = crate::companions::layout(&path)
                         && !crate::companions::is_drafter_file(&layout)
                     {
                         let arch = layout.architecture().unwrap_or("none");
                         anyhow::bail!(
-                            "drafter file {} has the architecture '{arch}' and holds a whole model, which Ares does not take as a drafter: it needs an MTP block ('{arch}-mtp', or a qwen4exp model's own MTP file) or a DFlash drafter ('dflash')",
+                            "drafter file {} has the architecture '{arch}' and holds a whole model, which Ares does not take as a drafter: it needs an MTP block ('{arch}-mtp', or the model's own MTP file, which holds the block alone) or a DFlash drafter ('dflash')",
                             path.display()
                         );
                     }
