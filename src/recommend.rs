@@ -123,7 +123,7 @@ pub struct Inputs<'a> {
     /// The longest context wanted. None: all that fits in VRAM, or 131,072
     /// tokens of a mixture, whose context takes RAM from its experts.
     pub longest: Option<u64>,
-    /// Settings' `--backend`: `cuda`, `vulkan`, or empty for Ares to choose.
+    /// Settings' `--backend`: `cuda`, `hip`, `vulkan`, or empty for Ares to choose.
     pub backend: &'a str,
 }
 
@@ -206,9 +206,11 @@ const MOE_LONGEST_CONTEXT: u64 = 131_072;
 /// on the RTX 4080: Flash-Next read prompts 15 % faster at 1,024 and 11 %
 /// at 2,048 (Ares `0a8ffef`), so it gets
 /// 1,024; the 35B 21 % at 1,024 and 25 % at 2,048, writing no slower
-/// (`docs/research/qwen4-35b.md`).
-fn moe_ubatch(model: &Path) -> &'static [u64] {
-    if crate::sampling::path_names_model(model, &["qwen38flashnext"]) {
+/// (`docs/research/qwen4-35b.md`). Mistral 5 Nano was not measured: none.
+fn moe_ubatch(model: &Path, facts: &ModelFacts) -> &'static [u64] {
+    if facts.architecture == crate::companions::NEMOCHONK {
+        &[]
+    } else if crate::sampling::path_names_model(model, &["qwen38flashnext"]) {
         &[1024]
     } else {
         &[2048, 1024]
@@ -334,11 +336,13 @@ pub fn recommend(model: &Path, inputs: &Inputs) -> Recommendation {
 
 /// Ares' ready general draft vocabulary for a model's tokenizer, with the
 /// number of tokens it lists: `qwen35-general.txt` for the Qwen3.5 family,
-/// `inkling2-general.txt` for Muse Glimmer (Ares b85c4346 on).
+/// `inkling2-general.txt` for Muse Glimmer (Ares b85c4346 on),
+/// `tekken-general.txt` for Mistral 5 Nano (Ares 0.2 on).
 fn ready_draft_vocab(dir: Option<&Path>, architecture: &str) -> Option<(PathBuf, usize)> {
     let file = match architecture {
         "qwen35" => "qwen35-general.txt",
         "muse-glimmer" => "inkling2-general.txt",
+        crate::companions::NEMOCHONK => "tekken-general.txt",
         _ => return None,
     };
     let path = dir?.join(file);
@@ -386,6 +390,15 @@ pub fn recommend_facts(
             "Ares does not run the {} architecture (it runs {}): it would refuse this model.",
             facts.architecture,
             crate::companions::architectures_text()
+        ));
+    } else if let Some(build) = inputs.build
+        && !build.capabilities.runs(&facts.architecture)
+    {
+        rec.warnings.push(format!(
+            "{} does not run the {} architecture (it runs {}): it would refuse this model. A newer Ares may run it.",
+            build.identity.label(),
+            facts.architecture,
+            crate::companions::list_text(&build.capabilities.architectures())
         ));
     }
     let moe = facts.is_moe();
@@ -493,6 +506,12 @@ pub fn recommend_facts(
         } else {
             4096
         };
+        // The most one of Mistral 5 Nano's images can become.
+        let image_tokens = if facts.architecture == crate::companions::NEMOCHONK {
+            image_tokens.min(3025)
+        } else {
+            image_tokens
+        };
         plan.set(
             "mmproj",
             json!(projector.path),
@@ -592,12 +611,12 @@ pub fn recommend_facts(
         let mut sized = moe_context(facts, moe_longest, &mut trial, &estimate_with);
         // A larger micro-batch reads prompts faster; the expert slots lend it
         // the VRAM while a prompt is read. Taken only where it costs neither
-        // context nor the drafter. It was measured on CUDA only: on Vulkan it
-        // is left to Ares.
-        let cuda = inputs.backend.trim() != "vulkan";
+        // context nor the drafter. It was measured on CUDA only: on Vulkan
+        // and HIP it is left to Ares.
+        let cuda = !matches!(inputs.backend.trim(), "vulkan" | "hip");
         if cuda && let Ok((context, _)) = &sized {
             let context = *context;
-            for &rows in moe_ubatch(model) {
+            for &rows in moe_ubatch(model, facts) {
                 let mut wider = plan.options.clone();
                 wider.insert("kv".into(), json!(kv));
                 wider.insert("ubatch-size".into(), json!(rows));
@@ -621,10 +640,17 @@ pub fn recommend_facts(
                     break;
                 }
             }
+            if moe_ubatch(model, facts).is_empty() {
+                omitted.insert(
+                    "ubatch-size".into(),
+                    "A larger micro-batch was not measured for this model, so it is left to Ares."
+                        .into(),
+                );
+            }
         } else if !cuda {
             omitted.insert(
                 "ubatch-size".into(),
-                "A larger micro-batch was measured on CUDA only, so on Vulkan it is left to Ares."
+                "A larger micro-batch was measured on CUDA only, so on Vulkan and HIP it is left to Ares."
                     .into(),
             );
         }
@@ -959,6 +985,7 @@ mod tests {
             vram_cap: None,
             cap_source: "Settings",
             server_ram_limit: None,
+            default_contexts: false,
         };
         let hardware = Hardware {
             gpus: vec![crate::hardware::Gpu {
@@ -1115,6 +1142,63 @@ mod tests {
     }
 
     #[test]
+    fn a_build_too_old_for_the_model_is_warned_of() {
+        let plan = |json: &str| {
+            let build = Build {
+                identity: Default::default(),
+                capabilities: crate::capabilities::parse_help_json(json).unwrap(),
+            };
+            let mut facts = flash_next();
+            facts.architecture = "nemochonk".into();
+            let hardware = Hardware::default();
+            let env = Environment {
+                gpus: Err("no GPU".into()),
+                host: memory::Host {
+                    ram_total: 64 * GIB,
+                    ram_available: 48 * GIB,
+                    ares_ram: 0,
+                    kernel_reserve: 194 * MIB,
+                },
+                measured: None,
+                devices: Vec::new(),
+                vram_cap: None,
+                cap_source: "Settings",
+                server_ram_limit: None,
+                default_contexts: false,
+            };
+            let inputs = Inputs {
+                hardware: &hardware,
+                build: Some(&build),
+                companions: &Companions::default(),
+                env: &env,
+                base: None,
+                cache_dir: "/cache".into(),
+                draft_vocab_dir: None,
+                kv: None,
+                parallel: 1,
+                longest: None,
+                backend: "",
+            };
+            recommend_facts(
+                Path::new("/m/nano.gguf"),
+                &facts,
+                &inputs,
+                Recommendation::default(),
+            )
+        };
+        let old = plan(include_str!("../tests/fixtures/ares-help/v0.1.1.json"));
+        assert!(
+            old.warnings
+                .iter()
+                .any(|w| w.contains("does not run the nemochonk")),
+            "{:?}",
+            old.warnings
+        );
+        let new = plan(include_str!("../tests/fixtures/ares-help/dev-0.2.json"));
+        assert!(new.warnings.iter().all(|w| !w.contains("does not run")));
+    }
+
+    #[test]
     fn options_the_build_lacks_are_left_out() {
         let mut capabilities = crate::capabilities::parse_help(include_str!(
             "../tests/fixtures/ares-help/0a8ffef.txt"
@@ -1252,6 +1336,7 @@ mod tests {
             vram_cap: None,
             cap_source: "Settings",
             server_ram_limit: None,
+            default_contexts: false,
         };
         let hardware = Hardware {
             gpus: vec![crate::hardware::Gpu {
@@ -1306,6 +1391,7 @@ mod tests {
             vram_cap: None,
             cap_source: "Settings",
             server_ram_limit: None,
+            default_contexts: false,
         };
         let plan = |kv: Option<&str>| {
             let inputs = Inputs {
@@ -1408,6 +1494,7 @@ mod tests {
             vram_cap: Some(cap),
             cap_source: "Settings",
             server_ram_limit: None,
+            default_contexts: false,
         };
         let hardware = Hardware {
             gpus: vec![crate::hardware::Gpu {
@@ -1511,13 +1598,17 @@ mod tests {
     fn a_mixture_reads_in_larger_steps_on_cuda() {
         // Flash-Next reads fastest at 1,024 rows, the 35B at 2,048.
         assert_eq!(
-            moe_ubatch(Path::new(
-                "/m/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"
-            )),
+            moe_ubatch(
+                Path::new("/m/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"),
+                &flash_next()
+            ),
             &[1024]
         );
         assert_eq!(
-            moe_ubatch(Path::new("/m/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf")),
+            moe_ubatch(
+                Path::new("/m/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"),
+                &flash_next()
+            ),
             &[2048, 1024]
         );
         let none = Companions::default();

@@ -19,14 +19,18 @@
 //!   `qwen4exp` holding the block alone (`nextn_predict_layers` 1, its block
 //!   `blk.<n>.nextn.*`, no `blk.0.ffn_gate_inp`), as the model's own MTP
 //!   files are made, its block at the model's layer count.
+//! - **MTP block file of a `nemochonk` model** (Ares 0.2,
+//!   `crates/model/src/nemochonk/weights.rs`, `MtpWeights`): architecture
+//!   `nemochonk` holding the block alone (no `blk.0.attn_norm`), with the
+//!   model's width, experts and vocabulary.
 //! - **DFlash drafter** (`crates/model/src/dflash/config.rs`, `fits`):
 //!   architecture `dflash`, of the variant Ares runs, with the model's width
 //!   and vocabulary, reading only layers the model has.
 //! - **Image projector** (`crates/server/src/load/files.rs`, `open_projector`,
 //!   `crates/model/src/qwen3vl/config.rs` and
 //!   `crates/model/src/muse_glimmer/vision/config.rs`): architecture `clip`,
-//!   projector type `qwen3vl_merger` or, for Muse Glimmer,
-//!   `muse-glimmer-1.5`, rows as wide as the model's
+//!   projector type `qwen3vl_merger`, for Muse Glimmer `muse-glimmer-1.5` or
+//!   for Mistral 5 Nano `pixtral`, rows as wide as the model's
 //!   (`clip.vision.projection_dim` = the model's `embedding_length`).
 
 use std::collections::HashMap;
@@ -42,24 +46,36 @@ const QWEN35: &str = "qwen35";
 const QWEN4EXP: &str = "qwen4exp";
 /// Muse Glimmer 1.5 30B.
 pub(crate) const MUSE_GLIMMER: &str = "muse-glimmer";
+/// Mistral 5 Nano (NemoChonk-Nano-95B-A7B), from Ares 0.2 on.
+pub(crate) const NEMOCHONK: &str = "nemochonk";
 /// The architectures of models Ares runs, in the order messages name them.
-const ARCHITECTURES: &[&str] = &[QWEN35, QWEN4EXP, MUSE_GLIMMER];
+/// What one build runs of them is `Capabilities::runs`.
+const ARCHITECTURES: &[&str] = &[QWEN35, QWEN4EXP, MUSE_GLIMMER, NEMOCHONK];
+/// Those of a build that does not list its own (before `--help-json` did).
+pub(crate) const UNLISTED_ARCHITECTURES: &[&str] = &[QWEN35, QWEN4EXP, MUSE_GLIMMER];
 const QWEN35_MTP: &str = "qwen35-mtp";
 const QWEN4EXP_MTP: &str = "qwen4exp-mtp";
 const DFLASH: &str = "dflash";
 const CLIP: &str = "clip";
 const QWEN_PROJECTOR: &str = "qwen3vl_merger";
 const MUSE_PROJECTOR: &str = "muse-glimmer-1.5";
+const NEMOCHONK_PROJECTOR: &str = "pixtral";
 
 /// Whether Ares runs models of `architecture` (a GGUF `general.architecture`).
 pub fn ares_runs(architecture: &str) -> bool {
     ARCHITECTURES.contains(&architecture)
 }
 
-/// The architectures Ares runs, for messages: "qwen35, qwen4exp and
-/// muse-glimmer".
+/// The architectures Ares runs, for messages: "qwen35, qwen4exp,
+/// muse-glimmer and nemochonk".
 pub fn architectures_text() -> String {
-    match ARCHITECTURES.split_last() {
+    list_text(ARCHITECTURES)
+}
+
+/// "a, b and c".
+pub(crate) fn list_text<S: AsRef<str>>(items: &[S]) -> String {
+    let items: Vec<&str> = items.iter().map(AsRef::as_ref).collect();
+    match items.split_last() {
         Some((last, [])) => (*last).to_owned(),
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
         None => String::new(),
@@ -130,11 +146,12 @@ impl ModelShape {
         let n_layer = get("block_count").saturating_sub(nextn);
         // The block as the model's last layer: the 27B's, and a mixture's
         // such as Qwen4-35B-A3B's layer 40 (Ares `MtpForm::Named { in_model }`).
-        let in_model = if matches!(architecture.as_str(), QWEN35 | QWEN4EXP) && nextn == 1 {
-            block_tensors(layout, n_layer).map(|t| t.bytes).sum::<u64>()
-        } else {
-            0
-        };
+        let in_model =
+            if matches!(architecture.as_str(), QWEN35 | QWEN4EXP | NEMOCHONK) && nextn == 1 {
+                block_tensors(layout, n_layer).map(|t| t.bytes).sum::<u64>()
+            } else {
+                0
+            };
         let mtp_block = if in_model > 0 {
             Some(MtpBlock { bytes: in_model })
         } else if architecture == QWEN4EXP && layout.tensor("mtp.fc_embedding.weight").is_some() {
@@ -161,7 +178,7 @@ impl ModelShape {
                 .and_then(|t| t.dims.get(1).copied())
                 .unwrap_or(0),
             head_count,
-            head_count_kv: get("attention.head_count_kv"),
+            head_count_kv: layout.arch_u64_max("attention.head_count_kv").unwrap_or(0),
             key_length,
             expert_count: get("expert_count"),
             mtp_block,
@@ -186,19 +203,25 @@ fn block_tensors(
         .filter(move |t| t.name.starts_with(&prefix))
 }
 
-/// Whether a file of architecture `qwen4exp` holds an MTP block alone, as
-/// the model's own MTP files are made: the layer that holds it, `None` when it
-/// is no such file (Ares `MtpForm::of`).
+/// Whether a file of a model's own architecture holds an MTP block alone, as
+/// the makers of `qwen4exp` and `nemochonk` models publish it: the layer that
+/// holds it, `None` when it is no such file (Ares `MtpForm::of`,
+/// `nemochonk::MtpWeights::is_block_file`).
 fn named_block_layer(layout: &GgufLayout) -> Option<u64> {
-    if layout.architecture() != Some(QWEN4EXP) || layout.arch_u64("nextn_predict_layers") != Some(1)
-    {
+    // A tensor of the first layer that every model of the architecture has.
+    let of_a_model = match layout.architecture()? {
+        QWEN4EXP => "blk.0.ffn_gate_inp.weight",
+        NEMOCHONK => "blk.0.attn_norm.weight",
+        _ => return None,
+    };
+    if layout.arch_u64("nextn_predict_layers") != Some(1) {
         return None;
     }
     let layer = layout.arch_u64("block_count")?.checked_sub(1)?;
     let named = layout
         .tensor(&format!("blk.{layer}.nextn.eh_proj.weight"))
         .is_some()
-        && layout.tensor("blk.0.ffn_gate_inp.weight").is_none();
+        && layout.tensor(of_a_model).is_none();
     named.then_some(layer)
 }
 
@@ -248,7 +271,21 @@ pub fn drafter_fit(model: &ModelShape, file: &GgufLayout) -> Result<(), String> 
         }
         (QWEN4EXP, QWEN4EXP_MTP) => packed_qwen4exp_fit(model, file),
         (QWEN4EXP, QWEN4EXP) => match named_block_layer(file) {
-            Some(layer) => named_qwen4exp_fit(model, file, layer),
+            Some(layer) => named_block_fit(model, file, layer),
+            None => Err("a whole model, not an MTP block".into()),
+        },
+        (NEMOCHONK, NEMOCHONK) => match named_block_layer(file) {
+            Some(layer) => {
+                named_block_fit(model, file, layer)?;
+                // Copies of the model's embedding and head, which Ares leaves
+                // but checks.
+                for copy in ["token_embd.weight", "output.weight"] {
+                    if file.tensor(copy).is_some() {
+                        shape_is(file, copy, &[model.n_embd, model.n_vocab])?;
+                    }
+                }
+                Ok(())
+            }
             None => Err("a whole model, not an MTP block".into()),
         },
         (_, other) => Err(match other.strip_suffix("-mtp") {
@@ -285,8 +322,8 @@ fn packed_qwen4exp_fit(model: &ModelShape, file: &GgufLayout) -> Result<(), Stri
     shape_is(file, &layer("mlp.gate.weight"), &[n, model.expert_count])
 }
 
-/// A Flash-Next MTP block under the model's own names (Ares `load_named`).
-fn named_qwen4exp_fit(model: &ModelShape, file: &GgufLayout, layer: u64) -> Result<(), String> {
+/// A mixture's MTP block under the model's own names (Ares `load_named`).
+fn named_block_fit(model: &ModelShape, file: &GgufLayout, layer: u64) -> Result<(), String> {
     if layer != model.n_layer {
         return Err(format!(
             "the MTP block of a model of {layer} layers; this one has {}",
@@ -408,6 +445,7 @@ fn dflash_fit(model: &ModelShape, file: &GgufLayout) -> Result<(), String> {
 fn projector_type(architecture: &str) -> &'static str {
     match architecture {
         MUSE_GLIMMER => MUSE_PROJECTOR,
+        NEMOCHONK => NEMOCHONK_PROJECTOR,
         _ => QWEN_PROJECTOR,
     }
 }
@@ -969,7 +1007,10 @@ mod tests {
     #[test]
     fn muse_glimmer_takes_its_dflash_drafter_and_its_own_projector() {
         assert!(ares_runs("muse-glimmer"));
-        assert_eq!(architectures_text(), "qwen35, qwen4exp and muse-glimmer");
+        assert_eq!(
+            architectures_text(),
+            "qwen35, qwen4exp, muse-glimmer and nemochonk"
+        );
         let m = ModelShape::from_layout(&muse_glimmer());
         assert!(m.mtp_block.is_none());
         // Its DFlash file fits as any DFlash drafter does.
@@ -995,6 +1036,53 @@ mod tests {
         assert!(projector_fit(&m, &own(5120)).is_err());
         let qwen = ModelShape::from_layout(&qwen27b());
         assert!(projector_fit(&qwen, &own(5120)).is_err());
+    }
+
+    /// Mistral 5 Nano: its MTP block is a file of the model's architecture
+    /// with copies of the embedding and head, its projector a `pixtral` one.
+    #[test]
+    fn mistral_5_nano_takes_its_own_block_and_projector() {
+        let nano = |blocks: u64, nextn: u64, first: &str, width: u64| {
+            layout(
+                &[
+                    ("general.architecture", json!("nemochonk")),
+                    ("nemochonk.block_count", json!(blocks)),
+                    ("nemochonk.nextn_predict_layers", json!(nextn)),
+                    ("nemochonk.embedding_length", json!(width)),
+                    ("nemochonk.expert_count", json!(512)),
+                ],
+                &[("nemochonk.attention.head_count_kv", &[0, 0, 0, 1])],
+                &[
+                    ("token_embd.weight", &[width, 262_144]),
+                    (first, &[width]),
+                    ("blk.40.nextn.eh_proj.weight", &[2 * width, width]),
+                    ("blk.40.ffn_gate_inp.weight", &[width, 512]),
+                ],
+            )
+        };
+        let model = nano(40, 0, "blk.0.attn_norm.weight", 3072);
+        let block = nano(41, 1, "blk.40.attn_norm.weight", 3072);
+        let m = ModelShape::from_layout(&model);
+        assert_eq!((m.n_layer, m.head_count_kv, m.n_vocab), (40, 1, 262_144));
+        assert!(m.mtp_block.is_none());
+        assert!(!is_drafter_file(&model));
+        assert!(is_drafter_file(&block));
+        assert_eq!(drafter_fit(&m, &block), Ok(()));
+        assert!(drafter_fit(&m, &model).unwrap_err().contains("whole model"));
+        let other = nano(41, 1, "blk.40.attn_norm.weight", 2048);
+        assert!(drafter_fit(&m, &other).is_err());
+        let qwen = ModelShape::from_layout(&qwen27b());
+        assert_eq!(
+            drafter_fit(&qwen, &block).unwrap_err(),
+            "an MTP block of a nemochonk model"
+        );
+        // A file that carries the block behind its layers drafts with it.
+        let with_block = nano(41, 1, "blk.0.attn_norm.weight", 3072);
+        assert!(!is_drafter_file(&with_block));
+        assert!(ModelShape::from_layout(&with_block).mtp_block.is_some());
+
+        assert_eq!(projector_fit(&m, &projector("pixtral", 3072)), Ok(()));
+        assert!(projector_fit(&m, &projector("qwen3vl_merger", 3072)).is_err());
     }
 
     #[test]

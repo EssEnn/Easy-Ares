@@ -195,7 +195,7 @@ its **Apply & restart** applies them.
 
 - **Model** narrows the **Configuration** list to the configurations of one
   model file. **All models** shows every configuration. Model files whose
-  architecture Ares does not run (for example `llama`) are listed last,
+  architecture the Ares in use does not run (for example `llama`) are listed last,
   grey and struck through, and cannot be picked.
 - **New configuration** (beside the title) opens the [configuration
   wizard](#the-configuration-wizard); in Advanced its **Open in the editor**
@@ -293,6 +293,7 @@ cards:
 - Pressing one fills in its values; **Undo** puts the previous ones back,
   and nothing is saved until you press **Save draft**.
 - A new configuration starts from the first template (Thinking for both).
+- Muse Glimmer 1.5 and Mistral 5 Nano have one template, **Recommended**.
 - Templates set sampling and thinking only.
   Models without known recommendations show no templates.
 - Flash-Next also takes a reasoning effort (xhigh, the default, medium or
@@ -501,7 +502,7 @@ effect.
 | **Easy-Ares updates** | The version of Easy-Ares, **Check for updates**, **Update to …** and **Automatic updates** | every mode |
 | **Running Ares** | The folder Ares runs in, extra arguments and environment | Advanced |
 | **Ares builds** | The Ares builds kept to run and switch between | Advanced |
-| **Memory limits** | The RAM and VRAM limits for Ares as a whole; in Advanced also the GPU backend (CUDA or Vulkan; empty lets Ares choose) | Basic, Advanced |
+| **Memory limits** | The RAM and VRAM limits for Ares as a whole; in Advanced also the GPU backend (CUDA, Vulkan or, where the Ares build has it, HIP; empty lets Ares choose) | Basic, Advanced |
 | **Ares network** | The private address Easy-Ares uses for Ares, client timeout, CORS and host names | Advanced |
 | **Logging** | Ares log level, format and file; prompts and replies are not logged unless you turn it on | Advanced |
 | **Ares process** | Start with Easy-Ares, load the active model; in Advanced also timeouts and crash restarts | Basic, Advanced |

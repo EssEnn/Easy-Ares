@@ -164,7 +164,7 @@ pub struct Releases {
 pub struct Machine {
     pub os: String,
     pub arch: String,
-    /// `cuda` or `vulkan`: the GPU backend asked for in Settings, else CUDA
+    /// `cuda`, `hip` or `vulkan`: the GPU backend asked for in Settings, else CUDA
     /// when an NVIDIA GPU answers, else Vulkan.
     pub backend: String,
 }
@@ -771,7 +771,7 @@ fn arch_names(arch: &str) -> &'static [&'static str] {
     }
 }
 
-const BACKENDS: &[&str] = &["cuda", "vulkan"];
+const BACKENDS: &[&str] = &["cuda", "hip", "vulkan"];
 
 /// Archives `unpack` reads.
 const ARCHIVES: &[&str] = &[".tar.gz", ".tgz"];
@@ -1201,7 +1201,7 @@ mod tests {
     #[test]
     fn the_files_of_ares_release_workflow_are_taken() {
         let r = release(&["ares-linux-x86_64.tar.gz", "SHA256SUMS"]);
-        for backend in ["cuda", "vulkan"] {
+        for backend in ["cuda", "hip", "vulkan"] {
             assert_eq!(
                 pick_asset(&r, &machine(backend)).unwrap().name,
                 "ares-linux-x86_64.tar.gz"

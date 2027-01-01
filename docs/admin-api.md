@@ -434,7 +434,7 @@ explanation per group that the dashboard shows under its heading.
 Each option is checked against the installed Ares build (its `--help-json`,
 or `--help` for an older build, see
 [ares-builds.md](ares-builds.md)): `available` is false when the build does
-not take it, `build_default` is the default its help names, and `source` is
+not take it, `build_default` is the default its help names, `build_choices` the values it lists, and `source` is
 `both` (catalog and build), `catalog` (Ares does not receive it, or the build
 could not be probed) or `build` (only the build has it). Options only the
 build has are added as advanced options of the group `Other Ares options`.
@@ -514,12 +514,12 @@ Scans the configured directories and returns GGUF models:
 }
 ```
 
-`kind`: `model`, `projector` or `drafter`. A Flash-Next MTP file as its
-makers publish it (architecture `qwen4exp`, holding only the block) is a
+`kind`: `model`, `projector` or `drafter`. An MTP file of the model's own
+architecture that holds only the block (Flash-Next, Mistral 5 Nano) is a
 `drafter`.
 
-`ares_runs` is true for a `model` whose architecture Ares runs (`qwen35`,
-`qwen4exp`, `muse-glimmer`); false for other models and for drafters and projectors.
+`ares_runs` is true for a `model` whose architecture the Ares build in use runs
+(`qwen35`, `qwen4exp`, `muse-glimmer`, and `nemochonk` from Ares 0.2 on); false for other models and for drafters and projectors.
 
 ### `PUT /models/directories`
 
@@ -600,8 +600,9 @@ The checks are the ones Ares makes when it loads the model
 |---|---|
 | MTP block of a `qwen35` model | architecture `qwen35-mtp`, `block_count` the model's layers and one, `embedding_length` the model's |
 | MTP block of a `qwen4exp` model | architecture `qwen4exp-mtp` with the model's shapes (width, attention heads, experts), or architecture `qwen4exp` holding only the block, at the model's layer count |
+| MTP block of a `nemochonk` model | architecture `nemochonk` holding only the block, at the model's layer count, with the model's width, experts and vocabulary |
 | DFlash drafter | architecture `dflash`, the variant Ares runs, the model's width and vocabulary, and only layers the model has |
-| Image projector | architecture `clip`, projector type `qwen3vl_merger` (Muse Glimmer: `muse-glimmer-1.5`), `clip.vision.projection_dim` = the model's `embedding_length` |
+| Image projector | architecture `clip`, projector type `qwen3vl_merger` (Muse Glimmer: `muse-glimmer-1.5`, Mistral 5 Nano: `pixtral`), `clip.vision.projection_dim` = the model's `embedding_length` |
 
 ### `GET /fs/browse?path=/models&hidden=false`
 
@@ -736,8 +737,8 @@ Only runtime options are recommended (`context`, `parallel`, `drafters`,
 `cache-size`, `ram` for Flash-Next, `queue`, `max-tokens`, `ubatch-size`
 for a mixture, and `kv` only as the default q8); never sampling, chat or
 `expert-prune`. A mixture gets a micro-batch of 2,048 rows, else 1,024 (Flash-Next 1,024),
-when it costs neither context nor the drafter; on the Vulkan backend
-(Settings) it is left to Ares and named in `omitted`. The request may
+when it costs neither context nor the drafter; on the Vulkan and HIP
+backends (Settings), and for Mistral 5 Nano, it is left to Ares and named in `omitted`. The request may
 carry `parallel` (requests at a time, 1 without it) and `longest` (the
 longest context wanted; without it all that fits, or 131,072 tokens of a
 mixture): the settings are sized for them, with as much of `longest` as

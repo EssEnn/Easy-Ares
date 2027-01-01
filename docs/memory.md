@@ -43,7 +43,7 @@ takes those slots, moved by the change in the VRAM budget
 A mixture of experts does not have to fit in VRAM. Ares places it by these
 rules (Ares `docs/dev/architecture/flash-next.md`, `host-memory.md`,
 `docs/user/hardware.md`, prometheion/ares#201), and the estimate follows
-them:
+them (Mistral 5 Nano differs, [below](#mistral-5-nano)):
 
 | Part | Where |
 |---|---|
@@ -57,7 +57,8 @@ them:
 | Experts | VRAM slots of an average expert each with what the GPU has left, then the RAM tier with what the RAM budget has left, then read from the model file on the SSD while it runs |
 | N-gram embedding table (`per_layer_token_embd`, 26.8 GiB for Flash-Next IQ4_XS) | read from the SSD row by row through a cache; neither VRAM nor locked RAM |
 
-Without a context Ares takes the model's own, as far as its indexer keys
+Without a context Ares takes the model's own (from 0.2 on at most 262,144
+tokens for Qwen4-35B-A3B, or 65,536 for each parallel request set), as far as its indexer keys
 fit in half of the VRAM above the slots a step needs, in whole thousands of
 tokens; when that is fewer than 8,192 tokens it refuses to load, and so
 does the estimate. A context that is named is taken as it is.
@@ -122,6 +123,26 @@ VRAM, against the budget:
 RAM: the token table, the image projector (when kept in RAM), checkpoints in
 transit to the prompt cache, step buffers; the prompt cache takes what is
 left of the RAM budget.
+
+### Mistral 5 Nano
+
+Mistral 5 Nano (`nemochonk`, from Ares 0.2 on) is a mixture with 8 attention
+layers of 40. What differs from the table above:
+
+- its indexer has a key for every token, not for every 4: 2 KiB of VRAM a token
+  in all, so its full context of 1,048,576 tokens takes 2 GiB of keys;
+- K and V have one head: about 4.2 KiB of RAM a token in q8;
+- its step buffers are smaller than its width suggests: 380 MiB and 256 bytes
+  a token;
+- its MTP block is one more attention layer with experts. The file also holds
+  copies of the model's embedding and head, which Ares leaves and the estimate
+  does not count.
+
+These figures are the ones Ares' developers measured on an RTX 5060 Ti (Ares
+`docs/dev/experiments/mistral-5-nano.md`); dense weights, state, keys and step
+buffers agree with them within 1 %. The expert slots are not checked, and the
+image tower's scratch is known at one size only (684 MiB at 3,025 tokens).
+Easy-Ares has not loaded this model on a GPU yet.
 
 ### Sliding-window models (Muse Glimmer)
 

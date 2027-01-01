@@ -113,7 +113,7 @@ impl ModelFacts {
                 .map(str::to_owned),
             trained_context: get("context_length"),
             tensor_bytes: layout.tensor_bytes(),
-            kv_heads: get("attention.head_count_kv"),
+            kv_heads: layout.arch_u64_max("attention.head_count_kv").unwrap_or(0),
             key_length: get("attention.key_length"),
             value_length: get("attention.value_length"),
             expert_count: get("expert_count"),
@@ -138,6 +138,22 @@ impl ModelFacts {
             facts.sliding_layers =
                 pattern.map_or(0, |p| p.iter().filter(|v| **v != 0).count()) as u64;
         }
+        // Mistral 5 Nano names its tensors otherwise: a recurrent layer has an
+        // `attn_k` too, and an attention layer's index key is `indexer.attn_k`.
+        let nano = facts.architecture == crate::companions::NEMOCHONK;
+        let (attention, index_key, recurrent) = if nano {
+            (
+                ".indexer.attn_k.weight",
+                ".indexer.attn_k.weight",
+                ".ssm_a.weight",
+            )
+        } else {
+            (
+                ".attn_k.weight",
+                ".indexer.k_proj.weight",
+                ".ssm_out.weight",
+            )
+        };
         let mut conv_channels = 0;
         for tensor in &layout.tensors {
             let name = tensor.name.as_str();
@@ -166,7 +182,7 @@ impl ModelFacts {
             if name == "per_layer_token_embd.weight" {
                 facts.ngram_table_bytes = tensor.bytes;
             }
-            if name.ends_with(".indexer.k_proj.weight") && !is_mtp {
+            if name.ends_with(index_key) && !is_mtp {
                 facts.indexer_layers += 1;
             }
             if block.is_none() {
@@ -175,14 +191,14 @@ impl ModelFacts {
             if is_mtp {
                 facts.mtp_bytes += tensor.bytes;
             }
-            if name.ends_with(".attn_k.weight") {
+            if name.ends_with(attention) {
                 if is_mtp {
                     facts.mtp_attention_layers += 1;
                 } else {
                     facts.attention_layers += 1;
                 }
             }
-            if !is_mtp && name.ends_with(".ssm_out.weight") {
+            if !is_mtp && name.ends_with(recurrent) {
                 facts.recurrent_layers += 1;
             }
             if name.ends_with(".ssm_conv1d.weight") {
@@ -222,6 +238,36 @@ impl ModelFacts {
         } else {
             self.expert_bytes as f64 / n as f64
         }
+    }
+
+    /// Mistral 5 Nano.
+    fn nano(&self) -> bool {
+        self.architecture == crate::companions::NEMOCHONK
+    }
+
+    /// The tokens one pooled key of the indexer stands for: 4, or 1 for
+    /// Mistral 5 Nano, which scores every cell alone (Ares
+    /// `pipeline::Indexer::block`).
+    fn indexer_block(&self) -> f64 {
+        if self.nano() { 1.0 } else { 4.0 }
+    }
+
+    /// The context Ares wants when none is named, from 0.2 on
+    /// (`Environment::default_contexts`): 262,144 tokens for Qwen4-35B-A3B and
+    /// Muse Glimmer 1.5, or 65,536 for each of a *named* number of parallel
+    /// requests where that is more, at most the model's own; any other
+    /// model's own (Ares `plan::default_wish`).
+    fn default_context(&self, named_parallel: Option<u64>) -> u64 {
+        const DEFAULT: u64 = 262_144;
+        const PER_REQUEST: u64 = 65_536;
+        let has_default = self.architecture == crate::companions::MUSE_GLIMMER
+            || (self.architecture == "qwen4exp" && self.moe() && self.trained_context == 1_048_576);
+        if !has_default {
+            return self.trained_context;
+        }
+        DEFAULT
+            .max(named_parallel.unwrap_or(0).saturating_mul(PER_REQUEST))
+            .min(self.trained_context)
     }
 
     /// How much larger a mixture's step buffers and plan overhead are than
@@ -855,6 +901,8 @@ impl Inputs {
             image_max_tokens: number_option(options, "image-max-tokens").unwrap_or(
                 if facts.architecture == crate::companions::MUSE_GLIMMER {
                     1024
+                } else if facts.nano() {
+                    3025
                 } else {
                     4096
                 },
@@ -870,14 +918,14 @@ impl Inputs {
 // The formula
 
 /// Bytes per token and key value of an indexer's pooled keys: Ares pools one
-/// key of 128 values per block of 4 tokens (`IndexerShape::block`), in f32
-/// (4 bytes a value) for a dense model and f16 (2) for a mixture, whatever
-/// the K/V format; the MTP block's keys follow the same format.
-pub fn indexer_key_bytes(keys: &str) -> f64 {
-    const BLOCK_TOKENS: f64 = 4.0;
+/// key of 128 values per block of 4 tokens (`IndexerShape::block`; of 1 for
+/// Mistral 5 Nano), in f32 (4 bytes a value) for a dense model and f16 (2) for
+/// a mixture, whatever the K/V format; the MTP block's keys follow the same
+/// format.
+pub fn indexer_key_bytes(keys: &str, block_tokens: f64) -> f64 {
     match keys {
-        "f16" => 2.0 / BLOCK_TOKENS,
-        _ => 4.0 / BLOCK_TOKENS,
+        "f16" => 2.0 / block_tokens,
+        _ => 4.0 / block_tokens,
     }
 }
 
@@ -909,6 +957,11 @@ fn moe_step_buffers(k_format: &str) -> f64 {
         _ => base,
     }
 }
+
+/// The same for Mistral 5 Nano, MiB: Ares booked 636 at 1,048,576 tokens and
+/// 444 at 262,144 (Ares `docs/dev/experiments/mistral-5-nano.md`), which is
+/// `MOE_STEP_PER_TOKEN` a token and this. Less than its width would suggest.
+const NANO_STEP_BUFFERS: f64 = 380.0;
 
 /// The most rows a mixture's steps take in memory it keeps: Ares' default on
 /// the cards measured. A larger `ubatch-size` borrows its scratch from the
@@ -1129,19 +1182,37 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
     let ring = ring_cells(facts, inputs);
     let ringed = if ring > 0 { facts.sliding_layers } else { 0 };
     let kv_per_token = layers.saturating_sub(ringed) as f64 * kv_per_cell;
-    let indexer_per_token =
-        (facts.indexer_layers * facts.indexer_key_length) as f64 * indexer_key_bytes(&inputs.keys);
+    let indexer_per_token = (facts.indexer_layers * facts.indexer_key_length) as f64
+        * indexer_key_bytes(&inputs.keys, facts.indexer_block());
+    // A mixture's MTP block per token: its indexer keys, and its K and V.
+    let (block_keys, block_kv) = if !facts.moe() || !inputs.model_drafter {
+        (0.0, 0.0)
+    } else if facts.nano() {
+        // One attention layer like the model's own.
+        (
+            facts.indexer_key_length as f64
+                * indexer_key_bytes(&inputs.keys, facts.indexer_block()),
+            kv_per_cell,
+        )
+    } else {
+        (
+            MOE_MTP_KEYS_PER_TOKEN * indexer_key_bytes(&inputs.keys, 4.0)
+                / indexer_key_bytes("f32", 4.0),
+            MOE_MTP_STATE_PER_TOKEN - MOE_MTP_KEYS_PER_TOKEN,
+        )
+    };
     let recurrent = (facts.recurrent_layers * facts.recurrent_bytes_per_layer) as f64
         + (ring * ringed) as f64 * kv_per_cell;
     // Measured on the 27B: 244.5 MiB of step scratch at 512 rows, 3.4 MiB per
     // draft-window row and sequence, and small buffers. Flash-Next: 495.7 MiB
     // of step buffers at 512 rows.
     let buffers = if facts.moe() {
-        moe_step_buffers(&inputs.kv.0)
-            * facts.step_scale()
-            * mib
-            * moe_own_rows(inputs.ubatch) as f64
-            / 512.0
+        let scale = if facts.nano() {
+            NANO_STEP_BUFFERS / moe_step_buffers("q8")
+        } else {
+            facts.step_scale()
+        };
+        moe_step_buffers(&inputs.kv.0) * scale * mib * moe_own_rows(inputs.ubatch) as f64 / 512.0
     } else {
         25.0 * mib
         + 244.5 * mib * inputs.ubatch as f64 / 512.0
@@ -1166,6 +1237,10 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
         // 4096; Muse Glimmer's 267 and 525 MiB (Ares docs).
         let (fixed, per_row) = if facts.architecture == crate::companions::MUSE_GLIMMER {
             (181.0, 0.084)
+        } else if facts.nano() {
+            // 684 MiB at its default of 3025 rows, the one size Ares measured:
+            // the part that grows with the rows is taken to be Muse Glimmer's.
+            (430.0, 0.084)
         } else {
             (141.2, 0.0485)
         };
@@ -1184,16 +1259,8 @@ pub fn formula(facts: &ModelFacts, inputs: &Inputs) -> Parts {
         drafter,
         kv_per_token,
         indexer_per_token,
-        drafter_per_token: if facts.moe() && inputs.model_drafter {
-            MOE_MTP_KEYS_PER_TOKEN * indexer_key_bytes(&inputs.keys) / indexer_key_bytes("f32")
-        } else {
-            0.0
-        },
-        drafter_kv_per_token: if facts.moe() && inputs.model_drafter {
-            MOE_MTP_STATE_PER_TOKEN - MOE_MTP_KEYS_PER_TOKEN
-        } else {
-            0.0
-        },
+        drafter_per_token: block_keys,
+        drafter_kv_per_token: block_kv,
         recurrent,
         buffers,
         images,
@@ -2092,6 +2159,9 @@ pub struct Environment<'a> {
     /// configuration's exclusive VRAM limit".
     pub cap_source: &'a str,
     pub server_ram_limit: Option<u64>,
+    /// The Ares build has a default context of its own for some models
+    /// (`Capabilities::default_contexts`).
+    pub default_contexts: bool,
 }
 
 pub fn gib(bytes: u64) -> String {
@@ -2265,8 +2335,17 @@ pub fn estimate_facts(
         m.model_path == model.to_string_lossy()
             && file_stamp(model).map(|s| s.0) == Some(m.file_bytes)
     });
+    // The context Ares wants when none is named.
+    let wished = if env.default_contexts {
+        facts.default_context(number_option(options, "parallel"))
+    } else {
+        facts.trained_context
+    }
+    .max(1);
     if facts.moe() {
-        return estimate_moe(model_info, facts, &inputs, &parts, env, measured, notes);
+        return estimate_moe(
+            model_info, facts, &inputs, &parts, env, measured, wished, notes,
+        );
     }
     let calibration = measured.and_then(|m| calibrate(facts, m, inputs.dflash.as_ref()));
     let (source, basis) = match (&calibration, measured) {
@@ -2401,9 +2480,12 @@ pub fn estimate_facts(
     });
     let (context, chosen_by_ares) = match inputs.context {
         Some(c) => (c, false),
-        // Without a context Ares takes the model's own, as far as free VRAM
-        // holds it.
-        None => (max_fit.unwrap_or(trained.min(8192)).max(1024), true),
+        // Without a context Ares takes the model's own or its default for the
+        // model, as far as free VRAM holds it.
+        None => (
+            max_fit.unwrap_or(trained.min(8192)).min(wished).max(1024),
+            true,
+        ),
     };
     let kv_bytes = parts.kv_per_token * context as f64;
 
@@ -2756,6 +2838,7 @@ fn percent(part: u64, whole: u64) -> u64 {
 /// VRAM slot fill the RAM tier, and the remainder is read from the model file
 /// on the SSD while the model runs. The n-gram table is read from the SSD
 /// row by row and is neither in VRAM nor in RAM.
+#[allow(clippy::too_many_arguments)]
 fn estimate_moe(
     model_info: Value,
     facts: &ModelFacts,
@@ -2763,6 +2846,7 @@ fn estimate_moe(
     parts: &Parts,
     env: &Environment,
     measured: Option<&MeasuredLoad>,
+    wished: u64,
     mut notes: Vec<String>,
 ) -> Estimate {
     let trained = facts.trained_context.max(1);
@@ -2800,14 +2884,14 @@ fn estimate_moe(
             - near_bytes)
             .max(0.0)
     });
-    // Without a context Ares takes the model's own as far as its indexer
+    // Without a context Ares takes the one it wishes for as far as its indexer
     // keys fit in half of the room above the slots' floor (`plan::key_pages`,
     // `ContextPlan::new`); fewer than 8,192 tokens and the load fails.
     let (context, chosen_by_ares) = match inputs.context {
         Some(c) => (c, false),
         None => (
-            room.map_or(trained, |r| {
-                moe_default_context(r - min_slots, keys_per_token, inputs.parallel, trained)
+            room.map_or(wished, |r| {
+                moe_default_context(r - min_slots, keys_per_token, inputs.parallel, wished)
             }),
             true,
         ),
@@ -3533,6 +3617,150 @@ mod tests {
         assert!(off.abs() < 0.01, "{} tokens", context.used);
     }
 
+    /// Mistral 5 Nano UD-Q4_K_XL (Ares' table of its tensors): what Ares
+    /// booked for it on an RTX 5060 Ti with 4 requests in q8
+    /// (`docs/dev/experiments/mistral-5-nano.md`, 2026-12-29).
+    #[test]
+    fn mistral_5_nano_is_read_from_its_own_names_and_books_what_ares_booked() {
+        let mut layout = GgufLayout::default();
+        for (key, value) in [
+            ("general.architecture", serde_json::json!("nemochonk")),
+            ("nemochonk.block_count", serde_json::json!(40)),
+            ("nemochonk.context_length", serde_json::json!(1_048_576)),
+            ("nemochonk.embedding_length", serde_json::json!(3072)),
+            ("nemochonk.expert_count", serde_json::json!(512)),
+            ("nemochonk.expert_used_count", serde_json::json!(10)),
+            ("nemochonk.attention.key_length", serde_json::json!(256)),
+            ("nemochonk.attention.value_length", serde_json::json!(256)),
+            (
+                "nemochonk.attention.indexer.key_length",
+                serde_json::json!(128),
+            ),
+            ("nemochonk.ssm.time_step_rank", serde_json::json!(24)),
+            ("nemochonk.ssm.state_size", serde_json::json!(128)),
+            ("nemochonk.ssm.inner_size", serde_json::json!(1536)),
+            ("nemochonk.ssm.conv_kernel", serde_json::json!(4)),
+        ] {
+            layout.metadata.insert(key.into(), value);
+        }
+        let attention = [3, 7, 12, 17, 22, 27, 32, 36];
+        let bare = [0, 1, 2, 6, 11, 16, 21, 26, 31, 35, 38, 39];
+        layout.int_arrays.insert(
+            "nemochonk.attention.head_count_kv".into(),
+            (0..40).map(|l| attention.contains(&l) as u64).collect(),
+        );
+        let mut add = |name: String, dims: &[u64], bytes: u64| {
+            layout.tensors.push(crate::gguf::TensorInfo {
+                name,
+                dims: dims.to_vec(),
+                kind: 0,
+                bytes,
+            });
+        };
+        add(
+            "token_embd.weight".into(),
+            &[3072, 262_144],
+            816 * MIB, // 0.797 GiB in Q8_0
+        );
+        add("output.weight".into(), &[3072, 262_144], 4_592_200_000);
+        for l in 0..40u64 {
+            add(format!("blk.{l}.attn_k.weight"), &[3072, 256], 0);
+            if attention.contains(&l) {
+                add(format!("blk.{l}.indexer.attn_k.weight"), &[3072, 128], 0);
+            } else {
+                add(format!("blk.{l}.ssm_a.weight"), &[24], 0);
+                add(format!("blk.{l}.ssm_conv1d.weight"), &[4, 16_896], 0);
+            }
+            if !bare.contains(&l) {
+                for half in ["up", "down"] {
+                    add(
+                        format!("blk.{l}.ffn_{half}_exps.weight"),
+                        &[768, 4096, 512],
+                        816 * MIB,
+                    );
+                }
+            }
+        }
+        let facts = ModelFacts::from_layout(&layout);
+        assert!(facts.supported() && facts.is_moe());
+        assert_eq!(
+            (
+                facts.attention_layers,
+                facts.indexer_layers,
+                facts.recurrent_layers,
+                facts.moe_layers,
+                facts.kv_heads
+            ),
+            (8, 8, 32, 28, 1)
+        );
+        approx(facts.expert_size() as u64, 3.1875);
+
+        let mut inputs = flash_inputs(1_048_576, 44 * GIB);
+        inputs.keys = "f16".into();
+        inputs.parallel = 4;
+        inputs.model_drafter = false;
+        inputs.drafter_file_bytes = 0;
+        let parts = formula(&facts, &inputs);
+        // "Recurrent state of 4 sequences 121 MiB", "indexer's keys: 256 bytes
+        // a cell and layer, 2.0 GiB", step buffers 636 and 444 MiB.
+        approx((parts.recurrent * 4.0) as u64, 121.0);
+        approx((parts.indexer_per_token * 1_048_576.0) as u64, 2048.0);
+        for (context, booked) in [(1_048_576.0, 636.0), (262_144.0, 444.0)] {
+            approx(
+                (parts.buffers + MOE_STEP_PER_TOKEN * context) as u64,
+                booked,
+            );
+        }
+        // K and V: 544 bytes a cell and layer in q8.
+        assert!((parts.kv_per_token / 8.0 / 544.0 - 1.0).abs() < 0.03);
+        // Its MTP block is one more attention layer.
+        inputs.model_drafter = true;
+        let parts = formula(&facts, &inputs);
+        assert_eq!(parts.drafter_per_token, 256.0);
+        assert_eq!(parts.drafter_kv_per_token, parts.kv_per_token / 8.0);
+    }
+
+    /// Ares 0.2 takes 262,144 tokens where no context is named, for the models
+    /// it has a default of, and more for many named requests.
+    #[test]
+    fn the_default_context_follows_the_build() {
+        let mut moe = flash_next();
+        assert_eq!(moe.default_context(None), 262_144);
+        moe.trained_context = 1_048_576;
+        assert_eq!(moe.default_context(None), 262_144);
+        assert_eq!(moe.default_context(Some(4)), 262_144);
+        assert_eq!(moe.default_context(Some(8)), 524_288);
+        assert_eq!(moe.default_context(Some(64)), 1_048_576);
+        moe.architecture = "nemochonk".into();
+        assert_eq!(moe.default_context(None), 1_048_576);
+
+        // The estimate: a card that holds the keys of more than that.
+        let mut facts = flash_next();
+        facts.trained_context = 1_048_576;
+        let card = GpuReading {
+            index: 0,
+            name: "test card".into(),
+            total: 32 * GIB,
+            reserved: 0,
+            used: 0,
+            display_active: false,
+            ares_used: 0,
+        };
+        let context = |default_contexts: bool| {
+            let env = Environment {
+                default_contexts,
+                ..super::tests::env(vec![card.clone()], None)
+            };
+            let options = BTreeMap::from([("parallel".to_owned(), Value::from(1))]);
+            estimate_facts(Path::new("/m.gguf"), &facts, &options, None, &env)
+                .context
+                .unwrap()
+                .used
+        };
+        assert_eq!(context(true), 262_144);
+        assert!(context(false) > 262_144);
+    }
+
     /// Facts of the Qwen3.8 Flash-Next UD-IQ4_XS files (four parts), as read
     /// by `easy-ares model-info`.
     fn flash_next() -> ModelFacts {
@@ -3598,6 +3826,7 @@ mod tests {
             &parts,
             &machine,
             None,
+            facts.trained_context,
             Vec::new(),
         )
     }
@@ -3813,6 +4042,7 @@ mod tests {
             &parts,
             &machine,
             None,
+            facts.trained_context,
             Vec::new(),
         );
         let measured = estimate_moe(
@@ -3822,6 +4052,7 @@ mod tests {
             &parts,
             &machine,
             Some(&load),
+            facts.trained_context,
             Vec::new(),
         );
         assert_eq!(rough.source, "rough");
@@ -3851,6 +4082,7 @@ mod tests {
             &formula(&facts, &shorter),
             &machine,
             Some(&load),
+            facts.trained_context,
             Vec::new(),
         );
         assert_eq!(e.source, "measured");
@@ -3863,6 +4095,7 @@ mod tests {
             &formula(&facts, &shorter),
             &machine,
             Some(&load),
+            facts.trained_context,
             Vec::new(),
         );
         assert_eq!(e.source, "rough");
@@ -3908,6 +4141,7 @@ mod tests {
             &parts,
             &machine,
             None,
+            facts.trained_context,
             Vec::new(),
         )
     }
@@ -4027,6 +4261,7 @@ mod tests {
             vram_cap: cap,
             cap_source: "Settings",
             server_ram_limit: None,
+            default_contexts: false,
         }
     }
 
@@ -4183,6 +4418,7 @@ mod tests {
             &parts,
             &machine,
             None,
+            facts.trained_context,
             Vec::new(),
         )
     }
@@ -4299,6 +4535,7 @@ mod tests {
                 &parts,
                 &machine,
                 m,
+                facts.trained_context,
                 Vec::new(),
             )
         };
@@ -4349,7 +4586,7 @@ mod tests {
         let vram = e.vram.as_ref().unwrap();
         assert!(vram.used <= vram.budget.unwrap(), "{vram:?}");
         let keys = (facts.indexer_layers * facts.indexer_key_length) as f64
-            * indexer_key_bytes("f32")
+            * indexer_key_bytes("f32", 4.0)
             * 90_112.0;
         let shown = e.experts.as_ref().unwrap().context_in_vram as f64;
         assert!(
@@ -4364,7 +4601,7 @@ mod tests {
         let longer = measured(Some(&load), 1_048_576);
         let fewer = slots - longer.experts.as_ref().unwrap().in_vram as f64 / slot;
         let keys = (facts.indexer_layers * facts.indexer_key_length) as f64
-            * indexer_key_bytes("f32")
+            * indexer_key_bytes("f32", 4.0)
             * (1_048_576 - 90_112) as f64;
         assert!(
             (fewer * slot - keys).abs() < 2.0 * slot,
@@ -4391,6 +4628,7 @@ mod tests {
                 &parts,
                 &machine,
                 None,
+                facts.trained_context,
                 Vec::new(),
             )
         };

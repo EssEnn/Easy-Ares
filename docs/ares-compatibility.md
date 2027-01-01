@@ -11,6 +11,9 @@ Ares v0.1.1 (`cda5925c`, 2026-12-31).
 reports it. A test checks that the option catalog and that build's
 `--help` name the same options.
 
+Prepared for Ares 0.2, which is not released: branch `dev/0.2` at
+`dd59eddc` (2027-01-01), see [Ares 0.2](#ares-02).
+
 Easy-Ares does not refuse other versions. It reads the options of each
 build and offers only those ([ares-builds.md](ares-builds.md)). Builds from
 `0a8ffef` (2026-11-28) on are read; older or newer ones may lack a figure or
@@ -60,8 +63,9 @@ Easy-Ares needs no GPU to build or run. Ares runs on Linux:
 |---|---|
 | NVIDIA RTX 30, 40 and 50 | CUDA, with an NVIDIA driver of the 580 series or newer |
 | NVIDIA RTX 20, GTX 16, A100 | CUDA in the release; Ares has not checked it on such cards |
-| AMD, and other discrete GPUs | Vulkan; a mixture of experts on AMD runs on one card |
-| Intel and integrated GPUs | not supported by Ares 0.1.1 |
+| AMD RX 9000 | Vulkan; from Ares 0.2 on HIP, with ROCm 7 and no other kind of card beside them |
+| Other AMD and discrete GPUs | Vulkan; a mixture of experts on AMD runs on one card. HIP (`backend = "hip"`) runs the RX 7000 and 6000 from Ares 0.2 on, untested |
+| Intel and integrated GPUs | not supported by Ares 0.1; 0.2 runs them through Vulkan, tried on one integrated Intel GPU |
 
 Mixtures of experts also need Linux 6.0 or newer with io_uring. Ares'
 `docs/user/hardware.md` has the details. Easy-Ares reads GPUs with
@@ -95,6 +99,27 @@ its rollback then find the problem.
 - **Refusals without a request id.** A 400 for a prompt that is too long ends
   the newest request of that route that was taken within 2 s.
 
+## Ares 0.2
+
+Read on the branch `dev/0.2` and from a build of it without GPU kernels; no
+model was loaded. Easy-Ares works with 0.1 and 0.2 and goes by what
+the build says of itself.
+
+| Change in Ares | In Easy-Ares |
+|---|---|
+| A request without a temperature is no longer greedy: the model file's `general.sampling.*` apply where neither the request nor an option sets one | The sampling options say so. Test runs send their own sampling, but **each configuration's own** follows the file too |
+| `--mtp-window` is gone | The option is hidden on such a build, and a configuration that has it gets a migration that drops it |
+| `--backend hip` and devices `ROCm0` | Offered in Settings where the build has it, refused otherwise. No memory figures, as for every AMD card |
+| Mistral 5 Nano (`nemochonk`) | Models, its MTP block file, its `pixtral` projector, sampling template, draft vocabulary and memory estimate. By a file only, not by Ares' name for it |
+| Without a context Ares takes at most 262,144 tokens for Qwen4-35B-A3B and Muse Glimmer 1.5 | The estimate follows the build. Recommended settings name a context |
+| A dense model may take 120 to 250 MiB a card more for wider steps, where the context leaves it | Not in the estimate. Recommended contexts leave 512 MiB |
+| On several cards the first load of a mixture tries up to three ways to spread it | Nothing: a load may take 30 minutes before the setup gives up |
+| The lines of a load and a request in the log | Unchanged where Easy-Ares reads them |
+
+To do with the release: replace the fixtures `dev-0.2.*` and `v0.1.1.*` by
+the released program's (step 2 below), and measure on a GPU the estimate of
+Mistral 5 Nano, the micro-batch for mixtures, and a dense model's wider steps.
+
 ## When Ares changes
 
 1. Read Ares' `CHANGELOG.md`, `docs/user/options.md` and
@@ -121,7 +146,9 @@ its rollback then find the problem.
 - A DFlash drafter is sized the way Ares sizes it (as of `b1d142c5` and
   `b85c4346`); each load recorded shows how far the estimate is off
   ([memory.md](memory.md#dflash-drafters-muse-glimmer)).
-- Easy-Ares knows the architectures `qwen35`, `qwen4exp` and `muse-glimmer`.
-  Other GGUF files are listed as ones Ares does not run. The list is not per
-  build: a build too old for a model refuses it at load, and the apply rolls
-  back.
+- Easy-Ares knows the architectures `qwen35`, `qwen4exp`, `muse-glimmer` and
+  `nemochonk`. Other GGUF files are listed as ones Ares does not run, and so
+  are those the build in use does not name in `--help-json` (a build that
+  names none is taken to run the first three). A configuration that follows
+  another build is not checked for this: that build refuses the model, and
+  the apply rolls back.

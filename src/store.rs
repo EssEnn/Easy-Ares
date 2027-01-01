@@ -305,7 +305,7 @@ pub struct AresServerSettings {
     pub timeout: u64,
     pub allowed_hosts: String,
     pub cors_origins: String,
-    /// `--backend`: `cuda`, `vulkan`, or empty for Ares to choose.
+    /// `--backend`: `cuda`, `hip`, `vulkan`, or empty for Ares to choose.
     pub backend: String,
 }
 
@@ -734,7 +734,7 @@ impl Config {
                         anyhow::bail!("drafter file does not exist: {}", path.display());
                     }
                     // Ares takes an MTP block ("<arch>-mtp", or for qwen4exp
-                    // the model's own MTP file: the block alone under the
+                    // and nemochonk the model's own MTP file: the block alone under the
                     // model's architecture) or a DFlash drafter from a file;
                     // a whole model is refused at load. Some published "MTP"
                     // files are labelled as the model itself (Unsloth's for
@@ -744,7 +744,7 @@ impl Config {
                     {
                         let arch = layout.architecture().unwrap_or("none");
                         anyhow::bail!(
-                            "drafter file {} has the architecture '{arch}' and holds a whole model, which Ares does not take as a drafter: it needs an MTP block ('{arch}-mtp', or a qwen4exp model's own MTP file) or a DFlash drafter ('dflash')",
+                            "drafter file {} has the architecture '{arch}' and holds a whole model, which Ares does not take as a drafter: it needs an MTP block ('{arch}-mtp', or the own MTP file of a qwen4exp or nemochonk model) or a DFlash drafter ('dflash')",
                             path.display()
                         );
                     }

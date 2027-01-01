@@ -63,7 +63,7 @@ vram = ""                         # global VRAM cap; empty = 92% of each GPU (CU
 timeout = 600
 allowed_hosts = ""                # only for clients that reach Ares directly
 cors_origins = ""                 # also applies through the public API
-backend = ""                      # cuda | vulkan; empty = Ares chooses
+backend = ""                      # cuda | hip | vulkan; empty = Ares chooses
 
 [update]                          # Easy-Ares' own updates (docs/self-update.md)
 auto = false                      # look once a day, install, restart when idle
@@ -135,7 +135,7 @@ After that, the values are copied and independent.
 | `devices`, `split`, `shares` | model | configuration |
 | `ram`, `cache`, `cache-size`, `cache-write-budget` | model | configuration |
 | `queue`, `generation-floor`, `watchdog`, `step-profile` | model | configuration |
-| `drafters`, `draft-vocab`, `draft-device`, `batch-size`, `ubatch-size`, `window`, `expert-prune`, `ngram-table`, `mtp-window` | model | configuration |
+| `drafters`, `draft-vocab`, `draft-device`, `batch-size`, `ubatch-size`, `window`, `expert-prune`, `ngram-table`, `mtp-window` (Ares 0.1 only) | model | configuration |
 | `lora`, `lora-scaled`, `lora-init-without-apply` | model | configuration |
 | `mmproj`, `mmproj-weights`, `image-max-tokens` | model | configuration |
 | `chat-var`, `chat-template-file` | model | configuration |
@@ -216,7 +216,7 @@ that only Ares knows is caught at apply time and triggers rollback.
 - `vram` is global. Left empty, Easy-Ares starts Ares with `--vram` at 92% of
   each GPU's memory (read once at launch; one size when the GPUs are alike,
   else one per GPU), so a 16 GB card gives Ares about 14.7 GiB instead of the
-  about 12 GiB Ares plans by its own rules. On the Vulkan backend empty means
+  about 12 GiB Ares plans by its own rules. On the Vulkan and HIP backends empty means
   no limit; a limit you set applies there too. Use an exclusive per-config cap only when a
   model must be isolated.
 

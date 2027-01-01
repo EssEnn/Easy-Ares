@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 /// Bump when the parser changes, so stored records are parsed again.
 /// 2: `--help-json` first, with each option's scope; `--help` reads a
 /// placeholder followed by one space.
-pub const PARSER_VERSION: u32 = 2;
+/// 3: the architectures `--help-json` lists.
+pub const PARSER_VERSION: u32 = 3;
 
 /// Where a build's options were read from.
 pub const SOURCE_JSON: &str = "help-json";
@@ -71,6 +72,10 @@ pub struct Capabilities {
     /// `idle-unload`), from `--help-json`.
     #[serde(default)]
     pub preset_keys: Vec<String>,
+    /// The model architectures the build runs, from `--help-json`; empty for
+    /// a build that does not list them.
+    #[serde(default)]
+    pub architectures: Vec<String>,
     pub parse_warnings: Vec<String>,
 }
 
@@ -79,6 +84,34 @@ impl Capabilities {
     /// (`ares --check-preset`, with `--help-json` since `9ff45848`).
     pub fn checks_presets(&self) -> bool {
         self.flags.contains_key("check-preset")
+    }
+
+    /// The model architectures the build runs.
+    pub fn architectures(&self) -> Vec<&str> {
+        if self.architectures.is_empty() {
+            return crate::companions::UNLISTED_ARCHITECTURES.to_vec();
+        }
+        self.architectures.iter().map(String::as_str).collect()
+    }
+
+    /// Whether the build runs models of `architecture`.
+    pub fn runs(&self, architecture: &str) -> bool {
+        self.architectures().contains(&architecture)
+    }
+
+    /// Whether the build has a default context of its own for some models
+    /// (Ares 0.2 on), where older ones take the model's own.
+    pub fn default_contexts(&self) -> bool {
+        self.flags
+            .get("context")
+            .and_then(|flag| flag.default.as_deref())
+            .is_some_and(|text| text.contains("default context"))
+    }
+
+    /// Whether `--name` takes `value`, as far as the build lists its choices.
+    pub fn accepts_choice(&self, name: &str, value: &str) -> bool {
+        self.find(name)
+            .is_none_or(|f| f.choices.is_empty() || f.choices.iter().any(|c| c == value))
     }
 
     /// The option spelled `--name`, `--no-name` (its off form) or `-n`.
@@ -593,6 +626,16 @@ pub fn parse_help_json(text: &str) -> Result<Capabilities> {
         .and_then(serde_json::Value::as_array)
         .map(|keys| keys.iter().filter_map(|k| text_field(k, "key")).collect())
         .unwrap_or_default();
+    caps.architectures = document
+        .get("architectures")
+        .and_then(serde_json::Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|n| n.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     if caps.flags.is_empty() {
         anyhow::bail!("--help-json lists no options");
     }
@@ -796,6 +839,40 @@ mod tests {
         let report = crate::options::flag_coverage(HELP_TEXT, crate::preset::MANAGED_FLAGS);
         assert_eq!(report["missing_from_catalog"], serde_json::json!([]));
         assert_eq!(report["not_in_this_build"], serde_json::json!([]));
+    }
+
+    /// The next Ares, from its branch dev/0.2 (`dd59edd`): the catalog has
+    /// every option of it, and a migration for the one that is gone.
+    #[test]
+    fn the_catalog_covers_the_next_ares() {
+        let help = include_str!("../tests/fixtures/ares-help/dev-0.2.txt");
+        let report = crate::options::flag_coverage(help, crate::preset::MANAGED_FLAGS);
+        assert_eq!(report["missing_from_catalog"], serde_json::json!([]));
+        assert_eq!(
+            report["not_in_this_build"],
+            serde_json::json!(["--mtp-window"])
+        );
+        assert!(
+            crate::options::OPTION_CHANGES
+                .iter()
+                .any(|c| c.key == "mtp-window" && c.kind == crate::options::ChangeKind::Removed)
+        );
+
+        let next =
+            parse_help_json(include_str!("../tests/fixtures/ares-help/dev-0.2.json")).unwrap();
+        let released = parse_help_json(HELP_JSON).unwrap();
+        assert!(next.parse_warnings.is_empty(), "{:?}", next.parse_warnings);
+        // What tells the two apart.
+        assert!(next.runs("nemochonk") && !released.runs("nemochonk"));
+        assert!(next.runs("qwen35") && released.runs("qwen35"));
+        assert!(next.default_contexts() && !released.default_contexts());
+        assert!(next.accepts_choice("backend", "hip"));
+        assert!(!released.accepts_choice("backend", "hip"));
+        assert!(released.accepts_choice("backend", "cuda"));
+        // A build that lists no architectures runs those of before 0.1.1.
+        let old = parse_help(HELP);
+        assert!(old.runs("muse-glimmer") && !old.runs("nemochonk"));
+        assert!(!old.default_contexts());
     }
 
     #[test]

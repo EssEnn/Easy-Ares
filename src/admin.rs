@@ -1445,15 +1445,28 @@ async fn put_settings(
         return json_error(StatusCode::BAD_REQUEST, "vram must be a size such as 10G");
     }
     match payload.ares.server.backend.trim() {
-        "" | "cuda" | "vulkan" => {}
+        "" | "cuda" | "hip" | "vulkan" => {}
         other => {
             return json_error(
                 StatusCode::BAD_REQUEST,
                 &format!(
-                    "backend '{other}' is not one Ares has: cuda, vulkan, or empty for Ares to choose"
+                    "backend '{other}' is not one Ares has: cuda, hip, vulkan, or empty for Ares to choose"
                 ),
             );
         }
+    }
+    // HIP came with Ares 0.2; an older build would not start with it.
+    if payload.ares.server.backend.trim() == "hip"
+        && let Some(build) = current_build(&state).await
+        && !build.capabilities.accepts_choice("backend", "hip")
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "{} does not have the backend 'hip'; Ares 0.2 and newer do",
+                build.identity.label()
+            ),
+        );
     }
     if let Some(tests) = &payload.tests
         && !(50..=100).contains(&tests.max_gpu_temp)
@@ -1642,6 +1655,7 @@ async fn get_options(State(state): State<AppState>) -> Response {
                 _ => true,
             });
             value["build_default"] = json!(flag.and_then(|f| f.default.clone()));
+            value["build_choices"] = json!(flag.map(|f| f.choices.clone()).unwrap_or_default());
             value["source"] = json!(if flag.is_some() { "both" } else { "catalog" });
             value
         })
@@ -1717,6 +1731,7 @@ fn build_only_option(flag: &crate::capabilities::Flag) -> Value {
         "restart": "model load",
         "available": true,
         "build_default": flag.default,
+        "build_choices": flag.choices,
         "source": "build",
     })
 }
@@ -1767,9 +1782,31 @@ async fn check_options(State(state): State<AppState>) -> Response {
     Json(result).into_response()
 }
 
+/// Marks the models the Ares build in use does not run: `gguf::scan` knows
+/// only what Easy-Ares knows of Ares, and an older build runs fewer.
+fn runs_here(
+    mut models: Vec<crate::gguf::ScannedModel>,
+    build: Option<&crate::capabilities::Build>,
+) -> Vec<crate::gguf::ScannedModel> {
+    if let Some(build) = build {
+        for model in models.iter_mut().filter(|m| m.ares_runs) {
+            model.ares_runs = model
+                .architecture
+                .as_deref()
+                .is_some_and(|a| build.capabilities.runs(a));
+        }
+    }
+    models
+}
+
 async fn scan_models(State(state): State<AppState>) -> Response {
     let settings = state.store.snapshot().models;
-    match tokio::task::spawn_blocking(move || crate::gguf::scan(&settings)).await {
+    let build = current_build(&state).await;
+    match tokio::task::spawn_blocking(move || {
+        runs_here(crate::gguf::scan(&settings), build.as_deref())
+    })
+    .await
+    {
         Ok(models) => Json(json!({ "models": models })).into_response(),
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
@@ -1814,8 +1851,9 @@ async fn put_model_directories(
         .events
         .send("settings", json!({ "changed": "models.directories" }));
     let settings = state.store.snapshot().models;
+    let build = current_build(&state).await;
     let scanned = tokio::task::spawn_blocking(move || {
-        let models = crate::gguf::scan(&settings);
+        let models = runs_here(crate::gguf::scan(&settings), build.as_deref());
         let folders: Vec<Value> = settings
             .directories
             .iter()
@@ -2526,6 +2564,9 @@ async fn recommend_config(
             vram_cap: Some(cap.as_str()),
             cap_source,
             server_ram_limit,
+            default_contexts: build
+                .as_ref()
+                .is_some_and(|b| b.capabilities.default_contexts()),
         };
         let inputs = crate::recommend::Inputs {
             hardware: &hardware,
@@ -2594,6 +2635,9 @@ pub async fn memory_estimate(
         )
     };
     let server_ram_limit = memory::parse_size(&data.ares.server.ram_limit);
+    let default_contexts = current_build(state)
+        .await
+        .is_some_and(|b| b.capabilities.default_contexts());
     let result = tokio::task::spawn_blocking(move || {
         let env = memory::Environment {
             gpus: memory::read_gpus(pid),
@@ -2603,6 +2647,7 @@ pub async fn memory_estimate(
             vram_cap: Some(cap.as_str()),
             cap_source,
             server_ram_limit,
+            default_contexts,
         };
         memory::estimate(model.as_deref(), &request.options, base.as_deref(), &env)
     })
