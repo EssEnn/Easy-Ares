@@ -11,7 +11,9 @@
 //!   `nextn_predict_layers` is 1 carries it as its last block; a `qwen4exp`
 //!   model carries it as `mtp.*` tensors (`mtp.fc_embedding.weight`).
 //! - **MTP block file of a `qwen35` model** (`crates/model/src/qwen35/weights.rs`,
-//!   `with_mtp_file`): architecture `qwen35-mtp`, `block_count` the model's
+//!   `is_mtp_file` and `mtp_of_file`): architecture `qwen35-mtp`, or `qwen35`
+//!   holding the block alone (`nextn_predict_layers` 1, its block
+//!   `blk.<n>.nextn.*`, no `blk.0.attn_norm`); `block_count` the model's
 //!   layers and one, `embedding_length` the model's.
 //! - **MTP block file of a `qwen4exp` model** (`crates/model/src/qwen4exp/weights.rs`,
 //!   `MtpForm` and `MtpWeights::load`): architecture `qwen4exp-mtp` with the
@@ -204,14 +206,14 @@ fn block_tensors(
 }
 
 /// Whether a file of a model's own architecture holds an MTP block alone, as
-/// the makers of `qwen4exp` and `nemochonk` models publish it: the layer that
-/// holds it, `None` when it is no such file (Ares `MtpForm::of`,
+/// the models' own MTP files are made: the layer that holds it, `None` when it
+/// is no such file (Ares `qwen35::is_mtp_file`, `MtpForm::of` and
 /// `nemochonk::MtpWeights::is_block_file`).
 fn named_block_layer(layout: &GgufLayout) -> Option<u64> {
-    // A tensor of the first layer that every model of the architecture has.
-    let of_a_model = match layout.architecture()? {
+    // A tensor of the first layer, which only a whole model has.
+    let of_model = match layout.architecture()? {
+        QWEN35 | NEMOCHONK => "blk.0.attn_norm.weight",
         QWEN4EXP => "blk.0.ffn_gate_inp.weight",
-        NEMOCHONK => "blk.0.attn_norm.weight",
         _ => return None,
     };
     if layout.arch_u64("nextn_predict_layers") != Some(1) {
@@ -221,7 +223,7 @@ fn named_block_layer(layout: &GgufLayout) -> Option<u64> {
     let named = layout
         .tensor(&format!("blk.{layer}.nextn.eh_proj.weight"))
         .is_some()
-        && layout.tensor(of_a_model).is_none();
+        && layout.tensor(of_model).is_none();
     named.then_some(layer)
 }
 
@@ -256,9 +258,12 @@ pub fn drafter_fit(model: &ModelShape, file: &GgufLayout) -> Result<(), String> 
         return dflash_fit(model, file);
     }
     match (model.architecture.as_str(), arch) {
-        (QWEN35, QWEN35_MTP) => {
-            let blocks = file.u64_key("qwen35-mtp.block_count").unwrap_or(0);
-            let width = file.u64_key("qwen35-mtp.embedding_length").unwrap_or(0);
+        (QWEN35, QWEN35) if named_block_layer(file).is_none() => {
+            Err("a whole model, not an MTP block".into())
+        }
+        (QWEN35, QWEN35_MTP | QWEN35) => {
+            let blocks = file.arch_u64("block_count").unwrap_or(0);
+            let width = file.arch_u64("embedding_length").unwrap_or(0);
             if blocks != model.n_layer + 1 || width != model.n_embd {
                 return Err(format!(
                     "an MTP block of a model of {} layers {width} wide; this one has {} layers {} wide",
@@ -672,6 +677,7 @@ mod tests {
             &[],
             &[
                 ("token_embd.weight", &[5120, 248320]),
+                ("blk.0.attn_norm.weight", &[5120]),
                 ("blk.63.attn_k.weight", &[5120, 1024]),
                 ("blk.64.nextn.eh_proj.weight", &[10240, 5120]),
                 ("blk.64.attn_k.weight", &[5120, 1024]),
@@ -729,6 +735,27 @@ mod tests {
                 ("token_embd.weight", &[2560, 248320]),
                 (&format!("blk.{layer}.nextn.eh_proj.weight"), &[5120, 2560]),
                 (&format!("blk.{layer}.ffn_gate_inp.weight"), &[2560, 512]),
+            ],
+        )
+    }
+
+    /// An MTP file of a qwen35 model under the model's own architecture, with a
+    /// copy of its embedding.
+    fn named_qwen35_mtp(blocks: u64, width: u64) -> GgufLayout {
+        layout(
+            &[
+                ("general.architecture", json!("qwen35")),
+                ("qwen35.block_count", json!(blocks)),
+                ("qwen35.nextn_predict_layers", json!(1)),
+                ("qwen35.embedding_length", json!(width)),
+            ],
+            &[],
+            &[
+                ("token_embd.weight", &[width, 248320]),
+                (
+                    &format!("blk.{}.nextn.eh_proj.weight", blocks - 1),
+                    &[2 * width, width],
+                ),
             ],
         )
     }
@@ -826,6 +853,14 @@ mod tests {
         let err = drafter_fit(&m, &qwen35_mtp(33, 4096)).unwrap_err();
         assert!(err.contains("32 layers 4096 wide"), "{err}");
         assert!(drafter_fit(&m, &qwen35_mtp(65, 4096)).is_err());
+        // The same under the model's own architecture.
+        assert_eq!(drafter_fit(&m, &named_qwen35_mtp(65, 5120)), Ok(()));
+        let err = drafter_fit(&m, &named_qwen35_mtp(33, 4096)).unwrap_err();
+        assert!(err.contains("32 layers 4096 wide"), "{err}");
+        assert_eq!(
+            drafter_fit(&m, &qwen27b()).unwrap_err(),
+            "a whole model, not an MTP block"
+        );
         // A Flash-Next block for the 27B.
         let err = drafter_fit(&m, &packed_mtp(2560)).unwrap_err();
         assert_eq!(err, "an MTP block of a qwen4exp model");
@@ -860,6 +895,7 @@ mod tests {
         assert!(is_drafter_file(&named_mtp(49)));
         assert!(is_drafter_file(&packed_mtp(2560)));
         assert!(is_drafter_file(&qwen35_mtp(65, 5120)));
+        assert!(is_drafter_file(&named_qwen35_mtp(65, 5120)));
         assert!(is_drafter_file(&dflash(5120, &[1], 10, &[])));
         assert!(!is_drafter_file(&flash_next()));
         assert!(!is_drafter_file(&qwen27b()));

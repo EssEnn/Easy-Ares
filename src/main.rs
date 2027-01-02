@@ -154,9 +154,10 @@ async fn run(cli: Cli, command: Command, paths: Paths) -> Result<()> {
             } else {
                 60
             };
+            let stop = stop + easy_ares::supervisor::CACHE_WRITE.as_secs() + 30;
             print!(
                 "{}",
-                easy_ares::service::systemd_unit(&exe, cli.home.as_deref(), stop + 30)
+                easy_ares::service::systemd_unit(&exe, cli.home.as_deref(), stop)
             );
             Ok(())
         }

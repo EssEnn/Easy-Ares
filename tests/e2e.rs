@@ -462,6 +462,27 @@ fn read(path: &std::path::Path) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stop_waits_until_ares_has_written_its_prompt_cache() {
+    let (store, home) = fake_store(true);
+    let folder = home.join("prompts");
+    std::fs::create_dir(&folder).unwrap();
+    store
+        .update(|data| {
+            let options = &mut data.configs[0].options;
+            options.insert("cache".into(), folder.to_string_lossy().into());
+            options.insert("parallel".into(), 32.into());
+            preset::write_preset(&store.paths.preset, data)
+        })
+        .unwrap();
+    let state = AppState::new(store.clone());
+    state.supervisor.start().await.unwrap();
+    // Longer than the stop time (2 s) and the 10 s after the second signal.
+    state.supervisor.stop().await.unwrap();
+    assert!(state.supervisor.state().pid.is_none());
+    assert!(folder.join("written").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_supervisor_starts_no_ares_while_a_job_has_it() {
     let (store, home) = fake_store(true);
     let good = read(&store.paths.preset);

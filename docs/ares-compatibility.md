@@ -6,7 +6,7 @@ changes.
 
 ## Tested with
 
-Ares v0.1.1 (`cda5925c`, 2026-12-31).
+Ares v0.1.2 (`a202083d`, 2027-01-01).
 `ares::TESTED_ARES_COMMIT` holds the commit and `GET /status`
 reports it. A test checks that the option catalog and that build's
 `--help` name the same options.
@@ -30,7 +30,7 @@ an option.
 | State | `GET /health`, `GET /props`, `GET /metrics?model=<id>` |
 | API passed on | `/v1/*`, `/tokenize`, `/detokenize`, `GET /props` |
 | Log | the JSON log: the lines of a load and of each request |
-| Stop | SIGTERM, a second SIGTERM to end requests, then SIGKILL |
+| Stop | SIGTERM, a second SIGTERM to end requests, then SIGKILL. Ares writes its prompt cache as it stops, for up to 2 minutes a model; the kill waits for that |
 | Releases | the tag, file names and archive layout in [updates.md](updates.md#picking-the-file) |
 
 ## Assumptions
@@ -116,7 +116,7 @@ the build says of itself.
 | On several cards the first load of a mixture tries up to three ways to spread it | Nothing: a load may take 30 minutes before the setup gives up |
 | The lines of a load and a request in the log | Unchanged where Easy-Ares reads them |
 
-To do with the release: replace the fixtures `dev-0.2.*` and `v0.1.1.*` by
+To do with the release: replace the fixtures `dev-0.2.*` and `v0.1.2.*` by
 the released program's (step 2 below), and measure on a GPU the estimate of
 Mistral 5 Nano, the micro-batch for mixtures, and a dense model's wider steps.
 
@@ -146,6 +146,9 @@ Mistral 5 Nano, the micro-batch for mixtures, and a dense model's wider steps.
 - A DFlash drafter is sized the way Ares sizes it (as of `b1d142c5` and
   `b85c4346`); each load recorded shows how far the estimate is off
   ([memory.md](memory.md#dflash-drafters-muse-glimmer)).
+- Decisions (`/v1/systemone`) are passed on, with the pictures Ares takes there
+  from 0.1.2 on, but are not listed in Recent requests: Ares words their
+  log line differently and logs no end for them.
 - Easy-Ares knows the architectures `qwen35`, `qwen4exp`, `muse-glimmer` and
   `nemochonk`. Other GGUF files are listed as ones Ares does not run, and so
   are those the build in use does not name in `--help-json` (a build that

@@ -1186,7 +1186,7 @@ mod tests {
                 Recommendation::default(),
             )
         };
-        let old = plan(include_str!("../tests/fixtures/ares-help/v0.1.1.json"));
+        let old = plan(include_str!("../tests/fixtures/ares-help/v0.1.2.json"));
         assert!(
             old.warnings
                 .iter()

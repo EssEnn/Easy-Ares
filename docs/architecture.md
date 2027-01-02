@@ -207,8 +207,9 @@ Details:
 - remembers what Ares was started with (arguments, address, keys): Easy-Ares
   talks to the running Ares with those (`Supervisor::client`) until it is
   started again, whatever Settings say meanwhile
-- stops with `SIGTERM`, waits for the graceful timeout, signals again, then
-  sends `SIGKILL`
+- stops with `SIGTERM`, waits for the graceful timeout, signals again, waits
+  10 s, and 2 minutes more for each loaded model with a `cache` folder, which
+  Ares writes as it stops, then sends `SIGKILL`
 - auto-restart is driven by a dedicated watchdog task, not the child monitor
 
 ### Apply and rollback

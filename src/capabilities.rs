@@ -821,10 +821,10 @@ mod tests {
         );
         assert_eq!(parse_version("ares"), (None, None, None));
         // A release, and a build of any other commit (Ares #478).
-        let (version, commit, date) = parse_version("ares v0.1.1 (cda5925c, 2026-12-31)");
-        assert_eq!(build_name(version.as_deref(), commit.as_deref()), "v0.1.1");
-        assert_eq!(commit.as_deref(), Some("cda5925c"));
-        assert_eq!(date.as_deref(), Some("2026-12-31"));
+        let (version, commit, date) = parse_version("ares v0.1.2 (a202083d, 2027-01-01)");
+        assert_eq!(build_name(version.as_deref(), commit.as_deref()), "v0.1.2");
+        assert_eq!(commit.as_deref(), Some("a202083d"));
+        assert_eq!(date.as_deref(), Some("2027-01-01"));
         assert_eq!(
             parse_version("ares 627bb15 (2026-12-29)"),
             (None, Some("627bb15".into()), Some("2026-12-29".into()))
@@ -835,7 +835,7 @@ mod tests {
     /// none that Ares does not have.
     #[test]
     fn the_catalog_covers_the_ares_it_is_made_for() {
-        assert!(crate::ares::TESTED_ARES_COMMIT.starts_with("cda5925c"));
+        assert!(crate::ares::TESTED_ARES_COMMIT.starts_with("a202083d"));
         let report = crate::options::flag_coverage(HELP_TEXT, crate::preset::MANAGED_FLAGS);
         assert_eq!(report["missing_from_catalog"], serde_json::json!([]));
         assert_eq!(report["not_in_this_build"], serde_json::json!([]));
@@ -914,8 +914,8 @@ mod tests {
         assert!(!caps.accepts("--kv-swap"));
     }
 
-    const HELP_JSON: &str = include_str!("../tests/fixtures/ares-help/v0.1.1.json");
-    const HELP_TEXT: &str = include_str!("../tests/fixtures/ares-help/v0.1.1.txt");
+    const HELP_JSON: &str = include_str!("../tests/fixtures/ares-help/v0.1.2.json");
+    const HELP_TEXT: &str = include_str!("../tests/fixtures/ares-help/v0.1.2.txt");
 
     #[test]
     fn the_help_json_parses() {
@@ -1069,7 +1069,7 @@ mod tests {
             let json = if with_json {
                 format!(
                     "--help-json) cat '{}' ;;",
-                    fixtures.join("ares-help/v0.1.1.json").display()
+                    fixtures.join("ares-help/v0.1.2.json").display()
                 )
             } else {
                 "--help-json) echo \"error: unknown option '--help-json'\" >&2; exit 2 ;;"
@@ -1081,7 +1081,7 @@ mod tests {
                     "#!/bin/sh\n# {name}\ncase \"$1\" in\n\
                      --version) echo 'ares 0.0.1 (abcdef1, 2026-12-19)' ;;\n\
                      --help) cat '{}' ;;\n{json}\n*) exit 3 ;;\nesac\n",
-                    fixtures.join("ares-help/v0.1.1.txt").display()
+                    fixtures.join("ares-help/v0.1.2.txt").display()
                 ),
             )
             .unwrap();

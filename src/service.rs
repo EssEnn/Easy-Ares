@@ -40,7 +40,8 @@ Type=simple
 ExecStart={exe}{home} serve
 Restart=on-failure
 RestartSec=5
-# Easy-Ares stops Ares first; give it Ares' graceful stop time and some more.
+# Easy-Ares stops Ares first; give it Ares' graceful stop time, two minutes to
+# save a model's prompt cache, and some more.
 KillMode=mixed
 TimeoutStopSec={stop_seconds}
 
