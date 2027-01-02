@@ -258,7 +258,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Path,
         "none (nothing is saved)",
         "A folder where Ares saves processed prompts so they can be reused.",
-        "Lets a long conversation continue without being processed again after it left memory, after the model was unloaded, or after Ares restarted. Ares recommends it for agents and long conversations. Prompts of 2048 tokens or more are saved. Several models can share one folder."
+        "Lets a long conversation continue without being processed again after it left memory, after the model was unloaded, or after Ares restarted. Ares recommends it for agents and long conversations. Prompts of 2048 tokens or more are saved. Stopping Ares or switching models can take up to two minutes longer for each model, while the rest is saved. Several models can share one folder."
     ),
     opt!(
         "cache-size",
@@ -308,7 +308,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         List,
         "Ares decides",
         "Draft models that guess ahead so replies are generated faster.",
-        "mtp uses the MTP block built into the model file; dflash uses the model's own DFlash2 drafter, which Ares downloads; a file name uses a separate drafter (MTP or DFlash2); none turns drafting off. Separate several with commas. A cheap n-gram drafter always runs alongside them. Left empty, Ares downloads the drafters it knows for the model, measures at the first load which is fastest, for up to 8 minutes, and keeps the answer."
+        "mtp uses the MTP block built into the model file; dflash uses the model's own DFlash2 drafter, which Ares downloads; a file name uses a separate drafter (MTP or DFlash2); none turns drafting off. Separate several with commas. A cheap n-gram drafter always runs alongside them. With the layer split, a mixture of experts uses a DFlash2 drafter only when it is named here, and needs Ares 0.1.2 or newer for it. Left empty, Ares downloads the drafters it knows for the model, measures at the first load which is fastest, for up to 8 minutes, and keeps the answer."
     ),
     opt!(
         "draft-vocab",
@@ -330,7 +330,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Text,
         "measured at the first load when GPUs leaves a GPU unused, else beside the model's output head",
         "Runs a mixture-of-experts model's DFlash drafter on a GPU the model does not use.",
-        "For Flash-Next and Qwen4-35B-A3B with a DFlash drafter. A GPU number (1) or name (CUDA1) that GPUs leaves out, or head to keep the drafter beside the model's output head. The drafter's weights and context then use that GPU, leaving the model's GPU more room for experts; a slower card there drafts more slowly. Not yet for the MTP block, the 27B, or a GPU of another backend than the model's."
+        "For Flash-Next and Qwen4-35B-A3B with a DFlash drafter. A GPU number (1) or name (CUDA1) that GPUs leaves out, or head to keep the drafter beside the model's output head. The drafter's weights and context then use that GPU, leaving the model's GPU more room for experts; a slower card there drafts more slowly. Not yet for the MTP block, the 27B, a model split by layers, or a GPU of another backend than the model's."
     ),
     opt!(
         "batch-size",

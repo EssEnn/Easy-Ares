@@ -499,12 +499,12 @@ fn split_key(path: &Path, prefix: &str, total: u32) -> String {
     format!("{}::{prefix}::{total}", folder.display())
 }
 
-/// A Flash-Next MTP file as the model's makers publish it: architecture
-/// `qwen4exp` like the model, holding only the block. Only such a file's
-/// tensors tell it from a model, so they are read for one-file `qwen4exp`
-/// files alone (the models are split into several).
+/// An MTP file as the model's makers publish it: of the model's architecture
+/// (`qwen35` or `qwen4exp`), holding only the block. Only such a file's
+/// tensors tell it from a model, so they are read for one-file models of
+/// these alone.
 fn own_mtp_file(path: &Path, arch: Option<&str>) -> bool {
-    arch == Some("qwen4exp")
+    matches!(arch, Some("qwen35" | "qwen4exp"))
         && split_parts(path).is_none()
         && crate::companions::layout(path).is_ok_and(|l| crate::companions::is_drafter_file(&l))
 }

@@ -4430,7 +4430,7 @@ mod drafter_size_tests {
     }
 
     #[test]
-    fn a_published_flash_next_mtp_file_counts_only_its_block() {
+    fn a_models_own_mtp_file_counts_only_its_block() {
         // mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf: the block as layer 48, with a
         // copy of the model's embedding that Ares leaves.
         let mut layout = GgufLayout::default();
@@ -4448,6 +4448,22 @@ mod drafter_size_tests {
         ];
         let facts = ModelFacts::from_layout(&layout);
         assert_eq!(drafter_bytes(&facts), 707 * MIB);
+        // A dense model's own MTP file, with copies of its embedding and head.
+        let mut dense = GgufLayout::default();
+        for (key, value) in [
+            ("general.architecture", json!("qwen35")),
+            ("qwen35.block_count", json!(65)),
+            ("qwen35.nextn_predict_layers", json!(1)),
+        ] {
+            dense.metadata.insert(key.into(), value);
+        }
+        dense.tensors = vec![
+            tensor("token_embd.weight", 341 * MIB),
+            tensor("output.weight", 341 * MIB),
+            tensor("blk.64.nextn.eh_proj.weight", 7 * MIB),
+            tensor("blk.64.ffn_down.weight", 90 * MIB),
+        ];
+        assert_eq!(drafter_bytes(&ModelFacts::from_layout(&dense)), 97 * MIB);
         // Strata's packed file (qwen4exp-mtp) is the block alone: all of it.
         let mut packed = GgufLayout::default();
         packed

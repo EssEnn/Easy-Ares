@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use crate::store::FileData;
 
-/// The Ares commit (v0.1.1) this build was developed and tested against.
-pub const TESTED_ARES_COMMIT: &str = "cda5925ce4c2ffbde0aadca8c5ee69831ab36aa7";
+/// The Ares commit (v0.1.2) this build was developed and tested against.
+pub const TESTED_ARES_COMMIT: &str = "a202083df22cebb7c5c62caacc25144a97d6c19e";
 
 #[derive(Clone)]
 pub struct AresClient {
