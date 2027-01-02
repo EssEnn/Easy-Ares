@@ -54,8 +54,8 @@ Everything Easy-Ares needs for Ares is under its data folder
 The newest release (drafts left out, pre-releases unless asked) or the one
 asked for. Its file must name this OS (`linux`) and architecture (`x86_64`,
 `amd64` …; `aarch64`, `arm64`); when several do, the one naming this GPU
-backend (`cuda` when an NVIDIA GPU answers or Settings asks for CUDA, else
-`vulkan`), else one naming no backend. Checksum and signature files are left
+backend (the one Settings asks for, else `cuda` when an NVIDIA GPU answers,
+else `vulkan`), else one naming no backend. Checksum and signature files are left
 out. No match, or no checksum, refuses before anything is downloaded.
 `.tar.gz` archives and bare programs are read, a `.tar.gz` taken before a
 bare program; other archives and packages (`.zip`, `.tar.xz`, `.deb`,

@@ -179,7 +179,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         List,
         "all GPUs",
         "Which GPUs to use, by the driver's number or by name.",
-        "A comma-separated list of numbers (0,1) or of names (CUDA0,CUDA1 or Vulkan0). A GPU this Ares build cannot run on is skipped."
+        "A comma-separated list of numbers (0,1) or of names (CUDA0,CUDA1, Vulkan0, or ROCm0 for an AMD card through HIP). A GPU this Ares build cannot run on is skipped."
     ),
     select!(
         "split",
@@ -211,9 +211,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Context and parallel requests",
         Model,
         Number,
-        "the model's own, as far as VRAM allows",
+        "the model's own or Ares' default for it, as far as memory allows",
         "Total tokens of context, shared by all parallel requests.",
-        "One request can use at most this, or the model's own limit if that is smaller. For a dense model such as the 27B the context must fit in VRAM or the load fails; Flash-Next and the Qwen4 models keep what does not fit in RAM."
+        "One request can use at most this, or the model's own limit if that is smaller. For a dense model such as the 27B the context must fit in VRAM or the load fails; Flash-Next, the Qwen4 models and Mistral 5 Nano keep what does not fit in RAM. Left empty, Ares 0.2 and newer take at most 262,144 tokens for Qwen4-35B-A3B and Muse Glimmer 1.5 (more with more than 4 parallel requests set)."
     )),
     basic!(opt!(
         "parallel",
@@ -385,7 +385,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Path,
         "the model's own",
         "Qwen4-35B-A3B: read the model's n-gram table from another file.",
-        "A GGUF that holds only per_layer_token_embd.weight, in BF16, Q8_0, Q5_1 or IQ4_NL; its own precision is used. With it, the quant's second file, which holds only the table, need not be there. RAM and VRAM use stay the same: rows are read from the file as tokens need them."
+        "A GGUF that holds only per_layer_token_embd.weight, in BF16, Q8_0, Q5_1, IQ4_NL or, from Ares 0.2 on, FP8; its own precision is used. With it, the quant's second file, which holds only the table, need not be there. RAM and VRAM use stay the same: rows are read from the file as tokens need them."
     ),
     select!(
         "mtp-window",
@@ -395,7 +395,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Model,
         "off",
         "At long context, MTP drafts attend over the newest tokens, not the indexer's picks.",
-        "For mixture-of-experts models with an MTP block (Qwen4-35B-A3B, Flash-Next). On, the MTP block's drafts past the first 2,051 tokens attend over a window of the newest tokens instead of the indexer's picks, as wide as the load measures to cost no more. In Ares' measurements the 35B drafted no faster with it from 128K to 508K tokens.",
+        "For mixture-of-experts models with an MTP block (Qwen4-35B-A3B, Flash-Next). On, the MTP block's drafts past the first 2,051 tokens attend over a window of the newest tokens instead of the indexer's picks, as wide as the load measures to cost no more. In Ares' measurements the 35B drafted no faster with it from 128K to 508K tokens, and Ares 0.2 no longer has it.",
         ["on", "off"]
     ),
     // LoRA adapters.
@@ -462,9 +462,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Images",
         Model,
         Number,
-        "4096 (Qwen), 1024 (Muse Glimmer)",
+        "4096 (Qwen), 1024 (Muse Glimmer), 3025 (Mistral 5 Nano)",
         "The most tokens a single image is turned into.",
-        "From 8 to 4096. A larger image is scaled down to fit. Fewer tokens use less context and less VRAM (at 4096 about 340 MiB for Qwen, 525 MiB for Muse Glimmer)."
+        "From 8 to 4096. A larger image is scaled down to fit. Fewer tokens use less context and less VRAM (at 4096 about 340 MiB for Qwen, 525 MiB for Muse Glimmer; at 3025 684 MiB for Mistral 5 Nano)."
     ),
     // Chat template.
     opt!(
@@ -566,7 +566,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Text,
         "default",
         "How hard the model thinks, for chat templates that offer levels.",
-        "A level the template knows, such as low or medium. default leaves it to the template."
+        "A level the template knows, such as low or medium; Mistral 5 Nano knows low, high and max. default leaves it to the template."
     ),
     opt!(
         "reasoning-preserve",
@@ -642,9 +642,9 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Float,
-        "0",
+        "the model file's, else 0",
         "How random replies are; 0 always picks the most likely token.",
-        "0 or more. Higher values give more varied, less predictable text."
+        "0 or more. Higher values give more varied, less predictable text. Left empty, Ares 0.2 and newer take the value in the model file, if it has one; older versions take 0. Set 0 for the same reply every time."
     ),
     opt!(
         "top-k",
@@ -653,7 +653,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Number,
-        "0 (all)",
+        "the model file's, else 0 (all)",
         "Only consider the K most likely tokens.",
         "A number of tokens; 0 considers all of them."
     ),
@@ -664,7 +664,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Float,
-        "1 (all)",
+        "the model file's, else 1 (all)",
         "Only consider the most likely tokens that together reach probability P.",
         "Above 0 and at most 1; 1 considers all tokens."
     ),
@@ -675,7 +675,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Sampling defaults",
         Model,
         Float,
-        "0 (off)",
+        "the model file's, else 0 (off)",
         "Drop tokens less than P times as likely as the most likely one.",
         "From 0 to 1; 0 keeps all tokens."
     ),
@@ -1073,10 +1073,10 @@ pub static OPTIONS: &[OptionSpec] = &[
         "GPU backend",
         "Server",
         Server,
-        "CUDA where there is an NVIDIA GPU this build runs, else Vulkan",
-        "How Ares runs the GPUs: CUDA for NVIDIA cards, Vulkan for others.",
-        "Both run every model Ares knows, with images. Vulkan is for AMD cards; Intel and integrated GPUs are not supported yet. Leave it empty unless Ares picks the wrong one.",
-        ["cuda", "vulkan"]
+        "CUDA where there is an NVIDIA GPU this build runs, HIP where every card is an RX 9000, else Vulkan",
+        "How Ares runs the GPUs: CUDA for NVIDIA cards, HIP or Vulkan for others.",
+        "Each runs every model Ares knows, with images. HIP needs Ares 0.2 and ROCm 7, and runs AMD's RX 9000 cards faster with several requests at once; RX 7000 and 6000 are not tested on it. Vulkan runs any other card; Ares has tried one integrated Intel GPU, and only from 0.2 on. Leave it empty unless Ares picks the wrong one.",
+        ["cuda", "hip", "vulkan"]
     ),
 ];
 
@@ -1119,6 +1119,12 @@ pub static OPTION_CHANGES: &[OptionChange] = &[
         since_commit: "f30e04b",
         kind: ChangeKind::Removed,
         note: "Ares always keeps a mixture's indexer keys in f16 now, which takes half the VRAM of f32; there is nothing left to choose",
+    },
+    OptionChange {
+        key: "mtp-window",
+        since_commit: "8235201",
+        kind: ChangeKind::Removed,
+        note: "Ares 0.2 no longer has this window for the MTP block: it drafted no faster with it; drafting itself stays as it was",
     },
     // Only for the end-to-end tests, which run a fake Ares without --window.
     #[cfg(feature = "test-fixture")]
@@ -1172,7 +1178,7 @@ pub static GROUPS: &[(&str, &str)] = &[
     ),
     (
         "Sampling defaults",
-        "Used when a request does not set the field itself; a request's own value always wins. With none of these set, Ares always picks the most likely token.",
+        "Used when a request does not set the field itself; a request's own value always wins. Where neither sets one, Ares 0.2 and newer take the temperature, top K, top P and min P the model file recommends; older versions, and files that recommend none, always pick the most likely token.",
     ),
     (
         "Server",
@@ -1322,14 +1328,14 @@ pub fn is_drafter_kind(item: &str) -> bool {
 }
 
 /// One device as Ares reads `--draft-device` (`plan::device_names`): its
-/// number (`1`), its name (`CUDA1`, `Vulkan1`, in any case) or `head`.
+/// number (`1`), its name (`CUDA1`, `ROCm1`, `Vulkan1`, in any case) or `head`.
 fn valid_draft_device(text: &str) -> bool {
     if text.eq_ignore_ascii_case("head") {
         return true;
     }
     let digits = text.trim_start_matches(|c: char| c.is_ascii_alphabetic());
     let backend = text[..text.len() - digits.len()].to_ascii_lowercase();
-    matches!(backend.as_str(), "" | "cuda" | "vulkan")
+    matches!(backend.as_str(), "" | "cuda" | "rocm" | "vulkan")
         && !digits.is_empty()
         && digits.bytes().all(|b| b.is_ascii_digit())
 }
@@ -1597,6 +1603,7 @@ OPTIONS:
         assert!(validate_value("reasoning-loop-passages", &json!(0.5)).is_ok());
         assert!(validate_value("reasoning-loop-passages", &json!(1.5)).is_err());
         assert!(validate_value("backend", &json!("vulkan")).is_ok());
+        assert!(validate_value("backend", &json!("hip")).is_ok());
         assert!(validate_value("backend", &json!("rocm")).is_err());
     }
 
@@ -1629,14 +1636,14 @@ OPTIONS:
     #[test]
     fn draft_device_keeps_to_what_ares_takes() {
         use serde_json::json;
-        for good in ["1", "CUDA1", "cuda1", "Vulkan0", "head", "Head"] {
+        for good in ["1", "CUDA1", "cuda1", "Vulkan0", "ROCm0", "head", "Head"] {
             assert!(
                 validate_value("draft-device", &json!(good)).is_ok(),
                 "{good}"
             );
         }
         assert!(validate_value("draft-device", &json!(1)).is_ok());
-        for bad in ["", "CUDA", "1,2", "cuda 1", "gpu1", "ROCm0", "tail"] {
+        for bad in ["", "CUDA", "1,2", "cuda 1", "gpu1", "tail"] {
             assert!(
                 validate_value("draft-device", &json!(bad)).is_err(),
                 "{bad}"

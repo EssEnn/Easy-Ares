@@ -56,7 +56,7 @@ context as fits, with the other settings sized for it.
 | `kv` | `q8` |
 | `drafters`, `draft-vocab` | a DFlash drafter made for the model, else its MTP block, with Ares' vocabulary for it; left out when it leaves less than 8,192 tokens of context. Naming the drafter also spares the first load the minutes Ares takes to measure them all. Qwen4 mixtures draft with the MTP block in their file on cards from 10 GiB; on smaller ones it gains nothing, so `none` |
 | `ram` | mixtures only: what the experts need, within what is free less the sixteenth of RAM Ares itself keeps free |
-| `ubatch-size` | mixtures on CUDA: 2,048, else 1,024, when it costs neither context nor the drafter. Left to Ares for dense models and on Vulkan |
+| `ubatch-size` | mixtures on CUDA: 2,048, else 1,024, when it costs neither context nor the drafter. Left to Ares for dense models, for Mistral 5 Nano, and on Vulkan and HIP |
 | `mmproj`, `mmproj-weights`, `image-max-tokens` | the projector in the model's folder; in RAM up to 16 GiB cards, in VRAM from 24 GiB; 1,024 tokens an image on 16 GiB, more on larger cards |
 | `cache`, `cache-size` | one shared folder; at most 48 GiB and 40 % of the free space, leaving 20 GiB free |
 | `max-tokens` | a quarter of the context |

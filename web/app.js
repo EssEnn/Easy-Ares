@@ -1710,6 +1710,13 @@ function specField(key, control, extraClass = '') {
   return field(spec.label || key, control, spec.summary || '', specTip(spec), extraClass);
 }
 
+// Whether the GPU backend `value` is offered: the Ares build has it (older
+// builds have no HIP), or it is the one saved.
+function backendOffered(value, saved) {
+  const choices = state.options.find((s) => s.key === 'backend')?.build_choices || [];
+  return value !== 'hip' || value === saved || !choices.length || choices.includes(value);
+}
+
 // The configuration editor keeps its descriptions in the tooltip, so the
 // page shows only labels and controls.
 function tipField(label, control, summary = '', tip = '', extraClass = '') {
@@ -3401,7 +3408,7 @@ async function renderSettingsPage() {
         <div class="form-grid">
           ${field('RAM limit', `<input id="set-ram-limit" value="${esc(aresServer.ram_limit || '')}" placeholder="all the machine has">`, 'The most RAM Ares may use, for all models together.', withEffect('A size such as 48G. A configuration\'s RAM budget is its share of this. Without a limit Ares uses what the machine has free and gives memory back when other programs need it.', 'Ares restart'))}
           ${specField('vram', `<input id="set-vram" value="${esc(aresServer.vram || '')}" placeholder="92% of each GPU">`)}
-          ${specField('backend', `<select id="set-backend">${[['', 'Ares chooses'], ['cuda', 'CUDA'], ['vulkan', 'Vulkan']].map(([value, label]) => `<option value="${value}"${(aresServer.backend || '') === value ? ' selected' : ''}>${label}</option>`).join('')}</select>`, 'adv-only')}
+          ${specField('backend', `<select id="set-backend">${[['', 'Ares chooses'], ['cuda', 'CUDA'], ['hip', 'HIP (ROCm)'], ['vulkan', 'Vulkan']].filter(([value]) => backendOffered(value, aresServer.backend)).map(([value, label]) => `<option value="${value}"${(aresServer.backend || '') === value ? ' selected' : ''}>${label}</option>`).join('')}</select>`, 'adv-only')}
         </div>
       </div>
 

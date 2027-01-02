@@ -96,6 +96,23 @@ fn muse_glimmer() -> Vec<Template> {
     }]
 }
 
+const MISTRAL5_NANO_SOURCE: &str = "Mistral 5 Nano model card, recommended sampling";
+
+/// Mistral 5 Nano always thinks, by its template's effort (low, high, max).
+fn mistral5_nano() -> Vec<Template> {
+    vec![Template {
+        id: "recommended",
+        name: "Recommended",
+        summary: "The makers' settings for every use: chat, reasoning and code.",
+        source: MISTRAL5_NANO_SOURCE,
+        options: vec![
+            ("temperature", json!(1.0)),
+            ("top-p", json!(1.0)),
+            ("min-p", json!(0.005)),
+        ],
+    }]
+}
+
 const FAMILIES: &[Family] = &[
     Family {
         names: &["qwen3827b"],
@@ -108,6 +125,10 @@ const FAMILIES: &[Family] = &[
     Family {
         names: &["museglimmer1530b"],
         templates: muse_glimmer,
+    },
+    Family {
+        names: &["nemochonknano95b", "mistral5nano"],
+        templates: mistral5_nano,
     },
 ];
 
@@ -205,6 +226,17 @@ mod tests {
         // Matched by file name when the metadata has no name.
         assert_eq!(templates_for(None, "qwen3.8-27b-q4_k_m.gguf").len(), 2);
         assert!(templates_for(Some("Qwen3.8-270B"), "x.gguf").is_empty());
+    }
+
+    #[test]
+    fn mistral_5_nano_has_its_makers_settings() {
+        let list = templates_for(
+            Some("NemoChonk-Nano-95B-A7B-Preview"),
+            "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+        );
+        assert_eq!(list.len(), 1);
+        assert!(list[0].options.contains(&("min-p", json!(0.005))));
+        assert_eq!(templates_for(None, "mistral-5-nano.gguf").len(), 1);
     }
 
     #[test]

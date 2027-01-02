@@ -136,6 +136,16 @@ impl GgufLayout {
         self.metadata.get(&format!("{arch}.{key}"))?.as_u64()
     }
 
+    /// The same for a key that gives one value, or one for each layer: the
+    /// largest (`attention.head_count_kv` is 0 for a recurrent layer).
+    pub fn arch_u64_max(&self, key: &str) -> Option<u64> {
+        let arch = self.architecture()?;
+        self.arch_u64(key).or_else(|| {
+            let values = self.int_arrays.get(&format!("{arch}.{key}"))?;
+            values.iter().copied().max()
+        })
+    }
+
     /// A numeric metadata value by its full key.
     pub fn u64_key(&self, key: &str) -> Option<u64> {
         self.metadata.get(key)?.as_u64()
@@ -500,12 +510,14 @@ fn split_key(path: &Path, prefix: &str, total: u32) -> String {
 }
 
 /// An MTP file as the model's makers publish it: of the model's architecture
-/// (`qwen35` or `qwen4exp`), holding only the block. Only such a file's
-/// tensors tell it from a model, so they are read for one-file models of
-/// these alone.
+/// (`qwen35`, `qwen4exp` or `nemochonk`), holding only the block. Only such a
+/// file's tensors tell it from a model, so they are read for one-file models
+/// of these alone.
 fn own_mtp_file(path: &Path, arch: Option<&str>) -> bool {
-    matches!(arch, Some("qwen35" | "qwen4exp"))
-        && split_parts(path).is_none()
+    matches!(
+        arch,
+        Some("qwen35" | "qwen4exp" | crate::companions::NEMOCHONK)
+    ) && split_parts(path).is_none()
         && crate::companions::layout(path).is_ok_and(|l| crate::companions::is_drafter_file(&l))
 }
 

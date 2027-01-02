@@ -20,14 +20,15 @@ models to any OpenAI or Anthropic client on one address.
 - A GPU [Ares supports](docs/ares-compatibility.md#gpus). NVIDIA RTX 30, 40
   and 50 cards work best, with driver 580 or newer. RTX 20 and GTX 16 cards
   should run too, but Ares has not checked them. AMD cards run through
-  Vulkan; Easy-Ares cannot read their memory yet, so it shows no memory fit
+  Vulkan, or HIP with Ares 0.2; Easy-Ares cannot read their memory yet, so it shows no memory fit
   and suggests no context for them.
-- For the mixture-of-experts models (Qwen4 35B A3B, Flash-Next): Linux 6.0
+- For the mixture-of-experts models (Qwen4 35B A3B, Flash-Next, Mistral 5 Nano): Linux 6.0
   or newer, and RAM for the experts the GPU does not hold.
 - For the desktop app only: WebKitGTK 4.1 (`webkit2gtk-4.1`; most desktops
   have it). The server needs nothing graphical.
 - A model as a GGUF file: Qwen3.8 27B or Flash-Next, Qwen4 35B A3B or Muse
-  Glimmer, such as `Qwen3.8-27B-UD-Q4_K_S.gguf`.
+  Glimmer, such as `Qwen3.8-27B-UD-Q4_K_S.gguf`. Mistral 5 Nano needs Ares
+  0.2, which is not released yet.
 - To build Easy-Ares from source: a current stable Rust, <https://rustup.rs>.
 
 Easy-Ares downloads Ares itself; you install nothing for it.

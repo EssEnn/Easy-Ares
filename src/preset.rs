@@ -439,7 +439,7 @@ pub const DEFAULT_VRAM_SOURCE: &str = "the default (92% of each GPU)";
 /// The VRAM limit Ares runs with when no configuration sets an exclusive
 /// one, and where it comes from: Settings, else 92% of each GPU
 /// (`hardware::default_vram`). None without an NVIDIA GPU and on the Vulkan
-/// backend, where the numbers of the devices are not nvidia-smi's.
+/// and HIP backends, where the numbers of the devices are not nvidia-smi's.
 pub fn server_vram(data: &FileData) -> Option<(String, &'static str)> {
     pick_server_vram(data, crate::hardware::default_vram())
 }
@@ -449,7 +449,7 @@ fn pick_server_vram(data: &FileData, default: Option<&str>) -> Option<(String, &
     if !set.is_empty() {
         return Some((set.to_owned(), "Settings"));
     }
-    if data.ares.server.backend.trim() == "vulkan" {
+    if matches!(data.ares.server.backend.trim(), "vulkan" | "hip") {
         return None;
     }
     default.map(|vram| (vram.to_owned(), DEFAULT_VRAM_SOURCE))

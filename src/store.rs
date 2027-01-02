@@ -305,7 +305,7 @@ pub struct AresServerSettings {
     pub timeout: u64,
     pub allowed_hosts: String,
     pub cors_origins: String,
-    /// `--backend`: `cuda`, `vulkan`, or empty for Ares to choose.
+    /// `--backend`: `cuda`, `hip`, `vulkan`, or empty for Ares to choose.
     pub backend: String,
 }
 
